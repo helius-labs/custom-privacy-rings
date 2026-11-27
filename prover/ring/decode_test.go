@@ -63,7 +63,7 @@ func TestDecodeRejectsMalformedRequests(t *testing.T) {
 		{"an output past the capacity", transferKey, func(m map[string]any) { m["outputs"] = append(m["outputs"].([]any), output(m)) }, "Outputs: expected 2 values"},
 		{"an owner key one byte short", transferKey, func(m map[string]any) { output(m)["ownerKey"] = output(m)["ownerKey"].(string)[:64] }, "OwnerKey: expected 32 values"},
 		{"another key's request", transferKey, func(m map[string]any) { m["circuitType"] = "custom-ring-transfer-4-in24-w4-s4" }, "custom-ring-transfer-4-in24-w4-s4 request on the custom-ring-transfer-2-in24-w4-s4 key"},
-		{"a write past the capacity", batchKey, func(m map[string]any) { m["writes"] = append(m["writes"].([]any), write(m)) }, "Writes: expected 16 values"},
+		{"a write past the capacity", batchKey, func(m map[string]any) { m["writes"] = append(m["writes"].([]any), write(m)) }, "write count 17, want 16"},
 		{"a path one sibling short", batchKey, func(m map[string]any) { write(m)["path"] = write(m)["path"].([]any)[1:] }, "Writes[0].Slot.Siblings[12]: expected 3 values"},
 		{"a path one sibling long", batchKey, func(m map[string]any) { write(m)["lowPath"] = append(write(m)["lowPath"].([]any), m["oldRoot"]) }, "Writes[0].LowSlot.Siblings: expected 13 values"},
 		{"lists as a string", batchKey, func(m map[string]any) { write(m)["oldLists"] = "1" }, "oldLists of type uint64"},
@@ -166,10 +166,61 @@ func assertAllZeroVariables(t *testing.T, v reflect.Value, path string) {
 }
 
 func TestPrivateWriteRequiresOwner(t *testing.T) {
-	private := requestOf[PrivateApplyRecordsParams](t, "custom-ring-apply-records-private-2", ringregistry.PrivateBatch(t, 2, ringregistry.PrivateBlockBit))
-	private.Owners[0] = nil
-	if _, err := decode("custom-ring-apply-records-private-2", mustMarshal(t, private)); err == nil || !strings.Contains(err.Error(), "missing private owner") {
-		t.Fatalf("missing private owner: %v", err)
+	const circuit = "custom-ring-apply-records-private-2"
+	batch := ringregistry.PrivateBatch(t, 2, ringregistry.PrivateBlockBit)
+	for _, test := range []struct {
+		name   string
+		change func(*PrivateApplyRecordsParams)
+	}{
+		{"missing active owner", func(p *PrivateApplyRecordsParams) { p.Owners[0] = nil }},
+		{"short owners", func(p *PrivateApplyRecordsParams) { p.Owners = p.Owners[:0] }},
+		{"extra owner", func(p *PrivateApplyRecordsParams) { p.Owners = append(p.Owners, nil) }},
+		{"empty bitmap", func(p *PrivateApplyRecordsParams) { p.PrivateWrites = 0 }},
+		{"bit on padding", func(p *PrivateApplyRecordsParams) { p.PrivateWrites = 2 }},
+		{"bit past key width", func(p *PrivateApplyRecordsParams) { p.PrivateWrites = 1 << 63 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := requestOf[PrivateApplyRecordsParams](t, circuit, batch)
+			test.change(p)
+			req := extensionOf(t, circuit).Request()
+			if err := json.Unmarshal(mustMarshal(t, p), req); err == nil {
+				t.Fatal("decoded an invalid private batch")
+			}
+			if _, err := req.Assignment(); err == nil {
+				t.Fatal("assigned a rejected private batch")
+			}
+		})
+	}
+}
+
+func TestApplyRequestRequiresActiveWrites(t *testing.T) {
+	for _, circuit := range []common.CircuitType{applyKey, privateKey, enrollKey} {
+		t.Run(string(circuit), func(t *testing.T) {
+			var request map[string]any
+			body := mustMarshal(t, hostRequest(t, keyOf(t, circuit)))
+			if err := json.Unmarshal(body, &request); err != nil {
+				t.Fatal(err)
+			}
+			writes := request["writes"].([]any)
+			for _, test := range []struct {
+				name   string
+				count  int
+				writes []any
+			}{
+				{"empty batch", 0, writes},
+				{"count past key width", len(writes) + 1, writes},
+				{"extra write slot", 1, append(writes, nil)},
+				{"missing write slot", 1, writes[:0]},
+				{"null active write", 1, make([]any, len(writes))},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					request["count"], request["writes"] = test.count, test.writes
+					if err := json.Unmarshal(mustMarshal(t, request), extensionOf(t, circuit).Request()); err == nil {
+						t.Fatal("decoded an invalid write batch")
+					}
+				})
+			}
+		})
 	}
 }
 
