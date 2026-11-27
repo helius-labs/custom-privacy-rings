@@ -3,10 +3,9 @@
 
 use custom_ring_interface::{stream::slot_tag, MIN_REPLY_LEN};
 use rand::{rngs::OsRng, RngCore};
-use spr_interface::instruction::instruction_data::transact::TransactOutput;
 use spr_keypair::{viewing_key::ViewTag, ShieldedAddress, X25519Pubkey};
 use spr_transaction::{
-    instructions::transact::SppProofInputs, Mint, SppProofOutputUtxo, TransactionError,
+    instructions::transact::FinalizedTransaction, Mint, SppProofOutputUtxo, TransactionError,
 };
 use zolana_ring_keys::bootstrap_slot_tag;
 
@@ -221,68 +220,48 @@ impl AnonymousSlot {
 }
 
 /// The added change leads, SPL ahead of SOL, then each dataless output `declared` to the sender.
-pub(crate) fn lead_change(
-    inputs: &mut SppProofInputs,
-    sender: &ShieldedAddress,
+pub(crate) fn ordered_outputs(
+    finalized: &FinalizedTransaction,
     declared: &[SppProofOutputUtxo],
-) -> Result<(), RingRailError> {
+) -> Result<Vec<SppProofOutputUtxo>, RingRailError> {
+    let outputs = finalized.output_utxos();
     let live =
         |outputs: &[SppProofOutputUtxo]| outputs.iter().filter(|output| !output.is_dummy()).count();
-    let appended = inputs
-        .output_utxos
+    let appended = outputs
         .iter()
         .zip(declared)
         .all(|(sealed, declared)| note_of(sealed) == note_of(declared));
     // SPP appends its change today, a builder that leads with it keeps the same frame.
     let first = if appended { declared.len() } else { 0 };
-    let added = first..first + live(&inputs.output_utxos).saturating_sub(live(declared));
+    let added = first..first + live(outputs).saturating_sub(live(declared));
     let rank = |index: usize| {
-        let output = &inputs.output_utxos[index];
+        let output = &outputs[index];
         if added.contains(&index) {
             if output.asset != Mint::SOL {
                 0
             } else {
                 1
             }
-        } else if is_change(output, sender) {
+        } else if is_change(output, finalized.sender()) {
             2
         } else {
             3
         }
     };
-    let mut order: Vec<usize> = (0..inputs.output_utxos.len()).collect();
+    let mut order: Vec<usize> = (0..outputs.len()).collect();
     order.sort_by_key(|index| rank(*index));
-    let first_nullifier = inputs.first_nullifier()?;
-    let blindings = OutputBlindings::new(&first_nullifier, &inputs.blinding_seed)?;
-    inputs.output_utxos = order
+    let first_nullifier = finalized.first_nullifier()?;
+    let blindings = OutputBlindings::new(&first_nullifier, finalized.blinding_seed())?;
+    order
         .iter()
         .zip(0u32..)
         .map(|(index, slot_index)| {
             Ok(SppProofOutputUtxo {
                 blinding: blindings.at(slot_index)?,
-                ..inputs.output_utxos[*index].clone()
+                ..outputs[*index].clone()
             })
         })
-        .collect::<Result<_, RingRailError>>()?;
-    // Change never sits in the omitted compact suffix, the published prefix permutes within itself.
-    let external = &mut inputs.external_data;
-    let published = order
-        .iter()
-        .filter(|index| **index < external.outputs.len());
-    external.resolved_owner_tags = published
-        .clone()
-        .map(|index| external.resolved_owner_tags[*index])
-        .collect();
-    external.outputs = published
-        .zip(&inputs.output_utxos)
-        .map(|(index, output)| {
-            Ok(TransactOutput {
-                utxo_hash: output.hash(inputs.output_tree_id)?,
-                ..external.outputs[*index].clone()
-            })
-        })
-        .collect::<Result<_, RingRailError>>()?;
-    Ok(())
+        .collect()
 }
 
 pub(crate) struct AnonymousSeal<'a> {

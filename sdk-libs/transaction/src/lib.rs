@@ -13,8 +13,6 @@ mod merge_seed;
 mod published;
 mod recipient_delivery;
 
-use std::cell::RefCell;
-
 use custom_ring_interface::{
     RecordForm, RecordKind, RingOutput, SlotBody, RECIPIENT_PAYLOAD_LENGTH_LEN,
 };
@@ -24,8 +22,7 @@ use spr_interface::instruction::instruction_data::transact::{OwnerTag, TransactO
 use spr_keypair::{random_salt, viewing_key::Salt, ShieldedAddress, ViewingKey, X25519Pubkey};
 use spr_transaction::{
     instructions::transact::{
-        ConfidentialTransaction, OutputEncoder, OutputEncryption, ResolvedOwnerTag, Shape,
-        SppProofInputs,
+        ConfidentialTransaction, ExternalData, FinalizedTransaction, Shape, SppProofInputs,
     },
     serialization::confidential::{Confidential, ConfidentialEncode, ConfidentialOutputPlaintext},
     SppProofOutputUtxo, TransactionError, UtxoSerialization,
@@ -38,7 +35,7 @@ use zolana_ring_keys::OutputRecord;
 use zolana_ring_keys::SlotSecret;
 
 pub use anonymous_rail::published_outputs;
-use anonymous_rail::{is_change, lead_change, AnonymousSeal};
+use anonymous_rail::{is_change, ordered_outputs, AnonymousSeal, SealedBody};
 pub use anonymous_rail::{AnonymousPlan, AnonymousSlot};
 pub use assets::RingAssets;
 pub use error::RingRailError;
@@ -86,7 +83,7 @@ pub struct ShapedSeal<'a> {
 }
 
 impl ShapedSeal<'_> {
-    /// SPP's encryption pads and blinds, the rail then leads with the change and re-encodes every slot.
+    /// Each ciphertext binds the output position after change moves to the front.
     pub fn encrypt(
         self,
         transaction: ConfidentialTransaction,
@@ -122,22 +119,18 @@ impl ShapedSeal<'_> {
             }
         }
         transaction.pad_utxos(shape, sender)?;
-        let mut inputs = match &rail.delivery {
-            RingDelivery::Delivered => rail.spp_encrypt(transaction, sender)?,
-            RingDelivery::Anonymous(_) => OutputEncryption {
-                sender,
-                tx_viewing_key: &rail.tx_viewing_key,
-                encoder: &Confidential,
-            }
-            .encrypt(transaction)?,
-        };
-        lead_change(&mut inputs, sender, &declared)?;
-        match &rail.delivery {
-            RingDelivery::Delivered => rail.reencode_delivered(&mut inputs)?,
-            RingDelivery::Anonymous(plan) => rail.reencode_anonymous(plan, &mut inputs, sender)?,
-        }
-        inputs.external_data.salt = rail.salt;
-        Ok(inputs)
+        let finalized = transaction.finalize(sender)?;
+        let output_utxos = ordered_outputs(&finalized, &declared)?;
+        let external_data = rail.seal_outputs(&finalized, &output_utxos)?;
+        Ok(SppProofInputs {
+            input_utxos: finalized.input_utxos().to_vec(),
+            output_utxos,
+            blinding_seed: *finalized.blinding_seed(),
+            output_tree_id: finalized.output_tree_id(),
+            external_data,
+            payer: finalized.payer(),
+            cache_accounts: Default::default(),
+        })
     }
 }
 
@@ -328,123 +321,89 @@ impl RingOutputRail {
         .seal(&secret)
     }
 
-    /// The pinned SPP encryption under the delivered owner tags.
-    fn spp_encrypt(
+    fn seal_outputs(
         &self,
-        transaction: ConfidentialTransaction,
-        sender: &ShieldedAddress,
-    ) -> Result<SppProofInputs, RingRailError> {
-        let encoder = SppEncoder {
-            rail: self,
-            refusal: RefCell::new(None),
-        };
-        let encrypted = OutputEncryption {
-            sender,
-            tx_viewing_key: &self.tx_viewing_key,
-            encoder: &encoder,
-        }
-        .encrypt(transaction);
-        match (encrypted, encoder.refusal.into_inner()) {
-            (Err(_), Some(refusal)) => Err(refusal),
-            (encrypted, _) => Ok(encrypted?),
-        }
-    }
-
-    /// Replaces every published slot with its record body or its scheme 3 exit.
-    fn reencode_delivered(&self, inputs: &mut SppProofInputs) -> Result<(), RingRailError> {
-        let published = published_outputs(&inputs.output_utxos);
+        finalized: &FinalizedTransaction,
+        outputs: &[SppProofOutputUtxo],
+    ) -> Result<ExternalData, RingRailError> {
+        let published = published_outputs(outputs);
         check_carried(published)?;
-        let first_nullifier = inputs.first_nullifier()?;
+        let first_nullifier = finalized.first_nullifier()?;
         let form = BodyForm::of(published)?;
-        let mut framed = inputs.external_data.outputs.iter_mut();
-        let mut resolved = inputs.external_data.resolved_owner_tags.iter();
-        for (index, output) in published.iter().enumerate() {
-            let framing = RingRailError::RingOutputFraming { slot_index: index };
-            let position = u32::try_from(index).map_err(|_| TransactionError::TooManyOutputs)?;
-            let (transact_output, resolved) = framed
-                .next()
-                .zip(resolved.next())
-                .ok_or(RingRailError::RingOutputFraming { slot_index: index })?;
-            let owner_tag = ResolvedOwnerTag {
-                tag: transact_output.owner_tag,
-                resolved: *resolved,
-            };
-            let message = match self.slot(output) {
-                Slot::Exit => self.exit_slot(output, owner_tag.resolved, position)?,
-                Slot::Ring { .. } | Slot::Dummy => {
-                    let body = self.seal_body(output, &first_nullifier, index, form)?;
-                    Self::framed(&body, &owner_tag, index)?
-                }
-            };
-            if message.view_tag != *resolved {
-                return Err(framing);
+        let slots;
+        let anonymous = match &self.delivery {
+            RingDelivery::Delivered => None,
+            RingDelivery::Anonymous(plan) => {
+                slots = plan.slots(outputs, finalized.sender())?;
+                let seal = AnonymousSeal {
+                    rail: self,
+                    first_nullifier,
+                    outputs: published,
+                    slots: &slots,
+                    plan,
+                    form,
+                };
+                Some((seal, plan.tags(&slots)))
             }
-            transact_output.data = Some(message.data);
-        }
-        Ok(())
-    }
-
-    /// Rebuilds every published slot, each tagged body sealed at its output position.
-    fn reencode_anonymous(
-        &self,
-        plan: &AnonymousPlan,
-        inputs: &mut SppProofInputs,
-        sender: &ShieldedAddress,
-    ) -> Result<(), RingRailError> {
-        let published = published_outputs(&inputs.output_utxos);
-        check_carried(published)?;
-        let slots = plan.slots(&inputs.output_utxos, sender)?;
-        let first_nullifier = inputs.first_nullifier()?;
-        let seal = AnonymousSeal {
-            rail: self,
-            first_nullifier,
-            outputs: published,
-            slots: &slots,
-            plan,
-            form: BodyForm::of(published)?,
         };
-        let tree_id = inputs.output_tree_id;
-        let mut outputs = Vec::with_capacity(slots.len());
-        let mut resolved = Vec::with_capacity(slots.len());
-        for (index, (output, tag)) in published.iter().zip(plan.tags(&slots)).enumerate() {
-            let hash = output.hash(tree_id)?;
-            let position = u32::try_from(index).map_err(|_| TransactionError::TooManyOutputs)?;
-            let (transact_output, owner_tag) = match tag {
-                Some(tag) => {
-                    let sealed = seal.body(index)?;
-                    let record = record_of(&sealed.body, seal.form.records, index)?;
+
+        let mut sealed = Vec::with_capacity(published.len());
+        let mut resolved = Vec::with_capacity(published.len());
+        for (index, output) in published.iter().enumerate() {
+            let hash = output.hash(finalized.output_tree_id())?;
+            let (wire, tag) = match self.slot(output) {
+                Slot::Exit => {
+                    let position =
+                        u32::try_from(index).map_err(|_| TransactionError::TooManyOutputs)?;
+                    let message = self.exit_slot(output, position)?;
+                    let wire = TransactOutput {
+                        utxo_hash: hash,
+                        owner_tag: OwnerTag::Inline(message.view_tag),
+                        data: Some(message.data),
+                    };
+                    (wire, message.view_tag)
+                }
+                Slot::Ring { .. } | Slot::Dummy => {
+                    let (body, tag) = match &anonymous {
+                        Some((seal, tags)) => {
+                            let tag = tags[index]
+                                .ok_or(RingRailError::RingOutputFraming { slot_index: index })?;
+                            (seal.body(index)?, tag)
+                        }
+                        None => {
+                            let body = self.seal_body(output, &first_nullifier, index, form)?;
+                            let tag = bootstrap_slot_tag(self.recipient_key(output, index)?.u());
+                            (
+                                SealedBody {
+                                    body,
+                                    reply: Vec::new(),
+                                },
+                                tag,
+                            )
+                        }
+                    };
                     let wire = RingOutput {
                         hash: &hash,
                         owner_tag: tag,
-                        body: SlotBody::Recipient(&sealed.body),
-                        record,
+                        body: SlotBody::Recipient(&body.body),
+                        record: record_of(&body.body, form.records, index)?,
                     };
-                    (wire.transact_output(&sealed.reply)?, tag)
-                }
-                None => {
-                    let owner_tag = output
-                        .owner_address
-                        .ok_or(TransactionError::OutputWithoutOwner { slot_index: index })?
-                        .signing_pubkey
-                        .confidential_view_tag()?;
-                    let message = self.exit_slot(output, owner_tag, position)?;
-                    (
-                        TransactOutput {
-                            utxo_hash: hash,
-                            owner_tag: OwnerTag::Inline(owner_tag),
-                            data: Some(message.data),
-                        },
-                        owner_tag,
-                    )
+                    (wire.transact_output(&body.reply)?, tag)
                 }
             };
-            outputs.push(transact_output);
-            resolved.push(owner_tag);
+            sealed.push(wire);
+            resolved.push(tag);
         }
-        inputs.external_data.outputs = outputs;
-        inputs.external_data.resolved_owner_tags = resolved;
-        inputs.external_data.messages.clear();
-        Ok(())
+        let mut external = ExternalData::new(
+            *self.tx_viewing_key.pubkey().as_bytes(),
+            self.salt,
+            sealed,
+            resolved,
+            Vec::new(),
+        )
+        .with_interface_transfers(finalized.interface_transfers().to_vec())?;
+        external.expiry_unix_ts = finalized.expiry_unix_ts();
+        Ok(external)
     }
 
     fn slot(&self, output: &SppProofOutputUtxo) -> Slot {
@@ -455,66 +414,10 @@ impl RingOutputRail {
         }
     }
 
-    /// The published bytes of a recipient body through the ring program's own expansion.
-    fn framed(
-        body: &[u8],
-        owner_tag: &ResolvedOwnerTag,
-        slot_index: usize,
-    ) -> Result<MessageData, RingRailError> {
-        let framing = || RingRailError::RingOutputFraming { slot_index };
-        // The expansion reads neither the hash nor the record, only the published bytes are kept.
-        let expanded = RingOutput {
-            hash: &[0; 32],
-            owner_tag: owner_tag.resolved,
-            body: SlotBody::Recipient(body),
-            record: &[],
-        }
-        .transact_output(&[])?;
-        if expanded.owner_tag != owner_tag.tag {
-            return Err(framing());
-        }
-        Ok(MessageData {
-            view_tag: owner_tag.resolved,
-            data: expanded.data.ok_or_else(framing)?,
-        })
-    }
-
-    /// A dummy's tag names its derived recipient key as a real recipient's names its viewing key.
-    fn owner_tags(
-        &self,
-        transaction: &ConfidentialTransaction,
-        sender: &ShieldedAddress,
-    ) -> Result<Vec<ResolvedOwnerTag>, RingRailError> {
-        let mut owner_tags = transaction.owner_tags(&sender.signing_pubkey)?;
-        for (index, (output, owner_tag)) in transaction
-            .outputs()
-            .iter()
-            .zip(&mut owner_tags)
-            .enumerate()
-        {
-            // An omitted slot publishes no tag.
-            if output.is_compact() {
-                continue;
-            }
-            let resolved = match self.slot(output) {
-                Slot::Exit => owner_tag.resolved,
-                Slot::Ring { .. } | Slot::Dummy => {
-                    bootstrap_slot_tag(self.recipient_key(output, index)?.u())
-                }
-            };
-            *owner_tag = ResolvedOwnerTag {
-                tag: OwnerTag::Inline(resolved),
-                resolved,
-            };
-        }
-        Ok(owner_tags)
-    }
-
     /// Scheme 3 to the exit's owner at its slot, under the rail's salt.
     fn exit_slot(
         &self,
         output: &SppProofOutputUtxo,
-        owner_tag: [u8; 32],
         slot_index: u32,
     ) -> Result<MessageData, RingRailError> {
         let owner = output
@@ -531,7 +434,7 @@ impl RingOutputRail {
         };
         Ok(Confidential::encode_plaintext(
             &plaintext,
-            owner_tag,
+            owner.signing_pubkey.confidential_view_tag()?,
             &ConfidentialEncode {
                 tx: self.tx_viewing_key.clone(),
                 recipient_pubkey: owner.viewing_pubkey,
@@ -539,43 +442,6 @@ impl RingOutputRail {
                 slot_index,
             },
         )?)
-    }
-}
-
-/// The pinned SPP encryption under the rail's owner tags, every slot re-encoded after it.
-struct SppEncoder<'a> {
-    rail: &'a RingOutputRail,
-    refusal: RefCell<Option<RingRailError>>,
-}
-
-impl OutputEncoder for SppEncoder<'_> {
-    fn owner_tags(
-        &self,
-        transaction: &ConfidentialTransaction,
-        sender: &ShieldedAddress,
-    ) -> Result<Vec<ResolvedOwnerTag>, TransactionError> {
-        self.rail
-            .owner_tags(transaction, sender)
-            .map_err(|refusal| match refusal {
-                RingRailError::Transaction(error) => error,
-                refusal => {
-                    let slots = transaction.outputs().len();
-                    self.refusal.replace(Some(refusal));
-                    TransactionError::OwnerTagCountMismatch {
-                        got: 0,
-                        expected: slots,
-                    }
-                }
-            })
-    }
-
-    fn encode_slot(
-        &self,
-        plaintext: &ConfidentialOutputPlaintext,
-        view_tag: [u8; 32],
-        cx: &ConfidentialEncode,
-    ) -> Result<MessageData, TransactionError> {
-        Confidential::encode_plaintext(plaintext, view_tag, cx)
     }
 }
 
@@ -591,17 +457,24 @@ pub(crate) fn record_of(
 
 /// A ring slot holds its hashes in the record and application data in the body, nothing else may vanish from a note.
 fn check_carried(outputs: &[SppProofOutputUtxo]) -> Result<(), RingRailError> {
-    let refused = outputs.iter().position(|output| {
+    if let Some(index) = outputs
+        .windows(2)
+        .position(|slots| slots[0].is_compact() && !slots[1].is_compact())
+    {
+        return Err(TransactionError::OutputAfterCompactPadding { index: index + 1 }.into());
+    }
+    for (slot_index, output) in outputs.iter().enumerate() {
+        if output.is_dummy() || output.ring_program_id.is_none() {
+            continue;
+        }
+        output.data.validate()?;
         let unbound_data = output.data.utxo_data().is_some()
             && output.data_hash.is_none_or(|hash| hash == [0; 32]);
-        output.ring_program_id.is_some()
-            && !output.is_dummy()
-            && (unbound_data || output.data.memo().is_some() || output.data.ring_data().is_some())
-    });
-    match refused {
-        Some(slot_index) => Err(RingRailError::OutputDataNotCarried { slot_index }),
-        None => Ok(()),
+        if unbound_data || output.data.memo().is_some() || output.data.ring_data().is_some() {
+            return Err(RingRailError::OutputDataNotCarried { slot_index });
+        }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
