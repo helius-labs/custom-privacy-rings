@@ -1,15 +1,15 @@
 //! `init`, every step skipped when the chain already holds it, so a rerun resumes.
 
 use anyhow::{bail, ensure, Context as _, Result};
-use custom_ring_interface::RingRoles;
+use custom_ring_interface::{storage::StorageRegistry, RingRoles};
 use solana_address::Address;
 use spr_client::{sign_transaction, Rpc};
 use spr_keypair::X25519Pubkey;
 use zolana_operator_custody::OperatorSigner;
 use zolana_ring_client::{
     rpc::{read_auditor_pubkey, write_auditor_pubkey, CreateRecords, CreateRecordsRegistryRequest},
-    CustomRingConfig, InitialPolicy, Initialize, ListRegistry, PolicySources, PolicyTable,
-    PolicyUpdate, RecordsCreation, RingError, RingKind, SourceOwner, UpdatePolicy,
+    CustomRingConfig, InitialPolicy, Initialize, InitializeStorage, ListRegistry, PolicySources,
+    PolicyTable, PolicyUpdate, RecordsCreation, RingError, RingKind, SourceOwner, UpdatePolicy,
 };
 use zolana_ring_policy::{ListId, RuleTable};
 
@@ -47,6 +47,7 @@ struct ConfigCreation<'a> {
 /// `Initialize` over the records Ring RPC holds.
 #[must_use]
 struct RingInitialization<'a> {
+    records: Address,
     deployer: &'a dyn OperatorSigner,
     policy_authority: &'a dyn OperatorSigner,
     roles: RingRoles,
@@ -58,6 +59,13 @@ struct RingInitialization<'a> {
 #[must_use]
 struct RecordsRegistry<'a> {
     authority: &'a dyn OperatorSigner,
+    storage_authority: Address,
+}
+
+#[must_use]
+struct RecordsPin {
+    address: Address,
+    expected: InitializeStorage,
 }
 
 #[must_use]
@@ -130,7 +138,7 @@ pub fn run(ctx: &Context, args: InitArgs) -> Result<()> {
         mode: ctx.config.mode,
         existing: existing.as_ref(),
     }
-    .send(ctx)?;
+    .send(ctx, &args)?;
     let ring_config = ctx.ring_config()?;
     let records = ring_config.account().records;
     let policy = match &policy {
@@ -168,9 +176,38 @@ pub fn run(ctx: &Context, args: InitArgs) -> Result<()> {
     Ok(())
 }
 
+impl InitArgs {
+    fn storage_writer(
+        &self,
+        manifest: Option<Address>,
+        discover: impl FnOnce() -> Result<Address>,
+    ) -> Result<Address> {
+        if let Some(pin) = self.storage_authority {
+            ensure!(
+                manifest.is_none_or(|writer| writer == pin),
+                "--storage-authority {pin} differs from the operator manifest"
+            );
+            return Ok(pin);
+        }
+        if let Some(pin) = manifest {
+            return Ok(pin);
+        }
+        ensure!(
+            self.trust_ring_rpc,
+            "pin the records writer with --storage-authority or permit discovery with --trust-ring-rpc"
+        );
+        discover()
+    }
+}
+
 impl ConfigCreation<'_> {
-    fn send(self, ctx: &Context) -> Result<&'static str> {
+    fn send(self, ctx: &Context, args: &InitArgs) -> Result<&'static str> {
         let policy_key = self.policy_authority.address();
+        let local_writer = ctx
+            .local_rpc_roles()?
+            .and_then(|roles| roles.storage_authority.as_ref())
+            .map(|pin| pin.address);
+        let writer = || args.storage_writer(local_writer, || ctx.ring_rpc()?.storage_authority());
         if let Some(config) = self.existing {
             ensure!(
                 config.roles.policy == policy_key,
@@ -188,16 +225,23 @@ impl ConfigCreation<'_> {
                 "ring.toml selects the {} mode, the deployed config has another, redeploy is not a mode change",
                 self.mode
             );
+            if args.storage_authority.is_some() || local_writer.is_some() {
+                RecordsPin {
+                    address: config.account().records,
+                    expected: InitializeStorage::records(ctx.ring, writer()?),
+                }
+                .require(ctx.rpc())?;
+            }
             return Ok(PRESENT);
         }
         let deployer = self.deployer.context(NEEDS_UPGRADE_AUTHORITY)?;
+        let storage_authority = writer()?;
         let roles = ctx.kms_checked_roles()?;
         // The ring rpc pays every enrollment batch from the writer's balance.
         if ctx.config.target == Target::Localnet {
             ctx.fund(roles.enrollment_writer, fund::MIN_AUTHORITY_BALANCE)?;
-            let local_rpc = ctx.local_rpc_roles()?;
-            if let Some(storage) = local_rpc.and_then(|rpc| rpc.storage_authority.as_ref()) {
-                ctx.fund(storage.address, fund::MIN_AUTHORITY_BALANCE)?;
+            if let Some(writer) = local_writer {
+                ctx.fund(writer, fund::MIN_AUTHORITY_BALANCE)?;
             }
         }
         let kind = match (self.mode, self.policy.is_some()) {
@@ -206,7 +250,13 @@ impl ConfigCreation<'_> {
             (ModeName::Anonymous, false) => RingKind::Anonymous,
             (ModeName::Anonymous, true) => RingKind::AnonymousPolicy,
         };
+        let records = RecordsRegistry {
+            authority: deployer,
+            storage_authority,
+        }
+        .create(ctx)?;
         RingInitialization {
+            records,
             deployer,
             policy_authority: self.policy_authority,
             roles,
@@ -222,10 +272,6 @@ impl ConfigCreation<'_> {
 impl RingInitialization<'_> {
     fn send(self, ctx: &Context) -> Result<()> {
         let target = self.policy_authority.address();
-        let records = RecordsRegistry {
-            authority: self.deployer,
-        }
-        .create(ctx)?;
         let empty = RuleTable::empty();
         let (rules, shared_sources) = match self.policy {
             Some(policy) => {
@@ -248,7 +294,7 @@ impl RingInitialization<'_> {
                 kind: self.kind,
                 roles: self.roles,
                 policy: Some(InitialPolicy {
-                    records,
+                    records: self.records,
                     table: PolicyTable {
                         rules,
                         shared_sources,
@@ -280,10 +326,15 @@ impl RecordsRegistry<'_> {
         let creation = RecordsCreation {
             ring: ctx.ring,
             payer: self.authority.address(),
-            storage_authority: ring_rpc.storage_authority()?,
+            storage_authority: self.storage_authority,
         };
-        let registry = creation.storage().registry();
-        if ctx.rpc().get_account(registry)?.is_some() {
+        let expected = creation.storage();
+        let registry = expected.registry();
+        let pin = RecordsPin {
+            address: registry,
+            expected,
+        };
+        if pin.exists(ctx.rpc())? {
             return Ok(registry);
         }
         ctx.fund(creation.payer, fund::MIN_AUTHORITY_BALANCE)?;
@@ -303,8 +354,41 @@ impl RecordsRegistry<'_> {
             ctx.rpc()
                 .process_transaction(transaction)
                 .map_err(transaction_failure)?;
+        } else {
+            pin.require(ctx.rpc())?;
         }
         Ok(registry)
+    }
+}
+
+impl RecordsPin {
+    fn require(&self, rpc: &impl Rpc) -> Result<()> {
+        ensure!(self.exists(rpc)?, "no records registry at {}", self.address);
+        Ok(())
+    }
+
+    fn exists(&self, rpc: &impl Rpc) -> Result<bool> {
+        let expected = &self.expected;
+        ensure!(
+            self.address == expected.registry(),
+            "the ring records address differs from the writer pin"
+        );
+        let Some(account) = rpc
+            .get_account(self.address)?
+            .filter(|account| !deploy::system_wallet(account))
+        else {
+            return Ok(false);
+        };
+        let state = StorageRegistry::decode(&account.owner, &account.data)
+            .context("invalid storage registry account")?;
+        ensure!(
+            state.authority == expected.creator
+                && state.ring_id == expected.ring_id
+                && state.tracking_registry == expected.tracking_registry
+                && state.grace_slots() == expected.grace_slots,
+            "the storage registry differs from the requested creation"
+        );
+        Ok(true)
     }
 }
 
@@ -355,5 +439,115 @@ impl PolicyPin<'_> {
         };
         policy::verify_sources(ctx, policy, &pinned).context(POLICY_DRIFT)?;
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cli, Command};
+    use clap::Parser;
+    use custom_ring_interface::{storage_instruction::InitializeIxData, STORAGE_PROGRAM_ID};
+    use solana_account::Account;
+    use zolana_ring_client::CustomRing;
+
+    #[test]
+    fn records_creation_requires_the_operator_writer_or_explicit_discovery() {
+        let pin = Address::new_unique();
+        let manifest = Address::new_unique();
+        let Command::Init(mut args) = Cli::try_parse_from([
+            "zolana-ring",
+            "init",
+            "--storage-authority",
+            &pin.to_string(),
+            "--trust-ring-rpc",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("init")
+        };
+        let no_discovery = || -> Result<Address> { panic!("unexpected discovery") };
+        assert_eq!(args.storage_writer(Some(pin), no_discovery).unwrap(), pin);
+        assert_eq!(args.storage_writer(None, no_discovery).unwrap(), pin);
+        assert!(args.storage_writer(Some(manifest), no_discovery).is_err());
+        args.storage_authority = None;
+        assert_eq!(args.storage_writer(None, || Ok(pin)).unwrap(), pin);
+        args.trust_ring_rpc = false;
+        assert!(args.storage_writer(None, no_discovery).is_err());
+        assert_eq!(
+            args.storage_writer(Some(manifest), no_discovery).unwrap(),
+            manifest
+        );
+    }
+
+    #[test]
+    fn existing_records_match_the_signed_creation() {
+        let writer = Address::new_unique();
+        let expected = InitializeStorage::records(CustomRing::new(Address::new_unique()), writer);
+        let pinned = RecordsPin {
+            address: expected.registry(),
+            expected,
+        };
+        struct Chain(Option<Account>);
+        impl Rpc for Chain {
+            fn get_account(&self, _: Address) -> Result<Option<Account>, spr_client::ClientError> {
+                Ok(self.0.clone())
+            }
+        }
+        let exists = |account| pinned.exists(&Chain(account));
+        let account = |state: &StorageRegistry| Account {
+            owner: STORAGE_PROGRAM_ID,
+            data: bytemuck::bytes_of(state).to_vec(),
+            ..Account::default()
+        };
+        let instruction = expected.instruction();
+        let data: &InitializeIxData = bytemuck::from_bytes(&instruction.data[1..]);
+        let opened = StorageRegistry::new(writer, data);
+        assert!(pinned.require(&Chain(Some(account(&opened)))).is_ok());
+        let other_registry = RecordsPin {
+            address: Address::new_unique(),
+            expected,
+        };
+        assert!(other_registry
+            .require(&Chain(Some(account(&opened))))
+            .is_err());
+        assert!(pinned.require(&Chain(None)).is_err());
+        assert!(!exists(None).unwrap());
+        let prefunded = Account {
+            lamports: 1,
+            ..Account::default()
+        };
+        assert!(!exists(Some(prefunded)).unwrap());
+        for other in [
+            StorageRegistry {
+                authority: Address::new_unique(),
+                ..opened
+            },
+            StorageRegistry {
+                tracking_registry: Address::new_unique(),
+                ..opened
+            },
+            StorageRegistry {
+                ring_id: [0; 32],
+                ..opened
+            },
+            StorageRegistry {
+                grace_slots: [0; 8],
+                ..opened
+            },
+        ] {
+            assert!(exists(Some(account(&other))).is_err());
+        }
+        let wrong_owner = Account {
+            owner: Address::new_unique(),
+            ..account(&opened)
+        };
+        assert!(exists(Some(wrong_owner)).is_err());
+        assert!(exists(Some(Account {
+            owner: STORAGE_PROGRAM_ID,
+            ..Default::default()
+        }))
+        .is_err());
     }
 }

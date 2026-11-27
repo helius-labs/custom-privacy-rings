@@ -27,6 +27,7 @@ import type {
   SettlementTransfer,
   SppProofInputs,
 } from "@heliuslabs/spr/transaction";
+import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.js";
 import { RingAddress, type RingPaymentRequest } from "../../crypto/keys/ring-address.js";
 
 import { RingError, type RingErrorCode } from "../../protocol/error.js";
@@ -83,6 +84,16 @@ export function paymentTag(
   return tags !== undefined && tags.viewingPublicKey.equals(payment.to.recipient.viewingPublicKey)
     ? tags.sender
     : payment.requestTag;
+}
+
+export function depositPaymentTag(payment: PaymentPayee, tags: TransferTags | undefined): ViewTag {
+  const tag = paymentTag(payment, tags);
+  if (
+    tag === undefined ||
+    equalBytes(slotTag(tag), bootstrapSlotTag(payment.to.recipient.viewingPublicKey.u()))
+  )
+    throw new RingError("RING_DEPOSIT_BOOTSTRAP_TAG");
+  return tag;
 }
 
 /** Signs with an in-process key, the caller keeps and destroys it. */

@@ -101,14 +101,16 @@ export function storageRegistryAccount(
   source: Readonly<{
     trackingRegistry?: Address;
     trackingFloor?: bigint;
+    ringId?: Bytes32;
+    graceSlots?: bigint;
   }> = {},
 ): RpcAccount {
   const writer = new Writer()
     .u8(STORAGE_REGISTRY_DISCRIMINATOR, "discriminator")
     .bytes(addressBytes(authority))
-    .u64(0n, "graceSlots")
+    .u64(source.graceSlots ?? 0n, "graceSlots")
     .u64(1n, "nextIndex")
-    .bytes(new Uint8Array(32), 32, "ringId")
+    .bytes(source.ringId ?? new Uint8Array(32), 32, "ringId")
     .bytes(addressBytes(source.trackingRegistry ?? ZERO_ADDRESS))
     .u64(source.trackingFloor ?? 0n, "trackingFloor");
   for (let slot = 0; slot < ROOT_HISTORY; slot += 1) {

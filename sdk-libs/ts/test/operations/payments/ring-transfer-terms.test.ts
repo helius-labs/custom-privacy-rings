@@ -487,7 +487,7 @@ describe("relay transfer terms", () => {
       fixture.enroll(sender.shieldedAddress());
       fixture.enroll(payee.shieldedAddress());
       const note = noteInput(sender, 10n, fixture.ringProgramId);
-      const build = (funder: Address) => {
+      const build = (funder: Address, requestTag = new Uint8Array(32).fill(9) as Bytes32) => {
         const transfer = ringSpendTransfer({
           owner: sender.shieldedAddress(),
           inputs: [note],
@@ -515,6 +515,7 @@ describe("relay transfer terms", () => {
                 to: addressOf(fixture, payee),
                 asset: SOL_MINT,
                 amount: 4n,
+                requestTag,
                 reply: null,
               })
               .prepareRelay(fixture.client, relay),
@@ -526,6 +527,10 @@ describe("relay transfer terms", () => {
           .then((request) => request.sign());
       };
       const funder = randomAddress();
+      if (mode === "anonymous")
+        await expect(build(funder, payee.viewingPublicKey().u())).rejects.toMatchObject({
+          code: "RING_DEPOSIT_BOOTSTRAP_TAG",
+        });
       const prepared = await build(funder);
       const { intent } = prepared.request;
       if (intent.operation !== mode) throw new Error("unexpected relay rail");

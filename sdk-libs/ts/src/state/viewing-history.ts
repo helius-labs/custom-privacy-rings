@@ -2,11 +2,15 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { address as checkedRing, type Address } from "@solana/kit";
 import type { RequestContext } from "@heliuslabs/spr";
-import { addressBytes, U64_MAX } from "@heliuslabs/spr/internal";
+import { addressBytes, U64_MAX, wireDecoder } from "@heliuslabs/spr/internal";
 import { X25519PublicKey, type ViewTag } from "@heliuslabs/spr/keypair";
 
 import { RingError } from "../protocol/error.js";
-import { parseExactJson } from "../protocol/wire-primitives.js";
+import {
+  invalidObjectField,
+  isUnsignedBigint,
+  parseExactJson,
+} from "../protocol/wire-primitives.js";
 import { exactlyOne } from "./batch.js";
 import type { RingKeys, ViewTagRequest, ViewTagStream } from "./ring-keys.js";
 
@@ -257,6 +261,7 @@ export type RingRead = RingPosition & Readonly<{ keys: readonly X25519PublicKey[
 
 /** A tag for one output, `history` advanced past it. */
 export interface AdvancedTag<T> {
+  readonly expected: ViewingHistory;
   readonly tag: T;
   readonly history: ViewingHistory;
 }
@@ -414,24 +419,24 @@ export class ViewingHistory {
 
   /** The sender tag of one transfer under the current key, a transfer built before `history` is stored can repeat it. */
   async select(keys: RingKeys, context?: RequestContext): Promise<AdvancedTag<TransferTags>> {
-    const { history, tag } = this._takeSender();
-    return Object.freeze({ tag: await tag(keys, context), history });
+    const reserved = this._takeSender();
+    return Object.freeze({ ...reserved, tag: await reserved.tag(keys, context) });
   }
 
   /** The tag of the current key's next payment request. */
   async requestTag(keys: RingKeys, context?: RequestContext): Promise<AdvancedTag<ViewTag>> {
-    const { history, tag } = this._takeRequest();
-    return Object.freeze({ tag: await tag(keys, context), history });
+    const reserved = this._takeRequest();
+    return Object.freeze({ ...reserved, tag: await reserved.tag(keys, context) });
   }
 
   /** @internal */
   _takeSender(): AdvancedTag<PendingTag<TransferTags>> {
     const { viewingPublicKey } = this.current();
-    const { history, tag } = this.#take("sender");
+    const reserved = this.#take("sender");
     return {
-      history,
+      ...reserved,
       tag: async (keys, context) =>
-        new TransferTags({ viewingPublicKey, sender: await tag(keys, context) }),
+        new TransferTags({ viewingPublicKey, sender: await reserved.tag(keys, context) }),
     };
   }
 
@@ -492,6 +497,7 @@ export class ViewingHistory {
     const { viewingPublicKey } = current;
     const { index, entry } = current._minted(stream);
     return {
+      expected: this,
       history: this.#withCurrent(entry),
       tag: (keys, context) => derivedTag(keys, { viewingPublicKey, stream, index }, context),
     };
@@ -551,7 +557,9 @@ function storedEntry(value: unknown): ViewingKeyEntry {
     "tagPosition",
   ]);
   return ViewingKeyEntry.restore({
-    viewingPublicKey: pubkey(stored["viewingPubkey"], "viewingPubkey"),
+    viewingPublicKey: storedViewingKey(stored["viewingPubkey"], () =>
+      invalid("viewingPubkey holds a key that is not a tagged X25519 key"),
+    ),
     createdAt: integer(stored["createdAt"], "createdAt"),
     tx: storedCounter(stored["tx"], "tx"),
     request: storedCounter(stored["request"], "request"),
@@ -605,21 +613,12 @@ export function parseExact(text: string): unknown {
   }
 }
 
-function record(value: unknown, name: string): Readonly<Record<string, unknown>> {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    throw invalid(`${name} is not an object`);
-  return value as Readonly<Record<string, unknown>>;
-}
-
-function list(value: unknown, name: string): readonly unknown[] {
-  if (!Array.isArray(value)) throw invalid(`${name} is not a list`);
-  return value;
-}
+const { record } = wireDecoder((name) => invalid(`${name} is not an object`));
+const { list } = wireDecoder((name) => invalid(`${name} is not a list`));
 
 function known(value: Readonly<Record<string, unknown>>, name: string, keys: readonly string[]) {
-  const missing = keys.some((key) => !(key in value));
-  const unknown = Object.keys(value).some((key) => !keys.includes(key));
-  if (missing || unknown) throw invalid(`${name} names other fields`);
+  if (invalidObjectField(value, new Set(keys), keys) !== undefined)
+    throw invalid(`${name} names other fields`);
 }
 
 function integer(value: unknown, name: string): bigint {
@@ -629,7 +628,7 @@ function integer(value: unknown, name: string): bigint {
 
 function u64(value: unknown, name: string): bigint {
   const parsed = integer(value, name);
-  if (parsed < 0n || parsed > U64_MAX) throw invalid(`${name} is outside u64`);
+  if (!isUnsignedBigint(parsed)) throw invalid(`${name} is outside u64`);
   return parsed;
 }
 
@@ -640,13 +639,12 @@ function checkedI64(value: bigint, name: string): bigint {
 }
 
 /** An error names the field alone. */
-function pubkey(value: unknown, name: string): X25519PublicKey {
-  if (typeof value !== "string" || !/^[0-9a-fA-F]{66}$/.test(value))
-    throw invalid(`${name} holds a key that is not a tagged X25519 key`);
+export function storedViewingKey(value: unknown, refuse: () => Error): X25519PublicKey {
+  if (typeof value !== "string" || !/^[0-9a-fA-F]{66}$/.test(value)) throw refuse();
   try {
     return X25519PublicKey.fromBytes(hexToBytes(value));
   } catch {
-    throw invalid(`${name} holds a key that is not a tagged X25519 key`);
+    throw refuse();
   }
 }
 

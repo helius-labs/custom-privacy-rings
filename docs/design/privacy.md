@@ -26,7 +26,7 @@ The confidential mode and the anonymous mode differ at the sender and the recipi
   1. The payer, each funder and each other signer do not link to the owner.
   2. The transfer spends ring notes only, none under the zero key. A default-ring spend publishes its owner, and a zero-key spend names it to anyone who holds the note's opening.
   3. No exit or withdrawal pays a key linked to the owner.
-  4. An anonymous deposit takes a sender or request tag. The SDK refuses a deposit note under its recipient's bootstrap tag, since a deposit publishes its funder beside that tag.
+  4. A public deposit exposes its funder. On an anonymous ring, every payment in that transaction needs a tag other than the recipient's bootstrap tag.
   5. The wallet trusts its indexer, which pairs each spent leaf with its nullifier and receives every tag the wallet lists.
   6. The prover runs locally or in an attested enclave.
   7. The rules admit many owners. An allow rule bounds every sender and recipient to its list.

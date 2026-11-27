@@ -1,6 +1,5 @@
 import { ASSET_LIMIT_KEYS, type MintPolicy } from "../membership/mint-policy.js";
 import { indexerCodec, indexerScalars, type MethodDescriptor } from "@heliuslabs/spr/internal";
-import type { Bytes32 } from "@heliuslabs/spr";
 
 import {
   QUAD_CAPACITY,
@@ -30,21 +29,17 @@ import type {
 export const MAX_RING_MEMBER_BATCH = 100;
 
 const { array, context, object, toWireInteger, wireInteger } = indexerCodec;
-const { checkedAddress, checkedHash, hash, hashBytes, schemaFailure } = indexerScalars;
+const { checkedAddress, checkedHash, hash, schemaFailure } = indexerScalars;
 
 type WireObject = Record<string, unknown>;
 
-const { u64 } = schemaWire;
+const { u64, hash: field } = schemaWire;
 
 function boolean(value: unknown, path: string): boolean {
   if (typeof value !== "boolean") {
     return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", path, "a boolean", value);
   }
   return value;
-}
-
-function field(value: unknown, path: string): Bytes32 {
-  return hashBytes(checkedHash(value, path));
 }
 
 /** Rust `GetStorageMemberOpeningsRequest` and `GetStorageMemberOpeningsResponse`. */

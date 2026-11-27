@@ -80,10 +80,15 @@ describe("a spend of notes the core builder refuses", () => {
       ringProofInput(note(owner, ZERO_NULLIFIER_PK, 12n, ZERO_NULLIFIER_PK), address, CLIENT),
     ];
     const payer = await generateKeyPairSigner();
-    const prepared = ringSpendTransfer({ owner: address, inputs, feePayer: payer.address })
-      .withOutputTreeId(TREE_ID)
-      .prepare();
-    expect(prepared.inputs).toEqual(inputs);
+    const selected = [...inputs];
+    const transfer = ringSpendTransfer({
+      owner: address,
+      inputs,
+      feePayer: payer.address,
+    }).withOutputTreeId(TREE_ID);
+    inputs.pop();
+    const prepared = transfer.prepare();
+    expect(prepared.inputs).toEqual(selected);
     expect(prepared.proofOutputs()[0]?.amount).toBe(42n);
   });
 

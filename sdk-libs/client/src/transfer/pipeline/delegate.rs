@@ -198,7 +198,7 @@ impl<'a> RingTransfer<Delegated<'a>> {
         self
     }
 
-    /// The proof settles on `ring_authority_exit` and publishes the output's owner tag.
+    /// The SPP authority circuit requires every shielded output to stay on the ring.
     #[must_use = "use the updated move"]
     pub fn with_exit(mut self, exit: DelegateOutput) -> Self {
         self.rail.exits.push(exit);

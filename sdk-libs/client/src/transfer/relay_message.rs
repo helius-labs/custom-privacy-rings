@@ -355,11 +355,9 @@ pub(crate) struct ExpectedOwner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExpectedPayment {
-    pub kind: RecordKind,
     pub owner: ExpectedOwner,
     pub mint: Address,
     pub amount: u64,
-    /// The published owner tag, an exit's owner key or a payment's slot tag.
     pub tag: ViewTag,
 }
 
@@ -731,6 +729,7 @@ impl ExpectedDelegate {
             output_tree_id,
         } = requested;
         let transfer = &request.transfer;
+        transfer.check_ring_outputs()?;
         match requester {
             DelegateRequester::Ring(allowed) => {
                 if config.delegate != Some(request.delegate.0) {
@@ -763,24 +762,13 @@ impl ExpectedDelegate {
             payments: transfer
                 .payments
                 .iter()
-                .map(|payment| (RecordKind::Ring, payment))
-                .chain(
-                    transfer
-                        .exits
-                        .iter()
-                        .map(|payment| (RecordKind::Exit, payment)),
-                )
-                .map(|(kind, payment)| {
+                .map(|payment| {
                     let owner = ExpectedOwner::of(&payment.recipient.0)?;
-                    let tag = match kind {
-                        RecordKind::Exit => owner.owner_key,
-                        _ => payment.tag.as_ref().map_or_else(
-                            || bootstrap_slot_tag(owner.viewing_u),
-                            |requested| slot_tag(requested.0),
-                        ),
-                    };
+                    let tag = payment.tag.as_ref().map_or_else(
+                        || bootstrap_slot_tag(owner.viewing_u),
+                        |requested| slot_tag(requested.0),
+                    );
                     Ok(ExpectedPayment {
-                        kind,
                         owner,
                         mint: payment.mint.0,
                         amount: payment.amount,
@@ -812,13 +800,12 @@ impl ExpectedDelegate {
         record: &OutputRecord,
         owner: &ExpectedOwner,
     ) -> bool {
-        let ring = (record.kind == RecordKind::Ring).then_some(self.ring.program_id());
         Utxo {
             owner: PublicKey::from_ed25519(&record.owner_key),
             asset: Mint::new(Address::new_from_array(record.mint), 0),
             amount: record.amount,
             blinding: record.blinding,
-            ring_program_id: ring,
+            ring_program_id: Some(self.ring.program_id()),
             data: Default::default(),
         }
         .hash(&owner.nullifier_pk, &[0; 32], &[0; 32], self.output_tree_id)
@@ -869,16 +856,18 @@ impl ExpectedDelegate {
             .collect();
         let mut unpaid = self.payments.clone();
         for (output, (record, key)) in data.outputs.iter().zip(records) {
+            if output.is_exit() || record.kind == RecordKind::Exit {
+                return Err(MessageMismatch::Recipients);
+            }
             if record.kind == RecordKind::Dummy {
                 continue;
             }
             let sealed_to = |owner: &ExpectedOwner| {
-                (record.kind == RecordKind::Exit || key.u() == owner.viewing_u)
-                    && self.rebuilds(output, &record, owner)
+                key.u() == owner.viewing_u && self.rebuilds(output, &record, owner)
             };
             // A payment no published tag finds is lost to its recipient's sync.
             let paid = unpaid.iter().position(|payment| {
-                let tagged = if anonymous && payment.kind == RecordKind::Ring {
+                let tagged = if anonymous {
                     published.contains(&payment.tag)
                 } else {
                     payment.tag == output.owner_tag
@@ -892,9 +881,7 @@ impl ExpectedDelegate {
             let source = self
                 .sources
                 .iter()
-                .find(|source| {
-                    record.kind == RecordKind::Ring && source.owns(&record) && sealed_to(source)
-                })
+                .find(|source| source.owns(&record) && sealed_to(source))
                 .ok_or(MessageMismatch::Recipients)?;
             spends.debit(
                 SourceMint {
@@ -1456,8 +1443,7 @@ impl ExpectedOwner {
 
 impl ExpectedPayment {
     fn matches(&self, record: &OutputRecord) -> bool {
-        self.kind == record.kind
-            && self.owner.owns(record)
+        self.owner.owns(record)
             && record.mint == self.mint.to_bytes()
             && record.amount == self.amount
     }

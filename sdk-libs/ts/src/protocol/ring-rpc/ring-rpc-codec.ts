@@ -49,7 +49,7 @@ import type {
   SubmitEnrollmentRequest,
 } from "./ring-rpc-types.js";
 
-const { object, toWireInteger, wireInteger } = indexerCodec;
+const { array, object, toWireInteger, wireInteger } = indexerCodec;
 const { checkedAddress, checkedBase64, checkedHash, checkedSignature, schemaFailure } =
   indexerScalars;
 
@@ -462,11 +462,7 @@ export function decodeRecordsRegistry(value: unknown): RecordsRegistry {
 /** Rust `GetPendingListApprovalsResponse`, oldest first. */
 export function decodePendingListApprovalsPage(value: unknown): PendingListApprovalsPage {
   const page = object(value, "$", ["pending", "nextCursor"]);
-  const pending = page["pending"];
-  if (!Array.isArray(pending))
-    return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", "pending", "an array", pending);
-  const rows = pending.map((entry: unknown, index): PendingListApproval => {
-    const path = `pending[${String(index)}]`;
+  const rows = array(page["pending"], "pending", (entry, path): PendingListApproval => {
     const row = object(entry, path, [
       "updateId",
       "wallet",
@@ -544,12 +540,7 @@ export function decodeCoSignListEntry(value: unknown): CoSignListEntry {
 /** Rust `GetCoSignListsResponse`. */
 export function decodeCoSignListsPage(value: unknown): CoSignListsPage {
   const page = object(value, "$", ["entries", "nextCursor"]);
-  const entries = page["entries"];
-  if (!Array.isArray(entries))
-    return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", "entries", "an array", entries);
-  const rows = entries.map((entry: unknown, index) =>
-    coSignListEntry(entry, `entries[${String(index)}]`),
-  );
+  const rows = array(page["entries"], "entries", coSignListEntry);
   const nextCursor = page["nextCursor"];
   return nextCursor === undefined
     ? { entries: rows }
@@ -587,6 +578,10 @@ function encodePolicyAuthorityAuth(value: PolicyAuthorityAuth): WireObject {
 /** Rust `SerializableShieldedAddress`, the base58 text of `ShieldedAddress::to_bytes`. */
 export function shieldedAddressText(address: ShieldedAddress): string {
   return base58.decode(address.toBytes());
+}
+
+export function refuseDelegateExits(transfer: AuthorityTransfer): void {
+  if (transfer.exits.length > 0) throw new RingError("RING_EXIT_PROOF_UNAVAILABLE");
 }
 
 /** Rust `PrepareAuthorityTransferRequest`, its serialization byte for byte. */

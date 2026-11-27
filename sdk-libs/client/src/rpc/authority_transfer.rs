@@ -72,6 +72,14 @@ impl Drop for MintInputOpening {
 }
 
 impl AuthorityTransfer {
+    pub fn check_ring_outputs(&self) -> Result<(), crate::RingError> {
+        if self.exits.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::RingError::ExitProofUnavailable)
+        }
+    }
+
     pub fn mints(&self) -> impl Iterator<Item = Address> + '_ {
         self.payments
             .iter()

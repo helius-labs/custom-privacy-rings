@@ -398,6 +398,14 @@ impl AnonymousWallet {
         Ok(())
     }
 
+    pub fn commit_tag<T>(
+        &mut self,
+        reservation: crate::AdvancedTag<T>,
+    ) -> Result<T, AnonymousError> {
+        self.update_history(reservation.update)?;
+        Ok(reservation.tag)
+    }
+
     /// A tag counter or an added key, a stored position or watermark never moves here.
     pub fn update_history(&mut self, update: crate::HistoryUpdate) -> Result<(), AnonymousError> {
         let crate::HistoryUpdate { expected, updated } = update;

@@ -35,6 +35,7 @@ import {
   checkHiddenParties,
   checkHiddenOwnerSpends,
   checkEntryInputs,
+  depositPaymentTag,
   paymentTag,
   type AnonymousPayment,
   type OwnerExposure,
@@ -158,12 +159,15 @@ function taggedPlan(tagged: TaggedPayments): AnonymousPlan {
       ? AnonymousPlan.create()
       : AnonymousPlan.create().withSenderTag(senderTags.sender);
   // 3. The send call alone attaches a reply, no default path does.
+  const selectTag = prepared.interfaceTransfers.some((leg) => leg.isDeposit)
+    ? depositPaymentTag
+    : paymentTag;
   return payments.reduce((planned, payment) => {
     const paid = planned.withPayment({
       recipient: payment.to.recipient.viewingPublicKey,
       reply: payment.reply,
     });
-    const tag = paymentTag(payment, tags);
+    const tag = selectTag(payment, tags);
     return tag === undefined ? paid : paid.withTag(tag);
   }, plan);
 }

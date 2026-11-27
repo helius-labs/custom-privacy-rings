@@ -54,12 +54,20 @@ pub struct HistoryUpdate {
     pub(crate) updated: ViewingHistory,
 }
 
-/// `history` is advanced past `tag`.
-#[must_use]
-#[derive(Clone, Debug)]
+#[must_use = "commit the reservation before using the tag"]
 pub struct AdvancedTag<T> {
-    pub tag: T,
-    pub history: ViewingHistory,
+    pub(crate) tag: T,
+    pub(crate) update: HistoryUpdate,
+}
+
+impl<T> AdvancedTag<T> {
+    pub fn tag(&self) -> &T {
+        &self.tag
+    }
+
+    pub fn history(&self) -> &ViewingHistory {
+        &self.update.updated
+    }
 }
 
 impl StreamCounter {
@@ -277,8 +285,6 @@ impl ViewingHistory {
         &mut self.entries
     }
 
-    /// The sender tag of one transfer under the current key. A caller stores the returned
-    /// history before it builds the transfer, two transfers under one index would publish one tag.
     pub fn select<K: RingKeys + ?Sized>(
         &self,
         keys: &K,
@@ -286,14 +292,14 @@ impl ViewingHistory {
         let viewing_pubkey = self.current().viewing_pubkey;
         let AdvancedTag {
             tag: sender,
-            history,
+            update,
         } = self.minted(keys, ViewTagStream::Sender)?;
         Ok(AdvancedTag {
             tag: TransferTags {
                 viewing_pubkey,
                 sender,
             },
-            history,
+            update,
         })
     }
 
@@ -325,7 +331,7 @@ impl ViewingHistory {
         }])?)?;
         Ok(AdvancedTag {
             tag: exactly_one(tags)?,
-            history,
+            update: self.advance_to(history),
         })
     }
 
@@ -556,13 +562,13 @@ mod tests {
         let wallet = ShieldedKeypair::new_ed25519().unwrap();
         let fresh = ViewingHistory::new(wallet.viewing_pubkey(), 0);
         let first = fresh.select(&wallet).unwrap();
-        let second = first.history.select(&wallet).unwrap();
+        let second = first.history().select(&wallet).unwrap();
         for (index, selected) in [&first, &second].into_iter().enumerate() {
             assert_eq!(
-                selected.tag.sender(),
+                selected.tag().sender(),
                 slot_tag(wallet.get_sender_view_tag(index as u64).unwrap())
             );
-            assert_eq!(selected.history.current().tx_count(), index as u64 + 1);
+            assert_eq!(selected.history().current().tx_count(), index as u64 + 1);
         }
         assert_eq!(
             fresh.current().tx_count(),
@@ -575,10 +581,10 @@ mod tests {
     fn a_stale_history_lowers_no_counter() {
         let wallet = ShieldedKeypair::new_ed25519().unwrap();
         let fresh = ViewingHistory::new(wallet.viewing_pubkey(), 0);
-        let selected = fresh.select(&wallet).unwrap().history;
+        let selected = fresh.select(&wallet).unwrap().update.updated;
         assert!(selected.progress_matches(&fresh));
         assert!(!fresh.progress_matches(&selected));
-        let minted_from_stale = fresh.request_tag(&wallet).unwrap().history;
+        let minted_from_stale = fresh.request_tag(&wallet).unwrap().update.updated;
         assert!(!minted_from_stale.progress_matches(&selected));
     }
 
@@ -591,7 +597,7 @@ mod tests {
         for _ in 0..200 {
             let advanced = history.request_tag(&wallet).unwrap();
             minted.push(advanced.tag);
-            history = advanced.history;
+            history = advanced.update.updated;
         }
         assert_eq!(history.current().request_count(), 200);
         assert_eq!(minted.iter().collect::<BTreeSet<_>>().len(), 200);
@@ -608,7 +614,8 @@ mod tests {
             .with_request_count(u64::MAX - 1)
             .request_tag(&wallet)
             .unwrap()
-            .history;
+            .update
+            .updated;
         assert_eq!(last.current().request_count(), u64::MAX);
         assert!(matches!(
             last.request_tag(&wallet),
@@ -627,10 +634,10 @@ mod tests {
         }
         let minted = stated.request_tag(&wallet).unwrap();
         assert_eq!(
-            minted.tag[24..],
+            minted.tag()[24..],
             wallet.get_recipient_request_view_tag(70).unwrap()[24..]
         );
-        assert_eq!(minted.history.current().request_count(), 71);
+        assert_eq!(minted.history().current().request_count(), 71);
     }
 
     #[test]

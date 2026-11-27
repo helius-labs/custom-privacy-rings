@@ -715,7 +715,7 @@ fn after_slot(history: &ViewingHistory) -> Option<u64> {
 }
 
 async fn tag_sync(indexer: &Indexer, keys: &ShieldedKeypair, wallet: &mut AnonymousWallet) {
-    let origin = wallet_origin::WalletChain(indexer.transactions.lock().unwrap().clone());
+    let origin = wallet_origin::WalletChain::new(indexer.transactions.lock().unwrap().clone());
     let commit = RingConfidentialScan::new(keys, &assets())
         .sync(
             &zolana_ring_client::RingWalletSources {
@@ -743,21 +743,19 @@ async fn one_tag_sync_finds_a_bootstrap_payment_a_request_payment_and_the_change
     let mut bob = Wallet::new(2);
     let carol = Wallet::new(3);
     let mut stored = AnonymousWallet::new(ViewingHistory::new(bob.keys.viewing_pubkey(), 0));
-    let request = stored.history().request_tag(&bob.keys).unwrap();
-    stored
-        .update_history(stored.history().advance_to(request.history))
+    let request = stored
+        .commit_tag(stored.history().request_tag(&bob.keys).unwrap())
         .unwrap();
-    let selected = stored.history().select(&bob.keys).unwrap();
-    stored
-        .update_history(stored.history().advance_to(selected.history))
+    let selected = stored
+        .commit_tag(stored.history().select(&bob.keys).unwrap())
         .unwrap();
-    bob.sender_tag = Some(selected.tag.sender());
+    bob.sender_tag = Some(selected.sender());
     let sent = bob.pay(&indexer, &[pay(&carol.address(), 20)]);
     let to_bootstrap = alice.pay(&indexer, &[pay(&bob.address(), 30)]);
     let to_request = Pay {
         to: &bob.address(),
         amount: 7,
-        tag: Some(request.tag),
+        tag: Some(request),
     };
     let to_request = alice.pay(&indexer, &[to_request]);
     tag_sync(&indexer, &bob.keys, &mut stored).await;
@@ -815,7 +813,7 @@ async fn change_under_no_tag_is_found_from_the_row_of_its_own_transaction() {
     let sent = bob.pay(&indexer, &[pay(&carol.address(), 20)]);
     tag_sync(&indexer, &bob.keys, &mut stored).await;
     assert!(held(&stored).is_empty(), "no listed tag names the frame");
-    let origin = wallet_origin::WalletChain(indexer.transactions.lock().unwrap().clone());
+    let origin = wallet_origin::WalletChain::new(indexer.transactions.lock().unwrap().clone());
     let commit = RingConfidentialScan::new(&bob.keys, &assets())
         .sync(
             &zolana_ring_client::RingWalletSources {
@@ -868,10 +866,7 @@ async fn a_stored_request_counter_finds_a_late_payment_and_a_seed_only_restore_s
     let mut requests = Vec::new();
     for _ in 0..200 {
         let minted = stored.history().request_tag(&bob.keys).unwrap();
-        stored
-            .update_history(stored.history().advance_to(minted.history))
-            .unwrap();
-        requests.push(minted.tag);
+        requests.push(stored.commit_tag(minted).unwrap());
     }
     let to_request = Pay {
         to: &bob.address(),
@@ -1160,7 +1155,7 @@ async fn a_scan_cannot_overwrite_a_later_tag_or_key() {
     alice.pay(&indexer, &[pay(&bob.address(), 30)]);
     let history = fresh(&bob);
     let updates = [
-        history.request_tag(&bob.keys).unwrap().history,
+        history.clone().with_request_count(1),
         history
             .clone()
             .with_rotated_key(ViewingKey::new().pubkey(), 1)
@@ -1185,17 +1180,15 @@ async fn a_scan_cannot_overwrite_a_later_tag_or_key() {
 fn only_one_tag_reservation_can_commit_from_a_shared_snapshot() {
     let bob = Wallet::new(2);
     let mut wallet = AnonymousWallet::new(fresh(&bob));
-    let base = wallet.history().clone();
-    let first = base.request_tag(&bob.keys).unwrap();
-    let second = base.request_tag(&bob.keys).unwrap();
-    assert_eq!(first.tag, second.tag);
-    wallet
-        .update_history(base.advance_to(first.history))
-        .unwrap();
+    let first = wallet.history().request_tag(&bob.keys).unwrap();
+    let second = wallet.history().request_tag(&bob.keys).unwrap();
+    wallet.commit_tag(first).unwrap();
+    let mut reloaded = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
     assert!(matches!(
-        wallet.update_history(base.advance_to(second.history)),
+        reloaded.commit_tag(second),
         Err(AnonymousError::ScanProgressMoved)
     ));
+    assert_eq!(reloaded, wallet);
     assert_eq!(wallet.history().current().request_count(), 1);
 }
 
@@ -1203,11 +1196,11 @@ fn only_one_tag_reservation_can_commit_from_a_shared_snapshot() {
 async fn a_tag_counter_update_keeps_the_stored_progress() {
     let bob = Wallet::new(2);
     let mut wallet = AnonymousWallet::new(fresh(&bob));
-    let advanced = wallet.history().request_tag(&bob.keys).unwrap().history;
+    let expected = wallet.history().clone().with_request_count(1);
     wallet
-        .update_history(wallet.history().advance_to(advanced.clone()))
+        .commit_tag(wallet.history().request_tag(&bob.keys).unwrap())
         .unwrap();
-    assert_eq!(*wallet.history(), advanced);
+    assert_eq!(wallet.history(), &expected);
     assert_eq!(wallet.history().current().request_count(), 1);
 }
 

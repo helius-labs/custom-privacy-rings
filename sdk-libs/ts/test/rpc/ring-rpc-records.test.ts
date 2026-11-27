@@ -11,10 +11,14 @@ import {
 } from "@solana/kit";
 import { describe, expect, it, vi } from "vitest";
 
+import { SYSTEM_PROGRAM } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, Signature } from "@heliuslabs/spr/interface";
 import { recordsCreationTransaction } from "../../src/operations/management/admin.js";
 import { createRingRecords } from "../../src/operations/management/ring-records.js";
-import { ringRecordsAddress } from "../../src/protocol/pda/index.js";
+import { ownedAccount, storageRegistryAccount } from "../helpers/ring-accounts.js";
+import { GRACE_SLOTS } from "../../src/protocol/codec/ring-codecs.js";
+import { ringIdField } from "../../src/crypto/derivation/ring-stream.js";
+import { ringRecordsAddress, trackingRegistryPda } from "../../src/protocol/pda/index.js";
 import {
   RingRpc,
   signCreateRecordsRegistryRequest,
@@ -119,18 +123,21 @@ describe("createRecordsRegistry", () => {
 });
 
 describe("createRingRecords", () => {
-  it("sends a creation both keys signed, and asks nothing once the records exist or without a storage authority", async () => {
+  it("signs for the pinned storage authority and confirms an unsigned response on chain", async () => {
     const authority = await createKeyPairSignerFromPrivateKeyBytes(new Uint8Array(32).fill(8));
     const storageSecret = new Uint8Array(32).fill(5);
     const storageAuthority = getBase58Decoder().decode(
       ed25519.getPublicKey(storageSecret),
     ) as Address;
     const registry = await ringRecordsAddress(RING, storageAuthority);
+    const [trackingRegistry] = await trackingRegistryPda(RING);
+    const source = { ringId: ringIdField(RING), trackingRegistry, graceSlots: GRACE_SLOTS };
+    const account = storageRegistryAccount([], storageAuthority, source);
     const sent: Uint8Array[] = [];
     const asked: unknown[] = [];
     const flow = (
-      named: Address | undefined,
       existing: boolean,
+      creation: "signed" | "unsigned" = "signed",
     ): Parameters<typeof createRingRecords>[0] => ({
       client: {
         solanaRpc: {
@@ -143,20 +150,23 @@ describe("createRingRecords", () => {
         } as never,
         commitment: "confirmed",
         getLatestBlockhash: async () => ({ blockhash: vector.blockhash, lastValidBlockHeight: 1n }),
-        getAccount: async (account: Address) =>
-          existing && account === registry ? ({} as never) : undefined,
+        getAccount: async (key: Address) => (existing && key === registry ? account : undefined),
         confirmTransaction: async () => 1n,
       },
       ringRpc: {
-        health: async () =>
-          (named === undefined ? {} : { storageAuthorityPublicKey: named }) as never,
         createRecordsRegistry: async (request) => {
           asked.push(request);
           const message = new Uint8Array(getBase64Encoder().encode(request.message));
           return {
             registry,
             storageAuthority,
-            signature: getBase58Decoder().decode(ed25519.sign(message, storageSecret)) as Signature,
+            ...(creation === "signed"
+              ? {
+                  signature: getBase58Decoder().decode(
+                    ed25519.sign(message, storageSecret),
+                  ) as Signature,
+                }
+              : {}),
           };
         },
       },
@@ -166,9 +176,10 @@ describe("createRingRecords", () => {
         ringProgramId: RING,
       },
       authority,
+      storageAuthority,
     });
 
-    await expect(createRingRecords(flow(storageAuthority, false))).resolves.toBe(registry);
+    await expect(createRingRecords(flow(false))).resolves.toBe(registry);
     const [wire] = sent;
     if (wire === undefined) throw new Error("nothing sent");
     const { messageBytes, signatures } = getTransactionDecoder().decode(wire);
@@ -184,12 +195,46 @@ describe("createRingRecords", () => {
     }
     expect(Object.keys(signatures)).toEqual([authority.address, storageAuthority]);
 
-    await expect(createRingRecords(flow(storageAuthority, true))).resolves.toBe(registry);
-    await expect(createRingRecords(flow(undefined, false))).rejects.toMatchObject({
-      code: "RING_RPC",
-      details: { method: "health", reason: "no storage authority" },
+    await expect(createRingRecords(flow(true))).resolves.toBe(registry);
+    await expect(createRingRecords(flow(false, "unsigned"))).rejects.toMatchObject({
+      code: "RING_MEMBER_REGISTRY_MISSING",
     });
-    expect([asked.length, sent.length]).toEqual([1, 1]);
+    const raced = flow(false, "unsigned");
+    const getAccount = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(account);
+    await expect(
+      createRingRecords({ ...raced, client: { ...raced.client, getAccount } }),
+    ).resolves.toBe(registry);
+    for (const state of [
+      storageRegistryAccount([], STORAGE_AUTHORITY, source),
+      storageRegistryAccount([], storageAuthority, {
+        ...source,
+        ringId: new Uint8Array(32) as Bytes32,
+      }),
+      storageRegistryAccount([], storageAuthority, {
+        ...source,
+        trackingRegistry: STORAGE_AUTHORITY,
+      }),
+      storageRegistryAccount([], storageAuthority, { ...source, graceSlots: 0n }),
+    ]) {
+      const existing = flow(true);
+      await expect(
+        createRingRecords({
+          ...existing,
+          client: { ...existing.client, getAccount: async () => state },
+        }),
+      ).rejects.toMatchObject({ code: "RING_MEMBER_REGISTRY_INVALID" });
+    }
+    const funded = flow(false);
+    await expect(
+      createRingRecords({
+        ...funded,
+        client: {
+          ...funded.client,
+          getAccount: async () => ownedAccount(SYSTEM_PROGRAM, new Uint8Array()),
+        },
+      }),
+    ).resolves.toBe(registry);
+    expect([asked.length, sent.length]).toEqual([4, 2]);
   });
 });
 

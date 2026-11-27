@@ -39,6 +39,7 @@ import { compileUnsignedTransaction } from "@heliuslabs/spr/internal";
 import { ringComputeUnitLimit } from "../../../src/operations/management/admin.js";
 import { SIZE_PROBE_LIFETIME } from "../../../src/operations/workflow/compile.js";
 import { RingInstructionTag } from "../../../src/protocol/transaction/instruction-tag.js";
+import { RingRpc } from "../../../src/rpc/ring-rpc.js";
 import { readFileSync } from "node:fs";
 import { decodeRelayStep } from "../../../src/protocol/ring-rpc/ring-rpc-codec.js";
 
@@ -324,6 +325,25 @@ describe("relay message check", () => {
     expect(verdict(await delegate(settlements.request, settlements), entry.message)).toBe(
       knownVerdict(entry.verdict),
     );
+  });
+
+  it("refuses a shielded exit before an authority request leaves the wallet", async () => {
+    const terms = delegateTerms(delegates.request, delegates);
+    const request = {
+      ...terms.request,
+      transfer: {
+        ...terms.request.transfer,
+        exits: terms.request.transfer.payments,
+      },
+    };
+    const refusal = { code: "RING_EXIT_PROOF_UNAVAILABLE" };
+    expect(
+      () => new PreparedAuthorityTransfer({ ...terms, request, allowed: pinnedAllowed(delegates) }),
+    ).toThrow(expect.objectContaining(refusal));
+    const fetch = vi.fn();
+    const rpc = new RingRpc("https://ring.example", { fetch });
+    await expect(rpc.prepareAuthorityTransfer(request)).rejects.toMatchObject(refusal);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it.each(owners.cases)("reaches the Rust verdict on owner message $name", async (entry) => {

@@ -182,7 +182,9 @@ request, the `tag` of a `RingPaymentRequest`. A payment to a bare `RingAddress`
 publishes the bootstrap tag. Every reader of the address can link those
 payments.
 
-`syncRingWallet` finds the wallet's notes by tag. It lists the bootstrap tag of
+`syncRingWallet` reads through one finalized slot. Its Solana RPC must retain the transactions the wallet verifies.
+
+It finds the wallet's notes by tag. It lists the bootstrap tag of
 each held key. It also lists the sender and request tags from index 0 to
 `TAG_WINDOW`, 64, past each stored counter. It reads the exact matches of the
 listed tags from the indexer. A tag moves its counter only at a slot that opens

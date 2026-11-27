@@ -9,7 +9,11 @@ import {
 } from "@heliuslabs/spr/internal";
 import { X25519PublicKey, KeypairError } from "@heliuslabs/spr/keypair";
 import { RingError } from "../../protocol/error.js";
-import { wirePrimitives } from "../../protocol/wire-primitives.js";
+import {
+  invalidObjectField,
+  isUnsignedBigint,
+  wirePrimitives,
+} from "../../protocol/wire-primitives.js";
 
 export type Hash = indexerTypes.Hash;
 
@@ -86,12 +90,8 @@ function exactFields(
   refuse: (field: string) => RingError,
   field: string,
 ): Record<string, unknown> {
-  const invalidField = Reflect.ownKeys(candidate).find(
-    (key) => typeof key !== "string" || !allowed.has(key),
-  );
-  if (invalidField !== undefined) throw refuse(`${field}.shape`);
-  const missing = [...required].find((key) => !Object.hasOwn(candidate, key));
-  if (missing !== undefined) throw refuse(`${field}.${missing}`);
+  const failed = invalidObjectField(candidate, allowed, required);
+  if (failed !== undefined) throw refuse(`${field}.${failed}`);
   return candidate;
 }
 
@@ -102,7 +102,7 @@ export function requestBytes(value: unknown, length: number, field: string): Uin
 
 /** Bounded to the safe integer range, `Number` in the wire encoding stays exact. */
 export function checkedUnixTimestamp(value: unknown, field: string): bigint {
-  if (typeof value !== "bigint" || value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+  if (!isUnsignedBigint(value, BigInt(Number.MAX_SAFE_INTEGER))) {
     throw invalidRequest(field);
   }
   return value;

@@ -27,18 +27,17 @@ pub fn run(ctx: &Context, args: AddressArgs) -> Result<()> {
     } else {
         ctx.anonymous_wallet_store(held.identity_viewing_pubkey())
             .update(|wallet| {
-                let mut history = wallet
-                    .history()
-                    .clone()
-                    .with_request_count(args.request_count.unwrap_or_default());
-                let mut tag = None;
-                if !args.bootstrap {
-                    let minted = history.request_tag(&held)?;
-                    tag = Some(minted.tag);
-                    history = minted.history;
+                if let Some(count) = args.request_count {
+                    let original = wallet.history();
+                    let counted = original.clone().with_request_count(count);
+                    wallet.update_history(original.advance_to(counted))?;
                 }
-                wallet.update_history(wallet.history().advance_to(history))?;
-                Ok(tag)
+                if args.bootstrap {
+                    Ok(None)
+                } else {
+                    let request = wallet.history().request_tag(&held)?;
+                    Ok(Some(wallet.commit_tag(request)?))
+                }
             })?
     };
     println!("{}", args.request(address, tag));

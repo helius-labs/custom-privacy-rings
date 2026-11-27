@@ -3,9 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use solana_address::Address;
-use spr_client::{
-    Blocking, BlockingRpc, ClientError, IndexerRpcConfig, Rpc, UtxoScan, UtxoScanResult,
-};
+use spr_client::{Blocking, BlockingRpc, ClientError, IndexerRpcConfig, UtxoScan, UtxoScanResult};
 use spr_transaction::{
     OwnedUtxos, ShieldedKeys, ShieldedTransaction, SpendableDecryptionResult, WalletUtxo,
 };
@@ -64,9 +62,28 @@ pub struct RingWalletSources<'a, I: ?Sized, O: ?Sized> {
     pub origin: &'a O,
 }
 
+pub(crate) struct FinalizedWalletSources<'a, I: ?Sized, O: ?Sized> {
+    pub(crate) indexer: &'a I,
+    pub(crate) origin: &'a O,
+    pub(crate) slot: u64,
+}
+
+impl<'a, I: ?Sized, O: FinalizedTransactionOrigin + ?Sized> RingWalletSources<'a, I, O> {
+    pub(crate) async fn finalized(
+        &self,
+    ) -> Result<FinalizedWalletSources<'a, I, O>, crate::AuditError> {
+        let slot = self.origin.finalized_slot().await?;
+        Ok(FinalizedWalletSources {
+            indexer: self.indexer,
+            origin: self.origin,
+            slot,
+        })
+    }
+}
+
 struct Syncing<'s, 'a, K: ?Sized, I, O: ?Sized> {
     sync: &'s RingWalletSync<'a, K>,
-    sources: RingWalletSources<'s, Blocking<I>, O>,
+    sources: FinalizedWalletSources<'s, Blocking<I>, O>,
     wallet: &'s mut AnonymousWallet,
 }
 
@@ -99,30 +116,57 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingWalletSync<'a, K> {
     }
 
     /// Blocking, for callers outside async code.
-    pub fn scan<I: Rpc + ?Sized>(
+    pub fn scan<'s, I: BlockingRpc, O: FinalizedTransactionOrigin + ?Sized>(
         self,
-        indexer: &I,
-    ) -> Result<RingWalletScanned<'a, K>, ClientError> {
+        sources: RingWalletSources<'s, Blocking<I>, O>,
+        runtime: &spr_api::BlockingRuntime,
+    ) -> Result<RingWalletScanned<'a, 's, K, I, O>, AnonymousError> {
+        let sources = runtime
+            .block_on(sources.finalized())
+            .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))?;
+        let indexer = crate::tags::WalletIndex {
+            indexer: sources.indexer.inner(),
+            slot: sources.slot,
+            verify: |row: &mut ShieldedTransaction| {
+                runtime
+                    .block_on(crate::origin::verify_finalized_event(sources.origin, row))
+                    .map(|kind| kind.is_some())
+                    .map_err(|error| ClientError::Rpc(error.to_string()))
+            },
+        };
         let core = UtxoScan::new(self.keys, self.assets.registry())
             .with_indexer_config(self.config)
-            .fetch(indexer)?;
-        Ok(RingWalletScanned { sync: self, core })
+            .fetch(&indexer)?;
+        Ok(RingWalletScanned {
+            sync: self,
+            core,
+            sources,
+        })
     }
 }
 
 #[must_use]
-pub struct RingWalletScanned<'a, K: ?Sized> {
+pub struct RingWalletScanned<'a, 's, K: ?Sized, I, O: ?Sized> {
     sync: RingWalletSync<'a, K>,
     core: UtxoScanResult,
+    sources: FinalizedWalletSources<'s, Blocking<I>, O>,
 }
 
-impl<K: ShieldedKeys + RingKeys + ?Sized> RingWalletScanned<'_, K> {
-    pub async fn sync<I: BlockingRpc, O: FinalizedTransactionOrigin + ?Sized>(
+impl<
+        K: ShieldedKeys + RingKeys + ?Sized,
+        I: BlockingRpc,
+        O: FinalizedTransactionOrigin + ?Sized,
+    > RingWalletScanned<'_, '_, K, I, O>
+{
+    pub async fn sync(
         self,
-        sources: RingWalletSources<'_, Blocking<I>, O>,
         wallet: &mut AnonymousWallet,
     ) -> Result<RingWalletSynced, AnonymousError> {
-        let Self { sync, core } = self;
+        let Self {
+            sync,
+            core,
+            sources,
+        } = self;
         let mut syncing = Syncing {
             sync: &sync,
             sources,
@@ -151,6 +195,7 @@ impl<K: ShieldedKeys + RingKeys + ?Sized> RingWalletScanned<'_, K> {
         let utxos = core
             .spendable
             .utxos()
+            .filter(|note| note.utxo.ring_program_id.is_none())
             .chain(found.utxos())
             .filter(|utxo| seen.insert(utxo.utxo_hash))
             .cloned()
@@ -204,7 +249,7 @@ impl<
             Rail::Tags(transactions) => {
                 let scan = RingConfidentialScan::new(keys, assets)
                     .with_indexer_config(self.sync.config)
-                    .sync(&self.sources, self.wallet, transactions)
+                    .sync_finalized(&self.sources, self.wallet, transactions)
                     .await?;
                 let unknown_mints = scan.decrypted().unknown_mints.clone();
                 self.wallet.absorb(scan)?;

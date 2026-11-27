@@ -1345,3 +1345,99 @@ fn a_failed_settlement_yields_no_origin() {
         Err(AuditError::Client(ClientError::TransactionFailed(_)))
     ));
 }
+
+#[cfg(feature = "solana-rpc")]
+#[tokio::test]
+async fn only_a_finalized_block_can_exclude_a_missing_transaction() {
+    use serde_json::{json, Value};
+    use solana_rpc_client::nonblocking::rpc_client::RpcClient;
+    use solana_rpc_client_api::request::RpcRequest;
+
+    let location = RingEventLocation {
+        signature: Signature::from([0x19; 64]),
+        slot: 42,
+        event_index: 0,
+        ring: Address::new_unique(),
+    };
+    let block = |signatures: Value| {
+        json!({
+            "previousBlockhash": "11111111111111111111111111111111",
+            "blockhash": "11111111111111111111111111111111",
+            "parentSlot": 41,
+            "signatures": signatures,
+        })
+    };
+    for (transaction, block, excludes) in [
+        (Value::Null, block(json!([])), true),
+        (
+            Value::Null,
+            block(json!([location.signature.to_string()])),
+            false,
+        ),
+        (Value::Null, block(json!(["invalid"])), false),
+        (Value::Null, Value::Null, false),
+        (json!("invalid"), block(json!([])), false),
+    ] {
+        let rpc = RpcClient::new_mock_with_mocks(
+            "succeeds".into(),
+            [
+                (RpcRequest::GetTransaction, transaction),
+                (RpcRequest::GetBlock, block),
+            ]
+            .into(),
+        );
+        let error = FinalizedRpcOrigin::new(&rpc)
+            .finalized_event(location)
+            .await
+            .unwrap_err();
+        if excludes {
+            assert!(matches!(error, AuditError::ConfirmedEventMismatch));
+        } else {
+            assert!(matches!(error, AuditError::Unavailable { .. }));
+        }
+    }
+}
+
+#[cfg(feature = "solana-rpc")]
+#[tokio::test]
+async fn finalized_events_require_version_one_and_the_claimed_slot_even_on_a_cache_hit() {
+    use solana_rpc_client::nonblocking::rpc_client::RpcClient;
+    use solana_rpc_client_api::request::RpcRequest;
+
+    let transaction =
+        serde_json::to_value(withdrawing_transaction(Vec::new(), Vec::new())).unwrap();
+    let location = RingEventLocation {
+        signature: Signature::from([6; 64]),
+        slot: 7,
+        event_index: 0,
+        ring: RING,
+    };
+    let client = |transaction| {
+        RpcClient::new_mock_with_mocks(
+            "succeeds".into(),
+            [(RpcRequest::GetTransaction, transaction)].into(),
+        )
+    };
+    let rpc = client(transaction.clone());
+    let origin = FinalizedRpcOrigin::new(&rpc);
+    assert!(origin.finalized_event(location).await.unwrap().ring_invoked);
+    assert!(matches!(
+        origin
+            .finalized_event(RingEventLocation {
+                slot: 8,
+                ..location
+            })
+            .await,
+        Err(AuditError::ConfirmedEventMismatch)
+    ));
+
+    let mut legacy = transaction;
+    legacy["version"] = 0.into();
+    let rpc = client(legacy);
+    assert!(matches!(
+        FinalizedRpcOrigin::new(&rpc)
+            .finalized_event(location)
+            .await,
+        Err(AuditError::ConfirmedEventMismatch)
+    ));
+}

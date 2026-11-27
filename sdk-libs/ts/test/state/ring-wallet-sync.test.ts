@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { equalBytes } from "@heliuslabs/spr/internal";
 import type { Address } from "@heliuslabs/spr/interface";
 import { address, type Signature } from "@solana/kit";
@@ -21,6 +22,9 @@ import {
   encodeBase58,
   treeAddress,
   encodeMergeOutputData,
+  encryptConfidential,
+  encodeOutputData,
+  encodeProofless,
   encryptMergeOutput,
   mergeOutputBlinding,
   mergeOutputKey,
@@ -33,6 +37,7 @@ import {
   decryptTransactions,
   ownerUtxoHash,
   type IndexedShieldedTransaction,
+  EncryptedScheme,
 } from "@heliuslabs/spr/transaction";
 
 import {
@@ -160,26 +165,29 @@ function syncClient(
 ) {
   const rows = [...transactions];
   const spent = [...spends];
-  const tip = { slot: 20n };
+  const tip: { slot: bigint; finalized?: bigint } = {
+    slot: [20n, ...transactions.map((tx) => tx.slot), ...spends.map((tx) => tx.slot)].reduce(
+      (a, b) => (a > b ? a : b),
+    ),
+  };
   const page = <T>(data: readonly T[]) => ({
     context: { slot: tip.slot, blockTime: 0n },
     data,
     paginationToken: null,
   });
-  const verifyFinalizedTransfer: NonNullable<RingSyncClient["verifyFinalizedTransfer"]> = async (
-    indexed,
-    ring,
-  ) => {
-    const confirmed = (finalized ?? rows).find(
-      (row) =>
-        row.txSignature === indexed.txSignature &&
-        row.eventIndex === indexed.eventIndex &&
-        row.ringProgramId === ring,
+  const verifyFinalizedTransfer: Awaited<
+    ReturnType<NonNullable<RingSyncClient["finalizedHistory"]>>
+  >["verify"] = async (indexed, ring) => {
+    const transaction = (finalized ?? [...rows, ...spent]).filter(
+      (row) => row.txSignature === indexed.txSignature,
     );
-    expect(indexed).toEqual(confirmed);
+    if (transaction.length === 0) throw new Error("finalized transaction unavailable");
+    return transaction.find((row) => row.ringProgramId === ring && isDeepStrictEqual(indexed, row));
   };
+  const history = { verify: verifyFinalizedTransfer };
   return {
-    verifyFinalizedTransfer,
+    history,
+    finalizedHistory: async () => ({ slot: tip.finalized ?? tip.slot, verify: history.verify }),
     rows,
     spent,
     tip,
@@ -188,7 +196,11 @@ function syncClient(
       async (request) =>
         page(
           rows
-            .filter((tx) => tx.slot > (request.filters?.slot?.gt ?? 0n))
+            .filter(
+              (tx) =>
+                tx.slot > (request.filters?.slot?.gt ?? 0n) &&
+                tx.slot <= (request.filters?.slot?.lte ?? tip.slot),
+            )
             // An indexer serves only a row publishing a requested tag.
             .filter((tx) =>
               [...tx.outputSlots, ...tx.messages].some(({ viewTag }) =>
@@ -203,7 +215,11 @@ function syncClient(
     >(async (request) =>
       page(
         spent
-          .filter((tx) => tx.slot > (request.filters?.slot?.gt ?? 0n))
+          .filter(
+            (tx) =>
+              tx.slot > (request.filters?.slot?.gt ?? 0n) &&
+              tx.slot <= (request.filters?.slot?.lte ?? tip.slot),
+          )
           .filter((tx) =>
             tx.nullifiers.some((nullifier) =>
               request.nullifiers.some((asked) => equalBytes(asked, nullifier)),
@@ -379,6 +395,188 @@ function mergeOf(owner: ShieldedKeypair, nullifier: Bytes32, mint: Address) {
 }
 
 describe("syncRingWallet", () => {
+  it("keeps every cursor behind finality and reads the deferred payment on the next sync", async () => {
+    const owner = ShieldedKeypair.generate();
+    const keys = LocalRingKeys.fromKeypair(owner);
+    const wallet = ringWallet(owner);
+    const payment = { ...ringBody(owner), slot: 15n };
+    const client = syncClient([payment]);
+    client.tip.finalized = 10n;
+    await syncRingWallet({ wallet, keys, client });
+    expect(wallet.notes()).toEqual([]);
+    expect(wallet.history().current().tagPosition).toBe(10n);
+    for (const stream of ["transactions", "proofless"] as const)
+      expect(wallet.wallet._checkpointEntries(stream).map(([, slot]) => slot)).toEqual(
+        expect.arrayContaining([10n]),
+      );
+    client.tip.finalized = 15n;
+    await syncRingWallet({ wallet, keys, client });
+    expect(wallet.notes().map((note) => note.utxo.amount)).toEqual([AMOUNT]);
+    expect(wallet.history().current().tagPosition).toBe(15n);
+    await syncRingWallet({ wallet, keys, client });
+    expect(
+      wallet.wallet._syncCheckpoint("nullifiers", bytesKey(wallet.notes()[0]!.nullifier)),
+    ).toBe(15n);
+  });
+
+  it("keeps the wallet unchanged without finalized history", async () => {
+    const owner = ShieldedKeypair.generate();
+    const wallet = ringWallet(owner);
+    const { finalizedHistory: _, ...client } = syncClient([]);
+    const before = wallet.toJson();
+    await expect(
+      syncRingWallet({ wallet, keys: LocalRingKeys.fromKeypair(owner), client }),
+    ).rejects.toMatchObject({ code: "RING_ORIGIN_UNAVAILABLE" });
+    expect(wallet.toJson()).toBe(before);
+    expect(client.getShieldedTransactionsByTags).not.toHaveBeenCalled();
+  });
+
+  it("authenticates the exit before core credits its default-ring note", async () => {
+    const owner = ShieldedKeypair.generate();
+    const wallet = ringWallet(owner);
+    const keys = LocalRingKeys.fromKeypair(owner);
+    const tx = ViewingKey.generate();
+    const utxo = new Utxo({
+      owner: owner.signingPublicKey(),
+      asset: SOL_MINT,
+      amount: AMOUNT,
+      blinding: blinding(),
+    });
+    const payload = encodeOutputData(
+      EncryptedScheme.confidential,
+      encryptConfidential(
+        tx,
+        owner.viewingPublicKey(),
+        { assetId: 1n, amount: AMOUNT, blinding: blinding(), data: new Data() },
+        SALT,
+        0,
+      ),
+    );
+    const exit = transaction(
+      tx,
+      owner.signingPublicKey().confidentialViewTag(),
+      utxo.hash(owner.nullifierPublicKey(), DEFAULT_TREE_ID),
+      payload,
+    );
+    const fake = { ...exit, txSignature: signature(70n) };
+    const before = wallet.toJson();
+    await expect(
+      syncRingWallet({ wallet, keys, client: syncClient([fake], [], [exit]) }),
+    ).rejects.toThrow();
+    expect(wallet.toJson()).toBe(before);
+    await syncRingWallet({ wallet, keys, client: syncClient([exit]) });
+    expect(
+      wallet.wallet.utxos().map((entry) => [entry.utxo.amount, entry.utxo.ringProgramId]),
+    ).toEqual([[AMOUNT, undefined]]);
+  });
+
+  it("refuses an unverified ring note in a proofless output", async () => {
+    const owner = ShieldedKeypair.generate();
+    const keys = LocalRingKeys.fromKeypair(owner);
+    const wallet = ringWallet(owner);
+    const client = syncClient([]);
+    const tx = ringBody(owner);
+    const output = tx.outputSlots[0]!;
+    const payload = encodeOutputData(
+      EncryptedScheme.proofless,
+      encodeProofless({
+        owner: owner.signingPublicKey().ed25519(),
+        asset: SOL_MINT,
+        amount: AMOUNT,
+        blinding: blinding(),
+        ringProgramId: RING,
+      }),
+    );
+    const outputSlot = {
+      ...output,
+      viewTag: owner.signingPublicKey().confidentialViewTag(),
+      payload,
+    };
+    client.getEncryptedUtxosByTags.mockImplementation(async ({ tags }) => ({
+      context: { slot: 20n, blockTime: 0n },
+      paginationToken: null,
+      data: tags.some((tag) => equalBytes(tag, outputSlot.viewTag))
+        ? [
+            {
+              slot: tx.slot,
+              signature: tx.txSignature,
+              outputs: [{ slot: tx.slot, txSignature: tx.txSignature, outputSlot }],
+            },
+          ]
+        : [],
+    }));
+    const core = ringWallet(owner).wallet;
+    await syncWallet({ wallet: core, keys, client });
+    expect(core.utxos().map((entry) => entry.utxo.ringProgramId)).toEqual([RING]);
+    const before = wallet.toJson();
+    await expect(syncRingWallet({ wallet, keys, client })).rejects.toMatchObject({
+      code: "RING_HISTORY_PAGE_INVALID",
+    });
+    expect(wallet.toJson()).toBe(before);
+  });
+
+  it("requires a finalized ring spend when a cached nullifier matches a new note", async () => {
+    const owner = ShieldedKeypair.generate();
+    const keys = LocalRingKeys.fromKeypair(owner);
+    const wallet = ringWallet(owner);
+    const paid = { ...ringBody(owner), slot: 22n };
+    const [received] = await opened(keys, [paid]);
+    if (received === undefined) throw new Error("no note");
+    wallet.wallet._replace({
+      ...wallet.wallet._state(),
+      nullifiers: new Set([bytesKey(received.nullifier)]),
+    });
+    const before = wallet.toJson();
+    await expect(
+      syncRingWallet({ wallet, keys, client: syncClient([paid]) }),
+    ).rejects.toMatchObject({
+      code: "RING_HISTORY_PAGE_INVALID",
+    });
+    expect(wallet.toJson()).toBe(before);
+    const spend = {
+      ...paid,
+      txSignature: signature(9n),
+      slot: 25n,
+      nullifiers: [received.nullifier],
+      outputSlots: [],
+    };
+    await syncRingWallet({ wallet, keys, client: syncClient([paid], [spend]) });
+    expect(wallet.wallet.utxos().map((entry) => entry.spent)).toEqual([true]);
+  });
+
+  it("requires a finalized event for each ring spend and merge before it releases the note", async () => {
+    const owner = ShieldedKeypair.generate();
+    const keys = LocalRingKeys.fromKeypair(owner);
+    const wallet = ringWallet(owner);
+    const paid = ringBody(owner);
+    await syncRingWallet({ wallet, keys, client: syncClient([paid]) });
+    const before = wallet.toJson();
+    const nullifier = wallet.notes()[0]!.nullifier;
+    const merge = mergeOf(owner, nullifier, SOL_MINT).transaction;
+    const { ringProgramId: _, ...missingRing } = merge;
+    const wrongSpend = { ...merge, nullifiers: [blinding(19)] };
+    for (const row of [
+      { ...paid, txSignature: signature(8n), slot: 25n, nullifiers: [nullifier] },
+      missingRing,
+      wrongSpend,
+      merge,
+    ]) {
+      const client = syncClient([], [], [wrongSpend]);
+      client.tip.slot = 30n;
+      client.getShieldedTransactionsByNullifiers.mockResolvedValue({
+        context: { slot: 30n, blockTime: 0n },
+        paginationToken: null,
+        data: [{ slot: row.slot, signature: row.txSignature, events: [row] }],
+      });
+      if (row === merge) {
+        await syncRingWallet({ wallet, keys, client });
+        expect(wallet.wallet.utxos().map((entry) => entry.spent)).toEqual([false]);
+      } else {
+        await expect(syncRingWallet({ wallet, keys, client })).rejects.toThrow();
+        expect(wallet.toJson()).toBe(before);
+      }
+    }
+  });
   it("credits an anonymous payment under its bootstrap tag in one sync and drops it once a later sync reads its spend", async () => {
     const alice = new ScanWallet(1);
     const bob = new ScanWallet(2);
@@ -485,7 +683,7 @@ describe("syncRingWallet", () => {
 
     expect(second.storedUtxos).toBe(0);
     expect(wallet.utxos()).toHaveLength(1);
-    const above = { slot: { gt: 20n } };
+    const above = { slot: { gt: 20n, lte: 20n } };
     const [core, ...streams] = client.getShieldedTransactionsByTags.mock.calls.slice(tagged);
     expect(core?.[0].filters).toEqual(above);
     expect(streams.map(([request]) => [request.filters, request.tags])).toEqual([[above, listed]]);
@@ -547,7 +745,7 @@ describe("syncRingWallet", () => {
     const slotRead = client.getShieldedTransactionsByTags.mock.calls.find(([request]) =>
       equalBytes(request.tags[0]!, slotTag(keys.viewingPublicKeys()[0]!.u())),
     );
-    expect(slotRead?.[0].filters).toBeUndefined();
+    expect(slotRead?.[0].filters).toEqual({ slot: { lte: 20n } });
   });
 
   it("refuses keys without ring derivations before the core sync reads, ring keys then read the history", async () => {
@@ -818,7 +1016,7 @@ describe("tag streams", () => {
       sender.seal(indexer, [payment(63), payment(127)]),
       sender.seal(indexer, [payment(191)]),
     ]);
-    const checked = vi.spyOn(client, "verifyFinalizedTransfer");
+    const checked = vi.spyOn(client.history, "verify");
     const wallet = AnonymousWallet.create(
       new Wallet({ identity: recipient.address }),
       recipient.fresh(),
@@ -826,32 +1024,79 @@ describe("tag streams", () => {
     await syncRingWallet({ wallet, keys: recipient.keys, client });
     expect(wallet.history().current().requestCount).toBe(192n);
     expect(wallet.notes()).toHaveLength(3);
-    expect(checked).toHaveBeenCalledTimes(2);
+    expect(new Set(checked.mock.calls.map(([row]) => row.txSignature)).size).toBe(2);
   });
 
   const fresh = () => {
     const recipient = ShieldedKeypair.generate();
     return { recipient, keys: LocalRingKeys.fromKeypair(recipient), ring: ringWallet(recipient) };
   };
-  it("commits neither credit nor tag progress when a finalized opening was relabelled", async () => {
+  it("drops contradicted candidates before it counts tags or deduplicates events", async () => {
     const { recipient, keys, ring } = fresh();
     const genuine = ringBody(recipient);
     const slot = genuine.outputSlots[0]!;
     const tag = streamTags(recipient, "request", 63, 64)[0]!;
     const relabelled = { ...genuine, outputSlots: [{ ...slot, viewTag: tag }] };
-    for (const row of [
-      relabelled,
-      { ...genuine, eventIndex: 1 },
-      { ...genuine, txSignature: signature(90n) },
-    ]) {
-      const client = syncClient([row], [], [genuine]);
-      await expect(syncRingWallet({ wallet: ring, keys, client })).rejects.toThrow();
-      expect(ring.history().current().request.next).toBe(0n);
-      expect(ring.history().current().tagPosition).toBeNull();
-      expect(ring.wallet.utxos()).toHaveLength(0);
-      expect(ring.pendingClaims()).toHaveLength(0);
+    const { ringProgramId: _, ...defaultLabel } = genuine;
+    const client = syncClient(
+      [defaultLabel, relabelled, { ...genuine, eventIndex: 1 }, genuine],
+      [],
+      [genuine],
+    );
+    await syncRingWallet({ wallet: ring, keys, client });
+    expect(ring.notes().map((entry) => entry.utxo.amount)).toEqual([AMOUNT]);
+    expect(ring.history().current().request.next).toBe(0n);
+    expect(ring.history().current().tagPosition).toBe(client.tip.slot);
+    expect(ring.pendingClaims()).toHaveLength(0);
+  });
+  it("opens sibling ring payments only after a finalized ring tag matches", async () => {
+    const { recipient, keys } = fresh();
+    const paid = ringBody(recipient);
+    const slot = paid.outputSlots[0]!;
+    const other = ringBody(recipient, note(recipient, SOL_MINT, 12).hash, SOL_MINT, 12);
+    const otherSlot = other.outputSlots[0]!;
+    const sibling = {
+      ...other,
+      eventIndex: 2,
+      outputSlots: [
+        {
+          ...otherSlot,
+          viewTag: blinding(12),
+          outputContext: { ...otherSlot.outputContext, leafIndex: 1n },
+        },
+      ],
+    };
+    const { ringProgramId: _, ...defaultLabel } = paid;
+    for (const [match, finalized] of [
+      [defaultLabel, [sibling]],
+      [paid, [sibling]],
+      [paid, [paid, sibling]],
+    ] as const) {
+      const client = syncClient([], [], finalized);
+      client.getShieldedTransactionsByTags.mockImplementation(async ({ tags }) => ({
+        context: { slot: client.tip.slot, blockTime: 0n },
+        paginationToken: null,
+        data: tags.some((tag) => equalBytes(tag, slot.viewTag))
+          ? [{ slot: paid.slot, signature: paid.txSignature, events: [match, sibling] }]
+          : [],
+      }));
+      const wallet = ringWallet(recipient);
+      await syncRingWallet({ wallet, keys, client });
+      expect(wallet.notes()).toHaveLength(finalized.length === 2 ? 2 : 0);
+      expect(wallet.history().current().tagPosition).toBe(client.tip.slot);
     }
   });
+
+  it("retains its checkpoints when finalized transaction history is unavailable", async () => {
+    const { recipient, keys, ring } = fresh();
+    const genuine = ringBody(recipient);
+    const candidate = { ...genuine, txSignature: signature(90n) };
+    const client = syncClient([genuine, candidate], [], [genuine]);
+    const before = ring.toJson();
+    await expect(syncRingWallet({ wallet: ring, keys, client })).rejects.toThrow();
+    expect(ring.toJson()).toBe(before);
+  });
+
   /** The tags of each ring read after the core read at `from`, with the slot the read starts after. */
   const ringReads = (client: ReturnType<typeof syncClient>, from = 0) =>
     client.getShieldedTransactionsByTags.mock.calls

@@ -508,6 +508,7 @@ export {
 export type {
   ConfirmedEventKind,
   ConfirmedRingTransaction,
+  FinalizedRingHistory,
   OriginInstruction,
   OriginInstructionGroup,
   RingWithdrawal,

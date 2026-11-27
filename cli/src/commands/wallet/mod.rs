@@ -115,8 +115,7 @@ impl AnonymousWalletStore {
                 "the wallet is in a recovery scan, finish it before a send"
             );
             let selected = wallet.history().select(keys)?;
-            wallet.update_history(wallet.history().advance_to(selected.history))?;
-            Ok(selected.tag)
+            Ok(wallet.commit_tag(selected)?)
         })
     }
 
@@ -180,21 +179,17 @@ impl ScanAt<'_> {
         zolana: &Zolana<R, I>,
         origin: &impl zolana_ring_client::FinalizedTransactionOrigin,
     ) -> Result<RingWalletNotes> {
-        let scanned = self.sync.scan(zolana.indexer())?;
+        let sources = zolana_ring_client::RingWalletSources {
+            indexer: zolana.as_async().indexer(),
+            origin,
+        };
+        let scanned = self.sync.scan(sources, zolana.runtime())?;
         let synced = self.store.update(|wallet| {
             if let Some(ring) = self.watch {
                 let watched = wallet.history().clone().with_ring(ring, None);
                 wallet.update_history(wallet.history().advance_to(watched))?;
             }
-            zolana.block_on(async {
-                let indexer = zolana.as_async().indexer();
-                Ok(scanned
-                    .sync(
-                        zolana_ring_client::RingWalletSources { indexer, origin },
-                        wallet,
-                    )
-                    .await?)
-            })
+            zolana.block_on(async { Ok(scanned.sync(wallet).await?) })
         })?;
         match synced {
             RingWalletSynced::Notes(notes) => Ok(notes),
@@ -351,9 +346,8 @@ mod tests {
                 scope.spawn(move || {
                     store
                         .update(|wallet| {
-                            let minted = wallet.history().request_tag(keys)?.history;
-                            wallet.update_history(wallet.history().advance_to(minted))?;
-                            Ok(())
+                            let request = wallet.history().request_tag(keys)?;
+                            Ok(wallet.commit_tag(request)?)
                         })
                         .unwrap()
                 });

@@ -35,7 +35,7 @@ import {
   type TrackingSeal,
 } from "../../protocol/indexer/tracking-codec.js";
 import { fetchRingPolicy } from "../../protocol/membership/config.js";
-import { checkedViewingU } from "../../protocol/membership/member-opening.js";
+import { checkedViewingU } from "../../crypto/keys/x25519.js";
 import { memberOfTag } from "../../protocol/membership/policy.js";
 import { verifyTrackingOpening, type TrackingRecord } from "../../protocol/membership/tracking.js";
 import { ownerGrantPda, STORAGE_PROGRAM_ID } from "../../protocol/pda/index.js";

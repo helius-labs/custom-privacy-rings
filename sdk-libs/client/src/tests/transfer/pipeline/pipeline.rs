@@ -3509,7 +3509,7 @@ async fn a_confidential_policy_shape_past_one_transaction_is_refused_before_prov
 async fn an_anonymous_deposit_leg_takes_a_separate_funder_but_never_the_hidden_owner() {
     let sender = &crate::tests::support::keypair(1);
     let paid = ring_address(&crate::tests::support::keypair(2));
-    let stage = |funder: Address| {
+    let stage = |funder: Address, request_tag| {
         let mut transaction = ring_transaction(vec![ring_utxo(sender, Mint::SOL, 10, 0)]);
         transaction.deposit_sol(5, funder).unwrap();
         owner_transfer(sender, transaction)
@@ -3517,21 +3517,31 @@ async fn an_anonymous_deposit_leg_takes_a_separate_funder_but_never_the_hidden_o
                 TransactSolTransferAccounts { recipient: funder },
             )])
             .with_anonymous_signer(&sender.signing_key)
-            .with_payment(payment(&paid, 4))
+            .with_payment(AnonymousPayment {
+                request_tag,
+                ..payment(&paid, 4)
+            })
             .unwrap()
     };
     let chain = Chain::ring(anonymous());
-    assert!(
-        stage_anonymous(&stage(crate::tests::support::payer()), &chain)
-            .await
-            .is_ok()
-    );
-    let separate = stage(Address::new_from_array([0x66; 32]));
+    assert!(stage_anonymous(
+        &stage(crate::tests::support::payer(), Some([9; 32])),
+        &chain
+    )
+    .await
+    .is_ok());
+    for tag in [None, Some(paid.recipient.viewing_pubkey.u())] {
+        assert!(matches!(
+            stage_anonymous(&stage(crate::tests::support::payer(), tag), &chain).await,
+            Err(RingError::DepositBootstrapTag)
+        ));
+    }
+    let separate = stage(Address::new_from_array([0x66; 32]), Some([9; 32]));
     let staged = stage_anonymous(&separate, &chain).await.unwrap();
     assert!(staged.owner_signers.is_empty());
     let hidden = sender.shielded_address().unwrap().solana_address().unwrap();
     assert!(matches!(
-        stage_anonymous(&stage(hidden), &chain).await,
+        stage_anonymous(&stage(hidden, Some([9; 32])), &chain).await,
         Err(RingError::AnonymousPublicSignerLinksOwner)
     ));
 }
@@ -3575,7 +3585,10 @@ async fn an_accepted_exposure_admits_each_party_the_default_refuses_but_no_hidde
                 TransactSolTransferAccounts { recipient: hidden },
             )])
             .with_anonymous_signer(&sender.signing_key)
-            .with_payment(payment(&paid, 4))
+            .with_payment(AnonymousPayment {
+                request_tag: Some([9; 32]),
+                ..payment(&paid, 4)
+            })
             .unwrap()
     };
     let hidden_exit = || {

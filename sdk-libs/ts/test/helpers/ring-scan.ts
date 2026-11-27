@@ -39,6 +39,7 @@ import {
   type AnonymousScan,
   type AnonymousSyncClient,
 } from "../../src/state/anonymous-sync.js";
+import type { RingSyncClient } from "../../src/state/ring-sync.js";
 import { ViewingHistory } from "../../src/state/viewing-history.js";
 import { transactionItems } from "../../../../zolana/sdk-libs/ts/test/helpers/pages.js";
 import { TREE, TREE_ID, randomAddress, walletKeys } from "./ring-pipeline.js";
@@ -97,9 +98,17 @@ export class ScanIndexer {
     return first;
   }
 
-  client(): AnonymousSyncClient {
+  client(): AnonymousSyncClient & Pick<RingSyncClient, "finalizedHistory"> {
     const context = { slot: CONTEXT_FLOOR, blockTime: 0n };
     return {
+      finalizedHistory: async () => ({
+        slot: context.slot,
+        verify: async (row, ring) => {
+          if (row.ringProgramId !== ring || !this.transactions.includes(row))
+            throw new Error("unconfirmed ring event");
+          return row;
+        },
+      }),
       getShieldedTransactionsByTags: async (request: GetByTagsRequest) => {
         if (request.ringProgramId === undefined) {
           this.transactionTagReads += request.tags.length;

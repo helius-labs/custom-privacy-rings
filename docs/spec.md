@@ -357,7 +357,7 @@ The capacity profiles below use one input, a separate payer, one co-signer and o
 | Confidential published owner | 8 total slots | Change consumes a slot, leaving at most 7 recipient payments when change is present |
 | Anonymous hidden owner | 8 total slots | Change consumes a slot, leaving at most 7 recipient payments when change is present |
 
-No key carries more than 8 outputs, so a payout to more recipients takes several transactions.
+The largest transfer key supports 16 outputs. The frame size can limit how many fit in one transaction.
 
 The confidential in-proof SDK rail does not accept default-ring inputs. Other combinations require their own frame-fit check. A missing proving key refuses the operation. A supported encoding does not establish that its production key is available.
 
@@ -506,7 +506,7 @@ The **Ring Program** checks only the required co-signer signature, never the lim
 30. Every published slot has one record in its own output data, an exit's in the auditor message, and the statement chains the records. The record proves `data_hash` and `ring_data_hash`, and a clear frame bit proves that hash zero on every slot. Each chain cell is tagged with the slot's exit claim. The payload holds application data only, so a lost payload loses the data and not the commitment. The auditor stream holds the envelope and one recipient key per slot, and no counter serves two regions.
 31. The key catalog fixes one input class per family and output count. A wider class costs a key, so no class grows without a verdict behind it.
 32. A nullifier key enters a tracking row only through a write its owner authorized. A wallet signs the enrollment text for an Ed25519 precompile instruction, and a PDA signs the instruction through CPI. The enrollment writer decides when a write lands and never what it contains. Only an entry whose `RegisterKey` proof verified inserts a row, so a row under a root proves a verified enrollment.
-33. Enrollment lives in a tracking tree apart from the policy registry, because one tree would make enrollment and revocation race on one revision. A curator source reads list bits only, so any registry other than the ring's records can serve as a curator.
+33. Enrollment lives in a tracking tree apart from the policy registry, because one tree would make enrollment and revocation race on one revision. A curator reads list bits and can use the ring's own registry.
 34. Reply metadata is optional. On an anonymous ring the CLI's `transfer` sends the sender's reply by default where the transfer fits with it, and `transfer --no-reply` leaves it out. An SDK caller names the reply per payment, and no SDK path adds one. The mandatory record names neither sender nor memo, and a reply stays an unauthenticated claim.
 35. A transfer's co-signer derives each owner's debit from the frame it signs with the auditor key. Client-sent openings would widen what the co-signer learns.
 36. A note under the zero nullifier key needs no enrollment. A zero-key transfer output requires owner absence at the accepted tracking root. A retained root can prove absence during the enrollment grace period. An old zero-key note stays spendable after enrollment, and no merge takes it. Readers mark a zero-key note `exposed_if_spent`, and automatic selection leaves it out.

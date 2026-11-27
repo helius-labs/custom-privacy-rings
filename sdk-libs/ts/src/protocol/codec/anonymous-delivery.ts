@@ -5,8 +5,7 @@ import type { X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { Data } from "@heliuslabs/spr/transaction";
 
 import { REPLY_ENC_INFO, symmetricAuditApply } from "../../crypto/audit/audit.js";
-import { x25519FromU } from "../../crypto/keys/x25519.js";
-import { checkedViewingU } from "../membership/member-opening.js";
+import { checkedViewingU, x25519FromU } from "../../crypto/keys/x25519.js";
 import { STREAM_FIRST_COUNTER } from "./ring-disclosure-layout.js";
 import { RingError } from "../error.js";
 

@@ -49,6 +49,7 @@ import {
   encodeGetPendingListApprovalsRequest,
   encodeGetListSaltRequest,
   encodePrepareAuthorityTransferRequest,
+  refuseDelegateExits,
   encodePrepareRelayRequest,
   encodeRecordUpdateStatusRequest,
   encodeRefuseListApprovalRequest,
@@ -883,6 +884,7 @@ export class RingRpc {
     request: PrepareAuthorityTransferRequest,
     context?: RequestContext,
   ): Promise<RelayStep> {
+    refuseDelegateExits(request.transfer);
     return decodeRelayStep(
       await this.#call(
         RingRpcMethod.prepareAuthorityTransfer,

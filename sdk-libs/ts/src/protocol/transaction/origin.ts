@@ -75,11 +75,14 @@ export type ConfirmedRingTransaction =
       sealedRecord: Pick<SealedMergeRecord, "ephemeralPublicKey" | "envelope" | "record">;
     }>;
 
-export type VerifyFinalizedTransfer = (
-  transaction: IndexedShieldedTransaction,
-  ring: Address,
-  context?: RequestContext,
-) => Promise<void>;
+export interface FinalizedRingHistory {
+  readonly slot: bigint;
+  verify(
+    transaction: IndexedShieldedTransaction,
+    ring: Address,
+    context?: RequestContext,
+  ): Promise<IndexedShieldedTransaction | undefined>;
+}
 
 /** Mirrors Rust `TransactionOrigin`, an unknown signature is an error, never absent. */
 export interface TransactionOrigin {
@@ -185,9 +188,9 @@ function ringEventIn(
   ring: Address,
 ): TrustedEvent | undefined {
   if (!Number.isInteger(eventIndex) || eventIndex < 0 || eventIndex > 0xffff)
-    throw invalid("eventIndex");
+    throw new IndexedEventMismatch("eventIndex");
   const found = trustedEvents(groups)[eventIndex];
-  if (found === undefined) throw invalid("eventIndex");
+  if (found === undefined) throw new IndexedEventMismatch("eventIndex");
   return found.wrapper?.programId === ring ? found : undefined;
 }
 
@@ -282,11 +285,14 @@ export function confirmedInstructionGroups(
   transaction: unknown,
 ): readonly OriginInstructionGroup[] {
   const wire = record(transaction, "transaction");
-  if (wire["version"] !== 1) throw invalid("transaction.version");
+  const version = wire["version"];
+  if (version === "legacy" || version === 0) throw new IndexedEventMismatch("transaction.version");
+  if (version !== 1) throw invalid("transaction.version");
   const encoded = record(wire["transaction"], "transaction.transaction");
   const message = record(encoded["message"], "transaction.transaction.message");
   const meta = record(wire["meta"], "transaction.meta");
-  if (meta["err"] !== null) throw invalid("meta.err");
+  if (meta["err"] === undefined) throw invalid("meta.err");
+  if (meta["err"] !== null) throw new IndexedEventMismatch("meta.err");
   const accountKeys = messageAccountKeys(message, meta);
   const groups = list(message["instructions"], "message.instructions").map(
     (instruction, index): { outer: OriginInstruction; inner: OriginInstruction[] } => ({
@@ -422,11 +428,32 @@ export class RpcTransactionOrigin implements TransactionOrigin {
     this.#commitment = commitment;
   }
 
-  static finalizedTransfers(rpc: SolanaRpc): VerifyFinalizedTransfer {
+  static async finalizedHistory(
+    rpc: SolanaRpc,
+    context?: RequestContext,
+  ): Promise<FinalizedRingHistory> {
     const origin = new RpcTransactionOrigin(rpc, "finalized");
-    return async (transaction, ring, context) => {
-      const event = await origin.confirmedTransaction(transaction, ring, context);
-      if (event?.kind !== "transfer") throw invalid("finalizedTransfer");
+    const slot = await runKitRpc("getSlot", context, (abortSignal) =>
+      rpc.getSlot({ commitment: "finalized" }).send({ abortSignal }),
+    );
+    let block: { slot: bigint; signatures: ReadonlySet<Signature> } | undefined;
+    return {
+      slot,
+      verify: async (transaction, ring, context) => {
+        try {
+          return (await origin.confirmedTransaction(transaction, ring, context))?.transaction;
+        } catch (error) {
+          if (error instanceof IndexedEventMismatch) return undefined;
+          if (error instanceof MissingTransaction) {
+            if (block?.slot !== transaction.slot) {
+              const signatures = await origin.#blockSignatures(transaction.slot, context);
+              block = { slot: transaction.slot, signatures };
+            }
+            if (!block.signatures.has(transaction.txSignature)) return undefined;
+          }
+          throw error;
+        }
+      },
     };
   }
 
@@ -457,6 +484,25 @@ export class RpcTransactionOrigin implements TransactionOrigin {
     return pending;
   }
 
+  async #blockSignatures(slot: bigint, context?: RequestContext): Promise<ReadonlySet<Signature>> {
+    try {
+      const block = await runKitRpc("getBlock", context, (abortSignal) =>
+        this.#rpc
+          .getBlock(slot, {
+            commitment: "finalized",
+            transactionDetails: "signatures",
+            rewards: false,
+          })
+          .send({ abortSignal }),
+      );
+      return new Set(
+        list(block?.signatures, "signatures").map((value) => decodeSignature(value, "signature")),
+      );
+    } catch (cause) {
+      throw new RingError("RING_ORIGIN_UNAVAILABLE", { details: { slot }, cause });
+    }
+  }
+
   async #fetch(signature: Signature, context?: RequestContext): Promise<unknown> {
     let transaction: unknown;
     try {
@@ -471,7 +517,8 @@ export class RpcTransactionOrigin implements TransactionOrigin {
         cause,
       });
     }
-    if (transaction === null || transaction === undefined)
+    if (transaction === null) throw new MissingTransaction(signature);
+    if (transaction === undefined)
       throw new RingError("RING_ORIGIN_UNAVAILABLE", {
         details: { transactionId: signature },
       });
@@ -568,7 +615,7 @@ function bindConfirmedTransaction(
   indexed: IndexedShieldedTransaction,
   ring: Address,
 ): ConfirmedRingTransaction | undefined {
-  if (indexed.eventIndex === undefined) throw invalid("eventIndex");
+  if (indexed.eventIndex === undefined) throw new IndexedEventMismatch("eventIndex");
   const groups = confirmedInstructionGroups(confirmed);
   const found = ringEventIn(groups, indexed.eventIndex, ring);
   if (found === undefined) return undefined;
@@ -604,7 +651,7 @@ function bindConfirmedTransaction(
       }) ||
       indexed.outputSlots.length !== data.outputs.length
     )
-      throw invalid("indexedTransfer");
+      throw new IndexedEventMismatch("indexedTransfer");
     const outputSlots = data.outputs.map((output, index) => {
       const published = indexed.outputSlots[index]!;
       const treeId = published.outputContext.treeId;
@@ -619,7 +666,7 @@ function bindConfirmedTransaction(
         !equalBytes(published.viewTag, output.viewTag) ||
         !equalBytes(published.payload, output.payload)
       )
-        throw invalid("indexedTransfer.output");
+        throw new IndexedEventMismatch("indexedTransfer.output");
       return Object.freeze({
         viewTag: output.viewTag,
         payload: output.payload,
@@ -901,8 +948,26 @@ function addresses(value: unknown, path: string): Address[] {
   return list(value, path).map((entry, index) => decodeAddress(entry, `${path}[${index}]`));
 }
 
+class MissingTransaction extends RingError {
+  constructor(signature: Signature) {
+    super("RING_ORIGIN_UNAVAILABLE", { details: { transactionId: signature } });
+  }
+}
+
+class IndexedEventMismatch extends RingError {
+  constructor(path: string) {
+    super("RING_ORIGIN_DECODE", { details: { path } });
+  }
+}
+
 function invalid(path: string): RingError {
   return new RingError("RING_ORIGIN_DECODE", { details: { path } });
 }
 
-const { record, list, integer, address: decodeAddress } = wireDecoder(invalid);
+const {
+  record,
+  list,
+  integer,
+  address: decodeAddress,
+  signature: decodeSignature,
+} = wireDecoder(invalid);

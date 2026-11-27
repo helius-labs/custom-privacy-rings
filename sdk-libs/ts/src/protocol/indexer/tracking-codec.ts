@@ -27,9 +27,8 @@ import { schemaWire } from "../wire-primitives.js";
 import { defined } from "../defined.js";
 
 const { array, context, object, wireInteger } = indexerCodec;
-const { u64 } = schemaWire;
-const { checkedAddress, checkedBase64, checkedHash, hash, hashBytes, schemaFailure } =
-  indexerScalars;
+const { u64, hash: field } = schemaWire;
+const { checkedAddress, checkedBase64, hash, schemaFailure } = indexerScalars;
 
 export interface TrackingOpeningsRequest {
   readonly registry: Address;
@@ -222,8 +221,4 @@ function viewingKey(value: unknown, path: string): Bytes32 {
 
 function bytes(value: unknown, path: string): Uint8Array {
   return indexerScalars.base64Bytes(checkedBase64(value, path));
-}
-
-function field(value: unknown, path: string): Bytes32 {
-  return hashBytes(checkedHash(value, path));
 }

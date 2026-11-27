@@ -14,6 +14,7 @@ import {
 } from "@heliuslabs/spr/internal";
 import type { Bytes31, Bytes32 } from "@heliuslabs/spr/interface";
 import { NullifierKey, ShieldedKeypair, SigningKey, X25519Keypair } from "@heliuslabs/spr/keypair";
+import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
 import { ringPolicyPda } from "../../../src/protocol/pda/index.js";
 import { MEMBER_REGISTRY_EMPTY_ROOT } from "../../../src/protocol/membership/member-opening.js";
 import { memberOfTag } from "../../../src/protocol/membership/policy.js";
@@ -175,7 +176,7 @@ function enrolled(seed: number) {
     member: who.member,
     nullifierPk: envelope.nullifierPublicKey,
     ctHash: hashBytes(envelope.sealed.ciphertext) as Bytes32,
-    listTag: new Uint8Array(32).fill(3) as Bytes32,
+    listTag: listTagOf(LIST_SALT),
     viewingHash: viewingKeyHash(viewingU, 0n),
   };
   return { ...who, seal, row, envelope };
@@ -190,7 +191,6 @@ describe("nullifier key envelope", () => {
     expect(envelope.sealed.ephemeralPublicKey.toBytes()).toEqual(EPH_PK);
     expect(envelope.sealed.ciphertext).toEqual(CIPHERTEXT);
     expect(openNullifierKey(envelope.sealed, AUDITOR).secretBytes()).toEqual(NULLIFIER_SECRET);
-    expect(openListSalt(envelope.sealed, AUDITOR)).toEqual(LIST_SALT);
     const fresh = sealNullifierKey(nullifierKey, LIST_SALT, AUDITOR.publicKey());
     expect(fresh.sealed.ciphertext).not.toEqual(CIPHERTEXT);
     expect(openNullifierKey(fresh.sealed, AUDITOR).secretBytes()).toEqual(NULLIFIER_SECRET);
@@ -208,6 +208,7 @@ describe("enrolled keys", () => {
     const { client, root } = await ring(who);
     const entry = await fetchRingSealedKey({ client, ringProgramId: RING, member: who.member });
     expect(entry.root).toEqual(root);
+    expect(openListSalt(entry, AUDITOR)).toEqual(LIST_SALT);
     expect(entry.record).toEqual(who.row);
     expect(entry.sealed.ciphertext).toEqual(who.seal.ciphertext);
     expect(entry.sealed.nullifierPk).toEqual(who.row.nullifierPk);
@@ -221,6 +222,21 @@ describe("enrolled keys", () => {
     expect(() => openRingSealedKey(entry, X25519Keypair.generate())).toThrow(
       expect.objectContaining({ code: "RING_KEY_ENVELOPE_INVALID" }),
     );
+  });
+
+  it("refuses a decrypted salt or key that disagrees with the proven row", async () => {
+    const who = enrolled(12);
+    const other = enrolled(13);
+    const read = async (row: TrackingRecord) => {
+      const { client } = await ring({ ...who, row });
+      return fetchRingSealedKey({ client, ringProgramId: RING, member: who.member });
+    };
+    const wrongTag = await read({ ...who.row, listTag: listTagOf(new Uint8Array(32) as Bytes32) });
+    const wrongKey = await read({ ...who.row, nullifierPk: other.row.nullifierPk });
+    const invalid = expect.objectContaining({ code: "RING_KEY_ENVELOPE_INVALID" });
+    expect(() => openListSalt(wrongTag, AUDITOR)).toThrow(invalid);
+    expect(() => openRingSealedKey(wrongTag, AUDITOR)).toThrow(invalid);
+    expect(() => openRingSealedKey(wrongKey, AUDITOR)).toThrow(invalid);
   });
 
   it("refuses a seal the row does not bind, another owner's seal and an owner with no seal", async () => {

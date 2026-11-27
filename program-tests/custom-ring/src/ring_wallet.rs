@@ -34,21 +34,27 @@ impl<'a> RingWallet<'a> {
     }
 
     pub fn sync(&mut self, env: &TestEnv) -> Result<()> {
-        let config = IndexerRpcConfig::at_slot(env.client.rpc().get_slot()?);
-        let scanned = RingWalletSync::new(self.keys, &self.assets)
-            .with_indexer_config(config)
-            .scan(env.client.indexer())?;
+        let slot = env.client.rpc().get_slot()?;
+        let config = IndexerRpcConfig::at_slot(slot);
         let indexer = env.client.as_async().indexer();
         let origin = zolana_ring_client::FinalizedRpcOrigin::new(
             env.client.rpc().client().get_inner_client(),
         );
+        crate::policy::wait_for_slot(slot, || {
+            use zolana_ring_client::FinalizedTransactionOrigin;
+            env.client
+                .block_on(async { anyhow::Ok(origin.finalized_slot().await?) })
+        })?;
         let sources = zolana_ring_client::RingWalletSources {
             indexer,
             origin: &origin,
         };
+        let scanned = RingWalletSync::new(self.keys, &self.assets)
+            .with_indexer_config(config)
+            .scan(sources, env.client.runtime())?;
         let synced = env
             .client
-            .block_on(async { anyhow::Ok(scanned.sync(sources, &mut self.wallet).await?) })?;
+            .block_on(async { anyhow::Ok(scanned.sync(&mut self.wallet).await?) })?;
         match synced {
             RingWalletSynced::Notes(notes) => {
                 self.spendable = notes.spendable;
@@ -70,5 +76,6 @@ impl<'a> RingWallet<'a> {
 pub fn fresh_wallet_tags(sender: &ShieldedKeypair) -> Result<TransferTags> {
     Ok(ViewingHistory::new(sender.viewing_pubkey(), 0)
         .select(sender)?
-        .tag)
+        .tag()
+        .clone())
 }

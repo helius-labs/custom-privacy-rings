@@ -1,10 +1,14 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { address } from "@solana/kit";
-import { PAGE_LIMIT, SHIELDED_ADDRESS_LENGTH } from "@heliuslabs/spr/internal";
+import { PAGE_LIMIT, SHIELDED_ADDRESS_LENGTH, wireDecoder } from "@heliuslabs/spr/internal";
 import { ShieldedAddress } from "@heliuslabs/spr/keypair";
 import type { Wallet, WalletUtxo } from "@heliuslabs/spr/transaction";
 import { RingError } from "../protocol/error.js";
-import { wirePrimitives } from "../protocol/wire-primitives.js";
+import {
+  invalidObjectField,
+  isUnsignedBigint,
+  wirePrimitives,
+} from "../protocol/wire-primitives.js";
 import { ViewingHistory } from "./viewing-history.js";
 
 const SESSION_FIELDS = new Set([
@@ -186,17 +190,17 @@ function u64(value: unknown): bigint {
 
 /** `parseExact` hands every integer of a wallet document over as a bigint. */
 function integer(value: unknown): number {
-  if (typeof value !== "bigint" || value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER))
-    throw invalid();
+  if (!isUnsignedBigint(value, BigInt(Number.MAX_SAFE_INTEGER))) throw invalid();
   return Number(value);
 }
 
 function strings(value: unknown): string[] {
   return list(value).map(string);
 }
-function list(value: unknown): unknown[] {
-  if (!Array.isArray(value)) throw invalid();
-  return value;
+const session = wireDecoder(invalid);
+
+function list(value: unknown): readonly unknown[] {
+  return session.list(value, "recovery");
 }
 function string(value: unknown): string {
   return text(value, "text");
@@ -222,10 +226,8 @@ function ownerHex(value: unknown): string {
   return parsed;
 }
 function record(value: unknown, allowed: ReadonlySet<string>): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw invalid();
-  const object = value as Record<string, unknown>;
-  if (Reflect.ownKeys(object).some((key) => typeof key !== "string" || !allowed.has(key)))
-    throw invalid();
+  const object = session.record(value, "recovery");
+  if (invalidObjectField(object, allowed, allowed) !== undefined) throw invalid();
   return object;
 }
 function invalid(): RingError {

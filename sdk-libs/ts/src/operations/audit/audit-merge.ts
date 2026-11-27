@@ -30,13 +30,8 @@ import {
 } from "../../protocol/transaction/origin.js";
 import { readRingHistory, scanLimits } from "../../rpc/history.js";
 import type { SkippedRingTransaction } from "../../rpc/ring-rpc.js";
-import {
-  knownUtxoHash,
-  openedUtxo,
-  type AuditedUtxo,
-  type KnownNote,
-  type KnownUtxos,
-} from "./audit.js";
+import { type AuditedUtxo, knownUtxoHash, openedUtxo } from "./known-utxo.js";
+import type { KnownNote, KnownUtxos } from "./audit.js";
 import { RowOrigins } from "./row-origins.js";
 import { defined } from "../../protocol/defined.js";
 

@@ -224,7 +224,7 @@ describe("atomic progress", () => {
     const wallet = anonymousWallet(bob, bob.fresh());
     const scan = await bob.sync(indexer, wallet.history());
     const during = await wallet.history().requestTag(bob.keys);
-    wallet.updateHistory({ expected: wallet.history(), updated: during.history });
+    wallet.commitTag(during);
     await wallet.absorb(scan);
     expect(wallet.history().current().requestCount).toBe(1n);
     expect(position(wallet.history())).toBe(9n);
@@ -294,15 +294,13 @@ describe("atomic progress", () => {
       base.requestTag(bob.keys),
     ]);
     const minted = reserved.history;
-    wallet.updateHistory({ expected: base, updated: minted });
-    expect(() => wallet.updateHistory({ expected: base, updated: duplicate.history })).toThrow(
-      "RING_SCAN_PROGRESS_MOVED",
-    );
+    expect(wallet.commitTag(reserved)).toEqual(reserved.tag);
+    expect(() => wallet.commitTag(duplicate)).toThrow("RING_SCAN_PROGRESS_MOVED");
     expect(() => wallet.updateHistory({ expected: wallet.history(), updated: base })).toThrow(
       "RING_SCAN_PROGRESS_MOVED",
     );
     const selected = await minted.select(bob.keys);
-    wallet.updateHistory({ expected: wallet.history(), updated: selected.history });
+    wallet.commitTag(selected);
     expect(() => wallet.updateHistory({ expected: wallet.history(), updated: minted })).toThrow(
       "RING_SCAN_PROGRESS_MOVED",
     );
@@ -394,8 +392,8 @@ describe("atomic progress", () => {
   it("takes a counter or an added key through updateHistory and refuses a moved watermark", async () => {
     const bob = new ScanWallet(2);
     const wallet = anonymousWallet(bob, bob.fresh());
-    const { history: counted } = await wallet.history().requestTag(bob.keys);
-    wallet.updateHistory({ expected: wallet.history(), updated: counted });
+    const reservation = await wallet.history().requestTag(bob.keys);
+    wallet.commitTag(reservation);
     expect(wallet.history().current().requestCount).toBe(1n);
     const added = ViewingKey.generate().publicKey();
     wallet.updateHistory({

@@ -374,12 +374,12 @@ fn retained_root(env: &TestEnv, registry: Address) -> Result<Option<u64>> {
 }
 
 /// Refuses a validator whose slot stops advancing.
-fn wait_for_slot(env: &TestEnv, target: u64) -> Result<()> {
-    let mut last = env.client.rpc().get_slot()?;
+pub(crate) fn wait_for_slot(target: u64, read: impl Fn() -> Result<u64>) -> Result<()> {
+    let mut last = read()?;
     let mut moved = Instant::now();
     while last < target {
         sleep(Duration::from_millis(500));
-        let slot = env.client.rpc().get_slot()?;
+        let slot = read()?;
         if slot > last {
             (last, moved) = (slot, Instant::now());
         } else if moved.elapsed() > INDEXING_TIMEOUT {
@@ -407,7 +407,7 @@ impl EnrollOwners<'_> {
             // A batch evicting an unexpired root refuses, the writer waits out that root's grace.
             if let Some(expiry) = retained_root(env, registry)? {
                 println!("RING_ROOT_RETAINED until slot {expiry}");
-                wait_for_slot(env, expiry)?;
+                wait_for_slot(expiry, || Ok(env.client.rpc().get_slot()?))?;
             }
             let proven = wait_for("the ring indexer to prove the batch", || {
                 let proven = env.run(

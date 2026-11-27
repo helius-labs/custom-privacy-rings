@@ -371,34 +371,16 @@ export class CustomRingTransfer {
 
 /** The hidden owner's spends on an anonymous ring, no transaction signer names the owner, Rust `RingTransfer<Anonymous>`. */
 export class AnonymousTransfer {
-  readonly #held: Owned;
-  readonly #withdrawal: TransactWithdrawal | undefined;
-  readonly #signer: AnonymousSpendSigner;
-  /** In declared order, the order of their ring outputs. */
-  readonly #payments: readonly AnonymousPayment[];
-  readonly #tags: TransferTags | undefined;
-  readonly #shape: Shape | undefined;
-  readonly #exitTokenOwner: Address | undefined;
-  readonly #coOwners: readonly CoOwner[];
-  readonly #readCache: ReadCache | undefined;
-  readonly #exposure: OwnerExposure;
+  readonly #transfer: RailTransfer<AnonymousRail>;
 
-  private constructor(fields: AnonymousFields) {
-    this.#held = fields.owner;
-    this.#withdrawal = fields.withdrawal;
-    this.#signer = fields.signer;
-    this.#payments = fields.payments;
-    this.#tags = fields.tags;
-    this.#shape = fields.shape;
-    this.#exitTokenOwner = fields.exitTokenOwner;
-    this.#coOwners = fields.coOwners;
-    this.#readCache = fields.readCache;
-    this.#exposure = fields.exposure;
+  private constructor(transfer: RailTransfer<AnonymousRail>) {
+    this.#transfer = transfer;
     Object.freeze(this);
   }
 
-  get #owner(): Owned {
-    return current(this.#held);
+  #rail(): RailTransfer<AnonymousRail> {
+    current(this.#transfer.owner);
+    return this.#transfer;
   }
 
   /** @internal */
@@ -413,30 +395,36 @@ export class AnonymousTransfer {
     return new AnonymousTransfer({
       owner: input.owner,
       withdrawal: input.withdrawal,
-      signer: input.signer,
-      payments: Object.freeze([]),
-      tags: undefined,
-      shape: undefined,
-      exitTokenOwner: undefined,
       coOwners: input.coOwners ?? [],
-      readCache: undefined,
-      exposure: "refused",
+      rail: {
+        kind: "anonymous",
+        signer: input.signer,
+        payments: [],
+        tags: undefined,
+        exitTokenOwner: undefined,
+        readCache: undefined,
+        exposure: "refused",
+      },
     });
   }
 
   /** A public co-owner of later `ringSpendTransfer` inputs signs the transaction. */
   withCoOwner(coOwner: CoOwner): AnonymousTransfer {
-    return this.#with({ coOwners: [...this.#coOwners, Object.freeze({ ...coOwner })] });
+    const transfer = this.#rail();
+    return new AnonymousTransfer({
+      ...transfer,
+      coOwners: [...transfer.coOwners, Object.freeze({ ...coOwner })],
+    });
   }
 
   /** Every ring output owner other than the sender is paid here, Rust `with_payment`. */
   withPayment(payment: AnonymousPayment): AnonymousTransfer {
-    const fields = this.#fields();
-    const paid = payOn(fields.owner, payment);
+    const transfer = this.#rail();
+    const paid = payOn(transfer.owner, payment);
     return new AnonymousTransfer({
-      ...fields,
+      ...transfer,
       owner: paid.line,
-      payments: Object.freeze([...this.#payments, paid.written]),
+      rail: { ...transfer.rail, payments: [...transfer.rail.payments, paid.written] },
     });
   }
 
@@ -452,25 +440,30 @@ export class AnonymousTransfer {
 
   /** The frame carries a digest of its totals, the opening reads as `approvalOpening`. */
   withExactApproval(): AnonymousTransfer {
-    return this.#with({ owner: { ...this.#owner, exactApproval: true } });
+    const transfer = this.#rail();
+    return new AnonymousTransfer({
+      ...transfer,
+      owner: { ...transfer.owner, exactApproval: true },
+    });
   }
 
   /** `voucher` signs the transfer inside the proof, its allow entry stands in for every sender and payment owner. */
   withVoucher(voucher: VouchSigner): AnonymousTransfer {
-    return this.#with({ owner: { ...this.#owner, voucher } });
+    const transfer = this.#rail();
+    return new AnonymousTransfer({ ...transfer, owner: { ...transfer.owner, voucher } });
   }
 
   /** Pads to `shape`, else the transfer takes the smallest supported shape. */
   withShape(shape: Shape): AnonymousTransfer {
-    const fields = this.#fields();
+    const transfer = this.#rail();
     const shaped = step(
-      fields.owner,
+      transfer.owner,
       (owner) => owner,
       ({ transfer }) => {
         transfer.withShape(shape);
       },
     );
-    return new AnonymousTransfer({ ...fields, owner: shaped.line, shape });
+    return new AnonymousTransfer({ ...transfer, owner: shaped.line });
   }
 
   /** A missing exit token account must be the owner's associated token account. */
@@ -521,7 +514,7 @@ export class AnonymousTransfer {
     context: RequestContext | undefined,
   ): Promise<ProvenRingTransfer> {
     const transfer = this.#rail();
-    const prover = inProofSpend({ transfer, client, signer: this.#signer });
+    const prover = inProofSpend({ transfer, client, signer: transfer.rail.signer });
     return proveRail({ transfer, client, prover, approval }, context);
   }
 
@@ -536,80 +529,24 @@ export class AnonymousTransfer {
     });
   }
 
-  #with(changed: Partial<AnonymousFields>): AnonymousTransfer {
-    return new AnonymousTransfer({ ...this.#fields(), ...changed });
+  #with(changed: Partial<AnonymousRail>): AnonymousTransfer {
+    const transfer = this.#rail();
+    return new AnonymousTransfer({ ...transfer, rail: { ...transfer.rail, ...changed } });
   }
-
-  #rail(): RailTransfer<AnonymousRail> {
-    return {
-      owner: this.#owner,
-      withdrawal: this.#withdrawal,
-      coOwners: this.#coOwners,
-      rail: {
-        kind: "anonymous",
-        signer: this.#signer,
-        payments: this.#payments,
-        tags: this.#tags,
-        exitTokenOwner: this.#exitTokenOwner,
-        readCache: this.#readCache,
-        exposure: this.#exposure,
-      },
-    };
-  }
-
-  #fields(): AnonymousFields {
-    return {
-      owner: this.#owner,
-      withdrawal: this.#withdrawal,
-      signer: this.#signer,
-      payments: this.#payments,
-      tags: this.#tags,
-      shape: this.#shape,
-      exitTokenOwner: this.#exitTokenOwner,
-      coOwners: this.#coOwners,
-      readCache: this.#readCache,
-      exposure: this.#exposure,
-    };
-  }
-}
-
-interface AnonymousFields {
-  readonly owner: Owned;
-  readonly withdrawal: TransactWithdrawal | undefined;
-  readonly signer: AnonymousSpendSigner;
-  readonly payments: readonly AnonymousPayment[];
-  readonly tags: TransferTags | undefined;
-  readonly shape: Shape | undefined;
-  readonly exitTokenOwner: Address | undefined;
-  readonly coOwners: readonly CoOwner[];
-  readonly readCache: ReadCache | undefined;
-  readonly exposure: OwnerExposure;
 }
 
 /** Every live owner signs in public, recipients stay hidden on an anonymous ring, Rust `RingTransfer<PublicOwners>`. */
 export class PublicOwnerTransfer {
-  readonly #held: Owned;
-  readonly #withdrawal: TransactWithdrawal | undefined;
-  readonly #wallet: Address;
-  readonly #inProofOwner: boolean;
-  readonly #coOwners: readonly CoOwner[];
-  /** In declared order, the order of their ring outputs. */
-  readonly #payments: readonly AnonymousPayment[];
-  readonly #tags: TransferTags | undefined;
+  readonly #transfer: RailTransfer<PublicOwnersRail>;
 
-  private constructor(fields: PublicOwnerFields) {
-    this.#held = fields.owner;
-    this.#withdrawal = fields.withdrawal;
-    this.#wallet = fields.wallet;
-    this.#inProofOwner = fields.inProofOwner;
-    this.#coOwners = fields.coOwners;
-    this.#payments = fields.payments;
-    this.#tags = fields.tags;
+  private constructor(transfer: RailTransfer<PublicOwnersRail>) {
+    this.#transfer = transfer;
     Object.freeze(this);
   }
 
-  get #owner(): Owned {
-    return current(this.#held);
+  #rail(): RailTransfer<PublicOwnersRail> {
+    current(this.#transfer.owner);
+    return this.#transfer;
   }
 
   /** @internal */
@@ -623,40 +560,58 @@ export class PublicOwnerTransfer {
     }>,
   ): PublicOwnerTransfer {
     return new PublicOwnerTransfer({
-      ...input,
+      owner: input.owner,
       withdrawal: input.withdrawal,
-      payments: Object.freeze([]),
-      tags: undefined,
+      coOwners: input.coOwners,
+      rail: {
+        kind: "publicOwners",
+        wallet: input.wallet,
+        inProofOwner: input.inProofOwner,
+        payments: [],
+        tags: undefined,
+      },
     });
   }
 
   /** Every ring output owner other than the wallet is paid here, Rust `with_payment`. */
   withPayment(payment: AnonymousPayment): PublicOwnerTransfer {
-    const paid = payOn(this.#held, payment);
-    return this.#with({
+    const transfer = this.#rail();
+    const paid = payOn(transfer.owner, payment);
+    return new PublicOwnerTransfer({
+      ...transfer,
       owner: paid.line,
-      payments: Object.freeze([...this.#payments, paid.written]),
+      rail: { ...transfer.rail, payments: [...transfer.rail.payments, paid.written] },
     });
   }
 
   /** The wallet's sender tag, Rust `with_tags`. */
   withTags(tags: TransferTags): PublicOwnerTransfer {
-    return this.#with({ tags });
+    const transfer = this.#rail();
+    return new PublicOwnerTransfer({ ...transfer, rail: { ...transfer.rail, tags } });
   }
 
   /** The frame carries a digest of its totals, the opening reads as `approvalOpening`. */
   withExactApproval(): PublicOwnerTransfer {
-    return this.#with({ owner: { ...this.#owner, exactApproval: true } });
+    const transfer = this.#rail();
+    return new PublicOwnerTransfer({
+      ...transfer,
+      owner: { ...transfer.owner, exactApproval: true },
+    });
   }
 
   /** `voucher` signs the transfer inside the proof, its allow entry stands in for every sender and payment owner. */
   withVoucher(voucher: VouchSigner): PublicOwnerTransfer {
-    return this.#with({ owner: { ...this.#owner, voucher } });
+    const transfer = this.#rail();
+    return new PublicOwnerTransfer({ ...transfer, owner: { ...transfer.owner, voucher } });
   }
 
   /** Staging seals under the committed salt and refuses another hash, each co-signer approves the program's call. */
   withProgram(commitment: ProgramCommitment): PublicOwnerTransfer {
-    return this.#with({ owner: { ...this.#owner, program: commitment } });
+    const transfer = this.#rail();
+    return new PublicOwnerTransfer({
+      ...transfer,
+      owner: { ...transfer.owner, program: commitment },
+    });
   }
 
   /** Draws the salt, a transfer changed after the plan stages another hash, Rust `plan_for_program`. */
@@ -700,44 +655,6 @@ export class PublicOwnerTransfer {
       context,
     );
   }
-
-  #with(changed: Partial<PublicOwnerFields>): PublicOwnerTransfer {
-    return new PublicOwnerTransfer({
-      owner: this.#held,
-      withdrawal: this.#withdrawal,
-      wallet: this.#wallet,
-      inProofOwner: this.#inProofOwner,
-      coOwners: this.#coOwners,
-      payments: this.#payments,
-      tags: this.#tags,
-      ...changed,
-    });
-  }
-
-  #rail(): RailTransfer<PublicOwnersRail> {
-    return {
-      owner: this.#owner,
-      withdrawal: this.#withdrawal,
-      coOwners: this.#coOwners,
-      rail: {
-        kind: "publicOwners",
-        wallet: this.#wallet,
-        inProofOwner: this.#inProofOwner,
-        payments: this.#payments,
-        tags: this.#tags,
-      },
-    };
-  }
-}
-
-interface PublicOwnerFields {
-  readonly owner: Owned;
-  readonly withdrawal: TransactWithdrawal | undefined;
-  readonly wallet: Address;
-  readonly inProofOwner: boolean;
-  readonly coOwners: readonly CoOwner[];
-  readonly payments: readonly AnonymousPayment[];
-  readonly tags: TransferTags | undefined;
 }
 
 function checkPaymentRing(payment: AnonymousPayment, ringProgramId: Address): void {
@@ -752,7 +669,7 @@ export interface DelegateOutput {
   readonly recipient: ShieldedAddress;
   readonly asset: Address;
   readonly amount: bigint;
-  /** Pays a default-ring note under SPP's `ring_authority_exit` circuit. */
+  /** The authority proof requires every output to stay on the ring. */
   readonly exit?: boolean;
   /** Unset on an exit and on a co-source's change, the note that source spent finds the change. */
   readonly tag?: ViewTag;

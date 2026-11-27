@@ -15,7 +15,6 @@ import type { ProofDataSourceContext, ProofService } from "@heliuslabs/spr/clien
 import { LocalKeys } from "@heliuslabs/spr/client";
 import {
   checkIntentApproval,
-  equalBytes,
   isZero,
   resolveDepositSettlement,
   resolveShieldedRecipient,
@@ -47,7 +46,6 @@ import {
   type TransactionIntent,
 } from "@heliuslabs/spr/transaction";
 
-import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.js";
 import { RingAddress, type RingPaymentRequest } from "../../crypto/keys/ring-address.js";
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import { fetchRingPolicy } from "../../protocol/membership/config.js";
@@ -83,7 +81,7 @@ import {
   type CustomRingTransferInput,
   type PublicOwnerTransfer,
 } from "./transfer-rails.js";
-import { checkHiddenParties, payeeOf, paymentTag, type PaymentPayee } from "./anonymous.js";
+import { checkHiddenParties, depositPaymentTag, payeeOf, type PaymentPayee } from "./anonymous.js";
 import { assetLabel, type RingTransferClient } from "./transfer.js";
 import { defined } from "../../protocol/defined.js";
 
@@ -384,11 +382,7 @@ export class PreparedRingDeposit {
         const payment = { ...paid.payee, asset, amount: params.amount, reply: null };
         const named = CustomRingTransfer.new(input).spendPublic(address.solanaAddress());
         rail = (tags === undefined ? named : named.withTags(tags)).withPayment(payment);
-        // A deposit publishes its funder, a bootstrap tag beside it would name the recipient.
-        const tag = paymentTag(payment, tags);
-        const bootstrap = bootstrapSlotTag(payment.to.recipient.viewingPublicKey.u());
-        if (tag === undefined || equalBytes(slotTag(tag), bootstrap))
-          throw new RingError("RING_DEPOSIT_BOOTSTRAP_TAG");
+        depositPaymentTag(payment, tags);
       }
       return new PreparedRingDeposit({
         ringProgramId,

@@ -1,5 +1,7 @@
-import { x25519 } from "@noble/curves/ed25519.js";
+import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 
+import { bytesToBigInt, checkedBytes } from "@heliuslabs/spr/internal";
+import { RingError } from "../../protocol/error.js";
 import type { Bytes32 } from "@heliuslabs/spr";
 import { X25519PublicKey } from "@heliuslabs/spr/keypair";
 
@@ -20,4 +22,13 @@ export function isSmallOrder(key: X25519PublicKey): boolean {
   } catch {
     return true;
   }
+}
+
+export function checkedViewingU(viewingU: Bytes32): Bytes32 {
+  const value = bytesToBigInt(
+    Uint8Array.from(checkedBytes<Bytes32>(viewingU, 32, "viewing key")).reverse(),
+  );
+  if (value === 0n || value >= ed25519.Point.Fp.ORDER)
+    throw new RingError("RING_NONCANONICAL_VIEWING_KEY");
+  return viewingU;
 }

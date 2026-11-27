@@ -59,6 +59,10 @@ impl<R, I> Zolana<R, I> {
         &self.chain
     }
 
+    pub fn runtime(&self) -> &BlockingRuntime {
+        &self.runtime
+    }
+
     pub fn block_on<T, E: From<BlockingInsideRuntime>>(
         &self,
         future: impl Future<Output = Result<T, E>>,

@@ -1,30 +1,51 @@
 #[path = "origin.rs"]
 mod fixture;
 
-use solana_address::Address;
-use solana_signature::Signature;
 use spr_transaction::ShieldedTransaction;
-use zolana_ring_client::{AuditError, RingOrigin, TransactionOrigin};
+use zolana_ring_client::{AuditError, RingOrigin};
 
-pub struct WalletChain(pub Vec<ShieldedTransaction>);
+pub struct WalletChain {
+    rows: Vec<ShieldedTransaction>,
+    pub finalized: u64,
+}
 
-impl zolana_ring_client::FinalizedTransactionOrigin for WalletChain {}
+impl WalletChain {
+    pub fn new(rows: Vec<ShieldedTransaction>) -> Self {
+        Self {
+            rows,
+            finalized: u64::MAX,
+        }
+    }
+}
 
-impl TransactionOrigin for WalletChain {
-    async fn origin(
+impl zolana_ring_client::FinalizedTransactionOrigin for WalletChain {
+    async fn finalized_slot(&self) -> Result<u64, AuditError> {
+        Ok(self.finalized)
+    }
+
+    async fn finalized_event(
         &self,
-        signature: Signature,
-        index: u16,
-        ring: Address,
+        location: zolana_ring_client::RingEventLocation,
     ) -> Result<RingOrigin, AuditError> {
-        let row = self
-            .0
+        let zolana_ring_client::RingEventLocation {
+            signature,
+            event_index,
+            ring,
+            ..
+        } = location;
+        let mut transaction = self
+            .rows
             .iter()
-            .find(|row| {
-                row.tx_signature == signature
-                    && row.event_index == Some(index)
-                    && row.ring_program_id == Some(ring)
-            })
+            .filter(|row| row.tx_signature == signature)
+            .peekable();
+        if transaction.peek().is_none() {
+            return Err(AuditError::Unavailable {
+                signature,
+                message: "history unavailable".into(),
+            });
+        }
+        let row = transaction
+            .find(|row| row.event_index == Some(event_index) && row.ring_program_id == Some(ring))
             .ok_or(AuditError::ConfirmedEventMismatch)?;
         Ok(RingOrigin {
             ring_invoked: true,

@@ -1,7 +1,13 @@
 import { address } from "@solana/kit";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
-import { encodeBase58 } from "@heliuslabs/spr/internal";
-import { parseExactJson, toU64, wirePrimitives } from "../../protocol/wire-primitives.js";
+import { encodeBase58, wireDecoder } from "@heliuslabs/spr/internal";
+import {
+  invalidObjectField,
+  isUnsignedBigint,
+  parseExactJson,
+  toU64,
+  wirePrimitives,
+} from "../../protocol/wire-primitives.js";
 import type {
   ApprovalOpening,
   OutputTotalsOpening,
@@ -53,10 +59,12 @@ function encodeLeg(leg: PublicLeg): unknown {
 }
 
 function parseWire(json: string): unknown {
-  return parseExactJson(json, (digits) => {
-    const value = Number(digits);
-    return Number.isSafeInteger(value) ? value : digits;
-  });
+  return parseExactJson(json, (digits) => scalar.decimalU64(digits, "integer"));
+}
+
+function unsigned(value: unknown, maximum?: bigint): bigint {
+  if (!isUnsignedBigint(value, maximum)) throw mismatch("Undecodable");
+  return value;
 }
 
 function decodeTokenAccountCreate(entry: unknown): TokenAccountCreate {
@@ -150,7 +158,7 @@ function decodeLeg(entry: unknown): PublicLeg {
   return Object.freeze({
     direction,
     mint: leg["mint"] === null ? null : address(leg["mint"] as string),
-    amount: scalar.u64(leg["amount"], "amount"),
+    amount: unsigned(leg["amount"]),
     accounts: Object.freeze(
       (leg["accounts"] as readonly unknown[]).map((account) => address(account as string)),
     ),
@@ -174,13 +182,13 @@ function decodeSlotOpening(value: unknown): SlotOpening {
     ["tag"],
   );
   return Object.freeze({
-    slot: scalar.count(row["slot"], "slot", 0xffff_ffff),
+    slot: Number(unsigned(row["slot"], 0xffff_ffffn)),
     owner: address(row["owner"] as string),
     nullifierPk: scalar.hash(row["nullifierPk"], "nullifierPk"),
     mint: address(row["mint"] as string),
-    amount: scalar.u64(row["amount"], "amount"),
+    amount: unsigned(row["amount"]),
     blinding: scalar.hash(row["blinding"], "blinding"),
-    treeId: scalar.count(row["treeId"], "treeId", 0xffff),
+    treeId: Number(unsigned(row["treeId"], 0xffffn)),
     dataHash: scalar.hash(row["dataHash"], "dataHash"),
     ringDataHash: scalar.hash(row["ringDataHash"], "ringDataHash"),
     ...decodedTag(row),
@@ -198,16 +206,13 @@ function fields(
   names: readonly string[],
   optional: readonly string[] = [],
 ): Readonly<Record<string, unknown>> {
-  if (typeof value !== "object" || value === null) throw mismatch("Undecodable");
-  const present = Object.keys(value);
-  if (
-    !names.every((name) => present.includes(name)) ||
-    !present.every((name) => names.includes(name) || optional.includes(name))
-  )
+  const row = record(value, "terms");
+  if (invalidObjectField(row, new Set([...names, ...optional]), names) !== undefined)
     throw mismatch("Undecodable");
-  return value as Readonly<Record<string, unknown>>;
+  return row;
 }
 
+const { record } = wireDecoder(() => mismatch("Undecodable"));
 const scalar = wirePrimitives(() => {
   throw mismatch("Undecodable");
 });

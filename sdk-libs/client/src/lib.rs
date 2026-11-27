@@ -209,7 +209,8 @@ pub use crate::{
     merge_ledger::{AuditedMergeOutput, ConfirmedMerge, MergeLedger, MergeRecordOutput},
     origin::{
         ring_event_origin_in, ConfirmedEvent, ConfirmedEventKind, ConfirmedMergeDisclosure,
-        FinalizedTransactionOrigin, RingOrigin, RingWithdrawal, TransactionOrigin,
+        FinalizedTransactionOrigin, RingEventLocation, RingOrigin, RingWithdrawal,
+        TransactionOrigin,
     },
     reader::{Ed25519ReaderKey, P256ReaderKey, ReaderKey, ReaderKeyError},
     records::{

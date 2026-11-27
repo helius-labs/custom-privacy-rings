@@ -2130,7 +2130,6 @@ mod delegate_message {
     fn settlement_request(delegate: Address, mint: Mint) -> PrepareAuthorityTransferRequest {
         let mut asked = request(delegate);
         asked.transfer.payments = vec![payment_of(mint, 2)];
-        asked.transfer.exits = vec![payment_of(mint, 3)];
         asked.transfer.withdrawals = vec![AuthorityWithdrawal {
             recipient: Address::new_from_array([0x62; 32]).into(),
             mint: mint.asset.into(),
@@ -2142,7 +2141,7 @@ mod delegate_message {
     }
 
     #[tokio::test]
-    async fn hosted_delegate_frames_bind_payments_exits_and_withdrawals() {
+    async fn hosted_delegate_frames_bind_payments_and_withdrawals() {
         for mode in [RingMode::Confidential, RingMode::Anonymous] {
             for mint in [Mint::SOL, USDC] {
                 let delegate = keypair(7);
@@ -2195,16 +2194,20 @@ mod delegate_message {
                         .map(drop),
                     Err(MessageMismatch::Legs)
                 );
-                let mut kind = asked.clone();
-                kind.transfer.payments.append(&mut kind.transfer.exits);
-                assert_eq!(
-                    relay
-                        .expected(&kind, &config)
-                        .await
-                        .check(&bytes.0)
-                        .map(drop),
-                    Err(MessageMismatch::Recipients)
-                );
+                let mut exit = asked.clone();
+                exit.transfer.exits.push(payment_of(mint, 3));
+                let requester = DelegateRequester::Ring(relay.allowed(&exit.transfer).await);
+                assert!(matches!(
+                    RequestedAuthorityTransfer {
+                        requester,
+                        request: exit,
+                        quote: &quote(),
+                        output_tree_id: crate::tests::support::TREE_ID,
+                        config: &config,
+                    }
+                    .prepare(),
+                    Err(RingError::ExitProofUnavailable)
+                ));
                 let mut extra = asked.clone();
                 extra.transfer.withdrawals[0].amount = 11;
                 assert!(relay
@@ -2259,27 +2262,25 @@ mod delegate_message {
             message: relay_message(&FEE_PAYER, &[changed], UNITS),
             verdict: "Legs".into(),
         });
-        for (name, change) in [("exitKind", 0), ("exitRecipient", 1), ("exitAmount", 2)] {
-            let mut transfer = asked.transfer.clone();
-            match change {
-                0 => transfer.payments.append(&mut transfer.exits),
-                1 => transfer.exits[0].recipient = thief().into(),
-                _ => transfer.exits[0].amount += 1,
-            }
-            let frame = relay
-                .settlement_frame(&transfer, &asked.tx_viewing_key)
-                .await
-                .unwrap();
-            cases.push(MessageCase {
-                name: name.into(),
-                message: relay_message(&FEE_PAYER, &[frame], UNITS),
-                verdict: "Recipients".into(),
-            });
-        }
+        let mut transfer = asked.transfer.clone();
+        transfer.exits.push(payment_of(USDC, 3));
+        let frame = relay
+            .settlement_frame(&transfer, &asked.tx_viewing_key)
+            .await
+            .unwrap();
+        cases.push(MessageCase {
+            name: "shieldedExit".into(),
+            message: relay_message(&FEE_PAYER, &[frame], UNITS),
+            verdict: "Recipients".into(),
+        });
         let fresh = MessageVector {
             ring_policy: crate::tests::support::policy_hex(&config),
-            description: "Delegate payments, exits and withdrawals bind their signed destinations and amounts.".into(),
-            request: DelegateRequest { prepare: asked, fee_payer: FEE_PAYER.into(), auditor: Base64String(config.auditor_pubkey.as_bytes().to_vec()) },
+            description: "The delegate signs the requested payments and public withdrawals.".into(),
+            request: DelegateRequest {
+                prepare: asked,
+                fee_payer: FEE_PAYER.into(),
+                auditor: Base64String(config.auditor_pubkey.as_bytes().to_vec()),
+            },
             cases,
         };
         let vector = pinned_vector("relay_delegate_settlement_messages.json", fresh);
@@ -2632,6 +2633,13 @@ mod public_signers {
             "{:?}",
             verdict.map(drop)
         );
+    }
+
+    fn requested(payment: AnonymousPayment) -> AnonymousPayment {
+        AnonymousPayment {
+            request_tag: Some([9; 32]),
+            ..payment
+        }
     }
 
     fn data_payment(to: &ShieldedKeypair) -> AnonymousPayment {
@@ -3091,7 +3099,7 @@ mod public_signers {
                 TransactSolTransferAccounts { recipient: funder },
             )])
             .with_anonymous_signer(&sender.signing_key)
-            .with_payment(pay(&payee, 4))
+            .with_payment(requested(pay(&payee, 4)))
             .unwrap()
         };
         // 1. The wallet refuses before any secret leaves it.
@@ -3532,7 +3540,7 @@ mod public_signers {
                 TransactSolTransferAccounts { recipient: funder },
             )])
             .with_anonymous_signer(&sender.signing_key)
-            .with_payment(data_payment(&payee))
+            .with_payment(requested(data_payment(&payee)))
             .unwrap()
             .prepare_relay(client.zolana(), quote())
             .await
@@ -4181,7 +4189,7 @@ mod public_signers {
             },
         )])
         .with_anonymous_signer(&sender.signing_key)
-        .with_payment(pay(&payee, 4))
+        .with_payment(requested(pay(&payee, 4)))
         .unwrap();
         let asked = sent(
             paying
@@ -4374,10 +4382,10 @@ mod public_signers {
         })
         .with_interface_transfer_accounts(vec![spl_leg])
         .with_anonymous_signer(&sender.signing_key)
-        .with_payment(AnonymousPayment {
+        .with_payment(requested(AnonymousPayment {
             asset: spl,
             ..pay(&payee, 5)
-        })
+        }))
         .unwrap();
         let asked = sent(
             spl_transfer
@@ -4439,10 +4447,10 @@ mod public_signers {
             spl_leg,
         ])
         .with_anonymous_signer(&sender.signing_key)
-        .with_payment(AnonymousPayment {
+        .with_payment(requested(AnonymousPayment {
             asset: spl,
             ..pay(&payee, 5)
-        })
+        }))
         .unwrap();
         let mixed_asked = sent(
             mixed_transfer
@@ -4503,7 +4511,7 @@ mod public_signers {
             })
             .with_interface_transfer_accounts(legs)
             .with_anonymous_signer(&self.sender.signing_key)
-            .with_payment(pay(to, 4))
+            .with_payment(requested(pay(to, 4)))
             .unwrap()
         }
     }
@@ -4842,10 +4850,10 @@ mod public_signers {
         .with_co_signer(address(&co_signer))
         .with_anonymous_signer(&sender.signing_key)
         .with_exit_token_owner(address(&payee))
-        .with_payment(AnonymousPayment {
+        .with_payment(requested(AnonymousPayment {
             asset: spl,
             ..pay(&payee, 1)
-        })
+        }))
         .unwrap()
         .with_exact_approval();
         let through_asked = sent(
@@ -4895,10 +4903,10 @@ mod public_signers {
         })
         .with_interface_transfer_accounts(vec![spl_deposit(address(&co_signer))])
         .with_anonymous_signer(&sender.signing_key)
-        .with_payment(AnonymousPayment {
+        .with_payment(requested(AnonymousPayment {
             asset: spl,
             ..pay(&payee, 5)
-        })
+        }))
         .unwrap();
         let funded_asked = sent(
             funded
