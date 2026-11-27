@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
+    sync::Arc,
 };
 
 use custom_ring_interface::{
@@ -16,6 +17,7 @@ use spr_hasher::primitives::hash_bytes;
 use spr_interface::SOL_ASSET_FIELD;
 use spr_interface::{instruction::InterfaceTransfer, pda, PROGRAM_ID_PUBKEY};
 use spr_transaction::{instructions::transact::SettlementTransfer, SOL_MINT};
+use tokio::sync::OnceCell;
 use zolana_ring_client::{
     located_layout, AuditedTransaction, CoSignerPairs, CustomRing, FramedRow, OutputOpening,
     TransactionAudit,
@@ -33,19 +35,29 @@ use ring_audit::{
 };
 
 use crate::{
-    cosign::{AssetFlow, CoSignError, FrameSource, OwnerFlow},
+    cosign::{AssetFlow, CoSignError, CoSignRequest, OwnerFlow},
     cosign_limits::{FrameRead, TransferRead},
     cosign_usage::WalletInputs,
-    cosigner::{FrameParties, Parties},
+    cosigner::{ApprovedCall, FrameParties, Parties},
     error::RingCosignerError,
 };
 
-/// A ring whose auditor key the service does not hold refuses the limited co-signer.
-#[must_use]
-pub(crate) struct TransferDebits<'a, S> {
-    pub shared: &'a std::sync::Arc<Shared<S>>,
-    pub ring: Address,
-    pub source: FrameSource<'a>,
+pub(crate) struct FrameSource<'a> {
+    pub(crate) ring: Address,
+    message: &'a VersionedMessage,
+    approved_transfer: Option<&'a ApprovedCall>,
+    opening: OnceCell<Option<OpenedFrame>>,
+}
+
+impl<'a> From<&'a CoSignRequest> for FrameSource<'a> {
+    fn from(request: &'a CoSignRequest) -> Self {
+        Self {
+            ring: request.ring,
+            message: &request.message,
+            approved_transfer: request.approved_transfer.as_ref(),
+            opening: OnceCell::new(),
+        }
+    }
 }
 
 /// The one ring transfer the co-signer's signature admits.
@@ -172,82 +184,44 @@ const fn scope() -> RingCosignerError {
     RingCosignerError::CoSign(CoSignError::MessageScope)
 }
 
-impl<S: TransactionSource + 'static> TransferDebits<'_, S> {
-    pub async fn flows(self) -> Result<FrameRead, RingCosignerError> {
-        let frame = RingFrame::of(self.source, self.ring)?;
-        let Some(opened) = self.open(&frame).await? else {
-            return Ok(FrameRead::Delegate);
-        };
-        let notes = real_input_notes(&self.shared.store(self.ring), &opened.audited).await?;
-        let read = FrameFlows {
-            audited: &opened.audited,
-            notes: &notes,
-            owner_signers: opened.owner_signers,
-            public: opened.public,
-            assets: &self.shared.cached_assets().await,
-            ring: self.ring,
+impl FrameSource<'_> {
+    pub(crate) async fn flows<S: TransactionSource + 'static>(
+        &self,
+        shared: &Arc<Shared<S>>,
+    ) -> Result<FrameRead, RingCosignerError> {
+        match self.opened(shared).await? {
+            Some(opened) => Ok(FrameRead::Transfer(opened.flows()?)),
+            None => Ok(FrameRead::Delegate),
         }
-        .read(opened.approval_bits)?;
-        Ok(FrameRead::Transfer(TransferRead {
-            co_signers: opened.co_signers,
-            inputs: WalletInputs {
-                nullifiers: opened.audited.nullifiers,
-                funding_accounts: opened.settlements.funding_accounts,
-            },
-            ..read
-        }))
     }
 
-    /// Waits for no input note the signer run already answers for.
-    pub async fn parties(self) -> Result<FrameParties, RingCosignerError> {
-        let frame = RingFrame::of(self.source, self.ring)?;
-        let Some(opened) = self.open(&frame).await? else {
-            return Ok(FrameParties::Delegate);
-        };
-        let notes = real_input_notes(&self.shared.store(self.ring), &opened.audited).await?;
-        let flows = FrameFlows {
-            audited: &opened.audited,
-            notes: &notes,
-            owner_signers: opened.owner_signers,
-            public: opened.public,
-            assets: &self.shared.cached_assets().await,
-            ring: self.ring,
-        };
-        let spent = match flows.inputs() {
-            Ok(spent) => spent,
-            // The proof binds every owner of such a frame into the signer run.
-            Err(_) if !opened.hidden_sender => flows.entries()?,
-            Err(unknown) => return Err(unknown),
-        };
-        let outputs = flows.outputs()?;
-        let senders = flows
-            .owner_signers
-            .iter()
-            .copied()
-            .chain(spent.iter().map(|input| input.owner))
-            .map(member)
-            .collect::<Result<_, _>>()?;
-        let moved = outputs
-            .iter()
-            .map(|output| output.asset)
-            .chain(spent.iter().map(|input| input.asset))
-            .map(|asset| flows.mint_of(&asset))
-            .chain(flows.public.iter().map(|public| Ok(public.mint)))
-            .collect::<Result<_, _>>()?;
-        Ok(FrameParties::Transfer(Parties {
-            senders,
-            recipients: outputs
-                .iter()
-                .map(|output| member(output.owner))
-                .collect::<Result<_, _>>()?,
-            destinations: opened.settlements.withdrawals,
-            assets: moved,
-        }))
+    pub(crate) async fn parties<S: TransactionSource + 'static>(
+        &self,
+        shared: &Arc<Shared<S>>,
+    ) -> Result<FrameParties, RingCosignerError> {
+        match self.opened(shared).await? {
+            Some(opened) => Ok(FrameParties::Transfer(opened.parties()?)),
+            None => Ok(FrameParties::Delegate),
+        }
     }
 
-    /// `None` on the delegate rail.
-    async fn open(&self, frame: &RingFrame<'_>) -> Result<Option<OpenedFrame>, RingCosignerError> {
-        let service = self.shared.service(Some(self.ring))?;
+    async fn opened<S: TransactionSource + 'static>(
+        &self,
+        shared: &Arc<Shared<S>>,
+    ) -> Result<Option<&OpenedFrame>, RingCosignerError> {
+        Ok(self
+            .opening
+            .get_or_try_init(|| self.open(shared))
+            .await?
+            .as_ref())
+    }
+
+    async fn open<S: TransactionSource + 'static>(
+        &self,
+        shared: &Arc<Shared<S>>,
+    ) -> Result<Option<OpenedFrame>, RingCosignerError> {
+        let frame = RingFrame::of(self)?;
+        let service = shared.service(Some(self.ring))?;
         let config = service.served_config().await?.ok_or_else(unavailable)?;
         if frame.tag == tag::AUTHORITY_TRANSFER {
             return Ok(None);
@@ -262,8 +236,7 @@ impl<S: TransactionSource + 'static> TransferDebits<'_, S> {
             .accounts
             .get(layout.output_tree())
             .ok_or_else(unavailable)?;
-        let output_tree_id = self
-            .shared
+        let output_tree_id = shared
             .source
             .tree_id(tree)
             .await
@@ -284,7 +257,7 @@ impl<S: TransactionSource + 'static> TransferDebits<'_, S> {
             .map(|mint| mint.map(|mint| mint.copied()).map_err(|_| unavailable()))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(OpenedFrame {
-            audited,
+            ring: self.ring,
             co_signers: frame.co_signers(self.ring, &layout)?,
             owner_signers: frame
                 .window(layout.owners.clone())?
@@ -295,12 +268,17 @@ impl<S: TransactionSource + 'static> TransferDebits<'_, S> {
             public: fold_public_flows(transfers.iter().copied().zip(mints))?,
             approval_bits: data.approval.bits(),
             hidden_sender: data.authorization != RailAuthorization::ConfidentialSigner,
+            notes: real_input_notes(&shared.store(self.ring), &audited).await?,
+            assets: shared.cached_assets().await,
+            audited,
         }))
     }
 }
 
-/// A frame the auditor key opened, before any input note is read.
 struct OpenedFrame {
+    ring: Address,
+    notes: InputNotes,
+    assets: RingAssets,
     audited: AuditedTransaction,
     /// In pair order.
     co_signers: Vec<Address>,
@@ -312,6 +290,65 @@ struct OpenedFrame {
     hidden_sender: bool,
 }
 
+impl OpenedFrame {
+    fn frame_flows(&self) -> FrameFlows<'_> {
+        FrameFlows {
+            audited: &self.audited,
+            notes: &self.notes,
+            owner_signers: &self.owner_signers,
+            public: &self.public,
+            assets: &self.assets,
+            ring: self.ring,
+        }
+    }
+
+    fn flows(&self) -> Result<TransferRead, RingCosignerError> {
+        let read = self.frame_flows().read(self.approval_bits)?;
+        Ok(TransferRead {
+            co_signers: self.co_signers.clone(),
+            inputs: WalletInputs {
+                nullifiers: self.audited.nullifiers.clone(),
+                funding_accounts: self.settlements.funding_accounts.clone(),
+            },
+            ..read
+        })
+    }
+
+    fn parties(&self) -> Result<Parties, RingCosignerError> {
+        let flows = self.frame_flows();
+        let spent = match flows.inputs() {
+            Ok(spent) => spent,
+            // The proof binds every owner of such a frame into the signer run.
+            Err(_) if !self.hidden_sender => flows.entries()?,
+            Err(unknown) => return Err(unknown),
+        };
+        let outputs = flows.outputs()?;
+        let senders = flows
+            .owner_signers
+            .iter()
+            .copied()
+            .chain(spent.iter().map(|input| input.owner))
+            .map(member)
+            .collect::<Result<_, _>>()?;
+        let moved = outputs
+            .iter()
+            .map(|output| output.asset)
+            .chain(spent.iter().map(|input| input.asset))
+            .map(|asset| flows.mint_of(&asset))
+            .chain(flows.public.iter().map(|public| Ok(public.mint)))
+            .collect::<Result<_, _>>()?;
+        Ok(Parties {
+            senders,
+            recipients: outputs
+                .iter()
+                .map(|output| member(output.owner))
+                .collect::<Result<_, _>>()?,
+            destinations: self.settlements.withdrawals.clone(),
+            assets: moved,
+        })
+    }
+}
+
 #[derive(Default)]
 struct PublicAccounts {
     funding_accounts: BTreeSet<Address>,
@@ -320,7 +357,8 @@ struct PublicAccounts {
 
 impl<'m> RingFrame<'m> {
     /// The signature covers the whole message, debits derive from all of it or it refuses.
-    fn of(source: FrameSource<'m>, ring: Address) -> Result<Self, RingCosignerError> {
+    fn of(source: &FrameSource<'m>) -> Result<Self, RingCosignerError> {
+        let ring = source.ring;
         match Carried::decode(source.message, ring)? {
             Carried::Instruction(transfer) => {
                 let (tag, data) = transfer.data.split_first().ok_or_else(scope)?;
@@ -631,8 +669,8 @@ struct FrameFlows<'a> {
     audited: &'a AuditedTransaction,
     notes: &'a InputNotes,
     /// The public run a public-funded transfer screens, it spends no note.
-    owner_signers: Vec<[u8; 32]>,
-    public: Vec<PublicFlow>,
+    owner_signers: &'a [[u8; 32]],
+    public: &'a [PublicFlow],
     assets: &'a RingAssets,
     ring: Address,
 }
@@ -643,8 +681,8 @@ impl FrameFlows<'_> {
         let moved = OwnerFlows {
             inputs: &inputs,
             outputs: &self.outputs()?,
-            owner_signers: &self.owner_signers,
-            public: &self.public,
+            owner_signers: self.owner_signers,
+            public: self.public,
             no_spend_owner: Member::owner_tag(self.ring.as_array()).map_err(|_| unavailable())?,
         };
         Ok(TransferRead {
@@ -771,14 +809,16 @@ mod tests {
 
     fn direct(message: &VersionedMessage) -> FrameSource<'_> {
         FrameSource {
+            ring: RING,
             message,
             approved_transfer: None,
+            opening: OnceCell::new(),
         }
     }
 
     fn refuses_scope(instructions: &[Instruction]) {
         assert!(matches!(
-            RingFrame::of(direct(&message(instructions)), RING).err(),
+            RingFrame::of(&direct(&message(instructions))).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }
@@ -1135,7 +1175,7 @@ mod tests {
             vec![transfer.clone(), unrelated],
         ] {
             let message = message(&instructions);
-            let frame = RingFrame::of(direct(&message), RING).expect("one transfer");
+            let frame = RingFrame::of(&direct(&message)).expect("one transfer");
             assert_eq!(frame.tag, tag::TRANSFER);
             assert_eq!(frame.data, [1, 2]);
         }
@@ -1210,17 +1250,17 @@ mod tests {
         approved_transfer: Option<&'m ApprovedCall>,
     ) -> Result<RingFrame<'m>, RingCosignerError> {
         let source = FrameSource {
-            message,
             approved_transfer,
+            ..direct(message)
         };
-        RingFrame::of(source, RING)
+        RingFrame::of(&source)
     }
 
     #[test]
     fn an_approved_call_reads_as_the_frame_of_its_direct_form() {
         let signed = co_signed_transfer(AccountMeta::new_readonly(CO_SIGNER, true));
         let signed_message = message(std::slice::from_ref(&signed));
-        let direct_frame = RingFrame::of(direct(&signed_message), RING).expect("direct");
+        let direct_frame = RingFrame::of(&direct(&signed_message)).expect("direct");
 
         let transfer = called_transfer();
         let call = approved(1, &transfer);
@@ -1360,7 +1400,7 @@ mod tests {
     fn a_message_that_can_hide_an_account_refuses() {
         for hidden_slot in [0, 1] {
             assert!(matches!(
-                RingFrame::of(direct(&v0_with_a_table(hidden_slot)), RING).err(),
+                RingFrame::of(&direct(&v0_with_a_table(hidden_slot))).err(),
                 Some(RingCosignerError::CoSign(CoSignError::MessageScope))
             ));
         }
@@ -1369,7 +1409,7 @@ mod tests {
             Some(&PAYER),
         ));
         assert!(matches!(
-            RingFrame::of(direct(&legacy), RING).err(),
+            RingFrame::of(&direct(&legacy)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }
@@ -1387,7 +1427,7 @@ mod tests {
         };
         held.instructions[1].accounts.push(200);
         assert!(matches!(
-            RingFrame::of(direct(&wrapper_account), RING).err(),
+            RingFrame::of(&direct(&wrapper_account)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
         let mut wrapper_program = message(&[ring_instruction(tag::TRANSFER), unrelated]);
@@ -1396,7 +1436,7 @@ mod tests {
         };
         held.instructions[1].program_id_index = 200;
         assert!(matches!(
-            RingFrame::of(direct(&wrapper_program), RING).err(),
+            RingFrame::of(&direct(&wrapper_program)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }

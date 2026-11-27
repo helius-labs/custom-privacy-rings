@@ -5,7 +5,6 @@ mod store;
 use std::future::Future;
 
 use async_trait::async_trait;
-use solana_address::Address;
 
 pub use self::admin::{co_sign_lists, edit_co_sign_list};
 #[cfg(test)]
@@ -15,10 +14,7 @@ pub(crate) use self::{
     store::StoredLists,
 };
 use super::rule::{CoSignRule, Operation, Verdict};
-use crate::{
-    cosign::{CoSignFlows, FrameSource},
-    error::RingCosignerError,
-};
+use crate::{cosign::CoSignFlows, error::RingCosignerError, transfer_debits::FrameSource};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FrameParties {
@@ -31,8 +27,7 @@ pub(crate) trait PartySource: Send + Sync {
     /// Read without the input notes wherever the frame names its senders.
     fn parties(
         &self,
-        ring: Address,
-        frame: FrameSource<'_>,
+        frame: &FrameSource<'_>,
     ) -> impl Future<Output = Result<FrameParties, RingCosignerError>> + Send;
 }
 
@@ -51,11 +46,7 @@ impl<P: PartySource> ListRule<P> {
 impl<P: PartySource> CoSignRule for ListRule<P> {
     async fn admit(&self, operation: &Operation<'_>) -> Result<Verdict, RingCosignerError> {
         let parties = match operation.flows {
-            CoSignFlows::Frame => match self
-                .parties
-                .parties(operation.ring, operation.frame_source())
-                .await?
-            {
+            CoSignFlows::Frame => match self.parties.parties(&operation.frame).await? {
                 FrameParties::Delegate => return Ok(Verdict::Admitted),
                 FrameParties::Transfer(parties) => parties,
             },
@@ -66,7 +57,7 @@ impl<P: PartySource> CoSignRule for ListRule<P> {
             },
         };
         let subjects: Vec<Subject> = parties.subjects().collect();
-        let lists = self.lists.lists(operation.ring, &subjects).await?;
+        let lists = self.lists.lists(operation.frame.ring, &subjects).await?;
         Ok(ListDecision {
             parties: &parties,
             lists: &lists,

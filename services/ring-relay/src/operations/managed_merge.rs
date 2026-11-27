@@ -295,7 +295,15 @@ pub async fn set_merge_settings<S: TransactionSource>(
     };
     shared
         .replay
-        .authorize_once(pending, service.require_served_config())
+        .authorize_once(pending, async {
+            service.require_served_config().await?;
+            if request.settings.target_note_count != 0
+                && !shared.is_registered_mint(&request.settings.mint.0).await?
+            {
+                return Err(RingRelayError::UnknownMergeMint);
+            }
+            Ok::<_, RingRelayError>(())
+        })
         .await?;
     let saved = book
         .save(SignedMergeSettings {
@@ -313,7 +321,13 @@ pub async fn set_merge_settings<S: TransactionSource>(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::{collections::HashMap, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
+    };
 
     use async_trait::async_trait;
     use custom_ring_interface::RingMode;
@@ -375,6 +389,14 @@ pub(crate) mod tests {
     pub(crate) const GENESIS: [u8; 32] = [3; 32];
     pub(crate) const MINT: Address = Address::new_from_array([6; 32]);
     const SECOND_MINT: Address = Address::new_from_array([0x16; 32]);
+    fn settings(mint: Address, target_note_count: u32) -> MergeSettings {
+        MergeSettings {
+            mint: mint.into(),
+            target_note_count,
+            min_average_amount: 0,
+        }
+    }
+
     pub(crate) fn fee_payer() -> Keypair {
         Keypair::new_from_array([5; 32])
     }
@@ -382,6 +404,7 @@ pub(crate) mod tests {
 
     pub(crate) struct EscrowRingSource {
         config: RingConfiguration,
+        registry_offline: AtomicBool,
         pub(crate) mint_delegate: Mutex<Option<Address>>,
         /// Zero until a test commits one.
         pub(crate) ring_list_tag: Mutex<[u8; 32]>,
@@ -520,6 +543,9 @@ pub(crate) mod tests {
         }
 
         async fn ring_assets(&self) -> Result<RingAssets, ClientError> {
+            if self.registry_offline.load(Ordering::Relaxed) {
+                return Err(ClientError::Rpc("registry offline".into()));
+            }
             Ok(assets())
         }
     }
@@ -697,7 +723,7 @@ pub(crate) mod tests {
 
     impl Fixture {
         async fn new() -> Self {
-            Self::on(Store::open("sqlite::memory:", 1).await.expect("store")).await
+            Self::on(Store::in_memory().await.expect("store")).await
         }
 
         async fn on(store: Store) -> Self {
@@ -732,6 +758,7 @@ pub(crate) mod tests {
             // One ring keeps one auditor key, a restart on the same store opens its rows.
             let auditor = X25519Keypair::from_bytes(&[0x5a; 32]);
             let source = EscrowRingSource {
+                registry_offline: AtomicBool::default(),
                 config: RingConfiguration {
                     auditor_pubkey: auditor.pubkey(),
                     mode: RingMode::Confidential,
@@ -751,7 +778,7 @@ pub(crate) mod tests {
             };
             let store = match &relay {
                 Some(relay) => relay.store.clone(),
-                None => Store::open("sqlite::memory:", 1).await.expect("store"),
+                None => Store::in_memory().await.expect("store"),
             };
             let shared = shared(source, auditor, store.clone()).await;
             let co_signer = CoSignPolicyInit {
@@ -889,27 +916,30 @@ pub(crate) mod tests {
         }
 
         async fn settle_mint(&self, wallet: &Keypair, mint: Address, target_note_count: u32) {
-            let target = ReadTarget {
-                cluster: GENESIS,
-                service: self.shared.service,
-                ring: RING,
-            };
-            let request: MergeSettingsRequest = SignedRequest::new(MergeSettingsAttestation {
-                target,
-                owner: wallet.pubkey(),
-                settings: MergeSettings {
-                    mint: mint.into(),
-                    target_note_count,
-                    min_average_amount: 0,
-                },
-            });
-            let signed = request
-                .at(unix_now().expect("clock"))
-                .sign(wallet)
-                .expect("signed settings");
+            let signed = self.signed_settings(wallet, settings(mint, target_note_count));
             set_merge_settings(&self.shared, &signed)
                 .await
                 .expect("stored settings");
+        }
+
+        fn signed_settings(
+            &self,
+            wallet: &Keypair,
+            settings: MergeSettings,
+        ) -> SetMergeSettingsRequest {
+            let request: MergeSettingsRequest = SignedRequest::new(MergeSettingsAttestation {
+                target: ReadTarget {
+                    cluster: GENESIS,
+                    service: self.shared.service,
+                    ring: RING,
+                },
+                owner: wallet.pubkey(),
+                settings,
+            });
+            request
+                .at(unix_now().expect("clock"))
+                .sign(wallet)
+                .expect("signed settings")
         }
 
         async fn merge_due(&self) -> Vec<RelayId> {
@@ -1011,7 +1041,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_restart_resends_the_stored_merge_and_builds_no_second_one() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let before = Fixture::on(store.clone()).await;
         let wallet = Keypair::new_from_array([11; 32]);
         before.escrow_notes(&wallet, 3).await;
@@ -1030,7 +1060,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_restart_releases_orphaned_merge_inputs_after_finalized_expiry() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let before = Fixture::on(store.clone()).await;
         let wallet = Keypair::new_from_array([11; 32]);
         before.escrow_notes(&wallet, 3).await;
@@ -1115,9 +1145,16 @@ pub(crate) mod tests {
         let fixture = Fixture::new().await;
         let wallet = Keypair::new_from_array([11; 32]);
         fixture.escrow_notes(&wallet, 3).await;
-        fixture
-            .settle_mint(&wallet, Address::new_from_array([0x26; 32]), 1)
-            .await;
+        MergeSettingsBook::open(fixture.shared.database.durable())
+            .expect("store")
+            .save(SignedMergeSettings {
+                ring: RING,
+                owner: wallet.pubkey(),
+                signed_at: 1,
+                settings: &settings(Address::new_from_array([0x26; 32]), 1),
+            })
+            .await
+            .expect("stored setting");
         fixture.settle(&wallet, 1).await;
 
         assert_eq!(fixture.merge_due().await.len(), 1);
@@ -1127,28 +1164,81 @@ pub(crate) mod tests {
         );
     }
 
+    async fn unknown_mint_admission(store: Store) {
+        use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
+        use ring_service_core::replay::spent_nonces;
+
+        let fixture = Fixture::on(store.clone()).await;
+        let wallet = Keypair::new();
+        let unknown = settings(Address::new_from_array([0x27; 32]), 2);
+        let signed = fixture.signed_settings(&wallet, unknown);
+        let previous = spent_nonces(&store).await.expect("nonce count");
+        let (first, second) = tokio::join!(
+            set_merge_settings(&fixture.shared, &signed),
+            set_merge_settings(&fixture.shared, &signed)
+        );
+        for result in [first, second] {
+            assert_eq!(
+                ErrorObjectOwned::from(result.expect_err("unregistered mint")).code(),
+                ErrorCode::InvalidParams.code()
+            );
+        }
+        assert_eq!(
+            spent_nonces(&store).await.expect("refused nonce count"),
+            previous
+        );
+        let rows = ring_service_core::sql::Query::new(
+            "SELECT signed_at FROM merge_settings WHERE ring=$1 AND owner=$2",
+            vec![
+                ring_service_core::sql::bytes(RING.as_ref()),
+                ring_service_core::sql::bytes(wallet.pubkey().as_ref()),
+            ],
+        )
+        .all(store.connection())
+        .await
+        .expect("rows");
+        assert!(rows.is_empty());
+        fixture.settle(&wallet, 1).await;
+        let fixture = Fixture::on(store).await;
+        fixture
+            .shared
+            .source
+            .registry_offline
+            .store(true, Ordering::Relaxed);
+        let known = fixture.signed_settings(&wallet, settings(MINT, 2));
+        assert!(matches!(
+            set_merge_settings(&fixture.shared, &known).await,
+            Err(RingRelayError::Service(ServiceError::Upstream(_)))
+        ));
+        let disabled = settings(unknown.mint.0, 0);
+        let signed = fixture.signed_settings(&wallet, disabled);
+        assert_eq!(
+            set_merge_settings(&fixture.shared, &signed)
+                .await
+                .expect("disable"),
+            disabled
+        );
+    }
+
+    #[tokio::test]
+    async fn enabling_a_merge_requires_a_registered_mint() {
+        unknown_mint_admission(Store::in_memory().await.expect("store")).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs RING_RPC_TEST_POSTGRES_URL"]
+    async fn enabling_a_merge_requires_a_registered_mint_on_postgres() {
+        let url = std::env::var("RING_RPC_TEST_POSTGRES_URL").expect("postgres url");
+        unknown_mint_admission(Store::open(&url, 4).await.expect("store")).await;
+    }
+
     #[tokio::test]
     async fn a_repeated_merge_settings_request_reads_replay() {
         use ring_service_core::authorize::Unauthorized;
 
         let fixture = Fixture::new().await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let signed = SignedRequest::new(MergeSettingsAttestation {
-            target: ReadTarget {
-                cluster: GENESIS,
-                service: fixture.shared.service,
-                ring: RING,
-            },
-            owner: wallet.pubkey(),
-            settings: MergeSettings {
-                mint: MINT.into(),
-                target_note_count: 2,
-                min_average_amount: 0,
-            },
-        })
-        .at(unix_now().expect("clock"))
-        .sign(&wallet)
-        .expect("signed settings");
+        let signed = fixture.signed_settings(&wallet, settings(MINT, 2));
         set_merge_settings(&fixture.shared, &signed)
             .await
             .expect("first settings");
@@ -1169,9 +1259,10 @@ pub(crate) mod tests {
         use ring_service_core::authorize::Unauthorized;
         use sea_orm::{ConnectionTrait, Statement};
 
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let foreign_auditor = X25519Keypair::new();
         let source = EscrowRingSource {
+            registry_offline: AtomicBool::default(),
             config: RingConfiguration {
                 auditor_pubkey: foreign_auditor.pubkey(),
                 mode: RingMode::Confidential,
@@ -1235,7 +1326,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn managed_merge_tree_fees_respect_the_relay_signer_budget() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let fixture = Fixture::on(store.clone()).await;
         *fixture.prover.tree_fees.lock().expect("tree fees") = 1_000_001;
         let wallet = Keypair::new_from_array([11; 32]);
@@ -1259,7 +1350,7 @@ pub(crate) mod tests {
     /// A merge with no tree fee still spends the fee payer's signature fee.
     #[tokio::test]
     async fn a_managed_merge_sends_nothing_at_a_zero_budget() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let fixture = Fixture::budgeted(store, RelayBudget::default()).await;
         let wallet = Keypair::new_from_array([11; 32]);
         fixture.escrow_notes(&wallet, 3).await;

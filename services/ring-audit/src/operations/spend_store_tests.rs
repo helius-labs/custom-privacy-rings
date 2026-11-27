@@ -555,6 +555,32 @@ async fn a_duplicate_nullifier_is_surfaced_and_the_first_state_stays() {
 }
 
 #[tokio::test]
+async fn an_enrolled_owner_can_have_the_public_zero_key_as_its_address() {
+    let store = book().await;
+    let owner = Address::from(ZERO_NULLIFIER_PUBKEY);
+    let key = secret(7);
+    let zero = secret(0);
+    let owned = note(owner, &key, 0x10, 50);
+    let public = note(wallet(1), &zero, 0x11, 30);
+    apply(&store, &Keys::with(owner, 7), |work| {
+        work.open(frame(5), [public, owned]);
+    })
+    .await;
+    let notes = store
+        .notes(&[owned.commitment, public.commitment])
+        .await
+        .expect("notes");
+    assert_eq!(
+        notes[&owned.commitment].nullifier,
+        Some(nullifier_of(&owned, &key))
+    );
+    assert_eq!(
+        notes[&public.commitment].nullifier,
+        Some(nullifier_of(&public, &zero))
+    );
+}
+
+#[tokio::test]
 async fn a_zero_key_note_of_a_wallet_is_exposed_and_a_pda_note_is_not() {
     let store = book().await;
     let keys = Keys::none();
@@ -746,7 +772,7 @@ async fn a_kill_at_any_checkpoint_step_replays_to_the_uninterrupted_state() {
     let pages = script(&created, &key);
     let seal = seal();
 
-    let clean = Store::open("sqlite::memory:", 1).await.expect("store");
+    let clean = Store::in_memory().await.expect("store");
     let uninterrupted = indexed_store(&clean);
     for page in &pages {
         commit_page(&clean, &uninterrupted, &seal, &keys, page)
@@ -763,7 +789,7 @@ async fn a_kill_at_any_checkpoint_step_replays_to_the_uninterrupted_state() {
         "spend_checkpoints",
     ] {
         for failing in 0..pages.len() {
-            let store = Store::open("sqlite::memory:", 1).await.expect("store");
+            let store = Store::in_memory().await.expect("store");
             let mut book = indexed_store(&store);
             for page in &pages[..failing] {
                 commit_page(&store, &book, &seal, &keys, page)
@@ -818,7 +844,7 @@ async fn a_replayed_page_changes_no_row() {
     let created = [note(owner, &key, 0x10, 50), note(owner, &key, 0x11, 20)];
     let pages = script(&created, &key);
     let seal = seal();
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let book = indexed_store(&store);
     for page in &pages {
         commit_page(&store, &book, &seal, &keys, page)
@@ -843,7 +869,7 @@ async fn a_note_row_opens_only_under_the_auditor_key_and_holds_no_plaintext() {
     let created = [note(owner, &key, 0x10, 50), note(owner, &key, 0x11, 20)];
     let pages = script(&created, &key);
     let seal = seal();
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let book = indexed_store(&store);
     commit_page(&store, &book, &seal, &keys, pages[0].as_ref())
         .await
@@ -924,7 +950,7 @@ async fn a_wallet_page_and_balance_read_only_the_owners_active_rows() {
         note(second, &secret(8), 0x20, 9),
         note(second, &secret(8), 0x21, 4),
     ];
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let book = indexed_store(&store);
     let seal = seal();
     let pages: [PageScript<'_>; 3] = [
@@ -996,7 +1022,7 @@ async fn a_spend_leaves_the_owner_index_in_the_transaction_of_its_row() {
     let keys = Keys::with(owner, 7);
     let created = note(owner, &secret(7), 0x10, 50);
     let nullifier = nullifier_of(&created, &secret(7));
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let book = indexed_store(&store);
     let seal = seal();
     let open: PageScript<'_> = Box::new(|work| {
@@ -1064,7 +1090,7 @@ fn cached_store(store: &Store, capacity: usize) -> AuditStore {
 async fn a_bounded_cache_holds_its_bound_and_storage_answers_every_evicted_row() {
     let owner = wallet(1);
     let keys = Keys::with(owner, 7);
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let book = cached_store(&store, 4);
     let seal = seal();
     let created: Vec<CreatedUtxo> = (0..12)
@@ -1122,7 +1148,7 @@ async fn a_bounded_cache_holds_its_bound_and_storage_answers_every_evicted_row()
 async fn a_follower_invalidates_changed_caches_without_loading_history() {
     let owner = wallet(1);
     let keys = Keys::with(owner, 7);
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let writer = cached_store(&store, MAX_CACHED_ENTRIES);
     let follower = cached_store(&store, MAX_CACHED_ENTRIES);
     let seal = seal();
@@ -1203,7 +1229,7 @@ async fn a_follower_invalidates_changed_caches_without_loading_history() {
 
 #[tokio::test]
 async fn a_restart_after_enrollment_resumes_old_note_derivation() {
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let seal = seal();
     let owner = wallet(1);
     let key = secret(7);
@@ -1244,7 +1270,11 @@ async fn a_restart_after_enrollment_resumes_old_note_derivation() {
     let after = indexed_store(&database);
     after.replace_late_owners(writer.pending_owners().await.expect("pending"));
     let keys = Keys::with(owner, 7);
-    let opener = |held: &HeldEnrollment| keys.open(held);
+    let opened = std::sync::OnceLock::new();
+    let opener = |held: &HeldEnrollment| {
+        opened.set(()).expect("one enrollment opening per page");
+        keys.open(held)
+    };
     let mut work = PageWork::new(&after, &opener);
     work.late_keys();
     let delta = work.finish().await.expect("derive");
@@ -1289,12 +1319,12 @@ fn indexed_note(owner: Address, key: &NullifierKey, index: u16, amount: u64) -> 
 
 #[tokio::test]
 async fn a_wallet_read_page_by_page_opens_each_listed_row_once() {
-    paged_wallet_read(Store::open("sqlite::memory:", 1).await.expect("store")).await;
+    paged_wallet_read(Store::in_memory().await.expect("store")).await;
 }
 
 #[tokio::test]
 async fn a_stale_follower_reads_newer_rows_at_their_own_history_slot() {
-    stale_follower_read(Store::open("sqlite::memory:", 1).await.expect("store")).await;
+    stale_follower_read(Store::in_memory().await.expect("store")).await;
 }
 
 /// Both reads over the repeatable read snapshot, two owners of one ring in one database.
@@ -1310,7 +1340,7 @@ async fn wallet_pages_read_one_snapshot_on_postgres() {
 #[tokio::test]
 async fn wallet_snapshot_survives_a_same_slot_spend_and_change() {
     {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let book = indexed_store(&store);
         let owner = wallet(1);
         let keys = Keys::with(owner, 7);
@@ -1423,7 +1453,7 @@ async fn wallet_snapshot_survives_a_same_slot_spend_and_change() {
 async fn a_snapshot_of_another_ring_continues_no_read() {
     let other_ring = Address::new_from_array([9; 32]);
     {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let other_seal = NoteSeal::derive(
             &spr_keypair::X25519Keypair::from_bytes(&[0x41; 32]),
             other_ring,
@@ -1577,7 +1607,7 @@ async fn a_wallet_read_never_pairs_rows_with_a_mirror_that_moved_past_them() {
     let owner = wallet(1);
     let keys = Keys::with(owner, 7);
     let created = note(owner, &secret(7), 0x10, 50);
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let book = indexed_store(&store);
     let seal = seal();
     let open: PageScript<'_> = Box::new(|work| {
@@ -1637,7 +1667,7 @@ async fn stale_follower_read(store: Store) {
 
 #[tokio::test]
 async fn a_late_owner_derives_in_bounded_steps_and_resumes_after_each_restart() {
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let seal = seal();
     let owner = wallet(1);
     let count_notes = MAX_LATE_NOTES * 2 + 1;
@@ -1697,7 +1727,7 @@ async fn a_late_owner_derives_in_bounded_steps_and_resumes_after_each_restart() 
 #[tokio::test]
 async fn wallet_snapshot_capacity_release_and_restart_preserve_sessions() {
     {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let book = indexed_store(&store).with_snapshot_limits(WalletSnapshotLimits {
             store: std::num::NonZeroUsize::MIN,
             principal_wallet: std::num::NonZeroUsize::MIN,
@@ -1808,7 +1838,7 @@ async fn wallet_snapshot_capacity_release_and_restart_preserve_sessions() {
 #[tokio::test]
 async fn wallet_snapshot_cleanup_keeps_capacity_until_all_rows_are_removed() {
     {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let book = indexed_store(&store).with_snapshot_limits(WalletSnapshotLimits {
             store: std::num::NonZeroUsize::MIN,
             principal_wallet: std::num::NonZeroUsize::MIN,
@@ -2011,7 +2041,7 @@ async fn overlapping_wallet_snapshots_preserve_both_quotas_on_postgres() {
 
 #[tokio::test]
 async fn coverage_pages_visit_all_faults_without_retaining_database_history() {
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let seal = seal();
     let keys = Keys::none();
     let bounded = cached_store(&database, 4);
@@ -2081,7 +2111,7 @@ async fn coverage_pages_visit_all_faults_without_retaining_database_history() {
 #[tokio::test]
 async fn durable_repairs_select_due_frames_and_keep_only_one_batch() {
     use crate::frame_repairs::MAX_REPAIRED_FRAMES;
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let book = cached_store(&database, 4);
     let seal = seal();
     commit_page(&database, &book, &seal, &Keys::none(), &|work| {
@@ -2117,7 +2147,7 @@ async fn durable_repairs_select_due_frames_and_keep_only_one_batch() {
 
 #[tokio::test]
 async fn coverage_continuation_does_not_read_lifetime_totals() {
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let book = cached_store(&database, 4);
     let seal = seal();
     commit_page(&database, &book, &seal, &Keys::none(), &|work| {

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use custom_ring_interface::InstructionTag;
 use solana_address::Address;
@@ -112,11 +114,11 @@ pub mod fixture {
 }
 
 pub struct SdkRelayProver<R, I> {
-    client: RingClient<R, I>,
+    client: Arc<RingClient<R, I>>,
 }
 
 impl<R, I> SdkRelayProver<R, I> {
-    pub(crate) fn new(client: RingClient<R, I>) -> Self {
+    pub(crate) fn new(client: Arc<RingClient<R, I>>) -> Self {
         Self { client }
     }
 }

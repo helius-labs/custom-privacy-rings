@@ -127,13 +127,26 @@ update: <updateId>
 valid until slot: <validUntilSlot>
 ```
 
+Enabling managed merges requires a registered mint. Owners can disable merges while the registry is unavailable.
+
 Merge settings name a mint, a target note count and a minimum average amount. The owner signs them under `zolana/ring-rpc-merge-settings` with the cluster, service, ring, timestamp and nonce of a read authorization.
 
 ## Authority transfer
 
-`prepareAuthorityTransfer` requires `sources`, `payments`, `exits` and `withdrawals`. Empty leg arrays remain present. Payments and exits name a shielded recipient, mint and amount. A payment can also name a `tag`, 32 bytes in base58. The frame publishes the low 8 bytes of that tag. Without a `tag` it publishes the low 8 bytes of the recipient's viewing key. An anonymous frame publishes each tag once, and a later slot under the same tag takes random bytes. On an anonymous ring a payment to the source whose change leads the frame sits among that change, and one change slot publishes its tag. A `tag` on an exit returns `-32108`. On a confidential ring a `tag` whose low 8 bytes differ from those of the recipient's viewing key also returns `-32108`. Withdrawals name a recipient, mint, amount and optional `tokenProgram`. A SOL recipient is the destination account. An SPL recipient is the token-account owner, and the service derives its associated token account. The mint account authenticates the token program. A conflicting supplied program returns `-32229`.
+`prepareAuthorityTransfer` requires `sources`, `payments`, `exits` and `withdrawals`. Send an empty `exits` array. The authority proof requires every shielded output to stay on the ring. Public withdrawals can pay a SOL account or an SPL token-account owner.
 
-The authority-transfer signature binds each payment as `payment: <shielded-recipient> <mint> <amount> <tag or ->`. It binds each exit as `exit: <shielded-recipient> <mint> <amount> <tag or ->` after the payment lines. Withdrawal lines follow as `withdrawal: <recipient> <mint> <amount> <tokenProgram or ->`. The delegate SDK validates these legs, permits change only to requested sources, and refuses deposits, extra legs or data before signing. It also checks that the frame publishes each payment's tag.
+A payment names a shielded recipient, mint and amount. An optional `tag` contains 32 bytes in base58. The frame publishes the low 8 bytes of the tag, or of the recipient's viewing key if the tag is absent. In an anonymous frame, later slots with the same tag publish random bytes. A payment to the source of the frame's leading change publishes its tag on a change slot. On a confidential ring, the low 8 bytes must match those of the recipient's viewing key or the service returns `-32108`.
+
+A withdrawal names the recipient, mint, amount and optional `tokenProgram`. For SPL the service derives the recipient's associated token account. A token program that differs from the mint's owner returns `-32229`.
+
+The signed request includes one line per payment, then one per withdrawal, in array order. Use `-` for an absent tag or token program.
+
+```text
+payment: <shielded-recipient> <mint> <amount> <tag>
+withdrawal: <recipient> <mint> <amount> <tokenProgram>
+```
+
+Before signing the returned transaction, the SDK checks the requested legs, payment tags and change paid to each source.
 
 The ring delegate moves members' notes without their signatures. All request addresses use base58 text. The delegate signs under `zolana/ring-rpc-authority-transfer`. The message binds the cluster, service, ring, delegate, ordered source, payment, exit and withdrawal lines, timestamp and nonce. It uses the skew and nonce set of a read.
 

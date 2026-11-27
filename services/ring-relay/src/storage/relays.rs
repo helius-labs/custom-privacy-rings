@@ -1,15 +1,17 @@
 //! Stored relays, every change passes `RelayState::apply` and lands only over the revision its writer
 //! read.
 
+use jsonrpsee::core::JsonRawValue;
 use sea_orm::{ConnectionTrait, DbErr, QueryResult, Value};
-use serde::{Deserialize, Serialize};
+use serde::de::value::{MapAccessDeserializer, MapDeserializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{serde_as, DisplayFromStr};
 use solana_address::Address;
 use solana_message::VersionedMessage;
 use solana_signature::Signature;
-use spr_indexer_api::{Base64String, Hash, SerializablePubkey, SerializableSignature};
+use spr_indexer_api::{Base64String, Hash, SerializablePubkey};
 use thiserror::Error;
-use zolana_ring_client::rpc::RelayId;
+use zolana_ring_client::rpc::{CoSignTransactionResponse, RelayId};
 use zolana_ring_policy::Member;
 
 pub use ring_cosigner::cosign::{AssetFlow, CoSignFlows, OwnerFlow, Ticket};
@@ -34,37 +36,51 @@ pub(crate) struct RelayRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct RelayRevision(u64);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
 pub(crate) enum RelayState {
     AwaitingSignature(Awaiting),
     /// Stored before its first send, a restart resends the same transaction.
     Sent(SentAttempt),
     Confirmed {
+        #[serde_as(as = "DisplayFromStr")]
         signature: Signature,
         slot: u64,
+        #[serde_as(as = "Option<DisplayFromStr>")]
         co_signature: Option<Signature>,
     },
     Failed {
         reason: String,
+        #[serde_as(as = "Option<DisplayFromStr>")]
         co_signature: Option<Signature>,
     },
 }
 
 /// A stored one awaits at least one wallet signer, it holds a co-sign allowance only after a failed co-signature.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Awaiting {
+    #[serde_as(as = "Vec<SignatureEntry>")]
     pub signatures: Vec<CollectedSignature>,
+    #[serde_as(as = "Vec<DisplayFromStr>")]
     pub awaiting: Vec<Address>,
     /// Decided once no wallet signer is awaited.
     pub co_sign: Option<PendingCoSign>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SentAttempt {
     /// The fee payer's, the transaction's identity on chain.
+    #[serde_as(as = "DisplayFromStr")]
     pub signature: Signature,
+    #[serde_as(as = "Vec<SignatureEntry>")]
     pub signatures: Vec<CollectedSignature>,
     /// Settled with the co-signer when the relay ends.
+    #[serde_as(as = "Option<DisplayFromStr>")]
     pub co_signature: Option<Signature>,
 }
 
@@ -394,35 +410,36 @@ impl<'a, C: ConnectionTrait> RelayStore<'a, C> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredRelay {
+struct StoredRelay<S> {
     message: Base64String,
     last_valid_block_height: u64,
     /// The fields of the phase the `status` column names.
-    state: serde_json::Value,
+    state: S,
 }
 
-/// Each variant name is the `status` value of its phase.
-#[derive(Serialize, Deserialize)]
+#[serde_as]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum StoredState {
     AwaitingSignature {
-        signatures: Vec<StoredSignature>,
-        awaiting: Vec<SerializablePubkey>,
+        #[serde_as(as = "Vec<SignatureEntry>")]
+        signatures: Vec<CollectedSignature>,
+        #[serde_as(as = "Vec<DisplayFromStr>")]
+        awaiting: Vec<Address>,
         co_sign: Option<StoredCoSign>,
     },
-    Sent {
-        signature: SerializableSignature,
-        signatures: Vec<StoredSignature>,
-        co_signature: Option<SerializableSignature>,
-    },
+    Sent(SentAttempt),
     Confirmed {
-        signature: SerializableSignature,
+        #[serde_as(as = "DisplayFromStr")]
+        signature: Signature,
         slot: u64,
-        co_signature: Option<SerializableSignature>,
+        #[serde_as(as = "Option<DisplayFromStr>")]
+        co_signature: Option<Signature>,
     },
     Failed {
         reason: String,
-        co_signature: Option<SerializableSignature>,
+        #[serde_as(as = "Option<DisplayFromStr>")]
+        co_signature: Option<Signature>,
     },
 }
 
@@ -435,13 +452,19 @@ struct StoredCoSign {
     flows: Option<Vec<StoredFlow>>,
 }
 
-/// A `serde_json::Value` holds no integer past `u64`.
-#[serde_as]
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct StoredFlow {
     owner: Hash,
-    asset: SerializablePubkey,
+    #[serde(flatten, with = "StoredAssetFlow")]
+    flow: AssetFlow,
+}
+
+#[serde_as]
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AssetFlow", rename_all = "camelCase")]
+struct StoredAssetFlow {
+    #[serde_as(as = "DisplayFromStr")]
+    asset: Address,
     #[serde_as(as = "DisplayFromStr")]
     debit: u128,
     #[serde_as(as = "DisplayFromStr")]
@@ -454,96 +477,60 @@ struct StoredFlow {
     withdrawn: u128,
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredSignature {
-    signer: SerializablePubkey,
-    signature: SerializableSignature,
-}
+serde_with::serde_conv!(
+    SignatureEntry,
+    CollectedSignature,
+    |entry: &CollectedSignature| CoSignTransactionResponse {
+        signer: entry.signer.into(),
+        signature: entry.signature.into(),
+    },
+    |entry: CoSignTransactionResponse| Ok::<_, std::convert::Infallible>(CollectedSignature {
+        signer: entry.signer.0,
+        signature: entry.signature.0,
+    })
+);
 
 fn state(record: &RelayRecord) -> Result<Value, DbErr> {
-    let encode = |error: serde_json::Error| DbErr::Custom(error.to_string());
-    let mut tagged = serde_json::to_value(match &record.state {
-        RelayState::AwaitingSignature(awaiting) => StoredState::AwaitingSignature {
-            signatures: stored_signatures(&awaiting.signatures),
-            awaiting: awaiting.awaiting.iter().copied().map(Into::into).collect(),
-            co_sign: awaiting.co_sign.as_ref().map(stored_co_sign),
-        },
-        RelayState::Sent(sent) => StoredState::Sent {
-            signature: sent.signature.into(),
-            signatures: stored_signatures(&sent.signatures),
-            co_signature: sent.co_signature.map(Into::into),
-        },
-        RelayState::Confirmed {
-            signature,
-            slot,
-            co_signature,
-        } => StoredState::Confirmed {
-            signature: (*signature).into(),
-            slot: *slot,
-            co_signature: co_signature.map(Into::into),
-        },
-        RelayState::Failed {
-            reason,
-            co_signature,
-        } => StoredState::Failed {
-            reason: reason.clone(),
-            co_signature: co_signature.map(Into::into),
-        },
-    })
-    .map_err(encode)?;
-    let stored = StoredRelay {
+    serde_json::to_string(&StoredRelay {
         message: record.message.serialize().into(),
         last_valid_block_height: record.last_valid_block_height,
-        state: tagged
-            .as_object_mut()
-            .and_then(|tagged| tagged.remove(record.state.status()))
-            .ok_or_else(|| corrupt("state"))?,
-    };
-    serde_json::to_string(&stored)
-        .map(Value::from)
-        .map_err(encode)
+        state: &record.state,
+    })
+    .map(Value::from)
+    .map_err(|_| corrupt("state"))
 }
 
-fn stored_signatures(signatures: &[CollectedSignature]) -> Vec<StoredSignature> {
-    signatures
-        .iter()
-        .map(|collected| StoredSignature {
-            signer: collected.signer.into(),
-            signature: collected.signature.into(),
-        })
-        .collect()
-}
-
-fn stored_co_sign(pending: &PendingCoSign) -> StoredCoSign {
-    StoredCoSign {
-        signer: pending.signer.into(),
-        ring: pending.ring.into(),
-        flows: match &pending.flows {
+impl Serialize for PendingCoSign {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let flows = match &self.flows {
             CoSignFlows::Frame => None,
             CoSignFlows::Published(flows) => Some(
                 flows
                     .iter()
-                    .map(|OwnerFlow { owner, flow }| StoredFlow {
-                        owner: Hash(*owner.as_bytes()),
-                        asset: flow.asset.into(),
-                        debit: flow.debit,
-                        charged_outflow: flow.charged_outflow,
-                        exiting: flow.exiting,
-                        deposited: flow.deposited,
-                        withdrawn: flow.withdrawn,
+                    .map(|row| StoredFlow {
+                        owner: Hash(*row.owner.as_bytes()),
+                        flow: row.flow,
                     })
                     .collect(),
             ),
-        },
+        };
+        StoredCoSign {
+            signer: self.signer.into(),
+            ring: self.ring.into(),
+            flows,
+        }
+        .serialize(serializer)
     }
 }
 
 fn relay_row(row: &QueryResult) -> Result<RelayRow, DbErr> {
     let status: String = row.try_get("", "status")?;
     let state: String = row.try_get("", "state")?;
-    let stored: StoredRelay = serde_json::from_str(&state).map_err(|_| corrupt("state"))?;
-    let tagged = serde_json::Value::Object([(status, stored.state)].into_iter().collect());
-    let phase = serde_json::from_value(tagged).map_err(|_| corrupt("state"))?;
+    let stored: StoredRelay<&JsonRawValue> =
+        serde_json::from_str(&state).map_err(|_| corrupt("state"))?;
+    let phase = MapDeserializer::new(std::iter::once((status.as_str(), stored.state)));
+    let phase = StoredState::deserialize(MapAccessDeserializer::new(phase))
+        .map_err(|_| corrupt("state"))?;
     Ok(RelayRow {
         revision: RelayRevision(sql::read_integer(row, "revision")?),
         record: RelayRecord {
@@ -565,46 +552,28 @@ fn relay_state(stored: StoredState) -> Result<RelayState, DbErr> {
             awaiting,
             co_sign,
         } => RelayState::AwaitingSignature(Awaiting {
-            signatures: collected_signatures(signatures),
-            awaiting: awaiting.into_iter().map(|signer| signer.0).collect(),
+            signatures,
+            awaiting,
             co_sign: co_sign.map(pending_co_sign).transpose()?,
         }),
-        StoredState::Sent {
-            signature,
-            signatures,
-            co_signature,
-        } => RelayState::Sent(SentAttempt {
-            signature: signature.0,
-            signatures: collected_signatures(signatures),
-            co_signature: co_signature.map(|signature| signature.0),
-        }),
+        StoredState::Sent(sent) => RelayState::Sent(sent),
         StoredState::Confirmed {
             signature,
             slot,
             co_signature,
         } => RelayState::Confirmed {
-            signature: signature.0,
+            signature,
             slot,
-            co_signature: co_signature.map(|signature| signature.0),
+            co_signature,
         },
         StoredState::Failed {
             reason,
             co_signature,
         } => RelayState::Failed {
             reason,
-            co_signature: co_signature.map(|signature| signature.0),
+            co_signature,
         },
     })
-}
-
-fn collected_signatures(stored: Vec<StoredSignature>) -> Vec<CollectedSignature> {
-    stored
-        .into_iter()
-        .map(|stored| CollectedSignature {
-            signer: stored.signer.0,
-            signature: stored.signature.0,
-        })
-        .collect()
 }
 
 fn pending_co_sign(stored: StoredCoSign) -> Result<PendingCoSign, DbErr> {
@@ -620,14 +589,7 @@ fn pending_co_sign(stored: StoredCoSign) -> Result<PendingCoSign, DbErr> {
                         Ok(OwnerFlow {
                             owner: Member::from_bytes(flow.owner.0)
                                 .map_err(|_| corrupt("co_sign"))?,
-                            flow: AssetFlow {
-                                asset: flow.asset.0,
-                                debit: flow.debit,
-                                charged_outflow: flow.charged_outflow,
-                                exiting: flow.exiting,
-                                deposited: flow.deposited,
-                                withdrawn: flow.withdrawn,
-                            },
+                            flow: flow.flow,
                         })
                     })
                     .collect::<Result<_, DbErr>>()?,
@@ -727,7 +689,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_commit_over_a_stale_revision_writes_nothing() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let relays = RelayStore::new(store.connection());
         let id = RelayId([5; 32].into());
         let budget = ComputeBudgetConfig::new(1);
@@ -817,7 +779,7 @@ mod tests {
     /// Deposit legs sum past `u64::MAX`, the stored amounts read back exact.
     #[tokio::test]
     async fn a_deposit_relay_with_co_sign_amounts_past_u64_round_trips() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let relays = RelayStore::new(store.connection());
         let id = RelayId([6; 32].into());
         let message = compile_message(
@@ -883,7 +845,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stored_relay_awaiting_nobody_or_naming_a_zero_owner_reads_as_corrupt() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let relays = RelayStore::new(store.connection());
         let message = compile_message(
             &FEE_PAYER,
@@ -939,9 +901,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_status_column_alone_names_the_stored_phase() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
-        let relays = RelayStore::new(store.connection());
+    async fn stored_phase_payloads_require_their_status_and_keep_their_format() {
+        use serde_json::json;
+
+        let store = Store::in_memory().await.expect("store");
+        let db = store.connection();
+        let relays = RelayStore::new(db);
         let message = compile_message(
             &FEE_PAYER,
             &[],
@@ -949,54 +914,93 @@ mod tests {
             ComputeBudgetConfig::new(1),
         )
         .expect("message");
-        let signature = Signature::from([9; 64]);
-        let phases = [
-            awaiting(&[SIGNER]),
-            RelayState::Sent(SentAttempt {
-                signature,
-                signatures: vec![collected(FEE_PAYER, 9)],
-                co_signature: None,
-            }),
-            RelayState::Confirmed {
-                signature,
-                slot: 3,
-                co_signature: None,
-            },
-            RelayState::Failed {
-                reason: "expired".to_owned(),
-                co_signature: None,
-            },
-        ];
-        for (seed, state) in (10..).zip(phases) {
-            let id = RelayId([seed; 32].into());
-            let record = RelayRecord {
-                message: message.clone(),
-                last_valid_block_height: 1,
-                state: state.clone(),
+        let bytes = Base64String::from(message.serialize());
+        let wallet = collected(SIGNER, 3);
+        let payer = collected(FEE_PAYER, 5);
+        let co_signature = Signature::from([7; 64]).to_string();
+        let entry = |s: CollectedSignature| {
+            json!({
+                "signer": s.signer.to_string(),
+                "signature": s.signature.to_string(),
+            })
+        };
+        let pending = |flows: serde_json::Value| {
+            json!({
+                "signatures": [entry(wallet)], "awaiting": [FEE_PAYER.to_string()],
+                "coSign": {"signer": SIGNER.to_string(), "ring": FEE_PAYER.to_string(), "flows": flows},
+            })
+        };
+        let owner = Hash([4; 32]);
+        let published = json!([{
+            "owner": owner, "asset": FEE_PAYER.to_string(), "debit": u128::MAX.to_string(),
+            "chargedOutflow": "11", "exiting": "12", "deposited": "13", "withdrawn": "14",
+        }]);
+        let sent = json!({
+            "signature": payer.signature.to_string(), "signatures": [entry(wallet), entry(payer)],
+            "coSignature": co_signature,
+        });
+        let confirmed = json!({"signature": payer.signature.to_string(), "slot": u64::MAX, "coSignature": co_signature});
+        let failed = json!({"reason": "expired", "coSignature": null});
+        for (i, (status, phase)) in [
+            ("awaitingSignature", pending(json!(null))),
+            ("awaitingSignature", pending(json!([]))),
+            ("awaitingSignature", pending(published)),
+            ("sent", sent),
+            ("confirmed", confirmed),
+            ("failed", failed),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = RelayId([i as u8; 32].into());
+            let original = json!({"message": bytes, "lastValidBlockHeight": 91, "state": phase});
+            sql::Query::new(
+                "INSERT INTO relay_relays(relay_id,status,state,revision) VALUES($1,$2,$3,0)",
+                vec![
+                    sql::bytes(&id.0 .0),
+                    status.into(),
+                    original.to_string().into(),
+                ],
+            )
+            .execute(db)
+            .await
+            .expect("insert stored row");
+            let row = relays.get(&id).await.expect("decode").expect("row");
+            assert_eq!(row.record.state.status(), status);
+            if let RelayState::Sent(attempt) = &row.record.state {
+                assert_eq!(attempt.signature, payer.signature);
+                assert_eq!(attempt.signatures, [wallet, payer]);
+            }
+            let Value::String(Some(encoded)) = state(&row.record).expect("encode") else {
+                panic!("expected a text column")
             };
-            assert!(relays.insert(&id, &record).await.expect("insert"));
-            let stored = relays.get(&id).await.expect("read").expect("row");
-            assert_eq!(stored.record.state, state);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&encoded).expect("json"),
+                original
+            );
+            let wrong_status = if status == "sent" {
+                "confirmed"
+            } else {
+                "sent"
+            };
+            sql::Query::new(
+                "UPDATE relay_relays SET status=$2 WHERE relay_id=$1",
+                vec![sql::bytes(&id.0 .0), wrong_status.into()],
+            )
+            .execute(db)
+            .await
+            .expect("change status");
+            let refusal = relays.get(&id).await.err().expect("refused");
+            assert_eq!(
+                refusal.to_string(),
+                "Custom Error: relay_relays state is corrupt"
+            );
         }
-        let sent = RelayId([11; 32].into());
-        sql::Query::new(
-            "UPDATE relay_relays SET status=$2 WHERE relay_id=$1",
-            vec![sql::bytes(&sent.0 .0), CONFIRMED.into()],
-        )
-        .execute(store.connection())
-        .await
-        .expect("update");
-
-        let refusal = relays.get(&sent).await.err().expect("refused");
-        assert_eq!(
-            refusal.to_string(),
-            "Custom Error: relay_relays state is corrupt"
-        );
     }
 
     #[tokio::test]
     async fn pending_query_is_bounded() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let relays = RelayStore::new(store.connection());
         let message = compile_message(
             &FEE_PAYER,

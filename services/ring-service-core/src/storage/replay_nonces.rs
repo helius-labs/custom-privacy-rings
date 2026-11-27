@@ -77,7 +77,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_nonce_pruning_runs_at_most_once_per_skew_window() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let book = NonceBook {
             conn: store.connection(),
         };

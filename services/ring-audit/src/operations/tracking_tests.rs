@@ -188,7 +188,7 @@ async fn writer<'a>(database: &'a Store, seal: &'a NoteSeal) -> ProjectionWriter
 #[tokio::test]
 async fn a_bounded_enrollment_cache_holds_its_bound_and_storage_answers_an_evicted_row() {
     let auditor = X25519Keypair::new();
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let store = cached_store(&database, &auditor, 2);
     let writer_seal = NoteSeal::derive(&auditor, RING).expect("seal");
     let writer = writer(&database, &writer_seal).await;
@@ -243,7 +243,7 @@ async fn a_bounded_enrollment_cache_holds_its_bound_and_storage_answers_an_evict
 async fn cached_scan_rows_are_persisted_before_the_durable_cursor() {
     let auditor = X25519Keypair::new();
     let (source, held) = served(&auditor, &[1, 2, 3]);
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let seal = NoteSeal::derive(&auditor, RING).expect("seal");
     let store = AuditStore::new(
         RING,
@@ -332,7 +332,7 @@ async fn durable_admission_keeps_the_backlog_outside_the_active_derivation_set()
         .map(|owner| u8::try_from(owner).expect("owner seed"))
         .collect();
     let (source, _) = served(&auditor, &owners);
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let seal = NoteSeal::derive(&auditor, RING).expect("seal");
     let store = cached_store(&database, &auditor, 2);
     let writer = writer(&database, &seal).await;
@@ -437,7 +437,7 @@ async fn a_forked_enrollment_never_enters_the_store_and_the_canonical_one_surviv
         fork: Mutex::new(Some(fork)),
         canonical: TrackingLedger::default(),
     };
-    let database = Store::open("sqlite::memory:", 1).await.expect("store");
+    let database = Store::in_memory().await.expect("store");
     let seal = NoteSeal::derive(&auditor, RING).expect("seal");
     let writer = writer(&database, &seal).await;
     let scan = |store| TrackingScan {

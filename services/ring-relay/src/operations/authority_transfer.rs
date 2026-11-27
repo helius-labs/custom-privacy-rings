@@ -376,6 +376,9 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
         if config.auditor_pubkey != service.auditor_pubkey() {
             return Err(AuthorityTransferError::ForeignAuditor.into());
         }
+        transfer
+            .check_ring_outputs()
+            .map_err(crate::relay::RelayError::proof)?;
         Ok::<_, RingRelayError>(mint.map(|mint| MintSourceRecords {
             request,
             mint,
@@ -779,7 +782,7 @@ mod tests {
     async fn served(delegate: Address) -> (Fixture, Arc<SealingProver>) {
         let prover = Arc::new(SealingProver::default());
         let relay = RelayParts {
-            store: Store::open("sqlite::memory:", 1).await.expect("store"),
+            store: Store::in_memory().await.expect("store"),
             prover: prover.clone(),
             fee_payer: Arc::new(fee_payer()),
             chain: Arc::new(ScriptedChain::default()),
@@ -845,7 +848,6 @@ mod tests {
         let escrowed = fixture.escrow_notes(&wallet, 2).await;
         let mut transfer = request(&fixture, &delegate, address(&wallet, &escrowed)).transfer;
         transfer.payments[0].amount = 3;
-        transfer.exits = transfer.payments.clone();
         let bootstrap = transfer.payments[0].recipient.0.viewing_pubkey.u();
         transfer.payments[0].tag = Some(Hash(bootstrap));
         transfer.withdrawals = vec![zolana_ring_client::rpc::AuthorityWithdrawal {
@@ -856,18 +858,28 @@ mod tests {
                 Address::new_from_array(spr_interface::SPL_TOKEN_PROGRAM_ID).into(),
             ),
         }];
-        let signed = SignedRequest::new(AuthorityTransferAttestation {
-            target: ReadTarget {
-                cluster: GENESIS,
-                service: fixture.shared.service,
-                ring: RING,
-            },
-            delegate: delegate.pubkey(),
-            transfer: transfer.clone(),
-        })
-        .at(unix_now().unwrap())
-        .sign(&delegate, &ViewingKey::new())
-        .unwrap();
+        let sign = |transfer| {
+            SignedRequest::new(AuthorityTransferAttestation {
+                target: ReadTarget {
+                    cluster: GENESIS,
+                    service: fixture.shared.service,
+                    ring: RING,
+                },
+                delegate: delegate.pubkey(),
+                transfer,
+            })
+            .at(unix_now().unwrap())
+            .sign(&delegate, &ViewingKey::new())
+            .unwrap()
+        };
+        let mut with_exit = transfer.clone();
+        with_exit.exits = with_exit.payments.clone();
+        let rejected =
+            prepare_authority_transfer(&fixture.shared, fixture.relay.as_ref(), &sign(with_exit))
+                .await
+                .expect_err("authority outputs must stay on the ring");
+        assert_eq!(ErrorObjectOwned::from(rejected).code(), -32108);
+        let signed = sign(transfer.clone());
         let mut changed = signed.clone();
         changed.transfer.withdrawals[0].amount += 1;
         assert!(
@@ -876,10 +888,7 @@ mod tests {
                 .is_err()
         );
         let mut changed = signed.clone();
-        changed
-            .transfer
-            .payments
-            .append(&mut changed.transfer.exits);
+        changed.transfer.exits = std::mem::take(&mut changed.transfer.payments);
         assert!(
             prepare_authority_transfer(&fixture.shared, fixture.relay.as_ref(), &changed)
                 .await
@@ -898,14 +907,7 @@ mod tests {
                 .map(Into::into)
                 .collect::<Vec<DelegatePayment>>()
         );
-        assert_eq!(
-            sealed[0].exits,
-            transfer
-                .exits
-                .into_iter()
-                .map(Into::into)
-                .collect::<Vec<DelegatePayment>>()
-        );
+        assert!(sealed[0].exits.is_empty());
         assert_eq!(
             sealed[0].withdrawals,
             transfer
@@ -1012,7 +1014,7 @@ mod tests {
         let chain = Arc::new(ScriptedChain::default());
         *chain.outcome.lock().expect("outcome") =
             Some(ring_service_core::landing::ChainOutcome::Confirmed { slot: 1 });
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let relay = RelayParts {
             store: store.clone(),
             prover: prover.clone(),

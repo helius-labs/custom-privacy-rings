@@ -196,8 +196,8 @@ async fn read(
     FrameFlows {
         audited,
         notes: &notes,
-        owner_signers: Vec::new(),
-        public,
+        owner_signers: &[],
+        public: &public,
         assets: &assets(),
         ring: RING,
     }
@@ -342,8 +342,8 @@ async fn a_deposit_funded_exit_and_an_exit_of_nothing_need_no_registry_mint() {
     let read = FrameFlows {
         audited: &transaction,
         notes: &notes,
-        owner_signers: Vec::new(),
-        public: vec![public(0, 15)],
+        owner_signers: &[],
+        public: &[public(0, 15)],
         assets: &no_mints,
         ring: RING,
     }
@@ -450,8 +450,8 @@ async fn an_unread_slot_or_an_unknown_mint_refuses_the_whole_read() {
         FrameFlows {
             audited: &transaction,
             notes: &notes,
-            owner_signers: Vec::new(),
-            public: Vec::new(),
+            owner_signers: &[],
+            public: &[],
             assets: &no_mints,
             ring: RING,
         }

@@ -77,15 +77,16 @@ impl<R: CoSignRule> CoSignPolicy for CoSigner<R> {
     }
 
     async fn decide(&self, request: &CoSignRequest) -> Result<CoSignDecision, RingCosignerError> {
-        let operation = Operation {
-            ring: request.ring,
-            message: &request.message,
-            approved_transfer: request.approved_transfer.as_ref(),
-            flows: &request.flows,
-            sender: request.sender,
-            ticket: Ticket::of(&self.signer.address(), &request.message),
-        };
-        Ok(match self.rule.admit(&operation).await? {
+        let verdict = self
+            .rule
+            .admit(&Operation {
+                frame: request.into(),
+                flows: &request.flows,
+                sender: request.sender,
+                ticket: Ticket::of(&self.signer.address(), &request.message),
+            })
+            .await?;
+        Ok(match verdict {
             // A failed signature keeps the reservation, a repeat of the message signs under it.
             Verdict::Admitted => {
                 CoSignDecision::Signed(self.signer.sign(&request.message.serialize()).await?)

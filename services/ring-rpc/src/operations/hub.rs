@@ -48,6 +48,7 @@ use ring_audit::RingAuditError;
 use ring_cosigner::{
     cosign::{CoSignPolicy, CoSignerApproval},
     cosign_limits::{CoSignPolicyInit, ExitCap},
+    RingCosignerError,
 };
 use ring_relay::{
     managed_merge::{ManagedMerge, ManagedMergeInit},
@@ -576,6 +577,9 @@ impl<S: TransactionSource + 'static> HubBuilder<S> {
             exit_caps: self.co_signer_exit_caps,
         }
         .build()?;
+        if co_signer.signer().is_some() && self.relay.is_none() {
+            return Err(RingCosignerError::CoSignerRelayMissing.into());
+        }
         let relay = self.relay.map(|parts| {
             Arc::new(
                 Relay::new(
@@ -613,9 +617,11 @@ impl<S: TransactionSource + 'static> HubBuilder<S> {
 
 #[cfg(test)]
 mod tests {
-    use ring_cosigner::RingCosignerError;
     use ring_relay::role_pins::fixture::RingAccounts;
-    use ring_service_core::upstream::{ChainSource, Upstreams};
+    use ring_service_core::{
+        database::{fixture::StoreDirectory, Store},
+        upstream::{ChainSource, Upstreams},
+    };
     use solana_keypair::Keypair;
 
     use super::*;
@@ -635,6 +641,23 @@ mod tests {
 
     fn root() -> RootSecret {
         RootSecret::from_bytes([7; 32]).expect("root")
+    }
+
+    #[tokio::test]
+    async fn a_configured_co_signer_requires_a_relay() {
+        let directory = StoreDirectory::new("co-signer-without-relay");
+        let store = Store::open(&directory.url(), 1).await.unwrap();
+        let hub = builder()
+            .with_store(ServiceStore::Durable(store))
+            .with_co_signer(Arc::new(Keypair::new()))
+            .derived(root())
+            .await;
+        assert!(matches!(
+            hub,
+            Err(RingRelayError::Cosigner(
+                RingCosignerError::CoSignerRelayMissing
+            ))
+        ));
     }
 
     #[tokio::test]

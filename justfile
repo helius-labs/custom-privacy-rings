@@ -170,7 +170,7 @@ test-ring-rpc-postgres:
     set -euo pipefail
     : "${RING_RPC_TEST_POSTGRES_URL:?}"
     # One store, one test at a time.
-    cargo test --locked -p ring-writer -p ring-audit -p ring-cosigner -p ring-relay --lib -- --test-threads=1 --include-ignored postgres relay_reservations
+    cargo test --locked -p ring-service-core -p ring-writer -p ring-audit -p ring-cosigner -p ring-relay --lib -- --test-threads=1 --include-ignored postgres relay_reservations
     cargo test --locked -p zolana-ring-rpc --test relay_service -- --test-threads=1
     cargo test --locked -p zolana-ring-rpc --test audit_service -- --test-threads=1 --ignored
 

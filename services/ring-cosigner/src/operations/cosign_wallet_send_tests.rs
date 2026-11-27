@@ -54,8 +54,7 @@ impl AssetLimitSource for Chain {
 
     async fn transfer_flows(
         &self,
-        _ring: Address,
-        _frame: FrameSource<'_>,
+        _frame: &FrameSource<'_>,
     ) -> Result<FrameRead, RingCosignerError> {
         Ok(FrameRead::Transfer(
             self.frame.lock().expect("frame").clone(),
@@ -116,10 +115,18 @@ const fn tip(slot: u64, block_height: u64) -> FinalizedTip {
 }
 
 impl Wallet {
+    async fn in_memory() -> Self {
+        Self::over(Store::in_memory().await.expect("store"))
+    }
+
     async fn open(url: &str) -> Self {
         let store = Store::open(url, ring_service_core::database::STORE_CONNECTIONS)
             .await
             .expect("store");
+        Self::over(store)
+    }
+
+    fn over(store: Store) -> Self {
         let co_signer = LimitedCoSignerInit {
             signer: Arc::new(Keypair::new_from_array([5; 32])),
             limits: Chain {
@@ -217,7 +224,7 @@ impl Wallet {
 
 #[tokio::test]
 async fn an_unlanded_send_is_released_once_the_history_covers_its_expiry() {
-    let wallet = Wallet::open("sqlite::memory:").await;
+    let wallet = Wallet::in_memory().await;
     wallet.signs(1, 500).await;
 
     // 1. At the last valid height the message can still land.
@@ -255,7 +262,7 @@ async fn an_unlanded_send_is_released_once_the_history_covers_its_expiry() {
 
 #[tokio::test]
 async fn a_landed_send_is_confirmed_and_counts_past_its_expiry() {
-    let wallet = Wallet::open("sqlite::memory:").await;
+    let wallet = Wallet::in_memory().await;
     wallet.signs(1, 500).await;
     // The expiry is read first, the history shows the spend only later.
     wallet.history(false, 0);
@@ -274,7 +281,7 @@ async fn a_landed_send_is_confirmed_and_counts_past_its_expiry() {
 
 #[tokio::test]
 async fn one_transfer_under_a_second_blockhash_adds_no_usage() {
-    let wallet = Wallet::open("sqlite::memory:").await;
+    let wallet = Wallet::in_memory().await;
     wallet.carry(transfer(7, 60, &[PADDING, NOTE]));
     wallet.signs(1, 700).await;
     // 1. The newer message takes the reservation, the first can land up to its own height.
@@ -315,7 +322,7 @@ async fn one_transfer_under_a_second_blockhash_adds_no_usage() {
 
 #[tokio::test]
 async fn a_refused_request_holds_nothing() {
-    let wallet = Wallet::open("sqlite::memory:").await;
+    let wallet = Wallet::in_memory().await;
     wallet.carry(transfer(7, CAP + 1, &[NOTE]));
     assert_eq!(
         wallet.send(1, 500).await.expect("decision"),

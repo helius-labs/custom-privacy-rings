@@ -311,7 +311,7 @@ impl RecordsSetup<'_> {
             records: super::Records::listing(&[]),
             proof_change: Mutex::default(),
         });
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let hub = Hub::builder(self.source, identity(GENESIS))
             .with_origins(origins())
             .with_store(ServiceStore::Durable(store))
@@ -1666,7 +1666,7 @@ async fn create_records_registry_signs_only_the_creation_it_builds_and_sends_not
         proof_change: Mutex::default(),
     });
     let signer = FaultySigner::new(storage_authority());
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let hub = Hub::builder(source, identity(GENESIS))
         .with_store(ServiceStore::Durable(store))
         .with_storage_chain(chain.clone(), signer.clone())

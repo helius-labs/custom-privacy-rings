@@ -13,8 +13,9 @@ use zolana_operator_custody::{CustodyError, OperatorSigner};
 use zolana_ring_policy::Member;
 
 use super::*;
-use crate::cosign::{CoSignFlows, CoSignRefusal, FrameSource, Sender};
+use crate::cosign::{CoSignFlows, CoSignRefusal, Sender};
 use crate::cosigner::lists::{List, ListEntry, Subject};
+use crate::transfer_debits::FrameSource;
 use ring_service_core::{database::Store, ServiceError};
 
 const RING: Address = Address::new_from_array([9; 32]);
@@ -99,11 +100,7 @@ impl OperatorSigner for Counting {
 struct Named(Parties);
 
 impl PartySource for Named {
-    async fn parties(
-        &self,
-        _ring: Address,
-        _frame: FrameSource<'_>,
-    ) -> Result<FrameParties, RingCosignerError> {
+    async fn parties(&self, _frame: &FrameSource<'_>) -> Result<FrameParties, RingCosignerError> {
         Ok(FrameParties::Transfer(self.0.clone()))
     }
 }
@@ -111,11 +108,7 @@ impl PartySource for Named {
 struct DelegateFrame;
 
 impl PartySource for DelegateFrame {
-    async fn parties(
-        &self,
-        _ring: Address,
-        _frame: FrameSource<'_>,
-    ) -> Result<FrameParties, RingCosignerError> {
+    async fn parties(&self, _frame: &FrameSource<'_>) -> Result<FrameParties, RingCosignerError> {
         Ok(FrameParties::Delegate)
     }
 }
@@ -130,7 +123,7 @@ fn payment() -> Parties {
 }
 
 async fn lists(entries: &[(Address, ListEntry)]) -> StoredLists {
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let lists = StoredLists(Arc::new(store));
     for (ring, entry) in entries {
         lists.set(*ring, *entry).await.expect("set");

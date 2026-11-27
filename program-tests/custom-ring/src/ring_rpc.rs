@@ -8,7 +8,7 @@ use custom_ring_cli::{wait_for, Probe};
 use ring_cosigner::cosign::CoSignerApproval;
 use ring_relay::managed_merge::ManagedMerge;
 use ring_relay::relay_reservations::RelayBudget;
-use ring_relay::{relay::RelayParts, relay_services::RelayServicesInit};
+use ring_relay::relay_services::RelayServicesInit;
 use ring_service_core::database::{ServiceStore, Store, STORE_CONNECTIONS};
 use ring_service_core::upstream::{ChainSource, TransactionSource, Upstreams};
 use ring_writer::enrollment_applier::EnrollmentApplierParts;
@@ -97,7 +97,7 @@ struct ServerParts {
     runtime: tokio::runtime::Runtime,
     store: Store,
     writer: SigningIdentity,
-    relay: Option<RelayParts>,
+    fee_payer: Option<Keypair>,
     co_signer: Option<CoSignerParts>,
 }
 
@@ -108,14 +108,14 @@ impl ServerParts {
             store: open_store(&runtime)?,
             runtime,
             writer,
-            relay: None,
+            fee_payer: None,
             co_signer: None,
         })
     }
 
     #[must_use]
-    fn with_relay(mut self, relay: RelayParts) -> Self {
-        self.relay = Some(relay);
+    fn with_fee_payer(mut self, fee_payer: Keypair) -> Self {
+        self.fee_payer = Some(fee_payer);
         self
     }
 }
@@ -151,8 +151,7 @@ impl RingRpcSpec<'_> {
         let address = co_signer.pubkey();
         let server = ServerParts::new(Arc::new(self.env.payer.insecure_clone()))?;
         // The relay services mount `coSignTransaction`.
-        let relay = self.relay_services(Keypair::new(), server.store.clone());
-        let mut server = server.with_relay(relay);
+        let mut server = server.with_fee_payer(Keypair::new());
         server.co_signer = Some(CoSignerParts {
             signer: co_signer,
             approval,
@@ -175,7 +174,7 @@ impl RingRpcSpec<'_> {
         let fee_payer_address = fee_payer.pubkey();
         self.env.fund(fee_payer_address, ACTOR_AIRDROP)?;
         let store = server.store.clone();
-        let server = server.with_relay(self.relay_services(fee_payer, store.clone()));
+        let server = server.with_fee_payer(fee_payer);
         let ring = self.ring;
         let Served {
             rpc,
@@ -199,50 +198,40 @@ impl RingRpcSpec<'_> {
         })
     }
 
-    fn relay_services(&self, fee_payer: Keypair, store: Store) -> RelayParts {
-        RelayServicesInit {
-            fee_payer: Arc::new(fee_payer),
-            store,
-            upstreams: Upstreams {
-                indexer_url: &self.env.indexer_url,
-                rpc_url: &self.env.rpc_url,
-                timeout: Duration::from_secs(30),
-            },
-            prover_url: &prover_url(),
-        }
-        .build()
-        .expect("relay services")
-    }
-
     fn start(self, server: ServerParts) -> Result<Served> {
         let ServerParts {
             runtime,
             store,
             writer,
-            relay,
+            fee_payer,
             co_signer,
         } = server;
         let upstreams = Upstreams {
             indexer_url: &self.env.indexer_url,
             rpc_url: &self.env.rpc_url,
             timeout: Duration::from_secs(30),
-        };
-        let source =
-            ChainSource::connect(upstreams).map_err(|e| anyhow!("ring rpc upstreams {e:?}"))?;
+        }
+        .connect()
+        .map_err(|e| anyhow!("ring rpc upstreams {e:?}"))?;
+        let source = upstreams.source();
         let genesis_hash = runtime
             .block_on(source.genesis_hash())
             .map_err(|e| anyhow!("genesis hash {e:?}"))?;
-        let storage_chain = LiveStorageChain::connect(upstreams, &prover_url())
-            .map_err(|e| anyhow!("storage chain {e:?}"))?;
+        let storage_chain = Arc::new(LiveStorageChain::new(&upstreams, &prover_url()));
+        let relay = fee_payer.map(|fee_payer| {
+            RelayServicesInit {
+                fee_payer: Arc::new(fee_payer),
+                store: store.clone(),
+                chain: &storage_chain,
+            }
+            .build()
+        });
         let identity = ServiceIdentity {
             genesis_hash,
             service: Arc::new(Keypair::new()),
         };
         let enrollments = EnrollmentApplierParts {
-            chain: Arc::new(
-                LiveStorageChain::connect(upstreams, &prover_url())
-                    .map_err(|e| anyhow!("enrollment chain {e:?}"))?,
-            ),
+            chain: storage_chain.clone(),
             payer: writer,
             rings: vec![self.ring],
             budget_lamports: u64::MAX,
@@ -261,13 +250,12 @@ impl RingRpcSpec<'_> {
         let mut builder = Hub::builder(source, identity)
             .with_enrollment_applier(enrollments)
             .with_store(ServiceStore::Durable(store))
-            .with_storage_chain(Arc::new(storage_chain), Arc::new(Keypair::new()));
-        builder = match co_signer {
-            Some(parts) => builder
+            .with_storage_chain(storage_chain, Arc::new(Keypair::new()));
+        if let Some(parts) = co_signer {
+            builder = builder
                 .with_co_signer(parts.signer)
-                .with_co_signer_approval(parts.approval),
-            None => builder.with_co_signer(Arc::new(Keypair::new())),
-        };
+                .with_co_signer_approval(parts.approval);
+        }
         if let Some(services) = relay {
             builder = builder.with_relay(services).with_relay_budget(RelayBudget {
                 total_lamports: RELAY_BUDGET_LAMPORTS,

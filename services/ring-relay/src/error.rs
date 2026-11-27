@@ -32,6 +32,8 @@ pub enum RingRelayError {
     AuthorityTransfer(#[from] AuthorityTransferError),
     #[error("merge settings need a service store")]
     MergeSettingsUnavailable,
+    #[error("merge settings name an unregistered mint")]
+    UnknownMergeMint,
     #[error("stored merge settings are signed at the same time or later")]
     StaleMergeSettings,
 }
@@ -144,6 +146,11 @@ impl From<&RingRelayError> for ErrorObjectOwned {
             MergeSettingsUnavailable => {
                 ErrorObjectOwned::owned(MERGE_SETTINGS_UNAVAILABLE, failure.to_string(), None::<()>)
             }
+            UnknownMergeMint => ErrorObjectOwned::owned(
+                ErrorCode::InvalidParams.code(),
+                failure.to_string(),
+                None::<()>,
+            ),
             StaleMergeSettings => {
                 ErrorObjectOwned::owned(STALE_MERGE_SETTINGS, failure.to_string(), None::<()>)
             }

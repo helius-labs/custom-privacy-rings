@@ -201,6 +201,7 @@ struct CappedRelay {
     chain: Arc<RecordingChain>,
     co_signer: Address,
     co_signer_key: Arc<FaultySigner>,
+    tree_reads: Arc<AtomicUsize>,
     fee_payer_key: Arc<FaultySigner>,
     quote: RelayQuote,
     rail: fn() -> RelayRail,
@@ -263,9 +264,10 @@ impl CappedRelay {
             (second_approver().pubkey(), CoSignScope::APPROVE_OUTFLOW),
         ]);
         let chain = Arc::new(RecordingChain::default());
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let co_signer_key = FaultySigner::new(co_signer_key());
         let fee_payer_key = FaultySigner::new(Keypair::new_from_array([31; 32]));
+        let tree_reads = source.tree_reads.clone();
         let hub = Hub::builder(source, identity(GENESIS))
             .with_origins(origins())
             .with_store(ServiceStore::Durable(store.clone()))
@@ -321,6 +323,7 @@ impl CappedRelay {
             chain,
             co_signer,
             co_signer_key,
+            tree_reads,
             fee_payer_key,
             quote,
             rail,
@@ -971,7 +974,7 @@ async fn a_derived_relay_refuses_a_ring_whose_auditor_key_it_does_not_hold() {
     let fixture = Fixture::new();
     let prover = Arc::new(RecordingProver::default());
     let chain = Arc::new(RecordingChain::default());
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let hub = Hub::builder(fixture.source(), identity(GENESIS))
         .with_origins(origins())
         .with_store(ServiceStore::Durable(store.clone()))
@@ -1230,7 +1233,9 @@ async fn a_direct_request_is_simulated_then_signed_under_the_same_rules() {
     };
 
     // The same message holds its reservation, the answer is the signature the relay sent.
+    let reads = relay.tree_reads.load(Ordering::Relaxed);
     let signed = direct().await.expect("co-signed");
+    assert_eq!(relay.tree_reads.load(Ordering::Relaxed), reads + 1);
     assert_eq!(signed.signer.0, relay.co_signer);
     assert_eq!(signed.signature.0, sent.signatures[1]);
 
@@ -1242,12 +1247,16 @@ async fn a_direct_request_is_simulated_then_signed_under_the_same_rules() {
         })
         .code()
     );
+    assert_eq!(relay.tree_reads.load(Ordering::Relaxed), reads + 1);
     *relay.chain.simulation_refusal.lock().expect("refusal") = None;
 
     let sender = wallet(&owner().shielded_address().expect("sender"));
     let freeze = listing(CoSignList::Freeze, CoSignSubjectKind::Owner, sender);
     relay.edit_list(&authority(), freeze).await.expect("frozen");
+    let signatures = relay.co_signer_key.calls();
     assert_eq!(refusal(direct().await), CoSignError::Frozen.code());
+    assert_eq!(relay.tree_reads.load(Ordering::Relaxed), reads + 2);
+    assert_eq!(relay.co_signer_key.calls(), signatures);
 }
 
 /// A sent ring transfer as a program calls it, the co-signer approving from the top level.
@@ -1547,7 +1556,7 @@ async fn co_sign_lists_refuse_foreign_uninitialized_and_foreign_auditor_rings() 
         .get_mut(&RING)
         .expect("config")
         .auditor_pubkey = X25519Keypair::new().pubkey();
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let hub = Hub::builder(source, identity(GENESIS))
         .with_store(ServiceStore::Durable(store))
         .derived(RootSecret::from_bytes([7; 32]).expect("root"))

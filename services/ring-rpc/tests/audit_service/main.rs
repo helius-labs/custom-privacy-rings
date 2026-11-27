@@ -413,6 +413,7 @@ struct StaticSource {
     /// Rewritten while a hub serves it, a mint registers after the first read.
     assets: Arc<Mutex<Option<RingAssets>>>,
     asset_reads: Arc<AtomicUsize>,
+    tree_reads: Arc<AtomicUsize>,
     asset_delay: Option<Duration>,
     /// Per request cursor, empty when every read shares one page.
     pages: HashMap<Option<Vec<u8>>, Paged>,
@@ -850,6 +851,7 @@ impl TransactionSource for StaticSource {
     }
 
     async fn tree_id(&self, _tree: Address) -> Result<u16, zolana_ring_client::RingError> {
+        self.tree_reads.fetch_add(1, Ordering::Relaxed);
         Ok(TREE_ID)
     }
 
@@ -1107,6 +1109,7 @@ impl Fixture {
             healthy: true,
             assets: Arc::new(Mutex::new(Some(RingAssets::new([]).expect("ring assets")))),
             asset_reads: Arc::new(AtomicUsize::new(0)),
+            tree_reads: Arc::default(),
             asset_delay: None,
             pages: HashMap::new(),
             record_reads: Arc::new(AtomicUsize::new(0)),

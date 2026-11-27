@@ -31,11 +31,9 @@ use std::{
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use ring_service_core::{
-    database::is_memory_url,
+    database::{is_memory_url, open_database},
     kms::{KmsArgs, KmsNetwork},
 };
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection};
-use sea_orm_migration::MigratorTrait;
 use solana_address::Address;
 use spr_rpc_http::{announce::Announcer, forward::UpstreamUrl};
 use zolana_operator_custody::{KeyArn, SignerRef};
@@ -148,10 +146,11 @@ pub async fn run(args: Args) -> Result<()> {
     } else {
         None
     };
-    let db = Arc::new(connect(&args.db_url, args.max_db_connections).await?);
-    Migrator::up(db.as_ref(), None)
-        .await
-        .context("ring indexer migrations failed")?;
+    let db = Arc::new(
+        open_database::<Migrator>(&args.db_url, args.max_db_connections)
+            .await
+            .context("cannot open the ring indexer database")?,
+    );
     let readiness = Readiness::default();
     let indexer = Indexer {
         db: db.clone(),
@@ -184,22 +183,6 @@ pub async fn run(args: Args) -> Result<()> {
         joined = indexing => bail!("the ring indexer loop stopped ({joined:?})"),
         signal = tokio::signal::ctrl_c() => Ok(signal?),
     }
-}
-
-async fn connect(url: &str, max_connections: u32) -> Result<DatabaseConnection> {
-    let db = Database::connect(
-        ConnectOptions::new(url)
-            .max_connections(max_connections)
-            .sqlx_logging(false)
-            .to_owned(),
-    )
-    .await
-    .context("cannot connect to the ring indexer database")?;
-    if db.get_database_backend() == DatabaseBackend::Sqlite {
-        // Lookups read while the indexer writes.
-        db.execute_unprepared("PRAGMA journal_mode=WAL").await?;
-    }
-    Ok(db)
 }
 
 fn block_headers(args: &Args) -> Result<BlockHeaders> {

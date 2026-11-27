@@ -32,7 +32,7 @@ async fn sixteen_failing_frames_do_not_hold_back_a_seventeenth() {
         .lock()
         .unwrap()
         .extend(rows.iter().map(|row| row.tx_signature));
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let service = Hub::builder(source, identity(GENESIS))
         .with_origins(origins())
         .with_store(ServiceStore::Durable(store.clone()))

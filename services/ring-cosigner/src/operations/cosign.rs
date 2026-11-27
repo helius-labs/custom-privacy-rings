@@ -46,12 +46,6 @@ pub enum Sender {
     Wallet { last_valid_block_height: u64 },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct FrameSource<'a> {
-    pub(crate) message: &'a VersionedMessage,
-    pub(crate) approved_transfer: Option<&'a ApprovedCall>,
-}
-
 /// A caller names no transfer debit, the co-signer reads each from the frame it signs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoSignFlows {

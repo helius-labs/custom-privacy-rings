@@ -493,7 +493,7 @@ mod tests {
     use ring_relay::relay_services::RelayServicesInit;
     use ring_service_core::{
         database::{fixture::StoreDirectory, ServiceStore, Store},
-        upstream::{ChainSource, Upstreams},
+        upstream::Upstreams,
     };
 
     use ring_writer::storage_chain::LiveStorageChain;
@@ -953,7 +953,8 @@ mod tests {
             rpc_url: UNREACHABLE,
             timeout: Duration::from_secs(1),
         };
-        let chain = LiveStorageChain::connect(upstreams, UNREACHABLE).expect("chain");
+        let clients = upstreams.connect().expect("upstreams");
+        let chain = LiveStorageChain::new(&clients, UNREACHABLE);
         let identity = ServiceIdentity {
             genesis_hash: [1; 32],
             service: Arc::new(service),
@@ -963,12 +964,10 @@ mod tests {
         let relay = RelayServicesInit {
             fee_payer: Arc::new(fee_payer),
             store: store.clone(),
-            upstreams,
-            prover_url: UNREACHABLE,
+            chain: &chain,
         }
-        .build()
-        .expect("relay services");
-        let hub = Hub::builder(ChainSource::connect(upstreams).expect("source"), identity)
+        .build();
+        let hub = Hub::builder(clients.source(), identity)
             .with_store(ServiceStore::Durable(store))
             .with_storage_chain(Arc::new(chain), Arc::new(storage))
             .with_co_signer(Arc::new(co_signer))
