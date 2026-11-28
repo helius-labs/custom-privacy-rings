@@ -34,6 +34,7 @@ serde_with = { workspace = true }
 sha2 = { workspace = true }
 solana-account = { workspace = true }
 solana-address = { workspace = true }
+solana-commitment-config = { workspace = true }
 solana-hash = { workspace = true }
 solana-instruction = { workspace = true }
 solana-keypair = { workspace = true }

@@ -37,9 +37,8 @@ impl<'a> RingWallet<'a> {
         let slot = env.client.rpc().get_slot()?;
         let config = IndexerRpcConfig::at_slot(slot);
         let indexer = env.client.as_async().indexer();
-        let origin = zolana_ring_client::FinalizedRpcOrigin::new(
-            env.client.rpc().client().get_inner_client(),
-        );
+        let origin =
+            zolana_ring_client::FinalizedRpcOrigin::from_blocking(env.client.as_async().rpc());
         crate::policy::wait_for_slot(slot, || {
             use zolana_ring_client::FinalizedTransactionOrigin;
             env.client

@@ -167,7 +167,7 @@ impl WalletScan<'_> {
         }
         .fetch(
             &ctx.zolana,
-            &zolana_ring_client::FinalizedRpcOrigin::new(rpc.client().get_inner_client()),
+            &zolana_ring_client::FinalizedRpcOrigin::from_blocking(ctx.zolana.as_async().rpc()),
         )
     }
 }

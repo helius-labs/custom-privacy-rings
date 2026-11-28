@@ -1441,3 +1441,54 @@ async fn finalized_events_require_version_one_and_the_claimed_slot_even_on_a_cac
         Err(AuditError::ConfirmedEventMismatch)
     ));
 }
+
+#[cfg(feature = "solana-rpc")]
+#[test]
+fn finalized_reads_use_the_blocking_clients_runtime() {
+    use solana_rpc_client::{
+        rpc_client::RpcClient,
+        rpc_sender::{RpcSender, RpcTransportStats},
+    };
+    use solana_rpc_client_api::{client_error, request::RpcRequest};
+    use spr_client::{Blocking, SolanaRpc};
+    use std::sync::OnceLock;
+
+    #[derive(Default)]
+    struct Transport(OnceLock<tokio::runtime::Id>);
+
+    #[async_trait::async_trait]
+    impl RpcSender for Transport {
+        async fn send(
+            &self,
+            request: RpcRequest,
+            _: serde_json::Value,
+        ) -> client_error::Result<serde_json::Value> {
+            assert_eq!(request, RpcRequest::GetSlot);
+            let runtime = tokio::runtime::Handle::current().id();
+            assert_eq!(self.0.get_or_init(|| runtime), &runtime);
+            Ok(7.into())
+        }
+
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            RpcTransportStats::default()
+        }
+
+        fn url(&self) -> String {
+            String::new()
+        }
+    }
+
+    let rpc = Blocking::new(SolanaRpc::with_client(RpcClient::new_sender(
+        Transport::default(),
+        Default::default(),
+    )));
+    let slot = rpc.inner().client().get_slot().unwrap();
+    let origin = FinalizedRpcOrigin::from_blocking(&rpc);
+    let finalized = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(origin.finalized_slot())
+        .unwrap();
+    assert_eq!(finalized, slot);
+}

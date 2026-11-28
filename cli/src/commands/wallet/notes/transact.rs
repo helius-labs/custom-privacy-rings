@@ -8,7 +8,9 @@ use custom_ring_interface::{
     RingPolicy, RingRail,
 };
 use solana_address::Address;
+use solana_commitment_config::CommitmentConfig;
 use solana_keypair::Keypair;
+use solana_rpc_client::rpc_client::RpcClient;
 use solana_signature::Signature;
 use solana_signer::{null_signer::NullSigner, Signer};
 use spr_interface::{pda, MAX_TRANSACT_INPUTS};
@@ -1142,14 +1144,13 @@ impl Transfer<'_> {
                             cosigner,
                         }
                         .send(ctx)?;
+                        wait_for_finalized_deposit(ctx.rpc().client(), receipt.signature)?;
                         deposits.push(receipt.signature);
+                        ctx.wait_for_indexed(receipt.signature)?;
                         Ok(receipt)
                     };
                     let [first, second] = amounts;
                     let receipts = [deposit(first)?, deposit(second)?];
-                    // Photon learns a tree from its first indexed transaction.
-                    let [_, last] = &receipts;
-                    ctx.wait_for_indexed(last.signature)?;
                     self.deposited_utxos(ctx, &receipts)?
                 }
             };
@@ -1431,6 +1432,20 @@ fn in_ring(address: &RingAddress, ring: Address) -> Result<RingAddress> {
     Ok(address.clone())
 }
 
+fn wait_for_finalized_deposit(rpc: &RpcClient, signature: Signature) -> Result<()> {
+    crate::wait_for(
+        format_args!("deposit {signature} to finalize"),
+        || match rpc
+            .get_signature_status_with_commitment(&signature, CommitmentConfig::finalized())?
+        {
+            Some(Ok(())) => Ok(crate::Probe::Ready(())),
+            Some(Err(error)) => Err(error.into()),
+            None => Ok(crate::Probe::NotYet),
+        },
+    )
+    .with_context(|| format!("checking deposit {signature}"))
+}
+
 /// A rerun deposits again, the error names what the sender already holds.
 fn name_kept_deposits(error: anyhow::Error, deposits: &[Signature]) -> anyhow::Error {
     if deposits.is_empty() {
@@ -1641,6 +1656,28 @@ mod tests {
             Demand::Transfer,
             "another mint"
         );
+    }
+
+    #[test]
+    fn a_confirmed_deposit_waits_for_the_final_result() {
+        use solana_rpc_client_api::request::RpcRequest;
+        use solana_transaction_error::TransactionError;
+
+        let confirmed = serde_json::json!({
+            "context": { "slot": 1 },
+            "value": [{
+                "slot": 1, "confirmations": 1, "confirmationStatus": "confirmed",
+                "err": null, "status": { "Ok": null }
+            }]
+        });
+        let rpc = RpcClient::new_mock_with_mocks(
+            "account_in_use",
+            [(RpcRequest::GetSignatureStatuses, confirmed)].into(),
+        );
+        let signature = Signature::from([3; 64]);
+        let error = wait_for_finalized_deposit(&rpc, signature).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&TransactionError::AccountInUse));
+        assert!(error.to_string().contains(&signature.to_string()));
     }
 
     #[test]

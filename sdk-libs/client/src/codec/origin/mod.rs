@@ -537,7 +537,7 @@ mod rpc {
     use solana_transaction::versioned::TransactionVersion;
     use solana_transaction_status_client_types::{
         EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction, TransactionDetails,
-        UiLoadedAddresses, UiMessage, UiTransactionEncoding,
+        UiConfirmedBlock, UiLoadedAddresses, UiMessage, UiTransactionEncoding,
     };
     use spr_client::{AsyncSolanaRpc, Blocking, ConfirmedInstructionGroups, SolanaRpc};
 
@@ -703,19 +703,63 @@ mod rpc {
         signatures: HashSet<Signature>,
     }
 
+    enum OriginClient<'a> {
+        Async(&'a RpcClient),
+        Blocking(&'a Blocking<SolanaRpc>),
+    }
+
+    impl OriginClient<'_> {
+        async fn send<T: serde::de::DeserializeOwned + Send + 'static>(
+            &self,
+            request: RpcRequest,
+            params: serde_json::Value,
+        ) -> solana_rpc_client_api::client_error::Result<T> {
+            match self {
+                Self::Async(client) => client.send(request, params).await,
+                Self::Blocking(rpc) => {
+                    let rpc = (*rpc).clone();
+                    tokio::task::spawn_blocking(move || rpc.inner().client().send(request, params))
+                        .await
+                        .map_err(std::io::Error::other)?
+                }
+            }
+        }
+    }
+
     pub struct FinalizedRpcOrigin<'a> {
-        client: &'a RpcClient,
+        client: OriginClient<'a>,
         cached: tokio::sync::Mutex<Option<CachedOrigins>>,
         block: tokio::sync::Mutex<Option<FinalizedBlockSignatures>>,
     }
 
     impl<'a> FinalizedRpcOrigin<'a> {
         pub fn new(client: &'a RpcClient) -> Self {
+            Self::with_client(OriginClient::Async(client))
+        }
+
+        pub fn from_blocking(client: &'a Blocking<SolanaRpc>) -> Self {
+            Self::with_client(OriginClient::Blocking(client))
+        }
+
+        fn with_client(client: OriginClient<'a>) -> Self {
             Self {
                 client,
                 cached: Default::default(),
                 block: Default::default(),
             }
+        }
+
+        async fn transaction(
+            &self,
+            signature: Signature,
+        ) -> Result<Option<EncodedConfirmedTransactionWithStatusMeta>, AuditError> {
+            self.client
+                .send(
+                    RpcRequest::GetTransaction,
+                    serde_json::json!([signature.to_string(), FINALIZED_TRANSACTION_CONFIG]),
+                )
+                .await
+                .map_err(|error| unavailable(signature, error))
         }
 
         async fn missing_transaction(&self, location: super::RingEventLocation) -> AuditError {
@@ -739,9 +783,12 @@ mod rpc {
                 max_supported_transaction_version: Some(1),
                 ..Default::default()
             };
-            let block = match self
+            let block: UiConfirmedBlock = match self
                 .client
-                .get_block_with_config(location.slot, config)
+                .send(
+                    RpcRequest::GetBlock,
+                    serde_json::json!([location.slot, config]),
+                )
                 .await
             {
                 Ok(block) => block,
@@ -770,7 +817,10 @@ mod rpc {
     impl super::FinalizedTransactionOrigin for FinalizedRpcOrigin<'_> {
         async fn finalized_slot(&self) -> Result<u64, AuditError> {
             self.client
-                .get_slot_with_commitment(CommitmentConfig::finalized())
+                .send(
+                    RpcRequest::GetSlot,
+                    serde_json::json!([CommitmentConfig::finalized()]),
+                )
                 .await
                 .map_err(|error| {
                     AuditError::Client(spr_client::ClientError::Rpc(error.to_string()))
@@ -801,15 +851,7 @@ mod rpc {
                     .cloned()
                     .ok_or(AuditError::ConfirmedEventMismatch);
             }
-            let transaction: Option<EncodedConfirmedTransactionWithStatusMeta> = self
-                .client
-                .send(
-                    RpcRequest::GetTransaction,
-                    serde_json::json!([signature.to_string(), FINALIZED_TRANSACTION_CONFIG]),
-                )
-                .await
-                .map_err(|error| unavailable(signature, error))?;
-            let Some(transaction) = transaction else {
+            let Some(transaction) = self.transaction(signature).await? else {
                 return Err(self.missing_transaction(location).await);
             };
             validate_signature(signature, &transaction)?;
@@ -854,10 +896,9 @@ mod rpc {
             ring: Address,
         ) -> Result<RingOrigin, AuditError> {
             let transaction = self
-                .client
-                .get_transaction_with_config(&signature, FINALIZED_TRANSACTION_CONFIG)
-                .await
-                .map_err(|error| unavailable(signature, error))?;
+                .transaction(signature)
+                .await?
+                .ok_or_else(|| unavailable(signature, "finalized transaction body unavailable"))?;
             confirmed_origin_for(signature, transaction, event_index, ring)
         }
     }
