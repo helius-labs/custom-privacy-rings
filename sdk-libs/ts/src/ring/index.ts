@@ -307,6 +307,7 @@ export type {
   PendingListApproval,
   PendingListApprovalsPage,
   GetListSaltRequest,
+  MintInputOpening,
   PrepareAuthorityTransferRequest,
   RefuseListApprovalRequest,
   PrepareRelayRequest,

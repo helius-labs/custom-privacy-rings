@@ -143,6 +143,7 @@ export class SourceSpends {
     this.#left.set(spend, (this.#left.get(spend) ?? 0n) + amount);
   }
 
+  /** @internal */
   debit(source: SpendSource, mint: Address, amount: bigint): void {
     this.credit(source, mint, -amount);
   }
