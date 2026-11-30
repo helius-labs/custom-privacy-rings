@@ -1,8 +1,6 @@
 //! The audit layout element and the packing of a ciphertext into statement fields, mirror of `prover/circuits/audit/layout.go`.
-//!
-//! Read after `program-libs/interface/src/proof/audit_stream.rs`. Read before `program-libs/interface/src/codec/output.rs`.
 
-use spr_hasher::primitives::{pack_be_chunks, PACK_BE_CHUNK_BYTES};
+use spr_hasher::primitives::PACK_BE_CHUNK_BYTES;
 
 use crate::audit_stream::{RecordForm, SEALED_KEY_LEN};
 
@@ -29,17 +27,18 @@ impl AuditLayout {
 
     /// `None` on a vouched region shorter than one key.
     pub fn split_keys(self, sealed: &[u8]) -> Option<SealedKeys<'_>> {
-        match self.vouched {
-            false => Some(SealedKeys {
-                slots: sealed,
-                voucher: None,
-            }),
-            true => sealed
+        if self.vouched {
+            sealed
                 .split_last_chunk()
                 .map(|(slots, voucher)| SealedKeys {
                     slots,
                     voucher: Some(voucher),
-                }),
+                })
+        } else {
+            Some(SealedKeys {
+                slots: sealed,
+                voucher: None,
+            })
         }
     }
 }
@@ -61,23 +60,6 @@ pub fn pack_disclosure(plaintext: &[u8]) -> Vec<[u8; 32]> {
             field
         })
         .collect()
-}
-
-/// Inverts [`pack_disclosure`], `None` when a field holds bytes outside its chunk.
-pub fn unpack_disclosure(fields: &[[u8; 32]], len: usize) -> Option<Vec<u8>> {
-    if fields.len() != pack_be_chunks(len) {
-        return None;
-    }
-    let mut plaintext = Vec::with_capacity(len);
-    for (index, field) in fields.iter().enumerate() {
-        let chunk = (len - index * PACK_BE_CHUNK_BYTES).min(PACK_BE_CHUNK_BYTES);
-        let (bytes, padding) = field[1..].split_at(chunk);
-        if field[0] != 0 || padding.iter().any(|byte| *byte != 0) {
-            return None;
-        }
-        plaintext.extend_from_slice(bytes);
-    }
-    Some(plaintext)
 }
 
 #[cfg(test)]
@@ -118,23 +100,5 @@ mod tests {
         assert_eq!(fields[0][1..], plaintext[..31]);
         assert_eq!(fields[1][..10], [0, 32, 33, 34, 35, 36, 37, 38, 39, 40]);
         assert_eq!(fields[1][10..], [0u8; 22]);
-        assert_eq!(
-            unpack_disclosure(&fields, 40).as_deref(),
-            Some(&plaintext[..])
-        );
-    }
-
-    #[test]
-    fn unpacking_rejects_bytes_outside_a_chunk() {
-        let plaintext: Vec<u8> = (1..=70).collect();
-        let fields = pack_disclosure(&plaintext);
-        assert_eq!(fields.len(), 3);
-        assert_eq!(unpack_disclosure(&fields, 94), None);
-        let mut padded = fields.clone();
-        padded[2][9] = 1;
-        assert_eq!(unpack_disclosure(&padded, 70), None);
-        let mut widened = fields;
-        widened[0][0] = 1;
-        assert_eq!(unpack_disclosure(&widened, 70), None);
     }
 }

@@ -29,12 +29,12 @@ fn auditor_sees_every_ring_transfer() -> Result<()> {
     register.create_records(rpc)?;
     let rejection = ExpectRejection {
         payer: &env.payer,
-        instructions: &[custom_ring_sdk::Initialize {
+        instructions: &[zolana_ring_client::Initialize {
             ring,
             payer: authority,
             authority,
             auditor_pubkey: auditor_pk,
-            kind: custom_ring_sdk::RingKind::Policy,
+            kind: zolana_ring_client::RingKind::Policy,
             roles: RingRoleKeys::of(&env.payer).roles(&env.payer),
             policy: None,
         }
@@ -136,6 +136,7 @@ fn auditor_sees_every_ring_transfer() -> Result<()> {
         amount,
         cosigner: None,
         list_salt: None,
+        tags: None,
     };
     let proven_while_open = {
         let prepared = env.run(deposit(RING_DEPOSIT_A).prepare(env.client.as_async()))?;
@@ -347,7 +348,7 @@ fn auditor_sees_every_ring_transfer() -> Result<()> {
     // 11. The admin hands the pauser role over, only the new key pauses the ring.
     let successor = env.funded_keypair()?;
     rpc.create_and_send_transaction(
-        &[custom_ring_sdk::UpdateAuthority {
+        &[zolana_ring_client::UpdateAuthority {
             ring,
             admin: role_keys.admin.pubkey(),
             new_authority: successor.pubkey(),
@@ -413,6 +414,7 @@ fn an_audit_only_ring_audits_every_transfer() -> Result<()> {
             amount,
             cosigner: None,
             list_salt: None,
+            tags: None,
         };
         let RingDepositReceipt { utxo, .. } =
             env.run(deposit.send_with_fee_payer(env.client.ring_client(), sender))?;
@@ -518,6 +520,7 @@ fn an_audit_only_ring_audits_a_relayer_paid_transfer_its_owner_signs_in_the_proo
         amount: RING_DEPOSIT_A,
         cosigner: None,
         list_salt: None,
+        tags: None,
     };
     let RingDepositReceipt { utxo, .. } = env.run(deposit.send(env.client.ring_client()))?;
     let relayer = &env.payer;
@@ -939,6 +942,7 @@ fn usdc_crosses_the_ring_boundary_and_withdraws_through_a_ring_transact() -> Res
         amount: USDC_RING_DEPOSIT,
         cosigner: None,
         list_salt: None,
+        tags: None,
     };
     let RingDepositReceipt { utxo: receipt, .. } =
         env.run(deposit.send(env.client.ring_client()))?;
@@ -1028,7 +1032,7 @@ fn usdc_crosses_the_ring_boundary_and_withdraws_through_a_ring_transact() -> Res
         payer: &env.payer,
         holder: &cosign_admin,
     }
-    .send(&[custom_ring_sdk::SetCoSigner {
+    .send(&[zolana_ring_client::SetCoSigner {
         ring,
         payer: env.payer.pubkey(),
         authority: cosign_admin.pubkey(),
@@ -1168,6 +1172,7 @@ fn usdc_crosses_the_ring_boundary_and_withdraws_through_a_ring_transact() -> Res
                 recipient: sender_address,
                 asset: usdc,
                 amount: USDC_FINAL_SEND,
+                tag: Some(sender_address.viewing_pubkey.u()),
             }],
         })
         .with_assets(&env.assets);
@@ -1257,6 +1262,7 @@ fn the_auditor_rebuilds_a_data_bearing_output_from_its_slot() -> Result<()> {
             amount: RING_DEPOSIT_A,
             cosigner: None,
             list_salt: None,
+            tags: None,
         }
         .send_with_fee_payer(env.client.ring_client(), sender),
     )?;

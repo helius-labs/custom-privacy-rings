@@ -3,13 +3,22 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Parser;
 use log::{info, warn};
+use ring_audit::wallet_snapshots::WalletSnapshotLimits;
+use ring_cosigner::cosign::CoSignerApproval;
+use ring_relay::managed_merge::MANAGED_MERGE_INTERVAL;
+use ring_relay::relay_reservations::RelayBudget;
+use ring_relay::relay_services::RelayServicesInit;
+use ring_relay::role_pins::RolePins;
+use ring_service_core::database::{ServiceStore, Store, STORE_CONNECTIONS};
+use ring_service_core::keys::KeySource;
+use ring_service_core::origins::OriginPolicy;
+use ring_service_core::upstream::{ChainSource, TransactionSource, Upstreams};
+use ring_writer::enrollment_applier::EnrollmentApplierParts;
+use ring_writer::record_writer::RECORD_FLUSH_INTERVAL;
+use ring_writer::storage_chain::LiveStorageChain;
 use zolana_ring_client::rpc::KeyMode;
 use zolana_ring_rpc::{
-    live_ring_client, run_server, Announce, ChainSource, Cli, CoSignerApproval, Command,
-    EnrollmentApplierParts, Hub, KeySource, LiveStorageChain, OriginPolicy, RelayBudget,
-    RelayServicesInit, RolePins, ServeArgs, ServeKeys, ServerOptions, ServiceIdentity, Store,
-    TransactionSource, Upstreams, WalletSnapshotLimits, MANAGED_MERGE_INTERVAL,
-    RECORD_FLUSH_INTERVAL, STORE_CONNECTIONS,
+    run_server, Announce, Cli, Command, Hub, ServeArgs, ServeKeys, ServerOptions, ServiceIdentity,
 };
 
 #[tokio::main]
@@ -34,6 +43,12 @@ fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {
 }
 
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
+    #[cfg(not(feature = "surfpool-fixture"))]
+    if std::env::var_os("ZOLANA_RING_SURFPOOL_FIXTURE").is_some() {
+        anyhow::bail!(
+            "ZOLANA_RING_SURFPOOL_FIXTURE needs a binary built with the surfpool-fixture feature"
+        );
+    }
     let enrollment_ring_budget = args.enrollment_ring_budget();
     let enrollment_max_rings = args.enrollment_max_rings();
     let upstreams = Upstreams {
@@ -55,13 +70,18 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         fee_payer,
         enrollment_applier,
     } = args.read_keys(&genesis_hash).await?;
-    if let (KeySource::Local { ring, .. }, Some(prover_url)) = (&auditor, &args.prover_url) {
+    let chain = args
+        .prover_url
+        .as_deref()
+        .map(|prover_url| LiveStorageChain::connect(upstreams, prover_url).map(Arc::new))
+        .transpose()?;
+    if let (KeySource::Local { ring, .. }, Some(chain)) = (&auditor, &chain) {
         RolePins {
             ring: *ring,
             storage_authority: storage_authority.as_ref().map(|signer| signer.address()),
             enrollment_writer: enrollment_applier.as_ref().map(|signer| signer.address()),
         }
-        .check(&LiveStorageChain::connect(upstreams, prover_url)?)
+        .check(chain.as_ref())
         .await?;
     }
     let options = ServerOptions {
@@ -82,23 +102,24 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             let store = Store::open(url, STORE_CONNECTIONS)
                 .await
                 .context("opening the service store")?;
-            Some(match &args.replica_id {
+            ServiceStore::Durable(match &args.replica_id {
                 Some(name) => store.with_replica(name),
                 None => store,
             })
         }
-        None => None,
+        None => ServiceStore::internal()
+            .await
+            .context("opening the internal store")?,
     };
-    let relay_services = match (fee_payer, store.clone(), &args.prover_url) {
+    let relay_services = match (fee_payer, store.durable().cloned(), &args.prover_url) {
         (Some(fee_payer), Some(store), Some(prover_url)) => Some(
             RelayServicesInit {
                 fee_payer,
                 store,
-                rpc_url: &args.rpc_url,
-                indexer_url: &args.indexer_url,
+                upstreams,
                 prover_url,
             }
-            .build(),
+            .build()?,
         ),
         _ => None,
     };
@@ -123,19 +144,17 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             principal_wallet: args.wallet_snapshots_per_principal,
         })
         .with_relay_budget(relay_budget);
-    if let Some(store) = store.clone() {
-        builder = builder.with_store(store);
-    }
-    if let (Some(prover_url), Some(payer)) = (&args.prover_url, enrollment_applier) {
+    builder = builder.with_store(store.clone());
+    if let (Some(chain), Some(payer)) = (&chain, enrollment_applier) {
         let applier = Arc::new(
             EnrollmentApplierParts {
-                chain: Arc::new(LiveStorageChain::connect(upstreams, prover_url)?),
+                chain: chain.clone(),
                 payer,
                 rings: args.enrollment_apply_rings.clone(),
                 budget_lamports: args.enrollment_budget_lamports,
                 ring_budget_lamports: enrollment_ring_budget,
                 max_rings: enrollment_max_rings,
-                store,
+                store: store.store().clone(),
             }
             .applier()
             .await
@@ -149,9 +168,8 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         tokio::spawn(applier.clone().run(RECORD_FLUSH_INTERVAL));
         builder = builder.with_enrollment_applier(applier);
     }
-    if let (Some(prover_url), Some(authority)) = (&args.prover_url, storage_authority) {
-        let chain = LiveStorageChain::connect(upstreams, prover_url)?;
-        builder = builder.with_storage_chain(Arc::new(chain), authority);
+    if let (Some(chain), Some(authority)) = (&chain, storage_authority) {
+        builder = builder.with_storage_chain(chain.clone(), authority);
     }
     if let Some(secret) = grant_rows {
         builder = builder.with_grant_rows_key(secret);
@@ -161,30 +179,32 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             .with_co_signer(signer)
             .with_co_signer_approval(CoSignerApproval::new(
                 args.co_signer_approve.iter().copied(),
-            ));
+            ))
+            .with_co_signer_exit_caps(args.co_signer_exit_caps.clone());
     }
     if let Some(services) = relay_services {
-        builder = builder.with_relay_services(services);
+        builder = builder.with_relay(services);
     }
     let hub = Arc::new(match auditor {
-        KeySource::Local { ring, auditor } => builder.local(ring, auditor)?,
-        KeySource::Derived(root) => builder.derived(root)?,
+        KeySource::Local { ring, auditor } => builder.local(ring, auditor).await?,
+        KeySource::Derived(root) => builder.derived(root).await?,
     });
     info!("service pubkey {}", hub.service_pubkey());
     match hub.relay() {
         None => {
-            warn!("relay off, token account creation needs a fee payer and a relay budget")
+            warn!("relay off, it needs a fee payer and a relay budget")
         }
         Some(relay) => {
             info!("relay fee payer {}", relay.fee_payer());
-            match relay_budget.is_set() {
-                true => info!(
+            if relay_budget.is_set() {
+                info!(
                     "relay budget {} lamports, {} per signer",
                     relay_budget.total_lamports, relay_budget.signer_lamports
-                ),
-                false => warn!(
-                    "token account creates off, set --relay-budget-lamports and --relay-signer-budget-lamports and fund the fee payer to turn them on"
-                ),
+                );
+            } else {
+                warn!(
+                    "relay sends off, set --relay-budget-lamports and --relay-signer-budget-lamports and fund the fee payer to turn them on"
+                );
             }
         }
     }
@@ -206,12 +226,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             args.bind, args.port
         ),
     }
-    if let (Ok(writer), Some(prover_url)) = (hub.record_writer(), &args.prover_url) {
+    if let (Ok(writer), Some(chain)) = (hub.record_writer(), chain) {
         info!("storage authority {}", writer.authority());
-        hub.serve_private_writes(live_ring_client(upstreams, prover_url))?;
+        hub.serve_private_writes(chain)?;
     }
     hub.spawn_workers();
-    let handle = run_server(hub, options).await?;
+    let handle = run_server(hub, options).await?.handle;
     tokio::signal::ctrl_c().await?;
     info!("stopping");
     handle.stop()?;

@@ -1,7 +1,7 @@
 /** The ring output rails, mirrors Rust `zolana-ring-transaction` over the ring program's expansion. */
 import { encryptConfidential, equalBytes, isZero, ZERO_32 } from "@heliuslabs/spr/internal";
 import type { Address } from "@heliuslabs/spr/interface";
-import type { Bytes16, Bytes32, MessageData, TransactOutput } from "@heliuslabs/spr/interface";
+import type { Bytes16, Bytes32, TransactOutput } from "@heliuslabs/spr/interface";
 import { randomSalt, ViewingKey } from "@heliuslabs/spr/keypair";
 import { ShieldedAddress } from "@heliuslabs/spr/keypair";
 import type { X25519PublicKey } from "@heliuslabs/spr/keypair";
@@ -17,26 +17,14 @@ import {
   type PreparedTransfer,
   type ProofOutputUtxo,
 } from "@heliuslabs/spr/transaction";
-import { SPP_SUPPORTED_SHAPES } from "@heliuslabs/spr/interface";
 
-import {
-  encodeRingOutput,
-  readRingOutput,
-  ringBodyOutput,
-  RingScheme,
-  senderBundleOutputBody,
-} from "../../protocol/transaction/output.js";
+import { readRingOutput, ringBodyOutput, RingScheme } from "../../protocol/transaction/output.js";
 import {
   PAYLOAD_LENGTH_LEN,
   publishedRecordLen,
   type RecordForm,
 } from "../../protocol/codec/ring-disclosure-layout.js";
-import {
-  replyLength,
-  sealReply,
-  sealSenderBundle,
-  type ReplyMetadata,
-} from "../../protocol/codec/anonymous-delivery.js";
+import { replyLength, sealNoReply, sealReply } from "../../protocol/codec/anonymous-delivery.js";
 import {
   DUMMY_RECORD,
   RecordKind,
@@ -46,151 +34,30 @@ import {
   type RecipientPayload,
 } from "../../protocol/codec/audit-stream.js";
 import { sealOutputSlot } from "../../crypto/audit/ring-disclosure.js";
-import {
-  anonymousSlotTag,
-  bundleTag,
-  confidentialSlotTag,
-  txKeySlotSecret,
-} from "../../crypto/derivation/ring-stream.js";
-import { randomTagPreimage } from "../../crypto/derivation/dummy-tag.js";
+import { bootstrapSlotTag, txKeySlotSecret } from "../../crypto/derivation/ring-stream.js";
 import { dummyRecipientKey } from "../../crypto/derivation/dummy-key.js";
 import { withOutputFields } from "../../protocol/proof/proof-output.js";
 import type { AnonymousPayment } from "./anonymous.js";
+import {
+  AnonymousPlan,
+  isChange,
+  type AnonymousSlot,
+} from "../../protocol/transaction/anonymous-plan.js";
 import { RingAddress } from "../../crypto/keys/ring-address.js";
-import {
-  OutputBlindings,
-  ringBlindedOutputs,
-  ringBlindingSeed,
-} from "../../crypto/derivation/blinding.js";
+import { ringBlindedOutputs, ringBlindingSeed } from "../../crypto/derivation/blinding.js";
 import { RingError } from "../../protocol/error.js";
-import {
-  ringTransactOutput,
-  type PublishedSenderBundle,
-  type RingOutput,
-} from "../../protocol/transaction/transact.js";
-
-/** The dummy preimages a plan draws ahead. */
-const MAX_OUTPUTS = Math.max(...SPP_SUPPORTED_SHAPES.map((shape) => shape.outputs));
+import { ringTransactOutput, type RingOutput } from "../../protocol/transaction/transact.js";
+import { defined } from "../../protocol/defined.js";
 
 /** How the ring outputs of one transfer reach their recipients, Rust `RingDelivery`. */
 export type RingDelivery =
-  /** Each record under the owner's confidential tag. */
+  /** Each record under the owner's bootstrap tag. */
   | Readonly<{ kind: "delivered" }>
-  /** Each record under a view tag derived from its slot secret, sender bundle in a message. */
+  /** Each record under the view tag its plan names. */
   | Readonly<{ kind: "anonymous"; plan: AnonymousPlan }>;
 
-/** One recipient record, its tag derived from the slot secret. */
-export interface PlannedPayment {
-  /** The viewing key the record seals to. */
-  readonly recipient: X25519PublicKey;
-  /** `null` sends no reply, the caller always names the choice. */
-  readonly reply: ReplyMetadata | null;
-}
-
-/** One slot of an anonymous transfer, Rust `AnonymousSlot`. */
-export type AnonymousSlot =
-  /** At most two lead, the tag zero. */
-  | Readonly<{ kind: "change" }>
-  | Readonly<{ kind: "payment"; payment: PlannedPayment }>
-  | Readonly<{ kind: "exit" }>
-  | Readonly<{ kind: "dummy"; preimage: Bytes32 }>;
-
-/** Payments in declared order. */
-export class AnonymousPlan {
-  readonly payments: readonly PlannedPayment[];
-  /** Drawn ahead, every encoding of one dummy slot publishes one tag. */
-  readonly #dummyPreimages: readonly Bytes32[];
-
-  private constructor(payments: readonly PlannedPayment[], dummyPreimages: readonly Bytes32[]) {
-    this.payments = Object.freeze([...payments]);
-    this.#dummyPreimages = dummyPreimages;
-    Object.freeze(this);
-  }
-
-  static create(): AnonymousPlan {
-    return new AnonymousPlan(
-      [],
-      Object.freeze(Array.from({ length: MAX_OUTPUTS }, () => randomTagPreimage())),
-    );
-  }
-
-  /** `dummyPreimages` exactly as a sealed plan drew them. */
-  static fromDummyPreimages(
-    payments: readonly PlannedPayment[],
-    dummyPreimages: readonly Bytes32[],
-  ): AnonymousPlan {
-    if (dummyPreimages.length !== MAX_OUTPUTS)
-      throw new TransactionError("TRANSACTION_TOO_MANY_OUTPUTS");
-    return new AnonymousPlan(payments, Object.freeze([...dummyPreimages]));
-  }
-
-  /** One per output slot. */
-  dummyPreimages(): readonly Bytes32[] {
-    return this.#dummyPreimages;
-  }
-
-  withPayment(payment: PlannedPayment): AnonymousPlan {
-    return new AnonymousPlan(
-      [...this.payments, Object.freeze({ ...payment })],
-      this.#dummyPreimages,
-    );
-  }
-
-  /** Change leads, every other ring output takes the next payment in declared order. */
-  slots(outputs: readonly ProofOutputUtxo[], sender: ShieldedAddress): readonly AnonymousSlot[] {
-    const change = leadingChange(outputs, sender);
-    const payments = this.payments[Symbol.iterator]();
-    const slots = outputs.map((output, slotIndex): AnonymousSlot => {
-      const owner = output.ownerAddress;
-      const preimage = this.#dummyPreimages[slotIndex];
-      if (preimage === undefined) throw new TransactionError("TRANSACTION_TOO_MANY_OUTPUTS");
-      if (slotIndex < change) return Object.freeze({ kind: "change" });
-      if (owner === undefined) return Object.freeze({ kind: "dummy", preimage });
-      if (isChange(output, sender))
-        throw new RingError("RING_ANONYMOUS_CHANGE", { details: { slotIndex } });
-      if (output.ringProgramId === undefined) {
-        if (owner.signingPublicKey.equals(sender.signingPublicKey))
-          throw new RingError("RING_SENDER_EXIT", { details: { slotIndex } });
-        return Object.freeze({ kind: "exit" });
-      }
-      const payment = payments.next();
-      if (payment.done === true)
-        throw new RingError("RING_UNPLANNED_OUTPUT", { details: { slotIndex } });
-      if (!payment.value.recipient.equals(owner.viewingPublicKey))
-        throw new RingError("RING_PAYMENT_SLOT", { details: { slotIndex } });
-      return Object.freeze({ kind: "payment", payment: payment.value });
-    });
-    if (payments.next().done !== true)
-      throw new RingError("RING_PAYMENT_SLOT", { details: { slotIndex: outputs.length } });
-    return Object.freeze(slots);
-  }
-}
-
-/** Zero on change, `undefined` on an exit whose scheme 3 owner tag stays on the frame, Rust `RingOutputRail::anonymous_tag`. */
-export function anonymousTag(
-  slot: AnonymousSlot,
-  slotSecret: (recipient: X25519PublicKey) => Bytes32,
-): Bytes32 | undefined {
-  switch (slot.kind) {
-    case "exit":
-      return undefined;
-    case "change":
-      return ZERO_32;
-    case "dummy":
-      return anonymousSlotTag(slot.preimage);
-    case "payment": {
-      const secret = slotSecret(slot.payment.recipient);
-      try {
-        return anonymousSlotTag(secret);
-      } finally {
-        secret.fill(0);
-      }
-    }
-  }
-}
-
 /** The change at `added` leads, SPL ahead of SOL, then each dataless output declared to the sender, Rust `lead_change`. */
-export function leadChange(
+function leadChange(
   outputs: readonly ProofOutputUtxo[],
   sender: ShieldedAddress,
   added: ReadonlySet<number>,
@@ -208,35 +75,17 @@ export function leadChange(
 }
 
 /** The first padding slot of a ring frame, where a zero change goes when nothing returns, `-1` with none spare. */
-export function spareSlot(outputs: readonly ProofOutputUtxo[]): number {
+function spareSlot(outputs: readonly ProofOutputUtxo[]): number {
   return outputs.findIndex((output) => output.isDummy() && output.ringProgramId !== undefined);
 }
 
-/** Ring change owned by the sender and carrying no data, it leads the anonymous frame. */
-export function isChange(output: ProofOutputUtxo, sender: ShieldedAddress): boolean {
-  return (
-    output.ringProgramId !== undefined &&
-    output.ownerAddress !== undefined &&
-    !carriesData(output) &&
-    equalBytes(output.ownerAddress.toBytes(), sender.toBytes())
-  );
-}
-
-/** A nonzero data hash or ring data hash, the commitment covers both. */
-export function carriesData(output: ProofOutputUtxo): boolean {
-  return (
-    (output.dataHash !== undefined && !isZero(output.dataHash)) ||
-    (output.ringDataHash !== undefined && !isZero(output.ringDataHash))
-  );
-}
-
 /** The application data `output` sends beside its record, Rust `recipient_payload`. */
-export function recipientPayload(output: ProofOutputUtxo): RecipientPayload {
+function recipientPayload(output: ProofOutputUtxo): RecipientPayload {
   return Object.freeze({ data: output.data.utxoData() ?? new Uint8Array() });
 }
 
 /** The circuit derives the kind and the zero-key bit from the slot's opening, a dummy's plaintext is zero, Rust `RingOutputRail::output_record`. */
-export function outputRecord(output: ProofOutputUtxo): OutputRecord {
+function outputRecord(output: ProofOutputUtxo): OutputRecord {
   const owner = output.ownerAddress;
   if (owner === undefined || output.isDummy()) return DUMMY_RECORD;
   const kind = output.ringProgramId === undefined ? RecordKind.exit : RecordKind.ring;
@@ -362,7 +211,7 @@ type FrameLengths = BodyForm &
     replyLength: number | undefined;
   }>;
 
-/** One slot before framing, its key and tag fixed by the delivery and the slot index alone. */
+/** One slot before framing, its key fixed by the delivery and the slot index alone. */
 type PlannedSlot = Readonly<{
   output: ProofOutputUtxo;
   recipientKey: X25519PublicKey;
@@ -475,18 +324,6 @@ export class RingOutputRail {
     const live = publishedOutputs(outputs);
     const slots = this.#plannedSlots(live, sender, auditor);
     const lengths = frameLengths(this.delivery, live);
-    const messages: MessageData[] =
-      this.delivery.kind === "anonymous"
-        ? [
-            {
-              viewTag: this.#bundleTag(sender.viewingPublicKey, live.length),
-              data: encodeRingOutput(
-                RingScheme.ringSenderBundle,
-                this.#senderBundle(slots.length, sender.viewingPublicKey),
-              ),
-            },
-          ]
-        : [];
     const published: TransactOutput[] = slots.map((slot, slotIndex) => {
       const wire = this.#wire(slot, slotIndex, prepared.outputTreeId, input.assets, lengths);
       return ringTransactOutput(wire, this.#reply(slot, slotIndex, lengths));
@@ -504,7 +341,7 @@ export class RingOutputRail {
         resolvedOwnerTags: published.map(({ ownerTag }) =>
           ownerTag.kind === "inline" ? ownerTag.value : ZERO_32,
         ),
-        messages,
+        messages: [],
       }),
       blindingSeed: this.blindingSeed(),
       outputTreeId: prepared.outputTreeId,
@@ -524,12 +361,11 @@ export class RingOutputRail {
     const published = proofInputs.externalData.outputs;
     if (published.length !== outputs.length)
       throw framingError(Math.min(outputs.length, published.length));
-    const slots = this.#plannedSlots(outputs, sender, auditor);
+    const slots = this.#plannedSlots(outputs, sender, auditor, published);
     const lengths: FrameLengths = Object.freeze({ ...bodyForm(outputs), replyLength: undefined });
     return Object.freeze(
       slots.map((slot, slotIndex) => {
-        const expected = published[slotIndex];
-        if (expected === undefined) throw framingError(slotIndex);
+        const expected = publishedAt(published, slotIndex);
         // The exit body is scheme 3 under a random ephemeral, the published bytes are the wire's.
         const wire =
           slot.tag === undefined
@@ -542,38 +378,18 @@ export class RingOutputRail {
           slotIndex,
           wire: Object.freeze(wire),
           recipientKey: slot.recipientKey,
-          ...(reply === undefined ? {} : { reply }),
-          ...(slot.anonymous === undefined ? {} : { anonymous: slot.anonymous }),
+          ...defined({ reply, anonymous: slot.anonymous }),
         });
       }),
     );
   }
 
-  /** The first message, its tag derived for index `m`. */
-  publishedSender(
-    proofInputs: SppProofInputs,
-    senderViewingPublicKey: X25519PublicKey,
-  ): PublishedSenderBundle | undefined {
-    if (this.delivery.kind !== "anonymous") return undefined;
-    const message = proofInputs.externalData.messages[0];
-    const body = message === undefined ? undefined : senderBundleOutputBody(message.data);
-    if (
-      message === undefined ||
-      body === undefined ||
-      !equalBytes(
-        message.viewTag,
-        this.#bundleTag(senderViewingPublicKey, publishedOutputs(proofInputs.outputs).length),
-      )
-    )
-      throw new RingError("RING_SENDER_BUNDLE_FRAMING");
-    return Object.freeze({ tag: message.viewTag, body });
-  }
-
-  /** `V_i` and the tag of each slot, Rust `RingOutputRail::slot_keys`. */
+  /** A sealed frame's anonymous tags come from `published`, no relay derives one. */
   #plannedSlots(
     outputs: readonly ProofOutputUtxo[],
     sender: ShieldedAddress,
     auditor: X25519PublicKey,
+    published?: readonly TransactOutput[],
   ): readonly PlannedSlot[] {
     // Every encoding of one dummy slot seals to one key, a relay holding the transaction key
     // rederives it.
@@ -587,6 +403,14 @@ export class RingOutputRail {
     };
     if (this.delivery.kind === "anonymous") {
       const anonymousSlots = this.delivery.plan.slots(outputs, sender);
+      const tags =
+        published === undefined
+          ? this.delivery.plan.tags(anonymousSlots)
+          : anonymousSlots.map((slot, slotIndex) =>
+              slot.kind === "exit"
+                ? undefined
+                : inline(publishedAt(published, slotIndex), slotIndex).ownerTag,
+            );
       return anonymousSlots.map((slot, slotIndex) => {
         const output = outputs[slotIndex];
         if (output === undefined) throw framingError(slotIndex);
@@ -598,19 +422,18 @@ export class RingOutputRail {
               : slot.kind === "exit"
                 ? auditor
                 : dummyKey(slotIndex);
-        const tag = anonymousTag(slot, (recipient) => this.slotSecret(recipient, slotIndex));
-        return Object.freeze({ output, recipientKey, tag, anonymous: slot });
+        return Object.freeze({ output, recipientKey, tag: tags[slotIndex], anonymous: slot });
       });
     }
     return outputs.map((output, slotIndex) => {
       const owner = output.ownerAddress;
       if (owner === undefined || output.isDummy()) {
         const recipientKey = dummyKey(slotIndex);
-        // The derived key publishes its confidential tag as a real recipient's would.
+        // The derived key publishes its bootstrap tag as a real recipient's would.
         return Object.freeze({
           output,
           recipientKey,
-          tag: confidentialSlotTag(recipientKey.u()),
+          tag: bootstrapSlotTag(recipientKey.u()),
         });
       }
       if (output.ringProgramId === undefined)
@@ -618,7 +441,7 @@ export class RingOutputRail {
       return Object.freeze({
         output,
         recipientKey: owner.viewingPublicKey,
-        tag: confidentialSlotTag(owner.viewingPublicKey.u()),
+        tag: bootstrapSlotTag(owner.viewingPublicKey.u()),
       });
     });
   }
@@ -712,42 +535,16 @@ export class RingOutputRail {
     );
   }
 
-  /** Random bytes on a non-exit slot that names none, every reply shares one length. */
+  /** A slot its owner opens seals its reply or the empty one, a dummy takes random bytes, every reply shares one length. */
   #reply(slot: PlannedSlot, slotIndex: number, lengths: FrameLengths): Uint8Array | undefined {
     const { replyLength: length } = lengths;
     if (length === undefined || slot.tag === undefined) return undefined;
+    if (slot.output.isDummy()) return randomBytes(length);
     const reply = slot.anonymous?.kind === "payment" ? slot.anonymous.payment.reply : null;
-    if (reply === null) return randomBytes(length);
     const secret = this.slotSecret(slot.recipientKey, slotIndex);
     try {
-      return sealReply(secret, reply, length);
+      return reply === null ? sealNoReply(secret, length) : sealReply(secret, reply, length);
     } finally {
-      secret.fill(0);
-    }
-  }
-
-  #bundleTag(senderViewingPublicKey: X25519PublicKey, outputCount: number): Bytes32 {
-    const secret = this.slotSecret(senderViewingPublicKey, outputCount);
-    try {
-      return bundleTag(secret);
-    } finally {
-      secret.fill(0);
-    }
-  }
-
-  /**
-   * The output seed sealed to the sender at index `m`. The sender recovers its outputs through the
-   * auditor stream, `V_k` of each slot there and change by trial under its own viewing keys.
-   */
-  #senderBundle(outputCount: number, senderKey: X25519PublicKey): Uint8Array {
-    const blindings = new OutputBlindings(this.#firstNullifier, this.blindingSeed());
-    const outputSeed = blindings.outputSeed();
-    blindings.destroy();
-    const secret = this.slotSecret(senderKey, outputCount);
-    try {
-      return sealSenderBundle(secret, { outputSeed });
-    } finally {
-      outputSeed.fill(0);
       secret.fill(0);
     }
   }
@@ -782,9 +579,10 @@ export function publishedOutputs(outputs: readonly ProofOutputUtxo[]): readonly 
   return outputs.filter((output) => !output.isCompact());
 }
 
-function leadingChange(outputs: readonly ProofOutputUtxo[], sender: ShieldedAddress): number {
-  const first = outputs.findIndex((output) => !isChange(output, sender));
-  return first < 0 ? outputs.length : first;
+function publishedAt(published: readonly TransactOutput[], slotIndex: number): TransactOutput {
+  const output = published[slotIndex];
+  if (output === undefined) throw framingError(slotIndex);
+  return output;
 }
 
 function inline(

@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { describe, expect, it, vi } from "vitest";
 import { initializePoseidon } from "@heliuslabs/spr";
 import { type GetByTagsRequest, type GetByNullifiersRequest } from "@heliuslabs/spr/client";
@@ -8,15 +9,7 @@ import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
 import { RECOVERY_DIAGNOSTIC_SAMPLES } from "../../src/state/recovery-session.js";
 import { extended } from "../../src/operations/workflow/extended.js";
 import { selectRingInputs } from "../../src/operations/payments/transfer.js";
-import {
-  ASSETS,
-  RING,
-  ScanIndexer,
-  ScanWallet,
-  field,
-  hex,
-  signature,
-} from "../helpers/ring-scan.js";
+import { ASSETS, RING, ScanIndexer, ScanWallet, field, signature } from "../helpers/ring-scan.js";
 
 await initializePoseidon();
 
@@ -42,10 +35,10 @@ class RecoverySource {
       },
       getShieldedTransactionsByNullifiers: async (request) => {
         this.spendQueries.push(request);
-        const wanted = new Set(request.nullifiers.map(hex));
+        const wanted = new Set(request.nullifiers.map(bytesToHex));
         return this.transactions(
           this.indexer.transactions.filter((row) =>
-            row.nullifiers.some((value) => wanted.has(hex(value))),
+            row.nullifiers.some((value) => wanted.has(bytesToHex(value))),
           ),
           request,
         );
@@ -154,10 +147,35 @@ describe("durable recovery", () => {
     const held = wallet(bob);
     const sync = AnonymousSync.create(bob.keys, ASSETS).withScanLimits({ maxPages: 1 });
     const scan = await sync.fetchWallet(source.client(), held);
-    await held.takeSenderTag(bob.keys);
+    await held.takeRequestTag(bob.keys);
     await expect(held.absorb(scan)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
     expect(held.recoveryCoverage().status).toBe("Complete");
-    expect(held.history().current().tx.next).toBe(1n);
+    expect(held.history().current().request.next).toBe(1n);
+  });
+
+  it("refuses a tag take or a history change while a paused recovery owns the history", async () => {
+    const source = new RecoverySource();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    for (const slot of [10n, 20n])
+      await alice.pay(source.indexer, [{ to: bob.address, amount: slot }], { slot });
+    const sync = AnonymousSync.create(bob.keys, ASSETS).withScanLimits({
+      pageSize: 1,
+      maxPages: 1,
+    });
+    const held = wallet(bob);
+    await held.absorb(await sync.fetchWallet(source.client(), held));
+    expect(held.recoveryCoverage().status).toBe("Paused");
+    const document = held.toJson();
+    await expect(held.takeRequestTag(bob.keys)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
+    await expect(held.takeTransferTags(bob.keys)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
+    expect(() => held.updateHistory(held.history().withRequestCount(5n))).toThrow(
+      "RING_SCAN_HISTORY_CHANGED",
+    );
+    expect(held.toJson()).toBe(document);
+    const restored = await complete(sync, source, held);
+    await restored.takeRequestTag(bob.keys);
+    expect(restored.history().current().request.next).toBe(1n);
   });
 
   it("refuses a changed recovery scope and another wallet instance", async () => {
@@ -205,8 +223,8 @@ describe("durable recovery", () => {
     expect(() => select(restored)).toThrow("RING_SYNC_INCOMPLETE");
     const checked = await complete(sync, source, restored);
     expect(select(checked)).toHaveLength(1);
-    expect(source.spendQueries.flatMap((query) => query.nullifiers).map(hex)).toEqual([
-      hex(checked.notes()[0]!.nullifier),
+    expect(source.spendQueries.flatMap((query) => query.nullifiers).map(bytesToHex)).toEqual([
+      bytesToHex(checked.notes()[0]!.nullifier),
     ]);
   });
 
@@ -282,7 +300,7 @@ describe("durable recovery", () => {
     expect(count).toBe(80n);
     expect(source.spendQueries).toEqual([]);
   });
-  it("wipes opened recipient secrets when transaction key derivation fails", async () => {
+  it("wipes every opened recipient secret before it asks for a transaction key, a failure there leaves none", async () => {
     const source = new RecoverySource();
     const alice = new ScanWallet(1);
     const bob = new ScanWallet(2);
@@ -295,7 +313,7 @@ describe("durable recovery", () => {
     });
     const transaction = vi.fn<typeof bob.keys.transactionKeys>(async () => {
       expect(retained.length).toBeGreaterThan(0);
-      expect(retained.every((secret) => secret.some((byte) => byte !== 0))).toBe(true);
+      expect(retained.every((secret) => secret.every((byte) => byte === 0))).toBe(true);
       throw new Error("key holder unavailable");
     });
     const keys = extended(bob.keys, {
@@ -331,9 +349,13 @@ describe("durable recovery", () => {
     );
     expect(source.tagQueries.at(-1)?.minContextSlot).toBe(200n);
     expect(restored.toJson()).toBe(document);
-    const old = JSON.parse(document);
-    delete old.recoveryFloor;
-    expect(AnonymousWallet.fromJson(JSON.stringify(old))._recoveryMinimumSlot()).toBe(200n);
+    for (const field of ["recoveryFloor", "revision"]) {
+      const partial = JSON.parse(document);
+      delete partial[field];
+      expect(() => AnonymousWallet.fromJson(JSON.stringify(partial))).toThrow(
+        "RING_WALLET_DOCUMENT",
+      );
+    }
   });
 
   it("uses the highest ring, tag and core checkpoint as the target floor", async () => {
@@ -347,11 +369,66 @@ describe("durable recovery", () => {
       new Wallet({ identity: bob.address, registry: ASSETS }),
       history,
     );
-    held.wallet._setSyncCheckpoint("nullifiers", hex(field(1, 1)), 300n);
+    held.wallet._setSyncCheckpoint("nullifiers", bytesToHex(field(1, 1)), 300n);
     await expect(
       AnonymousSync.create(bob.keys, ASSETS).fetchWallet(source.client(), held),
     ).rejects.toThrow("RING_HISTORY_PAGE_INVALID");
     expect(source.tagQueries.at(-1)?.minContextSlot).toBe(300n);
     expect(source.ringQueries).toEqual([]);
+  });
+
+  it("rejects unknown keys on recovery session objects and invalid owner hex", async () => {
+    const source = new RecoverySource();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    await alice.pay(source.indexer, [{ to: bob.address, amount: 7n }], { slot: 10n });
+    const sync = AnonymousSync.create(bob.keys, ASSETS).withScanLimits({
+      pageSize: 1,
+      maxPages: 1,
+    });
+    const held = wallet(bob);
+    await held.absorb(await sync.fetchWallet(source.client(), held));
+    const base = JSON.parse(held.toJson()) as {
+      recovery: Record<string, unknown> & {
+        tasks: Record<string, unknown>[];
+        active: Record<string, unknown> | null;
+      };
+    };
+
+    const withExtraSession = structuredClone(base);
+    withExtraSession.recovery["extra"] = true;
+    expect(() => AnonymousWallet.fromJson(JSON.stringify(withExtraSession))).toThrow(
+      "RING_WALLET_DOCUMENT",
+    );
+
+    const withBadOwner = structuredClone(base);
+    withBadOwner.recovery["owner"] = "not-valid-hex";
+    expect(() => AnonymousWallet.fromJson(JSON.stringify(withBadOwner))).toThrow(
+      "RING_WALLET_DOCUMENT",
+    );
+
+    const withShortOwner = structuredClone(base);
+    withShortOwner.recovery["owner"] = "00".repeat(32);
+    expect(() => AnonymousWallet.fromJson(JSON.stringify(withShortOwner))).toThrow(
+      "RING_WALLET_DOCUMENT",
+    );
+
+    const withExtraTask = structuredClone(base);
+    withExtraTask.recovery.tasks[0]!["extra"] = 1;
+    expect(() => AnonymousWallet.fromJson(JSON.stringify(withExtraTask))).toThrow(
+      "RING_WALLET_DOCUMENT",
+    );
+
+    const withExtraActive = structuredClone(base);
+    withExtraActive.recovery.active = {
+      limit: 1,
+      token: null,
+      workOffset: 0,
+      nullifiers: ["00".repeat(32)],
+      extra: 1,
+    };
+    expect(() => AnonymousWallet.fromJson(JSON.stringify(withExtraActive))).toThrow(
+      "RING_WALLET_DOCUMENT",
+    );
   });
 });

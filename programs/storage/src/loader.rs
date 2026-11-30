@@ -1,9 +1,5 @@
 //! Account access of the Storage program, each account an instruction reads or writes loads here.
 //!
-//! Read after `programs/storage/src/lib.rs`, `program-libs/interface/src/accounts/storage.rs`,
-//! `program-libs/interface/src/accounts/tracking.rs`. Read before
-//! `programs/storage/src/instructions/update.rs`, `programs/storage/src/instructions/apply_enrollments.rs`.
-//!
 //! Guarantees:
 //! 1. A registry or grant loads only when the program owns it, at its exact size and under its discriminator.
 //! 2. A created account takes its canonical bump from the derivation, never from instruction data.
@@ -42,30 +38,16 @@ pub struct RegistryInit<'a> {
 impl RegistryInit<'_> {
     #[inline(always)]
     pub fn init(self, account: &mut AccountView) -> ProgramResult {
-        let seeds = StorageRegistry::seeds(self.creator, &self.ix.registry_id);
-        let (address, bump) = Address::derive_program_address(&seeds, self.program_id)
-            .ok_or(StorageError::InvalidRegistry)?;
-        if account.address() != &address {
-            return Err(StorageError::InvalidRegistry.into());
-        }
-        check_writable(account)?;
-        if account.data_len() != 0 {
-            return Err(StorageError::AlreadyInitialized.into());
-        }
         CanonicalPda {
             program_id: self.program_id,
             payer: self.payer,
-            seeds: &seeds,
-            bump,
-            size: StorageRegistry::SIZE,
+            seeds: &StorageRegistry::seeds(self.creator, &self.ix.registry_id),
+            invalid: StorageError::InvalidRegistry,
         }
-        .create(account)?;
-        account
-            .try_borrow_mut()?
-            .copy_from_slice(bytemuck::bytes_of(&StorageRegistry::new(
-                *self.creator,
-                self.ix,
-            )));
+        .create(account, StorageRegistry::SIZE)?;
+        bytemuck::try_from_bytes_mut::<StorageRegistry>(&mut account.try_borrow_mut()?)
+            .map_err(|_| StorageError::InvalidRegistry)?
+            .init(*self.creator, self.ix);
         Ok(())
     }
 }
@@ -82,23 +64,13 @@ pub struct TrackingRegistryInit<'a> {
 impl TrackingRegistryInit<'_> {
     #[inline(always)]
     pub fn init(self, account: &mut AccountView) -> ProgramResult {
-        let seeds = TrackingRegistry::seeds(self.creator, &self.ix.ring_id);
-        let (address, bump) = Address::derive_program_address(&seeds, self.program_id)
-            .ok_or(StorageError::InvalidTrackingRegistry)?;
-        if account.address() != &address || !account.is_writable() {
-            return Err(StorageError::InvalidTrackingRegistry.into());
-        }
-        if account.data_len() != 0 {
-            return Err(StorageError::AlreadyInitialized.into());
-        }
         CanonicalPda {
             program_id: self.program_id,
             payer: self.payer,
-            seeds: &seeds,
-            bump,
-            size: TrackingRegistry::SIZE,
+            seeds: &TrackingRegistry::seeds(self.creator, &self.ix.ring_id),
+            invalid: StorageError::InvalidTrackingRegistry,
         }
-        .create(account)?;
+        .create(account, TrackingRegistry::SIZE)?;
         bytemuck::try_from_bytes_mut::<TrackingRegistry>(&mut account.try_borrow_mut()?)
             .map_err(|_| StorageError::InvalidTrackingRegistry)?
             .init(*self.creator, self.ix);
@@ -120,38 +92,31 @@ impl OwnerGrantWrite<'_> {
     /// Creates the grant, a later call changes only whether it is active.
     #[inline(always)]
     pub fn write(self, account: &mut AccountView) -> ProgramResult {
-        let seeds = OwnerGrant::seeds(self.registry, self.owner, &self.ix.reader);
-        let (address, bump) = Address::derive_program_address(&seeds, self.program_id)
-            .ok_or(StorageError::InvalidOwnerGrant)?;
         // The derivation names the owner, whose signature the processor checked.
-        if account.address() != &address || !account.is_writable() {
-            return Err(StorageError::InvalidOwnerGrant.into());
-        }
-        if account.data_len() != 0 {
-            if !account.owned_by(self.program_id) {
-                return Err(StorageError::InvalidOwnerGrant.into());
-            }
-            let mut grant =
-                RefMut::filter_map(account.try_borrow_mut()?, OwnerGrant::from_data_mut)
-                    .map_err(|_| StorageError::InvalidOwnerGrant)?;
-            grant.active = self.ix.active;
-            return Ok(());
-        }
-        CanonicalPda {
+        let pda = CanonicalPda {
             program_id: self.program_id,
             payer: self.payer,
-            seeds: &seeds,
-            bump,
-            size: OwnerGrant::SIZE,
-        }
-        .create(account)?;
-        let grant = OwnerGrant {
-            discriminator: OwnerGrant::DISCRIMINATOR,
-            active: self.ix.active,
+            seeds: &OwnerGrant::seeds(self.registry, self.owner, &self.ix.reader),
+            invalid: StorageError::InvalidOwnerGrant,
         };
-        account
-            .try_borrow_mut()?
-            .copy_from_slice(bytemuck::bytes_of(&grant));
+        if account.data_len() == 0 {
+            pda.create(account, OwnerGrant::SIZE)?;
+            let grant = OwnerGrant {
+                discriminator: OwnerGrant::DISCRIMINATOR,
+                active: self.ix.active,
+            };
+            account
+                .try_borrow_mut()?
+                .copy_from_slice(bytemuck::bytes_of(&grant));
+            return Ok(());
+        }
+        pda.bump(account)?;
+        if !account.owned_by(self.program_id) {
+            return Err(StorageError::InvalidOwnerGrant.into());
+        }
+        RefMut::filter_map(account.try_borrow_mut()?, OwnerGrant::from_data_mut)
+            .map_err(|_| StorageError::InvalidOwnerGrant)?
+            .active = self.ix.active;
         Ok(())
     }
 }
@@ -162,11 +127,11 @@ pub fn load_tracking_registry<'a>(
     program_id: &Address,
     account: &'a AccountView,
 ) -> Result<Ref<'a, TrackingRegistry>, ProgramError> {
-    if !account.owned_by(program_id) {
-        return Err(StorageError::InvalidTrackingRegistry.into());
+    ProgramAccount {
+        program_id,
+        invalid: StorageError::InvalidTrackingRegistry,
     }
-    Ref::filter_map(account.try_borrow()?, TrackingRegistry::from_data)
-        .map_err(|_| StorageError::InvalidTrackingRegistry.into())
+    .load(account, TrackingRegistry::from_data)
 }
 
 /// The pinned registry's root at `revision`, a row proven under another registry guards no salted read.
@@ -193,11 +158,12 @@ pub fn load_tracking_registry_mut<'a>(
     program_id: &Address,
     account: &'a mut AccountView,
 ) -> Result<RefMut<'a, TrackingRegistry>, ProgramError> {
-    if !account.owned_by(program_id) || !account.is_writable() {
-        return Err(StorageError::InvalidTrackingRegistry.into());
+    let invalid = StorageError::InvalidTrackingRegistry;
+    ProgramAccount {
+        program_id,
+        invalid,
     }
-    RefMut::filter_map(account.try_borrow_mut()?, TrackingRegistry::from_data_mut)
-        .map_err(|_| StorageError::InvalidTrackingRegistry.into())
+    .load_mut(account, invalid, TrackingRegistry::from_data_mut)
 }
 
 #[inline(always)]
@@ -205,12 +171,53 @@ pub fn load_registry_mut<'a>(
     program_id: &Address,
     account: &'a mut AccountView,
 ) -> Result<RefMut<'a, StorageRegistry>, ProgramError> {
-    if !account.owned_by(program_id) {
-        return Err(StorageError::InvalidRegistry.into());
+    ProgramAccount {
+        program_id,
+        invalid: StorageError::InvalidRegistry,
     }
-    check_writable(account)?;
-    RefMut::filter_map(account.try_borrow_mut()?, StorageRegistry::from_data_mut)
-        .map_err(|_| StorageError::InvalidRegistry.into())
+    .load_mut(
+        account,
+        StorageError::ReadOnlyRegistry,
+        StorageRegistry::from_data_mut,
+    )
+}
+
+/// The program's account with bytes `decode` accepts, `invalid` for any other.
+#[must_use]
+struct ProgramAccount<'a> {
+    program_id: &'a Address,
+    invalid: StorageError,
+}
+
+impl ProgramAccount<'_> {
+    #[inline(always)]
+    fn load<'b, T: ?Sized>(
+        self,
+        account: &'b AccountView,
+        decode: impl FnOnce(&[u8]) -> Option<&T>,
+    ) -> Result<Ref<'b, T>, ProgramError> {
+        if !account.owned_by(self.program_id) {
+            return Err(self.invalid.into());
+        }
+        Ref::filter_map(account.try_borrow()?, decode).map_err(|_| self.invalid.into())
+    }
+
+    /// `read_only` refuses a read-only account the program owns, ahead of its bytes.
+    #[inline(always)]
+    fn load_mut<'b, T: ?Sized>(
+        self,
+        account: &'b mut AccountView,
+        read_only: StorageError,
+        decode: impl FnOnce(&mut [u8]) -> Option<&mut T>,
+    ) -> Result<RefMut<'b, T>, ProgramError> {
+        if !account.owned_by(self.program_id) {
+            return Err(self.invalid.into());
+        }
+        if !account.is_writable() {
+            return Err(read_only.into());
+        }
+        RefMut::filter_map(account.try_borrow_mut()?, decode).map_err(|_| self.invalid.into())
+    }
 }
 
 #[inline(always)]
@@ -303,42 +310,47 @@ pub fn check_storage_program(
     program_id: &Address,
     account: &AccountView,
 ) -> Result<(), StorageError> {
-    match account.address() == program_id {
-        true => Ok(()),
-        false => Err(StorageError::InvalidStorageProgram),
+    if account.address() != program_id {
+        return Err(StorageError::InvalidStorageProgram);
     }
+    Ok(())
 }
 
 #[inline(always)]
 pub fn check_signer(account: &AccountView) -> Result<(), StorageError> {
-    match account.is_signer() {
-        true => Ok(()),
-        false => Err(StorageError::MissingSignature),
+    if !account.is_signer() {
+        return Err(StorageError::MissingSignature);
     }
+    Ok(())
 }
 
-#[inline(always)]
-fn check_writable(account: &AccountView) -> Result<(), StorageError> {
-    match account.is_writable() {
-        true => Ok(()),
-        false => Err(StorageError::ReadOnlyRegistry),
-    }
-}
-
-/// Handles a donated balance, `seeds` and `bump` come from the caller's derivation.
+/// The PDA of `seeds`, `invalid` for another address or a read-only account.
 #[must_use]
-struct CanonicalPda<'a> {
+struct CanonicalPda<'a, const N: usize> {
     program_id: &'a Address,
     payer: &'a AccountView,
-    seeds: &'a [&'a [u8]],
-    bump: u8,
-    size: usize,
+    seeds: &'a [&'a [u8]; N],
+    invalid: StorageError,
 }
 
-impl CanonicalPda<'_> {
+impl<const N: usize> CanonicalPda<'_, N> {
+    /// The canonical bump, never one from instruction data.
+    fn bump(&self, account: &AccountView) -> Result<u8, StorageError> {
+        let (address, bump) =
+            Address::derive_program_address(self.seeds, self.program_id).ok_or(self.invalid)?;
+        if account.address() != &address || !account.is_writable() {
+            return Err(self.invalid);
+        }
+        Ok(bump)
+    }
+
+    /// Refuses an occupied account and handles a donated balance.
     #[inline(always)]
-    fn create(self, account: &mut AccountView) -> ProgramResult {
-        let bump = [self.bump];
+    fn create(self, account: &mut AccountView, size: usize) -> ProgramResult {
+        let bump = [self.bump(account)?];
+        if account.data_len() != 0 {
+            return Err(StorageError::AlreadyInitialized.into());
+        }
         // The slot past the last seed keeps the bump, the slice below ends on it.
         let mut signer_seeds: [Seed; MAX_SIGNER_SEEDS] =
             core::array::from_fn(|_| Seed::from(&bump));
@@ -347,11 +359,11 @@ impl CanonicalPda<'_> {
         }
         pinocchio_system::create_account_with_minimum_balance_signed(
             account,
-            self.size,
+            size,
             self.program_id,
             self.payer,
             None,
-            &[Signer::from(&signer_seeds[..=self.seeds.len()])],
+            &[Signer::from(&signer_seeds[..=N])],
         )
     }
 }

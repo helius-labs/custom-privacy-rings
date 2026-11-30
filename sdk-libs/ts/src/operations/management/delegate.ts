@@ -42,7 +42,8 @@ import {
   type DelegateWithdrawal,
   type RingTransferApproval,
 } from "../payments/transfer-rails.js";
-import { standIn, type CoOwner } from "../payments/ring-spend.js";
+import { standIn } from "../payments/ring-spend.js";
+import { type CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import {
   ringIntentMismatch,
   ringProofInputs,
@@ -58,6 +59,7 @@ import {
   type RingSubmissionBuildState,
 } from "../workflow/submission.js";
 import { RING_AUTHORITY_SHAPES } from "../../protocol/transaction/spp.js";
+import { defined } from "../../protocol/defined.js";
 
 export type RingDelegateTransferClient = DelegateTransferClient & BlockhashProvider & KitRpcAccess;
 
@@ -71,6 +73,7 @@ export interface RingDelegateTransferParams {
   readonly approve?: ApprovalHandler;
   readonly delegate: SignerAccount;
   readonly feePayer: Address;
+  /** A payment without a tag takes its recipient's bootstrap tag. */
   readonly outputs: readonly DelegateOutput[];
   /** A public withdrawal, a delegate takes no deposit leg. */
   readonly withdrawal?: DelegateWithdrawal;
@@ -233,6 +236,9 @@ async function buildDelegateTransaction(
   let spender: ReturnType<typeof delegateProofs> | undefined;
   let reservation: UtxoReservation | undefined;
   try {
+    // An exit publishes its owner key, a requested tag would be signed and dropped.
+    if (outputs.some((output) => output.exit === true && output.tag !== undefined))
+      throw new RingError("RING_REQUESTED_TAG_UNPUBLISHED");
     if (
       source.kind === "keys" &&
       !owners.every((owner) => equalBytes(owner.toBytes(), wallet.identity.toBytes()))
@@ -288,8 +294,15 @@ async function buildDelegateTransaction(
     const owner = firstMint.owner;
     const coSources = delegateCoSources(source, selected.map(ownerOf), owner);
     // The sender's change pads in, another owner's is a slot of its own.
-    const moved = [
-      ...outputs,
+    const moved: readonly DelegateOutput[] = [
+      ...outputs.map((output) =>
+        output.exit === true
+          ? output
+          : Object.freeze({
+              ...output,
+              tag: output.tag ?? output.recipient.viewingPublicKey.u(),
+            }),
+      ),
       ...spentMints
         .filter((mint) => mint.change > 0n && !equalBytes(mint.owner.toBytes(), owner.toBytes()))
         .map((mint) =>
@@ -322,8 +335,7 @@ async function buildDelegateTransaction(
       outputs: moved,
       assets,
       outputTreeId: move.client.treeId,
-      ...(move.txViewingKey === undefined ? {} : { txViewingKey: move.txViewingKey }),
-      ...(withdrawal === undefined ? {} : { withdrawal }),
+      ...defined({ txViewingKey: move.txViewingKey, withdrawal }),
     });
     const approval: RingTransferApproval = {
       transaction:

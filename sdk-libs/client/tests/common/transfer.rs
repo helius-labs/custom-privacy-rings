@@ -2,16 +2,10 @@
 
 use custom_ring_interface::stream::slot_tag;
 use custom_ring_interface::{
-    blinding::ring_blinding_seed,
-    encode_ring_body_output, encode_ring_sender_bundle_output,
-    key_catalog::FrameKey,
-    ring_body_output,
-    stream::{DeliveredSlot, SlotSecret},
-    tag as ring_tag, tagged_x25519, AnonymousProofData, AuditEvidence, AuditKey, AuditStreamLayout,
-    AuditorMessage, CustomRingProof, EntryRecord, FrameExtensions, FramedSenderBundle,
-    InProofOwner, InputTrees, OutputRecord, PlainGroth16Proof, RecipientPayload, RecordForm,
-    RecordKind, RingOutput, RingRail, RingTransactData, SlotBody, CONFIDENTIAL_DATA_FREE_BODY_LEN,
-    EXIT_RECORD_LEN, RING_RECORD_LEN, SENDER_BUNDLE_LEN,
+    key_catalog::FrameKey, tag as ring_tag, tagged_x25519, AnonymousProofData, AuditKey,
+    AuditStreamLayout, AuditorMessage, CustomRingProof, FrameExtensions, InProofOwner, InputTrees,
+    NamedRoots, PlainGroth16Proof, RailAuthorization, RecordForm, RecordKind, RingOutput, RingRail,
+    RingTransactData, SlotBody, CONFIDENTIAL_DATA_FREE_BODY_LEN, EXIT_RECORD_LEN, RING_RECORD_LEN,
 };
 use solana_address::Address;
 use solana_signature::Signature;
@@ -33,10 +27,21 @@ use spr_transaction::{
     utxo::{derive_transact_output_blinding, DUMMY_DOMAIN, UTXO_DOMAIN},
     OutputContext, OutputSlot, ShieldedTransaction,
 };
+use zolana_ring_client::FrameEncode;
 use zolana_ring_client::{
     AuditStreamSeal, AuditedUtxo, KnownUtxo, OutputOpening, RingOwnerTag, SealedAuditStream,
     UtxoOwner,
 };
+use zolana_ring_keys::encode_ring_body_output;
+use zolana_ring_keys::ring_blinding_seed;
+use zolana_ring_keys::ring_body_output;
+use zolana_ring_keys::AuditEvidence;
+use zolana_ring_keys::AuditorMessageRead;
+use zolana_ring_keys::DeliveredSlot;
+use zolana_ring_keys::EntryRecord;
+use zolana_ring_keys::OutputRecord;
+use zolana_ring_keys::RecipientPayload;
+use zolana_ring_keys::SlotSecret;
 use zolana_ring_transaction::{record_key, RecipientBody};
 
 /// Byte `i` is `seed ^ i` under a `0x01` lead byte, the Go `ringaudit.Scalar`.
@@ -207,8 +212,6 @@ pub struct Slot {
 
 /// A body before publish seals the slot's record over it.
 pub const ANONYMOUS_BODY: [u8; RING_RECORD_LEN] = [0xb1; RING_RECORD_LEN];
-pub const SENDER_BUNDLE_BYTE: u8 = 0xb2;
-pub const SENDER_TAG: [u8; 32] = [0x1e; 32];
 
 pub struct Transfer {
     pub tx_key: ViewingKey,
@@ -223,7 +226,6 @@ pub struct Publish<'a> {
     pub slots: Vec<OutputSlot>,
     pub disclosure: &'a Disclosure,
     pub auditor: &'a X25519Pubkey,
-    pub rail: Rail,
 }
 
 pub struct Frame<'a> {
@@ -408,11 +410,6 @@ impl Transfer {
                 None => exit_records.push(body),
             }
         }
-        let bundle = MessageData {
-            view_tag: SENDER_TAG,
-            data: encode_ring_sender_bundle_output(&[SENDER_BUNDLE_BYTE; SENDER_BUNDLE_LEN])
-                .unwrap(),
-        };
         ShieldedTransaction {
             slot: 1,
             tx_signature: Signature::default(),
@@ -420,19 +417,15 @@ impl Transfer {
             tx_viewing_pk: Some(self.tx_key.pubkey()),
             salt: Some(self.salt),
             output_slots: slots,
-            messages: (publish.rail == Rail::Anonymous)
-                .then_some(bundle)
-                .into_iter()
-                .chain([MessageData {
-                    view_tag: publish.auditor.u(),
-                    data: AuditorMessage::data(
-                        &sealed.eph_u,
-                        [sealed.envelope.as_slice(), sealed.keys.as_slice()]
-                            .into_iter()
-                            .chain(exit_records.iter().map(Vec::as_slice)),
-                    ),
-                }])
-                .collect(),
+            messages: vec![MessageData {
+                view_tag: publish.auditor.u(),
+                data: AuditorMessage::data(
+                    &sealed.eph_u,
+                    [sealed.envelope.as_slice(), sealed.keys.as_slice()]
+                        .into_iter()
+                        .chain(exit_records.iter().map(Vec::as_slice)),
+                ),
+            }],
             nullifiers: self.nullifiers.clone(),
             proofless: false,
             ring_config: None,
@@ -521,9 +514,10 @@ impl Transfer {
             payloads: None,
             voucher: None,
         };
-        match records.data {
-            true => Self::with_data(disclosure, outputs),
-            false => disclosure,
+        if records.data {
+            Self::with_data(disclosure, outputs)
+        } else {
+            disclosure
         }
     }
 
@@ -561,21 +555,31 @@ impl Transfer {
             commitment_pok: zero,
         };
         let anonymous = rail == Rail::Anonymous;
+        let authorization = if anonymous {
+            RailAuthorization::AnonymousHidden(AnonymousProofData {
+                commitment: zero,
+                commitment_pok: zero,
+                default_owner_tag: None,
+            })
+        } else if disclosure.in_proof {
+            RailAuthorization::ConfidentialInProof(InProofOwner {
+                owner: zero,
+                commitment: zero,
+                commitment_pok: zero,
+            })
+        } else {
+            RailAuthorization::ConfidentialSigner
+        };
         let data = RingTransactData {
-            rail: match anonymous {
-                true => RingRail::Anonymous,
-                false => RingRail::Confidential,
-            },
+            authorization,
             n_in: shape.n_inputs() as u8,
             n_out: shape.n_outputs() as u8,
             proof: &proof,
             tracking_revision: Default::default(),
-            own_revision: None,
-            policy: None,
+            named_roots: NamedRoots::TrackingOnly,
             spl_withdrawal_owners: &[],
             approval: Default::default(),
             no_spend: disclosure.real_inputs == 0,
-            public_owners: false,
             expiry_unix_ts: 0,
             tx_viewing_u: &tx_viewing_u,
             salt: &self.salt,
@@ -604,28 +608,10 @@ impl Transfer {
                     .collect()
             },
             replies: None,
-            sender: anonymous.then(|| {
-                let bundle = tx.messages.first().unwrap();
-                FramedSenderBundle {
-                    tag: &bundle.view_tag,
-                    body: custom_ring_interface::ring_sender_bundle_output_body(&bundle.data)
-                        .unwrap(),
-                }
-            }),
             envelope: message.envelope,
             recipient_keys: message.recipient_keys,
             vouched: layout.vouched,
             private_tx_hash: &zero,
-            anonymous: anonymous.then_some(AnonymousProofData {
-                commitment: &zero,
-                commitment_pok: &zero,
-                default_owner_tag: None,
-            }),
-            in_proof_owner: disclosure.in_proof.then_some(InProofOwner {
-                owner: &zero,
-                commitment: &zero,
-                commitment_pok: &zero,
-            }),
             spp_proof: &groth16,
             nullifiers: &tx.nullifiers,
             input_trees: InputTrees::One(TreeContext {
@@ -649,7 +635,7 @@ fn wire<'a>(slot: &'a OutputSlot, record: &'a [u8]) -> RingOutput<'a> {
     let payload = &slot.payload;
     let body = match ring_body_output(payload) {
         Some((body, _)) => SlotBody::Recipient(body),
-        None => SlotBody::Exit(custom_ring_interface::encrypted_output(payload).unwrap().1),
+        None => SlotBody::Exit(zolana_ring_keys::encrypted_output(payload).unwrap().1),
     };
     RingOutput {
         hash: &slot.output_context.hash,
@@ -682,12 +668,13 @@ pub fn audited_opening(output: &Output, slot: &Slot) -> OutputOpening {
             recipient_u,
             tag,
         } => OutputOpening::Ring {
-            utxo: match utxo.nullifier_pk == ZERO_NULLIFIER_PUBKEY {
-                true => audited(utxo),
-                false => AuditedUtxo {
+            utxo: if utxo.nullifier_pk == ZERO_NULLIFIER_PUBKEY {
+                audited(utxo)
+            } else {
+                AuditedUtxo {
                     owner: UtxoOwner::Unresolved,
                     ..audited(utxo)
-                },
+                }
             },
             owner_tag: RingOwnerTag(slot_tag(tag.unwrap_or(*recipient_u))),
         },

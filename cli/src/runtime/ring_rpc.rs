@@ -1,5 +1,4 @@
-use anyhow::{bail, ensure, Context as _, Result};
-use custom_ring_sdk::{CustomRing, InitializeStorage};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use solana_address::Address;
@@ -24,6 +23,7 @@ use zolana_ring_client::{
         GET_PENDING_LIST_APPROVALS, GET_RECORD_UPDATE_STATUS, HEALTH, RING_STATUS,
         SUBMIT_ENROLLMENT, SUBMIT_RECORD_UPDATE,
     },
+    OwnerListSalts, RecordsCreation,
 };
 
 use crate::{config::redact_url, line, probe, wait_for, Context, Probe};
@@ -88,10 +88,26 @@ struct JsonRpcResponse<T> {
     error: Option<serde_json::Value>,
 }
 
+pub fn check_service_url(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| anyhow!("invalid service URL"))?;
+    match parsed.scheme() {
+        "https" => ensure!(parsed.has_host(), "service URL names no host"),
+        "http" => {
+            ensure!(parsed.has_host(), "service URL names no host");
+            ensure!(
+                crate::config::Urls::is_loopback_host(parsed.host_str().unwrap_or_default()),
+                "non-loopback service URL must use https"
+            );
+        }
+        _ => bail!("service URL must use https or loopback http"),
+    }
+    Ok(())
+}
+
 /// Answers before the ring has a config, so a pipeline stops before `init` pins an
 /// auditor the service does not hold.
 pub fn run_check(ctx: &Context) -> Result<()> {
-    let client = ctx.ring_rpc();
+    let client = ctx.ring_rpc()?;
     let held = match client.state(ctx.ring.program_id())? {
         RingState::Served => "serves this ring",
         _ => "holds a key for the ring, `init` pins it",
@@ -120,41 +136,17 @@ impl AttestedAuditorKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WriterSalt {
-    Owner([u8; 32]),
-    /// The owner holds no tracking row.
-    Ring([u8; 32]),
-}
-
-impl WriterSalt {
-    pub const fn salt(&self) -> &[u8; 32] {
-        match self {
-            Self::Owner(salt) | Self::Ring(salt) => salt,
-        }
-    }
-
-    pub fn member(
-        &self,
-        owner: &zolana_ring_policy::Member,
-    ) -> Result<zolana_ring_policy::Member, zolana_ring_policy::MemberError> {
-        match self {
-            Self::Owner(salt) => zolana_ring_policy::Member::salted(owner, salt),
-            Self::Ring(salt) => zolana_ring_policy::Member::ring_salted(owner, salt),
-        }
-    }
-}
-
 impl RingRpcClient {
-    pub fn new(url: &str) -> Self {
-        Self {
+    pub fn new(url: &str) -> Result<Self> {
+        check_service_url(url)?;
+        Ok(Self {
             url: url.to_owned(),
-            http: probe::http(probe::CONNECT_TIMEOUT, probe::TOTAL_TIMEOUT),
-        }
+            http: probe::http(probe::CONNECT_TIMEOUT, probe::TOTAL_TIMEOUT)?,
+        })
     }
 
     /// Verified against the service key the response names, the caller decides whether to trust it.
-    pub fn release_auditor_key(
+    pub(crate) fn release_auditor_key(
         &self,
         ring: Address,
         genesis_hash: [u8; 32],
@@ -188,43 +180,61 @@ impl RingRpcClient {
         })
     }
 
-    /// The ring's records PDA under the storage authority the service names, created on first call.
-    pub fn create_records_registry(
+    /// The storage authority's signature over the request's creation message, `None` once the registry exists.
+    pub(crate) fn create_records_registry(
         &self,
-        target: ReadTarget,
-        authority: &dyn Signer,
-    ) -> Result<Address> {
-        let ring = target.ring;
-        let request =
-            CreateRecordsRegistryRequest::create(target, authority.pubkey()).sign(authority)?;
+        request: CreateRecordsRegistryRequest,
+        expected: RecordsCreation,
+    ) -> Result<Option<CollectedSignature>> {
+        let message = request.message.0.clone();
         let created: CreateRecordsRegistryResponse = self.call(CREATE_RECORDS_REGISTRY, request)?;
-        let records = created.registry.0;
-        let storage_authority = created.storage_authority.0;
-        let expected =
-            InitializeStorage::records(CustomRing::new(ring), storage_authority).registry();
+        let url = redact_url(&self.url);
+        let registry = expected.storage().registry();
+        let storage_authority = expected.storage_authority;
         ensure!(
-            records == expected,
-            "the ring rpc at {} named registry {} that is not the ring records under storage authority {}",
-            redact_url(&self.url),
-            records,
-            storage_authority
+            created.registry.0 == registry && created.storage_authority.0 == storage_authority,
+            "the ring rpc at {url} named registry {} under storage authority {}, the creation names {registry} under {storage_authority}",
+            created.registry.0,
+            created.storage_authority.0
         );
-        Ok(records)
+        let Some(signature) = created.signature else {
+            return Ok(None);
+        };
+        ensure!(
+            signature.0.verify(storage_authority.as_ref(), &message),
+            "the ring rpc at {url} answered a records creation its storage authority {storage_authority} did not sign"
+        );
+        Ok(Some(CollectedSignature {
+            signer: storage_authority,
+            signature: signature.0,
+        }))
     }
 
     /// Unsigned, `release_auditor_key` is the attested path `init` pins from.
-    pub fn ring_status(&self, ring: Address) -> Result<RingStatusResponse> {
+    pub(crate) fn ring_status(&self, ring: Address) -> Result<RingStatusResponse> {
         let ring_program_id = ring.to_bytes().into();
         self.call(RING_STATUS, RingStatusRequest { ring_program_id })
     }
 
     /// The key a signed read binds.
-    pub fn service_pubkey(&self) -> Result<Address> {
-        let health: HealthResponse = self.call(HEALTH, json!([]))?;
-        Ok(health.service_pubkey.0)
+    pub(crate) fn service_pubkey(&self) -> Result<Address> {
+        Ok(self.health()?.service_pubkey.0)
     }
 
-    pub fn check_serves(&self, ring: Address) -> Result<()> {
+    /// The creator of every ring's records the service writes.
+    pub(crate) fn storage_authority(&self) -> Result<Address> {
+        self.health()?
+            .storage_authority_pubkey
+            .map(|key| key.0)
+            .with_context(|| {
+                format!(
+                    "the ring rpc at {} runs no record writer and names no storage authority",
+                    redact_url(&self.url)
+                )
+            })
+    }
+
+    pub(crate) fn check_serves(&self, ring: Address) -> Result<()> {
         ensure!(
             self.state(ring)? == RingState::Served,
             "the ring has no config yet, run `zolana-ring init` before `transact`"
@@ -233,7 +243,7 @@ impl RingRpcClient {
     }
 
     /// A failed read is retried, a transaction the service skipped ends the wait.
-    pub fn wait_for_decrypted(
+    pub(crate) fn wait_for_decrypted(
         &self,
         target: ReadTarget,
         reader: &dyn Signer,
@@ -254,12 +264,12 @@ impl RingRpcClient {
         })
     }
 
-    pub fn list_salt(
+    pub(crate) fn list_salt(
         &self,
         target: ReadTarget,
         owner: Address,
         writer: &dyn Signer,
-    ) -> Result<Option<WriterSalt>> {
+    ) -> Result<OwnerListSalts> {
         let request = ListSaltRequest::new(ListSaltAttestation {
             target,
             writer: writer.pubkey(),
@@ -268,19 +278,18 @@ impl RingRpcClient {
         .at(unix_now()?)
         .sign(writer)?;
         let response: GetListSaltResponse = self.call(GET_LIST_SALT, request)?;
-        let owner = response.list_salt.map(|salt| WriterSalt::Owner(salt.0));
-        Ok(owner.or(response.ring_salt.map(|salt| WriterSalt::Ring(salt.0))))
+        Ok(OwnerListSalts::from_response(&response))
     }
 
     /// The caller compares the answering signer with the ring's co-signer.
-    pub fn co_sign_transaction(
+    pub(crate) fn co_sign_transaction(
         &self,
         ring: Address,
-        message: Vec<u8>,
+        transaction: Vec<u8>,
     ) -> Result<CollectedSignature> {
         let request = CoSignTransactionRequest {
             ring: ring.into(),
-            message: message.into(),
+            transaction: transaction.into(),
             approved_transfer: None,
         };
         let answer: CoSignTransactionResponse = self.call(CO_SIGN_TRANSACTION, request)?;
@@ -297,7 +306,7 @@ impl RingRpcClient {
     }
 
     /// Blocks until the writer applies the update, a refusal fails.
-    pub fn apply_record_update(&self, request: SubmitRecordUpdateRequest) -> Result<u64> {
+    pub(crate) fn apply_record_update(&self, request: SubmitRecordUpdateRequest) -> Result<u64> {
         let update_id = request.verify()?;
         let submitted: SubmitRecordUpdateResponse = self.call(SUBMIT_RECORD_UPDATE, request)?;
         ensure!(
@@ -325,7 +334,7 @@ impl RingRpcClient {
     }
 
     /// Every page signed by the policy authority, oldest first.
-    pub fn pending_list_approvals(
+    pub(crate) fn pending_list_approvals(
         &self,
         scope: ListApprovalScope,
         authority: &dyn Signer,
@@ -354,6 +363,10 @@ impl RingRpcClient {
         bail!("the ring rpc returned more than {MAX_PAGES} pending list approval pages")
     }
 
+    fn health(&self) -> Result<HealthResponse> {
+        self.call(HEALTH, json!([]))
+    }
+
     /// A service that holds another key for this ring can open nothing here.
     fn state(&self, ring: Address) -> Result<RingState> {
         let status = self.ring_status(ring)?;
@@ -368,7 +381,7 @@ impl RingRpcClient {
 
     fn call<T: DeserializeOwned>(&self, method: &str, params: impl Serialize) -> Result<T> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let response: JsonRpcResponse<T> = self
+        let http_response = self
             .http
             .post(probe::service_url(&self.url, method))
             .json(&body)
@@ -376,9 +389,14 @@ impl RingRpcClient {
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("no ring rpc answers at {}", redact_url(&self.url)))?
             .error_for_status()
-            .map_err(reqwest::Error::without_url)?
-            .json()
             .map_err(reqwest::Error::without_url)?;
+        ensure!(
+            http_response.status().is_success(),
+            "ring rpc {method} returned HTTP {}",
+            http_response.status()
+        );
+        let response: JsonRpcResponse<T> =
+            http_response.json().map_err(reqwest::Error::without_url)?;
         if let Some(error) = response.error {
             bail!("ring rpc {method} failed, {error}");
         }
@@ -442,13 +460,15 @@ mod tests {
 
     const SERVICE: Address = Address::new_from_array([7u8; 32]);
 
-    fn gateway(status: u16) -> (String, thread::JoinHandle<(String, serde_json::Value)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let url = format!(
-            "http://{}/v1/zolana/ring/?api-key=secret&tenant=a%20b",
-            listener.local_addr().expect("address")
-        );
-        let handle = thread::spawn(move || {
+    const RESULT_TRUE: &str = r#"{"jsonrpc":"2.0","id":1,"result":true}"#;
+
+    /// Answers one request with `head` and a JSON `body`, returns its request line and body.
+    fn answer_once(
+        listener: TcpListener,
+        head: String,
+        body: String,
+    ) -> thread::JoinHandle<(String, serde_json::Value)> {
+        thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("request");
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -470,14 +490,22 @@ mod tests {
                     }
                 }
             }
-            let mut body = vec![0; content_length.expect("content length")];
-            reader.read_exact(&mut body).expect("request body");
-            let body = serde_json::from_slice(&body).expect("JSON request");
-            let response = r#"{"jsonrpc":"2.0","id":1,"result":true}"#;
-            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).expect("response");
-            (request_line, body)
-        });
-        (url, handle)
+            let mut request = vec![0; content_length.expect("content length")];
+            reader.read_exact(&mut request).expect("request body");
+            let request = serde_json::from_slice(&request).expect("JSON request");
+            write!(stream, "HTTP/1.1 {head}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("response");
+            (request_line, request)
+        })
+    }
+
+    fn gateway(status: u16) -> (String, thread::JoinHandle<(String, serde_json::Value)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let url = format!(
+            "http://{}/v1/zolana/ring/?api-key=secret&tenant=a%20b",
+            listener.local_addr().expect("address")
+        );
+        let server = answer_once(listener, format!("{status} Test"), RESULT_TRUE.to_owned());
+        (url, server)
     }
 
     #[test]
@@ -485,6 +513,7 @@ mod tests {
         for method in [CREATE_AUDITOR_KEY, RING_STATUS, GET_DECRYPTED_TRANSACTIONS] {
             let (url, server) = gateway(200);
             let result: bool = RingRpcClient::new(&url)
+                .expect("client")
                 .call(method, json!({}))
                 .expect("call");
             let (line, body) = server.join().expect("server");
@@ -501,6 +530,7 @@ mod tests {
     fn gateway_http_failures_do_not_expose_the_key() {
         let (url, server) = gateway(401);
         let error = RingRpcClient::new(&url)
+            .expect("client")
             .call::<bool>(RING_STATUS, json!({}))
             .expect_err("unauthorized");
         server.join().expect("server");
@@ -510,13 +540,9 @@ mod tests {
 
     #[test]
     fn gateway_connection_failures_do_not_expose_the_key() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let url = format!(
-            "http://{}/v1/zolana/ring?api-key=secret",
-            listener.local_addr().expect("address")
-        );
-        drop(listener);
-        let error = RingRpcClient::new(&url)
+        let url = "http://127.0.0.1:1/v1/zolana/ring?api-key=secret";
+        let error = RingRpcClient::new(url)
+            .expect("client")
             .call::<bool>(RING_STATUS, json!({}))
             .expect_err("unreachable");
         assert!(!error.to_string().contains("secret"));
@@ -657,5 +683,97 @@ mod tests {
             .contains("could not open"));
         let failed = find_decrypted(wanted, 0, |_| bail!("down")).expect("retry");
         assert!(matches!(failed, Probe::Retry(error) if error.to_string() == "down"));
+    }
+
+    #[test]
+    fn non_loopback_http_urls_are_refused() {
+        for allowed in [
+            "http://127.0.0.1:8785",
+            "http://localhost:8785",
+            "http://rpc.localhost:8785",
+            "http://[::1]:8785",
+            "https://example.com",
+            "https://ring.example.com:8785/v1?api-key=secret",
+        ] {
+            assert!(RingRpcClient::new(allowed).is_ok(), "{allowed}");
+        }
+        for refused in [
+            "http://example.com",
+            "http://example.com:8785/v1?api-key=secret",
+            "http://.localhost:8785",
+            "http://..localhost:8785",
+            "http://localhost.evil.com:8785",
+            "http://127.0.0.1.evil.com:8785",
+            "http://0.0.0.0:8785",
+            "ftp://example.com",
+            "http://",
+        ] {
+            let error = RingRpcClient::new(refused)
+                .err()
+                .expect(refused)
+                .to_string();
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn redirects_are_refused_without_following_to_target() {
+        for status in [307u16, 308u16] {
+            let redirector = TcpListener::bind("127.0.0.1:0").expect("redirector");
+            let sink = TcpListener::bind("127.0.0.1:0").expect("sink");
+            sink.set_nonblocking(true).expect("nonblocking");
+            let sink_url = format!("http://{}/sink", sink.local_addr().expect("sink addr"));
+            let origin = format!("http://{}", redirector.local_addr().expect("origin addr"));
+            let server = answer_once(
+                redirector,
+                format!("{status} Redirect\r\nLocation: {sink_url}"),
+                RESULT_TRUE.to_owned(),
+            );
+            let result = RingRpcClient::new(&origin)
+                .expect("client")
+                .call::<bool>(RING_STATUS, json!({}));
+            server.join().expect("server");
+            assert!(result.is_err(), "status {status} must fail");
+            assert!(
+                sink.accept().is_err(),
+                "status {status} must not follow redirect"
+            );
+        }
+    }
+
+    #[test]
+    fn list_salt_keeps_both_owner_and_ring_salt_when_present() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let owner_salt = [0x11; 32];
+        let ring_salt = [0x22; 32];
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": GetListSaltResponse {
+                list_salt: Some(Hash(owner_salt)),
+                ring_salt: Some(Hash(ring_salt)),
+            }
+        })
+        .to_string();
+        let server = answer_once(listener, "200 OK".to_owned(), body);
+        let writer = solana_keypair::Keypair::new();
+        let target = ReadTarget {
+            cluster: [1; 32],
+            service: SERVICE,
+            ring: Address::new_from_array([2; 32]),
+        };
+        let salt = RingRpcClient::new(&url)
+            .expect("client")
+            .list_salt(target, Address::new_from_array([3; 32]), &writer)
+            .expect("list salt");
+        server.join().expect("server");
+        assert_eq!(
+            salt,
+            OwnerListSalts {
+                list_salt: Some(owner_salt),
+                ring_salt: Some(ring_salt),
+            }
+        );
     }
 }

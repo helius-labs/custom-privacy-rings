@@ -1,10 +1,10 @@
-use custom_ring_interface::stream::StreamError;
 use solana_signature::Signature;
 use spr_api::BlockingInsideRuntime;
 use spr_client::ClientError;
 use thiserror::Error;
 use zolana_ring_indexer::rpc::RingRpcError;
 use zolana_ring_keys::RingKeyError;
+use zolana_ring_keys::StreamError;
 use zolana_ring_transaction::RingRailError;
 
 use crate::RingIndexerError;
@@ -282,7 +282,9 @@ pub enum AnonymousError {
     UnknownSenderClaim,
     #[error("a history page is out of order or repeats a row")]
     InvalidHistoryPage,
-    #[error("a counter update may not move a stored scan position or watermark")]
+    #[error(
+        "a history update may not lower a counter or move a stored scan position or watermark"
+    )]
     ScanProgressMoved,
     #[error("wallet history changed during the scan")]
     ScanHistoryChanged,
@@ -290,8 +292,6 @@ pub enum AnonymousError {
     WalletDocument(String),
     #[error("a view tag counter passed u64")]
     CounterOverflow,
-    #[error("the recipient's viewing key agrees on no shared secret")]
-    RecipientKeyNotContributory,
     #[error("the sender's auditor stream is unavailable")]
     SenderAudit(#[source] Box<AuditError>),
 }

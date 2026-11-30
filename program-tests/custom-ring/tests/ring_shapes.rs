@@ -1,13 +1,15 @@
 //! Every transfer shape of the five basic rails settles or is refused before proving as too large.
 //! Every catalog key lands one real proof at the least load selecting it, its full capacity apart.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    fmt,
+    str::FromStr,
+    sync::{Arc, Mutex},
+};
 
 use super::*;
 use custom_ring_interface::{
-    key_catalog::{
-        ApplyMode, FrameKey, RingCircuit, RingKey, TransferShape, RING_KEYS, TRANSFER_SHAPES,
-    },
+    key_catalog::{ApplyMode, FrameKey, RingCircuit, TransferShape, TRANSFER_SHAPES},
     ParsedTransact, TRANSFER_OUTPUT_CAPACITIES,
 };
 use custom_ring_test_validator::{
@@ -17,6 +19,7 @@ use custom_ring_test_validator::{
 use spr_api::{ApiError, HttpClient, HttpFuture, HttpRequest};
 use spr_client::{Shape, SPP_SUPPORTED_SHAPES};
 use spr_test_utils::wallet::create_associated_token_account;
+use zolana_ring_client::{RingKey, TransferKeyRow, RING_KEYS};
 use zolana_ring_keys::ListSaltHolder;
 
 /// The prover holds one key's cache at a time, a restart drops it when the next key differs.
@@ -62,6 +65,102 @@ fn grouped<T, K: PartialEq + Copy>(
         .collect()
 }
 
+const SWEEP_PART: &str = "RING_SWEEP_PART";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepPart {
+    Whole,
+    Keys,
+    Shapes(ShapePart),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShapePart {
+    /// Zero based.
+    index: usize,
+    of: usize,
+}
+
+impl SweepPart {
+    fn from_env() -> Result<Self> {
+        match std::env::var(SWEEP_PART) {
+            Err(std::env::VarError::NotPresent) => Ok(Self::Whole),
+            value => value.with_context(|| format!("read {SWEEP_PART}"))?.parse(),
+        }
+    }
+}
+
+impl FromStr for SweepPart {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value == "keys" {
+            return Ok(Self::Keys);
+        }
+        value
+            .split_once('/')
+            .and_then(|(number, of)| {
+                Some(ShapePart {
+                    index: ordinal(number)?.checked_sub(1)?,
+                    of: ordinal(of)?,
+                })
+            })
+            .filter(|part| part.index < part.of)
+            .map(Self::Shapes)
+            .with_context(|| {
+                format!("{SWEEP_PART} {value:?} is neither keys nor <k>/<n> with 1 <= k <= n")
+            })
+    }
+}
+
+impl fmt::Display for SweepPart {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Whole => formatter.write_str("whole"),
+            Self::Keys => formatter.write_str("keys"),
+            Self::Shapes(part) => write!(formatter, "{}/{}", part.index + 1, part.of),
+        }
+    }
+}
+
+impl ShapePart {
+    /// Positions interleave, each part takes a similar mix of cheap and costly shapes.
+    fn select<T>(self, grouped: Vec<T>) -> Vec<T> {
+        grouped
+            .into_iter()
+            .skip(self.index)
+            .step_by(self.of)
+            .collect()
+    }
+}
+
+/// Digits alone, `usize::from_str` takes a sign.
+fn ordinal(digits: &str) -> Option<usize> {
+    Some(digits)
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))?
+        .parse()
+        .ok()
+}
+
+fn sweep_shapes(column: Column) -> Vec<Keyed<Shape, Option<TransferShape>>> {
+    let rail = column.rail();
+    grouped(
+        SPP_SUPPORTED_SHAPES
+            .into_iter()
+            .filter(|shape| column.keyed(*shape)),
+        |shape| {
+            FrameKey {
+                rail,
+                inputs: shape.n_inputs(),
+                outputs: shape.n_outputs(),
+                spends_default_ring: false,
+                wide: false,
+            }
+            .shape()
+        },
+    )
+}
+
 /// Merge widths whose full nullifier list fits one v1 transaction.
 const MERGE_WIDTHS: [usize; 2] = [8, 24];
 const UTXO_AMOUNT: u64 = 1_000_000;
@@ -81,7 +180,7 @@ const TRANSFER_KEY_PREFIX: &str = "custom-ring-transfer-";
 
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../sdk-libs/sdk/src/tests/operations/size_pins.rs"
+    "/../../sdk-libs/client/src/tests/transfer/pipeline/size_pins.rs"
 ));
 
 fn pinned_bytes(rail: Measured, n_in: usize, n_out: usize) -> Option<usize> {
@@ -135,7 +234,7 @@ impl Column {
     }
 
     fn keyed(self, shape: Shape) -> bool {
-        self != Self::Salted && custom_ring_sdk::shape_keyed(self.rail(), shape)
+        self != Self::Salted && zolana_ring_client::shape_keyed(self.rail(), shape)
     }
 
     /// One proof per key the column owns, each at the least load selecting it.
@@ -431,11 +530,6 @@ fn widest_spp_inputs(shape: TransferShape) -> usize {
         .unwrap_or(1)
 }
 
-/// The input cap of an anonymous sixteen output payout.
-fn sixteen_output_payouts(spend: Spend, shape: TransferShape) -> Option<usize> {
-    (spend.rail() == RingRail::Anonymous && shape.outputs == 16).then_some(2)
-}
-
 fn past_narrow_legs(wide: TransferShape) -> Result<usize> {
     let narrow = narrow_key(wide.outputs).context("a narrow key of its width")?;
     Ok(usize::from(narrow.withdrawals) + 1)
@@ -715,24 +809,12 @@ impl<'a> ColumnSetup<'a> {
 }
 
 impl ShapeRing<'_> {
-    fn sweep(&self, coverage: &mut Coverage) -> Result<()> {
-        let (mut settled, mut too_large) = (Vec::new(), Vec::new());
-        let rail = self.column.rail();
-        let shapes = grouped(
-            SPP_SUPPORTED_SHAPES
-                .into_iter()
-                .filter(|shape| self.column.keyed(*shape)),
-            |shape| {
-                FrameKey {
-                    rail,
-                    inputs: shape.n_inputs(),
-                    outputs: shape.n_outputs(),
-                    spends_default_ring: false,
-                    wide: false,
-                }
-                .shape()
-            },
-        );
+    fn sweep(
+        &self,
+        shapes: Vec<Keyed<Shape, Option<TransferShape>>>,
+        coverage: &mut Coverage,
+    ) -> Result<()> {
+        let mut too_large = Vec::new();
         let mut loaded = LoadedKey::default();
         for shape in shapes {
             loaded.load(shape.key)?;
@@ -743,18 +825,18 @@ impl ShapeRing<'_> {
                 spend: Spend::Rail(self.column.rail()),
                 legs: Vec::new(),
             };
-            match self.settle(transfer, coverage)? {
-                Settlement::Settled => settled.push(shape),
-                Settlement::TooLarge(_) => too_large.push(shape),
+            if let Settlement::TooLarge(_) = self.settle(transfer, coverage)? {
+                too_large.push(shape);
             }
         }
         println!("RING_SHAPES {:?} too_large={too_large:?}", self.column);
+        // A part answers for the widest shapes it runs.
         let unfit: Vec<Shape> = self
             .column
             .widest()
             .iter()
             .copied()
-            .filter(|shape| !settled.contains(shape))
+            .filter(|shape| too_large.contains(shape))
             .collect();
         ensure!(
             unfit.is_empty(),
@@ -778,9 +860,10 @@ impl ShapeRing<'_> {
         for case in grouped(cases, |case| case.key) {
             loaded.load(case.key)?;
             let case = case.item;
-            let inputs = match case.spends_default_ring() {
-                true => self.default_ring_notes(LegKind::Sol, case.notes)?,
-                false => self.utxos(case.notes)?,
+            let inputs = if case.spends_default_ring() {
+                self.default_ring_notes(LegKind::Sol, case.notes)?
+            } else {
+                self.utxos(case.notes)?
             };
             let transfer = ShapeTransfer {
                 shape: case.shape,
@@ -966,20 +1049,15 @@ impl ShapeRing<'_> {
         let mut unspent: HashMap<(LegKind, usize), Vec<WalletUtxo>> = HashMap::new();
         for shape in family.shapes() {
             let most = usize::from(shape.withdrawals);
-            let fewest = match wide_key(shape) {
-                true => past_narrow_legs(shape)?,
-                false => 0,
+            let fewest = if wide_key(shape) {
+                past_narrow_legs(shape)?
+            } else {
+                0
             };
             restart_prover()?;
-            // Anonymous sixteen output payouts stop at 2x16, the user's limit on the 4x16 key.
-            let payout_cap = sixteen_output_payouts(spend, shape);
             for kind in [LegKind::Sol, LegKind::Spl] {
                 let mut settled_legs = 0;
-                let counts = match payout_cap {
-                    Some(cap) => [1, cap],
-                    None => [1, widest_spp_inputs(shape)],
-                };
-                for count in counts {
+                for count in [1, widest_spp_inputs(shape)] {
                     let notes = match unspent.remove(&(kind, count)) {
                         Some(notes) => notes,
                         None => self.spendable(family, kind, count)?,
@@ -1002,29 +1080,12 @@ impl ShapeRing<'_> {
                         }
                     }
                 }
-                if payout_cap.is_some() {
-                    // 1. The key's full input width is refused before proving at no leg.
-                    let past = usize::from(shape.inputs);
-                    let notes = self.spendable(family, kind, past)?;
-                    let refused = self.settle(
-                        ShapeTransfer {
-                            shape: Shape::new(past, shape.outputs.into()),
-                            inputs: notes.clone(),
-                            spend,
-                            legs: Vec::new(),
-                        },
-                        coverage,
-                    )?;
-                    ensure!(
-                        matches!(refused, Settlement::TooLarge(_)),
-                        "{family:?} {kind:?} {past}x{} must be refused",
-                        shape.outputs
-                    );
-                    unspent.insert((kind, past), notes);
-                    // 2. An SPL leg's accounts carry a sixteen output frame past the byte ceiling.
-                    if kind == LegKind::Spl {
-                        continue;
-                    }
+                // An SPL leg's accounts can carry an anonymous sixteen output frame past the byte ceiling.
+                if spend.rail() == RingRail::Anonymous
+                    && shape.outputs == 16
+                    && kind == LegKind::Spl
+                {
+                    continue;
                 }
                 ensure!(
                     settled_legs != 0,
@@ -1498,24 +1559,29 @@ impl ShapeRing<'_> {
                 let recipients = payments
                     .map(|_| ShieldedKeypair::new_ed25519())
                     .collect::<Result<Vec<_>, _>>()?;
+                let payees: Vec<&ShieldedKeypair> = recipients.iter().collect();
                 EnrollOwners {
                     ring: self.ring,
-                    owners: &recipients.iter().collect::<Vec<_>>(),
+                    owners: &payees,
                     env,
                 }
                 .send()?;
+                let tags = fresh_wallet_tags(sender)?;
                 // The recipients' apply moves the tracking root, the indexer serves it a projection later.
                 wait_for("the ring indexer to serve the applied roots", || {
                     let mut anonymous = owner_transfer(transaction(env.payer.pubkey())?)?
-                        .with_anonymous_signer(&sender.signing_key);
+                        .with_anonymous_signer(&sender.signing_key)
+                        .with_tags(tags.clone());
                     for recipient in &recipients {
-                        anonymous = anonymous.with_payment(custom_ring_sdk::AnonymousPayment {
-                            to: ring_address(recipient, program)?,
-                            asset: env.assets.mint(&asset)?,
-                            amount,
-                            reply: None,
-                            data: custom_ring_sdk::NoteData::default(),
-                        })?;
+                        anonymous =
+                            anonymous.with_payment(zolana_ring_client::AnonymousPayment {
+                                to: ring_address(recipient, program)?,
+                                asset: env.assets.mint(&asset)?,
+                                amount,
+                                reply: None,
+                                data: zolana_ring_client::NoteData::default(),
+                                request_tag: None,
+                            })?;
                     }
                     Ok(match env.run(anonymous.with_shape(shape)?.prove(client)) {
                         Err(error) if error.is_projection_lag() => Probe::Retry(error.into()),
@@ -1538,6 +1604,7 @@ impl ShapeRing<'_> {
                             recipient,
                             asset: SOL_MINT,
                             amount,
+                            tag: Some(recipient.viewing_pubkey.u()),
                         })
                         .collect(),
                 })
@@ -1750,32 +1817,51 @@ fn sweep_salted() -> Result<()> {
 }
 
 fn sweep(column: Column) -> Result<()> {
-    configured(column, |ring, coverage| {
-        ring.sweep(coverage)?;
-        ring.catalog_keys(coverage)?;
-        match column {
-            Column::Anonymous | Column::Salted => {}
-            Column::Delegate => ring.sixteen_outputs_refused()?,
-            Column::Confidential => ring.in_proof_owners(coverage)?,
-            Column::ConfidentialPolicy => {
-                ring.in_proof_owners(coverage)?;
-                ring.wide_withdrawals(coverage)?;
-                ring.spl_withdrawals(coverage)?;
-            }
-            Column::AnonymousPolicy => {
-                ring.wide_withdrawals(coverage)?;
-                ring.spl_withdrawals(coverage)?;
-            }
+    let part = SweepPart::from_env()?;
+    let shapes = match part {
+        SweepPart::Whole => sweep_shapes(column),
+        SweepPart::Keys => Vec::new(),
+        SweepPart::Shapes(share) => share.select(sweep_shapes(column)),
+    };
+    println!(
+        "RING_SWEEP_PART {column:?} part={part} shapes={}",
+        shapes.len()
+    );
+    configured(column, |ring, coverage| match part {
+        SweepPart::Whole => {
+            ring.sweep(shapes, coverage)?;
+            key_phases(ring, coverage)
         }
-        if matches!(
-            column,
-            Column::Anonymous | Column::Confidential | Column::Delegate
-        ) {
-            ring.merges(coverage)?;
-        }
-        coverage.assert_column_keys(column);
-        Ok(())
+        SweepPart::Keys => key_phases(ring, coverage),
+        SweepPart::Shapes(_) => ring.sweep(shapes, coverage),
     })
+}
+
+fn key_phases(ring: &ShapeRing<'_>, coverage: &mut Coverage) -> Result<()> {
+    let column = ring.column;
+    ring.catalog_keys(coverage)?;
+    match column {
+        Column::Anonymous | Column::Salted => {}
+        Column::Delegate => ring.sixteen_outputs_refused()?,
+        Column::Confidential => ring.in_proof_owners(coverage)?,
+        Column::ConfidentialPolicy => {
+            ring.in_proof_owners(coverage)?;
+            ring.wide_withdrawals(coverage)?;
+            ring.spl_withdrawals(coverage)?;
+        }
+        Column::AnonymousPolicy => {
+            ring.wide_withdrawals(coverage)?;
+            ring.spl_withdrawals(coverage)?;
+        }
+    }
+    if matches!(
+        column,
+        Column::Anonymous | Column::Confidential | Column::Delegate
+    ) {
+        ring.merges(coverage)?;
+    }
+    coverage.assert_column_keys(column);
+    Ok(())
 }
 
 #[test]
@@ -1873,4 +1959,63 @@ fn sanity_wide_withdrawal_heap_sentinel() -> Result<()> {
             coverage,
         )
     })
+}
+
+#[test]
+fn every_keyed_shape_runs_in_one_sweep_part() -> Result<()> {
+    let columns = [
+        Column::Confidential,
+        Column::ConfidentialPolicy,
+        Column::Anonymous,
+        Column::AnonymousPolicy,
+        Column::Delegate,
+        Column::Salted,
+    ];
+    let items = |keyed: Vec<Keyed<Shape, _>>| -> Vec<Shape> {
+        keyed.into_iter().map(|shape| shape.item).collect()
+    };
+    for column in columns {
+        let listed = items(sweep_shapes(column));
+        for of in 1..=6 {
+            let parts = (1..=of)
+                .map(|number| match format!("{number}/{of}").parse()? {
+                    SweepPart::Shapes(part) => Ok(items(part.select(sweep_shapes(column)))),
+                    other => Err(anyhow!("{number}/{of} parsed as {other}")),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut joined = parts.concat();
+            joined.sort_by_key(|shape| listed.iter().position(|listed| listed == shape));
+            assert_eq!(joined, listed, "{column:?} split {of} ways");
+            for shape in listed.iter().chain(column.widest()) {
+                let holders = parts.iter().filter(|part| part.contains(shape)).count();
+                assert_eq!(
+                    holders, 1,
+                    "{column:?} {shape:?} in {holders} of {of} parts"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ring_sweep_part_refuses_malformed_values() -> Result<()> {
+    for value in [
+        "", "0/2", "3/2", "1/0", "a/b", "1/2x", "1/2/3", "+1/2", "whole", "keys ",
+    ] {
+        let refusal = value
+            .parse::<SweepPart>()
+            .err()
+            .with_context(|| format!("{value:?} parsed"))?;
+        assert!(
+            refusal.to_string().contains(&format!("{value:?}")),
+            "{refusal}"
+        );
+    }
+    assert_eq!("keys".parse::<SweepPart>()?, SweepPart::Keys);
+    assert_eq!(
+        "2/3".parse::<SweepPart>()?,
+        SweepPart::Shapes(ShapePart { index: 1, of: 3 })
+    );
+    Ok(())
 }

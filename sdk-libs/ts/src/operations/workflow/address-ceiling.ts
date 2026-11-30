@@ -6,14 +6,8 @@ import {
   type Bytes33,
   type Instruction,
 } from "@heliuslabs/spr/interface";
-import {
-  equalBytes,
-  isZero,
-  nullifierPdaAddress,
-  ZERO_NULLIFIER_PK,
-} from "@heliuslabs/spr/internal";
+import { equalBytes, isZero, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import type { ShieldedPublicKey } from "@heliuslabs/spr/keypair";
-import type { ProofInputUtxo } from "@heliuslabs/spr/transaction";
 
 import { RingError } from "../../protocol/error.js";
 import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
@@ -31,6 +25,7 @@ import {
   transactionSize,
   type TransactionSize,
 } from "./compile.js";
+import { defined } from "../../protocol/defined.js";
 
 const ZERO_POLICY: RingTransactConfig = Object.freeze({
   auditorPubkey: new Uint8Array(33) as Bytes33,
@@ -96,19 +91,6 @@ export type CeilingDecision =
       addresses: number;
     }>;
 
-export async function spentInputOf(input: ProofInputUtxo, tree: Address): Promise<SpentInput> {
-  const { utxo } = input;
-  return Object.freeze({
-    owner: utxo.owner,
-    asset: utxo.asset,
-    nullifierPublicKey: input.nullifierPublicKey,
-    ...(input.dataHash === undefined ? {} : { dataHash: input.dataHash }),
-    ...(utxo.ringProgramId === undefined ? {} : { ringProgramId: utxo.ringProgramId }),
-    treeId: input.treeId,
-    nullifierPda: await nullifierPdaAddress(tree, input.nullifier()),
-  });
-}
-
 /** Rust `TransactionFit`, the one acceptance rule of a final transaction, refusing CPI bytes, then signatures, instructions, bytes, addresses. */
 export const TransactionFit = Object.freeze({
   of(instruction: Instruction, signers: FitSigners, budget: FitBudget): Fit {
@@ -134,15 +116,11 @@ export function decideAddressCeiling(
   const { inputs, instruction, payer } = input;
   const signers: FitSigners = {
     payer,
-    ...(input.setupInstructions === undefined
-      ? {}
-      : { setupInstructions: input.setupInstructions }),
+    ...defined({ setupInstructions: input.setupInstructions }),
   };
   const budget: FitBudget = {
     computeUnitLimit: input.computeUnitLimit,
-    ...(input.priorityFeeLamports === undefined
-      ? {}
-      : { priorityFeeLamports: input.priorityFeeLamports }),
+    ...defined({ priorityFeeLamports: input.priorityFeeLamports }),
   };
   try {
     const fit = TransactionFit.of(instruction, signers, budget);
@@ -201,9 +179,7 @@ function compiled(form: Instruction, signers: FitSigners, budget: FitBudget): Tr
   return transactionSize({
     ...budget,
     feePayer: signers.payer,
-    ...(signers.setupInstructions === undefined
-      ? {}
-      : { setupInstructions: signers.setupInstructions }),
+    ...defined({ setupInstructions: signers.setupInstructions }),
     instructions: [form],
   });
 }
@@ -255,7 +231,7 @@ function accept(
     signatures,
     bytes: size.bytes,
     addresses: size.addresses,
-    ...(cpiBytes === undefined ? {} : { cpiBytes }),
+    ...defined({ cpiBytes }),
     setup: setupEffect({ form, signers, budget, size, signatures }),
   });
 }
@@ -338,7 +314,7 @@ function mergeGroups(inputs: readonly SpentInput[], capacity: number): readonly 
           owner: head.owner,
           asset: head.asset,
           nullifierPublicKey: head.nullifierPublicKey,
-          ...(head.ringProgramId === undefined ? {} : { ringProgramId: head.ringProgramId }),
+          ...defined({ ringProgramId: head.ringProgramId }),
           treeId: head.treeId,
           inputs: Object.freeze(run),
         }),

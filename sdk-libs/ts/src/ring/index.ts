@@ -60,6 +60,7 @@ export {
   RingInstructionTag,
   clearRingCoSignerInstruction,
   initializeRingInstruction,
+  recordsCreationTransaction,
   ringComputeUnitLimit,
   setRingCoSignerInstruction,
   setRingDelegateInstruction,
@@ -76,6 +77,10 @@ export type {
   RingSharedSource,
 } from "../operations/management/admin.js";
 export { buildRingUpdatePolicyTransaction } from "../operations/management/policy-admin.js";
+export {
+  createRingRecords,
+  type RingRecordsClient,
+} from "../operations/management/ring-records.js";
 export type {
   RingPolicyAdminClient,
   RingUpdatePolicyTransactionParams,
@@ -108,8 +113,8 @@ export {
   AUTHORITY_WRITABLE_LISTS,
   MEMBER_WRITABLE_LISTS,
   listWrite,
-} from "../operations/management/record-writes.js";
-export type { ListWrite } from "../operations/management/record-writes.js";
+} from "../protocol/membership/record-writes.js";
+export type { ListWrite } from "../protocol/membership/record-writes.js";
 export {
   AuthorityRecordUpdate,
   WalletRecordUpdate,
@@ -160,19 +165,13 @@ export {
   signingKeySpendSigner,
 } from "../operations/payments/anonymous.js";
 export {
-  PENDING_RETENTION,
   StreamCounter,
+  TAG_WINDOW,
+  TransferTags,
   ViewingHistory,
   ViewingKeyEntry,
 } from "../state/viewing-history.js";
 export type { AdvancedTag, RingPosition } from "../state/viewing-history.js";
-export { plainTagFrame, scanWorkerMatcher } from "../state/anonymous-scan.js";
-export type {
-  PlainTagFrame,
-  ScanWorkerReply,
-  ScanWorkerRequest,
-  ScanWorkerResponse,
-} from "../state/anonymous-scan.js";
 export { AnonymousWallet } from "../state/anonymous-wallet.js";
 export type { AnonymousNoteState, PendingClaim } from "../state/anonymous-wallet.js";
 export {
@@ -191,16 +190,13 @@ export type {
   SentCheck,
   SentPayment,
 } from "../state/anonymous-sync.js";
-export type { PlannedPayment } from "../operations/payments/output-rail.js";
+export type { PlannedPayment } from "../protocol/transaction/anonymous-plan.js";
 export { ringNoteCodec, syncRingWallet } from "../state/ring-sync.js";
 export type { RingNoteCodecInput, RingSyncClient, RingSyncInput } from "../state/ring-sync.js";
 export { LocalRingKeys, isRingKeys, ringWalletKeys } from "../state/ring-keys.js";
 export type {
   RingDeliveryRequest,
   RingKeys,
-  RingTagFrame,
-  RingTagKind,
-  RingTagProbe,
   ViewTagRequest,
   ViewTagStream,
 } from "../state/ring-keys.js";
@@ -269,6 +265,7 @@ export type {
 } from "../protocol/membership/approval-totals.js";
 export {
   AllowedNullifiers,
+  SourceSpends,
   VerifiedRelayMessage,
   decodeApprovalOpening,
   decodeRelayFunderTerms,
@@ -279,12 +276,12 @@ export {
   type ApprovalLimit,
   type CoSignerRule,
   type DelegateRequester,
-  type DelegateRingConfig,
   type ExactApproval,
-  type FundedLeg,
+  type PublicLeg,
   type RelayFunderTerms,
   type RelayTransferTerms,
   type RequestedAuthorityTransfer,
+  type SlotCommitment,
   type SlotOpening,
   type TokenAccountCreate,
 } from "../rpc/relay-message.js";
@@ -427,11 +424,9 @@ export {
   auditRingTransaction,
   auditedUtxos,
   auditorMessage,
-  hasUnknownAssets,
   knownUtxoHash,
   openRingTransfer,
   openedUtxo,
-  recoverTransactionViewingKey,
   resolveKnownUtxo,
   resolveRingOwners,
   unresolvedOwners,
@@ -577,8 +572,6 @@ export type {
   RingAuditedUtxo,
   RingAuditedUtxosPage,
   RingAuditorKey,
-  RingDeposit,
-  RingDepositsPage,
   RingKeyMode,
   RingPagedRead,
   RingReaderGrantMode,
@@ -620,8 +613,8 @@ export {
   readerKeyMember,
   readerKeyRecordKey,
   readerKeyToString,
-} from "../operations/management/reader-access.js";
-export type { ReaderKey } from "../operations/management/reader-access.js";
+} from "../protocol/membership/reader-access.js";
+export type { ReaderKey } from "../protocol/membership/reader-access.js";
 export { createPasskey, passkeyReader, type Passkey } from "../crypto/keys/passkey.js";
 export {
   OWNER_GRANT_TAG,
@@ -668,8 +661,14 @@ export {
 export {
   committedRingListKey,
   privateListKey,
+  privateRevocationKeys,
   publicListKey,
   ringListKey,
+} from "../protocol/membership/private-list.js";
+export type {
+  OwnerListSalts,
+  OwnerListTags,
+  PrivateListTarget,
 } from "../protocol/membership/private-list.js";
 export { listSaltOf, listTagOf } from "../crypto/keys/list-salt.js";
 export {
@@ -690,7 +689,6 @@ export {
 export type { TransactionSize } from "../operations/workflow/compile.js";
 export {
   decideAddressCeiling,
-  spentInputOf,
   TransactionFit,
   type CeilingDecision,
   type Fit,
@@ -700,7 +698,7 @@ export {
   type SetupEffect,
   type SpentInput,
 } from "../operations/workflow/address-ceiling.js";
-export type { RingListSalt } from "../proof/policy-proof.js";
+export type { RingListSalt } from "../protocol/membership/policy.js";
 export type { RingPublicSpend } from "../operations/payments/transfer.js";
 export type { RingMergeSealer } from "../crypto/audit/merge-disclosure.js";
 export {
@@ -732,8 +730,8 @@ export {
   checkCoOwnerKeys,
   ringSpendAuthority,
   ringSpendTransfer,
-  type CoOwner,
 } from "../operations/payments/ring-spend.js";
+export { type CoOwner } from "../protocol/ring-rpc/relay-proof-inputs.js";
 export { noteNullifierPublicKey, ringProofInput } from "../operations/workflow/selection.js";
 export { RECOVERY_DIAGNOSTIC_SAMPLES } from "../state/recovery-session.js";
 export type { RecoveryCoverage, RecoveryWallet } from "../state/recovery-session.js";

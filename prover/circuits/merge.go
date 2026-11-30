@@ -27,8 +27,6 @@
 // reads both ciphertexts from the ring instruction that called SPP in the confirmed transaction, and
 // the statement alone binds those bytes. The record's label CRING/mro keeps a merge record apart from a
 // transfer record under one key pair.
-//
-// Read after shared/envelope.go, audit/record.go, registry/tracking.go. Read before ../ring/ring.go.
 
 package circuits
 
@@ -46,11 +44,7 @@ import (
 	transaction "github.com/helius-labs/zolana/prover/server/circuits/spp_transaction/shared"
 )
 
-const (
-	MergeRecordLen = audit.MergeRecordLen
-	// MergeEnvelopeLen mirrors MERGE_ENVELOPE_LEN.
-	MergeEnvelopeLen = audit.EnvelopeKeyLen + audit.KeyLen
-)
+const MergeRecordLen = audit.MergeRecordLen
 
 // MergeCircuit binds a ring's SPP merge output to a record its owner and its auditor open, SPP's proof ties every input to that owner, asset and sum.
 type MergeCircuit struct {

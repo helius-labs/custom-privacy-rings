@@ -1,3 +1,4 @@
+use crate::FrameEncode;
 use solana_address::Address;
 use solana_signature::Signature;
 use solana_transaction_status_client_types::EncodedConfirmedTransactionWithStatusMeta;
@@ -129,7 +130,7 @@ fn stack_height_without_a_parent_is_an_error() {
     ));
 }
 
-/// The pinned client decodes no version 0 transaction, its loaded addresses are refused.
+/// Only version 1 is read, a table or a loaded address would move every account index.
 #[test]
 fn a_lookup_table_transaction_is_refused() {
     let payer = Address::new_from_array([1u8; 32]);
@@ -187,39 +188,58 @@ fn a_lookup_table_transaction_is_refused() {
         },
         "version": 0
     });
-    let parse = |json: &serde_json::Value| {
-        let transaction: EncodedConfirmedTransactionWithStatusMeta =
-            serde_json::from_value(json.clone()).expect("rpc shape");
-        confirmed_origin(transaction, 0, RING)
-    };
-    assert!(matches!(
-        parse(&json),
-        Err(AuditError::Client(ClientError::AddressLookupTable))
-    ));
-    let origins = ConfirmedRingOrigins {
-        signature: Signature::from([6; 64]),
-        transaction: serde_json::from_value(json.clone()).unwrap(),
-        ring: RING,
-    }
-    .read()
-    .unwrap();
-    assert_eq!(origins.keys().copied().collect::<Vec<_>>(), [0]);
-    assert_eq!(origins[&0].pool_accounts, [OTHER]);
-    assert_eq!(origins[&0].signers, [payer]);
-    for loaded in [
-        serde_json::json!({"writable": [OTHER.to_string()], "readonly": []}),
-        serde_json::json!({"writable": [], "readonly": []}),
-        serde_json::Value::Null,
-    ] {
-        let mut missing = json.clone();
-        missing["meta"]["loadedAddresses"] = loaded;
-        assert!(ConfirmedRingOrigins {
+    let read = |json: &serde_json::Value| {
+        ConfirmedRingOrigins {
             signature: Signature::from([6; 64]),
-            transaction: serde_json::from_value(missing).unwrap(),
+            transaction: serde_json::from_value(json.clone()).expect("rpc shape"),
             ring: RING,
         }
         .read()
-        .is_err());
+        .map(drop)
+    };
+    let origin = |json: &serde_json::Value| {
+        confirmed_origin(
+            serde_json::from_value(json.clone()).expect("rpc shape"),
+            0,
+            RING,
+        )
+        .map(drop)
+    };
+    let mut version_one = json.clone();
+    version_one["version"] = 1.into();
+    let mut loaded_only = version_one.clone();
+    loaded_only["transaction"]["message"]["addressTableLookups"] = serde_json::json!([]);
+    let mut table_only = version_one.clone();
+    table_only["meta"]["loadedAddresses"] = serde_json::json!({"writable": [], "readonly": []});
+    let mut no_table = table_only.clone();
+    no_table["transaction"]["message"]["addressTableLookups"] = serde_json::json!([]);
+    let mut legacy = no_table.clone();
+    legacy["version"] = "legacy".into();
+    let mut unversioned = no_table.clone();
+    unversioned.as_object_mut().unwrap().remove("version");
+    let mut version_zero = no_table.clone();
+    version_zero["version"] = 0.into();
+    assert!(!matches!(
+        read(&no_table),
+        Err(AuditError::InvalidConfirmedEvent(_))
+    ));
+    for refused in [
+        &json,
+        &version_one,
+        &loaded_only,
+        &table_only,
+        &legacy,
+        &unversioned,
+        &version_zero,
+    ] {
+        assert!(matches!(
+            read(refused),
+            Err(AuditError::InvalidConfirmedEvent(_))
+        ));
+        assert!(matches!(
+            origin(refused),
+            Err(AuditError::InvalidConfirmedEvent(_))
+        ));
     }
 }
 
@@ -290,7 +310,8 @@ fn event_ordinals_separate_two_origins_in_one_transaction() {
                     ]
                 }
             ]
-        }
+        },
+        "version": 1
     });
     let origins = ConfirmedRingOrigins {
         signature,
@@ -624,7 +645,8 @@ fn withdrawing_transaction(
                     ]
                 }
             ]
-        }
+        },
+        "version": 1
     });
     serde_json::from_value(json).expect("rpc shape")
 }
@@ -1045,11 +1067,9 @@ fn merge_proof() -> custom_ring_interface::CustomRingProof {
     }
 }
 
-fn record_merge_group() -> (
-    InstructionGroup,
-    custom_ring_interface::CustomRingMergeIxData,
-) {
-    use custom_ring_interface::{CustomRingMergeIxData, SealedMergeRecord};
+fn record_merge_group() -> (InstructionGroup, crate::CustomRingMergeIxData) {
+    use crate::CustomRingMergeIxData;
+    use crate::SealedMergeRecord;
     use spr_interface::instruction::instruction_data::merge_ring::MergeRingIxData;
     let (mut group, _) = confirmed_merge_fixture();
     let spp = MergeRingIxData::deserialize(&group.inner[0].data[1..]).unwrap();
@@ -1211,18 +1231,25 @@ fn origin_of_frame(
         utxo_tree_root_index: 0,
         nullifier_tree_root_index: 0,
     };
+    let authorization = if in_proof {
+        RailAuthorization::ConfidentialInProof(InProofOwner {
+            owner: zero,
+            commitment: zero,
+            commitment_pok: zero,
+        })
+    } else {
+        RailAuthorization::ConfidentialSigner
+    };
     let mut data = RingTransactData {
-        rail: RingRail::Confidential,
+        authorization,
         n_in: 1,
         n_out: 2,
         proof: &proof,
         tracking_revision: Default::default(),
-        own_revision: None,
-        policy: None,
+        named_roots: NamedRoots::TrackingOnly,
         spl_withdrawal_owners: &[],
         approval: Default::default(),
         no_spend: false,
-        public_owners: false,
         expiry_unix_ts: 0,
         tx_viewing_u: &zero,
         salt: &[0; 16],
@@ -1233,17 +1260,10 @@ fn origin_of_frame(
         wide_owners: false,
         outputs: vec![output, output],
         replies: None,
-        sender: None,
         envelope: &[],
         recipient_keys: &keys,
         vouched: false,
         private_tx_hash: &zero,
-        anonymous: None,
-        in_proof_owner: in_proof.then_some(InProofOwner {
-            owner: &zero,
-            commitment: &zero,
-            commitment_pok: &zero,
-        }),
         spp_proof: &groth16,
         nullifiers: &nullifiers,
         input_trees: InputTrees::One(context),

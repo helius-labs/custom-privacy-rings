@@ -17,13 +17,14 @@ import {
   type TrackingOpening,
   type TrackingRecord,
 } from "../membership/tracking.js";
-import { MAX_RING_MEMBER_BATCH } from "./indexer-limits.js";
+import { MAX_RING_MEMBER_BATCH } from "./indexer-codec.js";
+import { schemaWire } from "../wire-primitives.js";
+import { defined } from "../defined.js";
 
 const { array, context, object, wireInteger } = indexerCodec;
+const { u64 } = schemaWire;
 const { checkedAddress, checkedBase64, checkedHash, hash, hashBytes, schemaFailure } =
   indexerScalars;
-
-const U64_MAX = (1n << 64n) - 1n;
 
 export interface TrackingOpeningsRequest {
   readonly registry: Address;
@@ -135,7 +136,7 @@ function opening(value: unknown, path: string): ServedTrackingOpening {
   const proofPath = quadPath(row["path"], `${path}.path`);
   return Object.freeze(
     present
-      ? { kind: "present", record, path: proofPath, ...(seal === undefined ? {} : { seal }) }
+      ? { kind: "present", record, path: proofPath, ...defined({ seal }) }
       : { kind: "absent", low: record, path: proofPath },
   );
 }
@@ -219,8 +220,4 @@ function bytes(value: unknown, path: string): Uint8Array {
 
 function field(value: unknown, path: string): Bytes32 {
   return hashBytes(checkedHash(value, path));
-}
-
-function u64(value: unknown, path: string): bigint {
-  return wireInteger(value, path, 0n, U64_MAX);
 }

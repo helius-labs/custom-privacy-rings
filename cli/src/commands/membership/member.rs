@@ -1,11 +1,12 @@
 use anyhow::Result;
 use custom_ring_interface::storage_instruction::EnrollIxData;
-use custom_ring_sdk::{CustomRing, Enroll, EnrollmentRead, RingError};
 use solana_signer::Signer;
 use spr_client::{BlockingIndexer, BlockingRpc};
 use spr_keypair::ShieldedKeypair;
 use spr_transaction::ShieldedKeys;
-use zolana_ring_client::{RegisteredKeys, RingIndexer};
+use zolana_ring_client::{
+    CustomRing, Enroll, EnrollmentRead, RegisteredKeys, RingError, RingIndexer,
+};
 use zolana_ring_keys::ListSaltHolder;
 
 use crate::{line, wait_for, Context, KeyCommand, Probe, Zolana};
@@ -86,15 +87,18 @@ fn register(ctx: &Context, member: &ShieldedKeypair) -> Result<()> {
         }
         .prove(ctx.ring_client()),
     )?;
-    ctx.ring_rpc().submit_enrollment(enrollment.sign(member)?)?;
+    ctx.ring_rpc()?
+        .submit_enrollment(enrollment.sign(member)?)?;
     Ok(())
 }
 
 fn plan(registered: bool, confirm: impl FnOnce() -> Result<bool>) -> Result<Plan> {
-    Ok(match registered {
-        true => Plan::AlreadyRegistered,
-        false if confirm()? => Plan::Enroll,
-        false => Plan::Declined,
+    Ok(if registered {
+        Plan::AlreadyRegistered
+    } else if confirm()? {
+        Plan::Enroll
+    } else {
+        Plan::Declined
     })
 }
 

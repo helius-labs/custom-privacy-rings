@@ -1,7 +1,4 @@
-use custom_ring_interface::{
-    blinding::ring_blinding_seed, ring_body_output, stream::DeliveredSlot, AuditEvidence,
-    AuditStreamLayout, AuditorMessage, EntryRecord, OutputRecord, ParsedTransact, RecordKind,
-};
+use custom_ring_interface::{AuditStreamLayout, AuditorMessage, ParsedTransact, RecordKind};
 use solana_address::Address;
 use solana_signature::Signature;
 use spr_client::ProofInputUtxo;
@@ -13,6 +10,13 @@ use spr_transaction::{
     utxo::{derive_output_blinding_seed, derive_transact_output_blinding, DUMMY_DOMAIN},
     OutputContext, OutputSlot, ShieldedTransaction,
 };
+use zolana_ring_keys::ring_blinding_seed;
+use zolana_ring_keys::ring_body_output;
+use zolana_ring_keys::AuditEvidence;
+use zolana_ring_keys::AuditorMessageRead;
+use zolana_ring_keys::DeliveredSlot;
+use zolana_ring_keys::EntryRecord;
+use zolana_ring_keys::OutputRecord;
 
 use zolana_ring_transaction::{open_recipient_body, published_nullifier_pk, OpenedRecipientBody};
 
@@ -209,12 +213,10 @@ fn parse_message<'a>(
 }
 
 fn check_published(layout: AuditStreamLayout, tx: &ShieldedTransaction) -> Result<(), AuditError> {
-    let consistent =
-        layout.outputs == tx.output_slots.len() && layout.inputs == tx.nullifiers.len();
-    match consistent {
-        true => Ok(()),
-        false => Err(AuditError::DisclosureLayout),
+    if layout.outputs != tx.output_slots.len() || layout.inputs != tx.nullifiers.len() {
+        return Err(AuditError::DisclosureLayout);
     }
+    Ok(())
 }
 
 /// The program keeps the auditor message last, the tag of any earlier message is free frame bytes.
@@ -329,17 +331,18 @@ impl Transfer {
         };
         let rebuilds = published.is_none()
             || opened.commitment(slot.tree_id(), ring)? == Some(slot.commitment());
-        let (utxo, error) = match rebuilds {
-            true => (opened, None),
+        let (utxo, error) = if rebuilds {
+            (opened, None)
+        } else {
             // The record stands under its key, hashes of no commitment stay out of it.
-            false => (
+            (
                 AuditedUtxo {
                     data_hash: None,
                     ring_data_hash: None,
                     ..opened
                 },
-                Some(OutputPayloadErrorKind::Payload),
-            ),
+                Some(OutputPayloadErrorKind::Commitment),
+            )
         };
         Ok(SlotRead {
             opening: Some(match ring {
@@ -361,12 +364,12 @@ impl Transfer {
             ..ProofInputUtxo::default()
         }
         .hash()?;
-        Ok(match commitment == slot.commitment() {
-            true => SlotRead {
-                opening: Some(OutputOpening::Dummy),
-                error: None,
-            },
-            false => SlotRead::refused(OutputPayloadErrorKind::Commitment),
+        if commitment != slot.commitment() {
+            return Ok(SlotRead::refused(OutputPayloadErrorKind::Commitment));
+        }
+        Ok(SlotRead {
+            opening: Some(OutputOpening::Dummy),
+            error: None,
         })
     }
 

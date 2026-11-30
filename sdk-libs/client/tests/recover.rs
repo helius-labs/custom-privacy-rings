@@ -2,11 +2,15 @@
 pub mod history_page;
 #[path = "common/origin.rs"]
 mod origin_fixture;
+#[path = "common/page_window.rs"]
+mod page_window;
 #[path = "common/transfer.rs"]
 pub mod transfer;
 
-use custom_ring_interface::{MergeRecord, OutputRecord, RecordKind, RingMode};
+use custom_ring_interface::{RecordKind, RingMode};
 use std::{cell::Cell, sync::Mutex};
+use zolana_ring_keys::MergeRecord;
+use zolana_ring_keys::OutputRecord;
 
 use solana_address::Address;
 use solana_signature::Signature;
@@ -30,6 +34,7 @@ use zolana_ring_client::{
 use zolana_ring_transaction::{carried_key, record_key, RingAssets};
 
 use history_page::EventsPage;
+use page_window::{page_window, MockPageWindow};
 use transfer::{field, x25519_u, Frame, Output, Publish, Rail, Transfer, UtxoFields};
 
 const RING: Address = Address::new_from_array([42; 32]);
@@ -236,7 +241,6 @@ impl Fixture {
             slots,
             disclosure: &disclosure,
             auditor: &self.auditor.pubkey(),
-            rail,
         });
         transaction.slot = u64::from(self.sequence.get());
         transaction.tx_signature = signature;
@@ -382,7 +386,6 @@ impl Fixture {
             slots: published,
             disclosure: &disclosure,
             auditor: &self.auditor.pubkey(),
-            rail: Rail::Anonymous,
         });
         transaction.slot = u64::from(self.sequence.get());
         transaction.tx_signature = signature;
@@ -475,25 +478,13 @@ impl AsyncRpc for History {
         assert_eq!(options.ring_program_id, RING);
         let mut rows = self.transactions.clone();
         rows.extend(self.additional_history.clone());
-        rows.sort_by_key(history_page::position);
-        rows.retain(|row| {
-            options
-                .pagination_token
-                .is_none_or(|token| history_page::position(row) > token)
-        });
-        let limit = options.limit.map_or(usize::MAX, |limit| limit as usize);
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        Ok(EventsPage {
-            context: Context {
-                block_time: 0,
-                slot: INDEXED,
+        Ok(page_window(
+            self.page(rows),
+            MockPageWindow {
+                token: options.pagination_token,
+                limit: options.limit.map_or(usize::MAX, |limit| limit as usize),
             },
-            output_tree_id: None,
-            rows,
-            more,
-        }
-        .response())
+        ))
     }
     async fn get_shielded_transactions_by_tags(
         &self,
@@ -733,6 +724,27 @@ async fn missing_or_invalid_mandatory_disclosure_never_returns_a_partial_balance
             AuditError::MissingAuditorMessage | AuditError::UnopenedOutput { slot: 0, .. }
         ));
     }
+}
+
+#[tokio::test]
+async fn a_record_that_rebuilds_another_commitment_is_no_refusal() {
+    let fixture = Fixture::new();
+    let exposed = UtxoFields {
+        owner_key: [0x66; 32],
+        nullifier_pk: spr_interface::ZERO_NULLIFIER_PUBKEY,
+        ..UtxoFields::default()
+    };
+    let (held, mut tx) = fixture.encrypt_beside(fixture.output(4), 2, Beside::OtherMember(exposed));
+    tx.output_slots[1].output_context.hash[31] ^= 1;
+    let history = History {
+        transactions: vec![tx],
+        ..Default::default()
+    };
+    let recovered = fixture
+        .run(fixture.recovery(), &history)
+        .await
+        .expect("the slot keeps its proven record");
+    assert_eq!(recovered.utxos, [held]);
 }
 
 #[tokio::test]

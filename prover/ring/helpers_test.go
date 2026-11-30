@@ -12,6 +12,7 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark/backend/groth16"
 	"github.com/consensys/gnark/backend/witness"
+	"github.com/consensys/gnark/constraint"
 	"github.com/consensys/gnark/frontend"
 
 	"github.com/helius-labs/zolana/prover/server/prover/common"
@@ -139,15 +140,19 @@ func (v quadPath) flat() []Field {
 }
 
 func (v enrollmentView) request() any {
-	e := v.Entry
 	return TrackingWrite{
-		Member: e.Member, NullifierPk: e.NullifierPk, CtHash: e.CtHash, ListTag: e.ListTag, ViewingHash: e.ViewingHash, PriorViewingHash: e.PriorViewingHash, Proven: e.Proven, Present: v.Present,
+		TrackingEntry: v.Entry, Present: v.Present,
 		Index: v.Slot.Index, Path: v.Slot.flat(), LowRecord: v.Low, LowIndex: v.LowSlot.Index, LowPath: v.LowSlot.flat(),
 	}
 }
 
 func (v privateOwnerView) request() any {
-	return PrivateOwnerParams{ListSalt: v.ListSalt, Record: v.Record, Index: v.Path.Index, Path: v.Path.flat()}
+	req := PrivateOwnerParams{ListSalt: v.ListSalt, Ring: v.Ring, Record: v.Record, Index: v.Path.Index, Path: v.Path.flat()}
+	if !v.Present {
+		owner := v.Owner
+		req.Absent = &owner
+	}
+	return req
 }
 
 func (v writeView) request() any {
@@ -194,11 +199,16 @@ func decodePayload(t testing.TB, circuit common.CircuitType, payload []byte) fro
 // solvedWitness decodes payload as the server does, the error is the compiled key's solve.
 func solvedWitness(t testing.TB, circuit common.CircuitType, payload []byte) (witness.Witness, error) {
 	t.Helper()
+	return solvedOn(t, compileRing(t, circuit), circuit, payload)
+}
+
+func solvedOn(t testing.TB, cs constraint.ConstraintSystem, circuit common.CircuitType, payload []byte) (witness.Witness, error) {
+	t.Helper()
 	full, err := frontend.NewWitness(decodePayload(t, circuit, payload), ecc.BN254.ScalarField())
 	if err != nil {
 		t.Fatalf("%s: %v", circuit, err)
 	}
-	_, err = compileRing(t, circuit).Solve(full)
+	_, err = cs.Solve(full)
 	return full, err
 }
 

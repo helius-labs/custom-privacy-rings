@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { encodeRingBodyOutput } from "../../src/protocol/transaction/output.js";
 import { getBase58Decoder, type Signature } from "@solana/kit";
 import { describe, expect, it, vi } from "vitest";
@@ -29,7 +30,6 @@ import { TREE, TREE_ID, randomAddress } from "../helpers/ring-pipeline.js";
 import {
   ASSETS,
   found,
-  hex,
   keypair,
   output,
   RING,
@@ -69,19 +69,17 @@ function recover(
 }
 
 describe("full scan recovery", () => {
-  it("finds a note under a wrong tag only in recovery", async () => {
+  it("finds a note under a wrong tag with no tag read and moves no tag counter", async () => {
     const indexer = new ScanIndexer();
     const alice = new ScanWallet(1);
     const bob = new ScanWallet(2);
     const wrong = underWrongTags(alice.seal(indexer, [{ to: bob.address, amount: 30n }]));
     indexer.publish(wrong);
-    expect((await bob.sync(indexer, bob.fresh())).utxos).toEqual([]);
-    expect((await alice.sync(indexer, alice.fresh())).utxos).toEqual([]);
     const byTag = vi.fn(async () => {
       throw new Error("tag reads unavailable");
     });
     const byNullifier = vi.fn(indexer.client().getShieldedTransactionsByNullifiers);
-    const history = (await ViewingHistory.create(bob.viewingKey, 0n).senderTag(bob.keys)).history;
+    const history = (await ViewingHistory.create(bob.viewingKey, 0n).requestTag(bob.keys)).history;
     const recovered = await AnonymousSync.create(bob.keys, ASSETS).fullScan(
       {
         ...indexer.client(),
@@ -93,21 +91,22 @@ describe("full scan recovery", () => {
     );
     expect(byTag).not.toHaveBeenCalled();
     expect(byNullifier).toHaveBeenCalledTimes(1);
-    expect(byNullifier.mock.calls.flatMap(([request]) => request.nullifiers).map(hex)).toEqual(
-      recovered.utxos.map((note) => hex(note.nullifier)),
-    );
+    expect(
+      byNullifier.mock.calls.flatMap(([request]) => request.nullifiers).map(bytesToHex),
+    ).toEqual(recovered.utxos.map((note) => bytesToHex(note.nullifier)));
     expect(
       byNullifier.mock.calls.every(([request]) => request.nullifiers.length <= TAGS_PER_REQUEST),
     ).toBe(true);
     expect(recovered.spentNullifiers).toEqual([]);
     expect(recovered.status).toBe("Complete");
     expect(recovered.history.current().tx).toEqual(history.current().tx);
-    expect(found(recovered)).toEqual([hex(output(wrong, 1))]);
+    expect(recovered.history.current().request).toEqual(history.current().request);
+    expect(found(recovered)).toEqual([bytesToHex(output(wrong, 1))]);
     expect(recovered.found[0]?.stream).toEqual({ kind: "fullScan" });
     expect((await recover(alice, indexer)).utxos.map((note) => note.utxo.amount)).toEqual([70n]);
   });
 
-  it("recovers a body and a bundle under wrong tags, under a retired key too", async () => {
+  it("recovers a body under a wrong tag, under a retired key too", async () => {
     const indexer = new ScanIndexer();
     const alice = new ScanWallet(1);
     const bob = keypair(2);
@@ -126,12 +125,15 @@ describe("full scan recovery", () => {
     indexer.publish(tx);
 
     const sender = await recover(alice, indexer);
-    expect(sender.found.map(({ utxoHash, stream }) => [hex(utxoHash), stream])).toEqual([
-      [hex(output(tx, 0)), { kind: "fullScan" }],
+    expect(sender.found.map(({ utxoHash, stream }) => [bytesToHex(utxoHash), stream])).toEqual([
+      [bytesToHex(output(tx, 0)), { kind: "fullScan" }],
     ]);
     expect(sender.utxos.map((note) => note.utxo.amount)).toEqual([50n]);
-    // The slot tag binds a listed key, a wrong tag lists no sent payment.
-    expect(sender.sent).toEqual([]);
+    // No tag binds a body, the sender lists each payment from the stream its own key sealed.
+    expect(sender.sent.map((row) => [row.position, row.amount])).toEqual([
+      [1, 30n],
+      [2, 20n],
+    ]);
 
     const holder = LocalRingKeys.fromKeys({
       address: bob.shieldedAddress(),
@@ -171,7 +173,9 @@ describe("full scan recovery", () => {
     indexer.contexts.push(10n, 10n, 12n);
     const recovered = await recover(bob, indexer, { pageSize: 1 });
     expect(indexer.ringReads).toHaveLength(3);
-    expect([...found(recovered)].sort()).toEqual(rows.map((row) => hex(output(row, 1))).sort());
+    expect([...found(recovered)].sort()).toEqual(
+      rows.map((row) => bytesToHex(output(row, 1))).sort(),
+    );
     expect(recovered.history.entry(bob.viewingKey)?.ringPosition(RING)).toBe(12n);
   });
 
@@ -189,7 +193,7 @@ describe("full scan recovery", () => {
     expect(indexer.ringReads.at(-1)?.filters).toBeUndefined();
   });
 
-  it("recovers change and no-change bundles", async () => {
+  it("recovers the change of a frame that returns value and of one that returns none", async () => {
     const indexer = new ScanIndexer();
     const alice = new ScanWallet(1);
     const bob = new ScanWallet(2);
@@ -204,11 +208,7 @@ describe("full scan recovery", () => {
     const indexer = new ScanIndexer();
     const alice = new ScanWallet(1);
     alice.fundFirst(SCAN_USDC, 40n);
-    const paid = await alice.pay(indexer, [{ to: alice.address, amount: 25n }]);
-    expect(paid.outputSlots.slice(0, 2).map((slot) => slot.viewTag)).toEqual([
-      new Uint8Array(32),
-      new Uint8Array(32),
-    ]);
+    await alice.pay(indexer, [{ to: alice.address, amount: 25n }]);
     const recovered = await recover(alice, indexer);
     expect(recovered.utxos.map((note) => [note.utxo.asset, note.utxo.amount]).toSorted()).toEqual([
       [SCAN_USDC, 15n],
@@ -274,9 +274,11 @@ describe("full scan recovery", () => {
     );
     expect(indexer.ringReads.length - pagesBefore).toBe(1);
     expect(byNullifier).toHaveBeenCalledTimes(1);
-    const queried = byNullifier.mock.calls.flatMap(([request]) => request.nullifiers).map(hex);
+    const queried = byNullifier.mock.calls
+      .flatMap(([request]) => request.nullifiers)
+      .map(bytesToHex);
     expect(queried.sort()).toEqual(
-      [...nullifiers, merged.nullifier(mergedHash, nullifierKey)].map(hex).sort(),
+      [...nullifiers, merged.nullifier(mergedHash, nullifierKey)].map(bytesToHex).sort(),
     );
     expect(new Set(queried).size).toBe(queried.length);
     expect(
@@ -288,10 +290,12 @@ describe("full scan recovery", () => {
     expect(recovered.utxos.filter((utxo) => !utxo.spent).map((utxo) => utxo.utxo.amount)).toEqual([
       100n,
     ]);
-    expect(recovered.spentNullifiers.map(hex).sort()).toEqual(nullifiers.map(hex).sort());
+    expect(recovered.spentNullifiers.map(bytesToHex).sort()).toEqual(
+      nullifiers.map(bytesToHex).sort(),
+    );
   });
 
-  it("finds what a tag scan finds on one history", async () => {
+  it("finds what a read of the stored ring positions finds on one history", async () => {
     const indexer = new ScanIndexer();
     const alice = new ScanWallet(1);
     const bob = new ScanWallet(2);
@@ -353,7 +357,7 @@ describe("full scan recovery", () => {
     expect(recovered.utxos).toEqual([]);
     expect(recovered.pendingOpenings.map((note) => note.utxo.amount)).toEqual([7n]);
     expect(recovered.unknownMints).toEqual([mint]);
-    expect(recovered.unmatched.map(hex)).toEqual([hex(hash)]);
+    expect(recovered.unmatched.map(bytesToHex)).toEqual([bytesToHex(hash)]);
   });
 
   describe("a confidential slot", () => {
@@ -413,24 +417,29 @@ describe("full scan recovery", () => {
     const scan = (reader: ScanWallet, indexer: ScanIndexer) =>
       ringFullScan({ keys: reader.keys, assets: ASSETS, client: indexer.client(), ring: RING });
 
-    it("finds a note under a wrong tag, the tag read misses it", async () => {
+    it("opens a note under a wrong tag from any row it reads, the full scan reads every row", async () => {
       const indexer = new ScanIndexer();
       const bob = new ScanWallet(2);
       const hash = deliver(indexer, bob, (slot) => ({
         ...slot,
         viewTag: new Uint8Array(32).fill(0x55) as Bytes32,
       }));
-      const tagged = new Wallet({ identity: bob.address, registry: ASSETS });
+      const opened = new Wallet({ identity: bob.address, registry: ASSETS });
       await decryptTransactions({
-        wallet: tagged,
+        wallet: opened,
         keys: bob.keys,
         transactions: indexer.transactions,
         ring: ringNoteCodec({ ringProgramId: RING, keys: bob.keys, assets: ASSETS }),
       });
-      expect(tagged.utxos()).toEqual([]);
+      // No tag selects a body, the commitment rebuild alone names the owner.
+      expect(opened.utxos().map((note) => bytesToHex(note.outputContext.hash))).toEqual([
+        bytesToHex(hash),
+      ]);
       const recovered = await scan(bob, indexer);
-      expect(recovered.utxos.map((note) => hex(note.outputContext.hash))).toEqual([hex(hash)]);
-      expect(recovered.auditorRecovery.unopened.map(hex)).not.toContain(hex(hash));
+      expect(recovered.utxos.map((note) => bytesToHex(note.outputContext.hash))).toEqual([
+        bytesToHex(hash),
+      ]);
+      expect(recovered.auditorRecovery.unopened.map(bytesToHex)).not.toContain(bytesToHex(hash));
     });
 
     it("reports a commitment published twice once", async () => {
@@ -445,7 +454,9 @@ describe("full scan recovery", () => {
         txSignature: getBase58Decoder().decode(new Uint8Array(64).fill(0x7e)) as Signature,
       });
       const recovered = await scan(bob, indexer);
-      expect(recovered.utxos.map((note) => hex(note.outputContext.hash))).toEqual([hex(hash)]);
+      expect(recovered.utxos.map((note) => bytesToHex(note.outputContext.hash))).toEqual([
+        bytesToHex(hash),
+      ]);
     });
 
     it("opens nothing from a bad body and leaves it and a foreign slot to the auditor", async () => {
@@ -459,8 +470,8 @@ describe("full scan recovery", () => {
       const foreign = deliver(indexer, new ScanWallet(3), (slot) => slot);
       const recovered = await scan(bob, indexer);
       expect(recovered.utxos).toEqual([]);
-      expect(recovered.auditorRecovery.unopened.map(hex)).toEqual(
-        expect.arrayContaining([hex(bad), hex(foreign)]),
+      expect(recovered.auditorRecovery.unopened.map(bytesToHex)).toEqual(
+        expect.arrayContaining([bytesToHex(bad), bytesToHex(foreign)]),
       );
     });
   });

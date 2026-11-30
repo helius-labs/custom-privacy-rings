@@ -13,6 +13,7 @@ import { isZeroAddress, registryCurator } from "../../protocol/codec/ring-codecs
 import { fetchRingPolicy, fetchStorageRegistry } from "../../protocol/membership/config.js";
 import { isPrivateList, listIdFromByte } from "../../protocol/membership/policy.js";
 import { RingError, wrapRingError } from "../../protocol/error.js";
+import { defined } from "../../protocol/defined.js";
 
 export type RingPolicyAdminClient = BlockhashProvider & Pick<ChainReader, "getAccount">;
 
@@ -111,8 +112,7 @@ async function checkCurators(
   if (curators.size > 1) throw sourceInvalid("MultipleCurators");
   for (const curator of curators) {
     if (curator === records) throw sourceInvalid("OwnCurator");
-    if ((await params.client.getAccount(curator, context)) === undefined)
-      throw new RingError("RING_MEMBER_REGISTRY_MISSING", { details: { registry: curator } });
+    await fetchStorageRegistry(params.client, curator, context);
   }
 }
 
@@ -128,9 +128,7 @@ async function compile(
     instructions: [instruction],
     computeUnitLimit:
       params.computeUnitLimit ?? ringComputeUnitLimit(RingInstructionTag.updatePolicy),
-    ...(params.priorityFeeLamports === undefined
-      ? {}
-      : { priorityFeeLamports: params.priorityFeeLamports }),
+    ...defined({ priorityFeeLamports: params.priorityFeeLamports }),
   });
 }
 

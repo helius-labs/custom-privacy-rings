@@ -47,7 +47,7 @@ Every commitment and statement of a custom ring is a Poseidon hash over BN254. T
 | Private transaction blinding | `TXPB(n0, seed) = Poseidon(TXPB, n0, seed)` |
 | Merge output blinding | `TMOB(seed, n0)`, as zolana defines it. `seed` is the owner's nullifier secret |
 
-`n0` is the transfer's first nullifier. The transfer proof derives `private_tx_blinding = TXPB(n0, CRBS(tx_viewing_sk, salt))` and reopens `private_tx_hash` over it. SPP derives every output blinding and `private_tx_blinding` from one seed, so the shared hash fixes that seed to `CRBS(tx_viewing_sk, salt)` and SPP holds every published output's blinding to it, a dummy's included. Each output record carries its slot's blinding, and the auditor also derives it from the sealed key. Only the sender bundle carries the output seed.
+`n0` is the transfer's first nullifier. The transfer proof derives `private_tx_blinding = TXPB(n0, CRBS(tx_viewing_sk, salt))` and reopens `private_tx_hash` over it. SPP derives every output blinding and `private_tx_blinding` from one seed, so the shared hash fixes that seed to `CRBS(tx_viewing_sk, salt)` and SPP holds every published output's blinding to it, a dummy's included. Each output record carries its slot's blinding, and the auditor also derives it from the sealed key.
 
 ## Slot secret
 
@@ -55,7 +55,7 @@ Every commitment and statement of a custom ring is a Poseidon hash over BN254. T
 |---|---|
 | Slot secret | `Poseidon(CRDS, pack_be(dh), pack_be(tx_viewing_pk), pack_be(0x04 \|\| u), right_align(salt), i, n0)`, `dh = X25519(tx_viewing_sk, u)`, 10 inputs |
 
-The sender seals slot `i` to its recipient key `u = V_i`. The recipient rebuilds the slot secret from `X25519(u_sk, tx_viewing_u)`, the auditor from the sealed transaction viewing secret and the sealed `V_i`. An output record and its payload take `i` as the slot. A reply takes the secret of its slot. The sender bundle takes `i = m`, past every slot's index. A merge record takes `eph_sk` in place of `tx_viewing_sk`, the owner's viewing key as `u`, a zero salt and `i = 0`.
+The sender seals slot `i` to its recipient key `u = V_i`. The recipient rebuilds the slot secret from `X25519(u_sk, tx_viewing_u)`, the auditor from the sealed transaction viewing secret and the sealed `V_i`. An output record and its payload take `i` as the slot. A reply takes the secret of its slot. A merge record takes `eph_sk` in place of `tx_viewing_sk`, the owner's viewing key as `u`, a zero salt and `i = 0`.
 
 | Value | Encoding |
 |---|---|
@@ -63,14 +63,9 @@ The sender seals slot `i` to its recipient key `u = V_i`. The recipient rebuilds
 
 A dummy slot seals its all-zero record to `V_i`. A relay that holds `tx_viewing_sk` rederives every dummy key, and no wire carries them. No proof checks the derivation, the auditor reads `V_i` from its stream.
 
-| Value | Encoding |
-|---|---|
-| Recipient tag | `Poseidon(CRRT, CRDS_i)`, `Poseidon(CRRT, s)` on a hidden dummy |
-| Bundle tag | `Poseidon(CRST, CRDS_m)` |
+No slot tag derives from a slot secret. [Discovery](disclosure.md#discovery) fixes the tag each slot publishes.
 
-Each tag is a canonical field element. `CRRT` and `CRST` sit below `2^32`, and a stream tag, a 9-byte label and one byte, sits above `2^72`. A tag and a [stream schedule](envelope.md#stream-schedule) therefore never share a first Poseidon input.
-
-An exit's scheme 3 body keeps zolana's [AES Key derivation](../../../zolana/docs/spec.md#aes-key-derivation), with its output position as the HKDF slot. A deposit keeps zolana's [View Tags](../../../zolana/docs/spec.md#view-tags). The auditor message takes the auditor's `u` as its tag.
+An exit's scheme 3 body keeps zolana's [AES Key derivation](../../../zolana/docs/spec.md#aes-key-derivation), with its output position as the HKDF slot. An anonymous frame's payment and sender tags keep zolana's [View Tags](../../../zolana/docs/spec.md#view-tags). The auditor message takes the auditor's `u` as its tag.
 
 ## Record tree
 
@@ -83,7 +78,7 @@ A policy registry holds one record per member.
 | Mint policy field | `threshold * 2^128 + cap * 2^64 + cosign_above`, each a u64 |
 | Asset limit fields | `limits_0 = sender_cap * 2^128 + sender_window_slots * 2^64 + volume_cap`, `limits_1 = volume_window_slots * 2^128 + deposit_cap * 2^64 + deposit_window_slots`, `limits_2 = withdrawal_cap * 2^64 + withdrawal_window_slots`, each a u64 |
 | Sentinel | `(0, q - 1, 0, 0, 0, 0, 0, 0)` at leaf `0` |
-| Tree node | `Poseidon(c_0, c_1, c_2, c_3)`, height 10, the leaf index as 20 bits |
+| Tree node | `Poseidon(c_0, c_1, c_2, c_3)`, height 13, the leaf index as 26 bits |
 | Record write | `Poseidon(CRQW, member, right_align(mask as u64 BE), right_align(value as u64 BE), mint_policy_write, right_align(withdrawal_threshold as u64 BE), limits_0, limits_1, limits_2)`, 9 inputs |
 | Mint policy write | `0` when the write keeps the mint settings, else `2^192 + mint policy field`. `withdrawal_threshold` and every asset limit field are `0` when the write keeps them. |
 | Write chain start | `chain_start(registry, revision) = HashChain4([CRAP, hash_bytes(registry address), right_align(revision as u64 BE)])` |
@@ -100,27 +95,29 @@ A tracking registry holds one leaf per enrolled owner.
 | Member | `solana_owner_identity(owner)`, for a wallet or a PDA |
 | List tag | `Poseidon(CRPT, list_salt)`. `RegisterKey` proves it, and it is final |
 | Ciphertext hash | `ct_hash = hash_bytes(ciphertext)`, the 64-byte nullifier secret and list salt sealed to the auditor key |
-| Tracking leaf | `Poseidon(CRTK, member, next, nullifier_pk, ct_hash, list_tag)`, 6 inputs |
+| Viewing hash | `viewing_hash = Poseidon(CRVH, pack_be(viewing_u), right_align(seq as u64 BE))`, 4 inputs. `seq` is `0` at the first enrollment and rises by one with each rotation |
+| Tracking leaf | `Poseidon(CRTK, member, next, nullifier_pk, ct_hash, list_tag, viewing_hash)`, 7 inputs |
 | Sentinel | `member = 0`, `next = q - 1`, every other field `0`, at leaf `0` |
 | Tree node | `Poseidon(c_0, c_1, c_2, c_3)`, height 16, the leaf index as 32 bits |
-| Tracking entry | `Poseidon(CRTQ, member, nullifier_pk, ct_hash, list_tag)`, 5 inputs |
+| Tracking entry | `Poseidon(CRTQ, member, nullifier_pk, ct_hash, list_tag, viewing_hash, prior_viewing_hash, proven)`, 8 inputs. A first enrollment has `prior_viewing_hash = 0` and `proven = 1`. A rotation has zero `nullifier_pk`, `ct_hash` and `list_tag`, and `proven = 0` |
 | Entry chain start | `HashChain4([CRTA, hash_bytes(registry address), right_align(revision as u64 BE)])` |
 | Entry chain | `chain(-1) = chain_start`, `chain(p) = Poseidon(chain(p - 1), entry_p)` |
 
-An unwritten leaf is `0`. The sentinel carries a zero `nullifier_pk`, and a query for an absent owner reads a zero key. The program computes every entry from the owner's tracking authorization, never from instruction data. No leaf holds a viewing key. The apply proof inserts each entry once, at the next index. Its member, nullifier key, ciphertext hash and list tag stay fixed. An insertion changes its predecessor's `next` and leaf hash. `test-vectors/registry/tracking-records.json` pins both hashes, the entry chain and the apply statement. A present owner opens by its leaf, and an absent one proves `member < owner < next` for a leaf under the frame's tracking root.
+An unwritten leaf is `0`. The sentinel carries a zero `nullifier_pk`, and a query for an absent owner reads a zero key. The program computes every entry from the write its owner signed. A leaf holds the hash of a viewing key and never the key. The apply proof inserts a proven entry of an absent owner once, at the next index. Its member, nullifier key, ciphertext hash and list tag stay fixed, and a later entry of that owner moves only `viewing_hash`. An insertion changes its predecessor's `next` and leaf hash. `test-vectors/registry/tracking-records.json` pins both hashes, the entry chain and the apply statement. A present owner opens by its leaf, and an absent one proves `member < owner < next` for a leaf under the frame's tracking root.
 
 ## List key
 
 | Value | Encoding |
 |---|---|
 | Owner lookup key | `Poseidon(CRPL, owner_identity, salt)`, salt `0` for the public record and the owner's nonzero `list_salt` for the private one |
+| Ring lookup key | `Poseidon(CRPR, owner_identity, ring_salt)`, read by every owner when the policy commits `ring_list_tag = Poseidon(CRPT, ring_salt)` |
 
 An owner keeps one public record, and a rule reads every public list of the owner there, in the own and the curator registry alike. Registration refuses a zero `list_salt`, so no private record sits on the public key. A private list entry is an ordinary record under the salted key. While the owner's tracking row is present, the transfer proof holds `list_salt` to open the row's `list_tag`, so the prover cannot choose the key. A private write's proof holds the written member to `Poseidon(CRPL, row.member, list_salt)`. It holds `Poseidon(CRPT, list_salt)` to the `list_tag` of a row under the tracking root, and that row's `nullifier_pk` to nonzero. The write must carry a private list bit in its mask.
 
 ## Policy table hash
 
 ```text
-fields      = [CRTB, (list_id_i, registry_i) × 9, salted, rule_count, rule_j × 16]   // zero padded to 44
+fields      = [CRTB, (list_id_i, registry_i) × 9, salted, rule_count, rule_j × 16, ring_list_tag]   // zero padded to 44
 acc_0       = 0
 acc_{c + 1} = Poseidon(acc_c, fields[11 c .. 11 c + 11])
 policy_hash = acc_4
@@ -145,8 +142,6 @@ Each amount is a u128 under `right_align`. An output slot reads the largest char
 |---|---|---|
 | `CRTX` | `0x43525458` | transfer statement |
 | `CRDS` | `0x43524453` | slot secret |
-| `CRRT` | `0x43525254` | recipient and dummy tag |
-| `CRST` | `0x43525354` | sender bundle tag |
 | `CRBS` | `0x43524253` | ring blinding seed |
 | `CRTB` | `0x43525442` | policy table hash |
 | `CRPW` | `0x43525057` | withdrawal digest |
@@ -155,9 +150,12 @@ Each amount is a u128 under `right_align`. An output slot reads the largest char
 | `CRRG` | `0x43525247` | register key statement |
 | `CRTK` | `0x4352544b` | tracking leaf |
 | `CRTQ` | `0x43525451` | tracking entry |
+| `CRVH` | `0x43525648` | viewing hash |
 | `CRTA` | `0x43525441` | apply enrollments statement and entry chain start |
 | `CRPT` | `0x43525054` | list tag |
 | `CRPL` | `0x4352504c` | owner lookup key |
+| `CRPR` | `0x43525052` | ring lookup key |
+| `CRVC` | `0x43525643` | vouch digest |
 | `CRAO` | `0x4352414f` | approval totals digest |
 | `CRMG` | `0x43524d47` | merge statement |
 | `CRRU` | `0x43525255` | record update statement |

@@ -15,8 +15,6 @@
 //! A source that pins a tracking registry records a floor at each private write, the tracking revision the
 //! write proved its rows under. `LiveRoots::tracking` refuses a frame below the highest floor among sources
 //! the ring reads a private list from.
-//!
-//! Read after `instructions/runtime/instruction_runtime.rs`. Read before `program-libs/interface/src/accounts/state.rs`.
 
 use custom_ring_interface::{
     cosign::{CoSignCover, CoSignRequirement, MAX_CO_SIGNERS},
@@ -41,11 +39,11 @@ pub fn load<'a, T: RingAccount>(
     program_id: &Address,
     account: &'a AccountView,
 ) -> Result<Ref<'a, T>, ProgramError> {
-    if !account.owned_by(program_id) {
-        return Err(T::INVALID.into());
+    OwnedAccount {
+        owner: program_id,
+        invalid: T::INVALID,
     }
-    let data = account.try_borrow().map_err(|_| T::INVALID)?;
-    Ref::filter_map(data, T::from_data).map_err(|_| T::INVALID.into())
+    .load(account, T::from_data)
 }
 
 #[inline(always)]
@@ -53,27 +51,46 @@ pub fn load_mut<'a, T: RingAccount>(
     program_id: &Address,
     account: &'a mut AccountView,
 ) -> Result<RefMut<'a, T>, ProgramError> {
-    if !account.owned_by(program_id) {
-        return Err(T::INVALID.into());
+    OwnedAccount {
+        owner: program_id,
+        invalid: T::INVALID,
     }
-    let data = account.try_borrow_mut().map_err(|_| T::INVALID)?;
-    RefMut::filter_map(data, T::from_data_mut).map_err(|_| T::INVALID.into())
+    .load_mut(account, T::from_data_mut)
 }
 
-#[inline(always)]
-pub fn load_policy<'a>(
-    program_id: &Address,
-    account: &'a AccountView,
-) -> Result<Ref<'a, RingPolicy>, ProgramError> {
-    load(program_id, account)
+/// An account `owner` holds with bytes `decode` accepts, `invalid` for any other or a held borrow.
+#[must_use]
+struct OwnedAccount<'a> {
+    owner: &'a Address,
+    invalid: CustomRingError,
 }
 
-#[inline(always)]
-pub fn load_policy_mut<'a>(
-    program_id: &Address,
-    account: &'a mut AccountView,
-) -> Result<RefMut<'a, RingPolicy>, ProgramError> {
-    load_mut(program_id, account)
+impl OwnedAccount<'_> {
+    #[inline(always)]
+    fn load<'b, T: ?Sized>(
+        self,
+        account: &'b AccountView,
+        decode: impl FnOnce(&[u8]) -> Option<&T>,
+    ) -> Result<Ref<'b, T>, ProgramError> {
+        if !account.owned_by(self.owner) {
+            return Err(self.invalid.into());
+        }
+        let data = account.try_borrow().map_err(|_| self.invalid)?;
+        Ref::filter_map(data, decode).map_err(|_| self.invalid.into())
+    }
+
+    #[inline(always)]
+    fn load_mut<'b, T: ?Sized>(
+        self,
+        account: &'b mut AccountView,
+        decode: impl FnOnce(&mut [u8]) -> Option<&mut T>,
+    ) -> Result<RefMut<'b, T>, ProgramError> {
+        if !account.owned_by(self.owner) {
+            return Err(self.invalid.into());
+        }
+        let data = account.try_borrow_mut().map_err(|_| self.invalid)?;
+        RefMut::filter_map(data, decode).map_err(|_| self.invalid.into())
+    }
 }
 
 /// The ring account whose `role` the signer holds, the processor checks the signature.
@@ -87,7 +104,7 @@ pub struct RoleHolder<'a> {
 impl RoleHolder<'_> {
     #[inline(always)]
     pub fn load<'a>(self, ring: &'a AccountView) -> Result<Ref<'a, RingPolicy>, ProgramError> {
-        let ring = load_policy(self.program_id, ring)?;
+        let ring = load::<RingPolicy>(self.program_id, ring)?;
         ring.check_role(self.role, self.signer.address())?;
         Ok(ring)
     }
@@ -97,7 +114,7 @@ impl RoleHolder<'_> {
         self,
         ring: &'a mut AccountView,
     ) -> Result<RefMut<'a, RingPolicy>, ProgramError> {
-        let ring = load_policy_mut(self.program_id, ring)?;
+        let ring = load_mut::<RingPolicy>(self.program_id, ring)?;
         ring.check_role(self.role, self.signer.address())?;
         Ok(ring)
     }
@@ -107,12 +124,11 @@ impl RoleHolder<'_> {
 pub fn load_storage_registry(
     account: &AccountView,
 ) -> Result<Ref<'_, StorageRegistry>, ProgramError> {
-    let invalid = CustomRingError::InvalidStorageRegistry;
-    if !account.owned_by(&STORAGE_PROGRAM_ID) {
-        return Err(invalid.into());
+    OwnedAccount {
+        owner: &STORAGE_PROGRAM_ID,
+        invalid: CustomRingError::InvalidStorageRegistry,
     }
-    let data = account.try_borrow().map_err(|_| invalid)?;
-    Ref::filter_map(data, StorageRegistry::from_data).map_err(|_| invalid.into())
+    .load(account, StorageRegistry::from_data)
 }
 
 /// A registry fit to hold the ring's records, one own registry per ring, its ring id scopes every address.
@@ -134,7 +150,6 @@ pub struct RingRegistries<'a> {
     curator: Option<Ref<'a, StorageRegistry>>,
     tracking: Ref<'a, TrackingRegistry>,
     tracking_floor: Revision,
-    pub len: usize,
 }
 
 impl RingRegistries<'_> {
@@ -162,13 +177,11 @@ impl RegistrySlots<'_> {
         self,
         mut next: impl FnMut() -> Result<&'b AccountView, ProgramError>,
     ) -> Result<RingRegistries<'b>, ProgramError> {
-        let mut len = 0;
         let mut bound_account = |bound: &Address| {
             let account = next()?;
             if account.address() != bound {
                 return Err(ProgramError::from(CustomRingError::UnboundRegistry));
             }
-            len += 1;
             Ok(account)
         };
         let ring = self.ring;
@@ -193,7 +206,6 @@ impl RegistrySlots<'_> {
             curator,
             tracking,
             tracking_floor: tracking_floor.into(),
-            len,
         })
     }
 }
@@ -202,12 +214,11 @@ impl RegistrySlots<'_> {
 fn load_tracking_registry(
     account: &AccountView,
 ) -> Result<Ref<'_, TrackingRegistry>, ProgramError> {
-    let invalid = CustomRingError::InvalidTrackingRegistry;
-    if !account.owned_by(&STORAGE_PROGRAM_ID) {
-        return Err(invalid.into());
+    OwnedAccount {
+        owner: &STORAGE_PROGRAM_ID,
+        invalid: CustomRingError::InvalidTrackingRegistry,
     }
-    let data = account.try_borrow().map_err(|_| invalid)?;
-    Ref::filter_map(data, TrackingRegistry::from_data).map_err(|_| invalid.into())
+    .load(account, TrackingRegistry::from_data)
 }
 
 /// The shielded pool by address, its account position differs per forwarded layout.
@@ -369,33 +380,32 @@ pub struct CoSigners {
 }
 
 impl CoSigners {
+    /// The pairs from index `first` of the call's accounts.
     pub fn verify(
         call: &TransferCall<'_>,
-        accounts: &[AccountView],
-        mut requirement: Option<CoSignRequirement>,
+        first: usize,
+        requirement: Option<CoSignRequirement>,
     ) -> Result<Self, ProgramError> {
         let mut co_signers = Self::default();
-        let mut pairs = accounts.as_chunks::<2>().0.iter();
-        for slot in &mut co_signers.signers {
-            let Some(current) = requirement else {
-                break;
-            };
-            let [record, signer] = pairs.next().ok_or(ProgramError::NotEnoughAccountKeys)?;
+        co_signers.len = CoSignRequirement::pairs(requirement, |pair, current| {
+            let [record, signer] = call
+                .accounts
+                .get(first + 2 * pair..)
+                .and_then(|rest| rest.first_chunk())
+                .ok_or(ProgramError::NotEnoughAccountKeys)?;
             let cover = CoSignerSlot {
                 call,
                 record,
                 signer,
             }
             .verify(current)?;
-            *slot = cover.signer;
-            co_signers.len += 1;
-            requirement = cover.rest;
-        }
+            *co_signers
+                .signers
+                .get_mut(pair)
+                .ok_or(CustomRingError::TooManyAccounts)? = cover.signer;
+            Ok::<_, ProgramError>(cover)
+        })?;
         Ok(co_signers)
-    }
-
-    pub const fn accounts(&self) -> usize {
-        2 * self.len
     }
 
     pub fn as_slice(&self) -> &[Address] {

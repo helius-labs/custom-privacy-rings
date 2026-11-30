@@ -1,5 +1,12 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { bn254 } from "@noble/curves/bn254.js";
-import { AccountRole, getAddressDecoder, type Address, type Instruction } from "@solana/kit";
+import {
+  AccountRole,
+  getAddressDecoder,
+  getBase58Decoder,
+  type Address,
+  type Instruction,
+} from "@solana/kit";
 import { expect } from "vitest";
 
 import {
@@ -50,11 +57,12 @@ import type { ShieldedPda } from "@heliuslabs/spr/program";
 import {
   AssetRegistry,
   SOL_MINT,
+  type IndexedShieldedTransaction,
   type SppProofInputs,
   ProofInputUtxo,
   Utxo,
 } from "@heliuslabs/spr/transaction";
-import type { RingProofRequest } from "../../src/rpc/prover/ring.js";
+import type { RingProofRequest } from "../../src/protocol/proof/ring-proof-requests.js";
 import { ringAuthAddress, ringPolicyAddress, ringPolicyPda } from "../../src/protocol/pda/index.js";
 import {
   openExitRecord,
@@ -122,6 +130,7 @@ import { settlementAccounts } from "../../src/protocol/transaction/spp.js";
 import { checkTransactionFits } from "../../src/operations/workflow/compile.js";
 import { openRecipientBody, ringOutputBlinding } from "../../src/crypto/derivation/blinding.js";
 import { LocalRingKeys, ringWalletKeys, type RingKeys } from "../../src/state/ring-keys.js";
+import { ViewingHistory, type TransferTags } from "../../src/state/viewing-history.js";
 import { x25519FromU } from "../../src/crypto/keys/x25519.js";
 
 export const TREE_ID = DEFAULT_TREE_ID;
@@ -145,10 +154,6 @@ export function small(value: number): Bytes32 {
   const bytes = new Uint8Array(32);
   bytes[31] = value;
   return bytes as Bytes32;
-}
-
-export function hex(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("hex");
 }
 
 export function itemAt<T>(values: readonly T[], index: number): T {
@@ -220,7 +225,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
   const authority = options.authority ?? randomAddress();
   const accounts = new Map<Address, RpcAccount>();
   const ownRecords = new Map(
-    (options.records ?? []).map((record) => [hex(record.member), record] as const),
+    (options.records ?? []).map((record) => [bytesToHex(record.member), record] as const),
   );
   let ownTree = recordTree([...ownRecords.values()]);
   const [ringAuth, registration] = await sppRingRegistration({
@@ -338,7 +343,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
   /** Applies the owner's enrollment, a repeat moves its leaf to the address's viewing key. */
   const enroll = (owner: ShieldedAddress, listTag: Bytes32 = ZERO_32): void => {
     const entry = trackingEntry(owner, listTag);
-    enrolled.set(hex(entry.member), entry);
+    enrolled.set(bytesToHex(entry.member), entry);
     publishTracking();
   };
   const slot = options.slot ?? 1n;
@@ -348,7 +353,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
   let proofs = 0;
   const treeAt = (registry: Address, expectedRoot: Bytes32) => {
     const served = trees.get(registry);
-    if (served === undefined || hex(served.tree.root) !== hex(expectedRoot))
+    if (served === undefined || bytesToHex(served.tree.root) !== bytesToHex(expectedRoot))
       throw new Error("openings under an unknown root");
     return served;
   };
@@ -373,7 +378,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
       };
     },
     getTrackingOpenings: async (request) => {
-      if (hex(request.expectedRoot) !== hex(tracked.root))
+      if (bytesToHex(request.expectedRoot) !== bytesToHex(tracked.root))
         throw new Error("tracking openings under an unknown root");
       return {
         slot,
@@ -383,7 +388,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
       };
     },
     getTrackingRecordPool: async (request) => {
-      if (hex(request.expectedRoot) !== hex(tracked.root))
+      if (bytesToHex(request.expectedRoot) !== bytesToHex(tracked.root))
         throw new Error("tracking pool under an unknown root");
       return tracked.pool(request.members, request.openings);
     },
@@ -523,7 +528,12 @@ export function walletKeys(keypair: ShieldedKeypair): LocalKeys & RingKeys {
   );
 }
 
-/** A spendable note of `keypair` in `ring`, or in the default ring without one. */
+/** The sender tag a wallet with no history selects, no store holds the history past it, Rust `fresh_wallet_tags`. */
+export async function freshWalletTags(sender: ShieldedKeypair): Promise<TransferTags> {
+  const fresh = ViewingHistory.create(sender.viewingPublicKey(), 0n);
+  return (await fresh.select(walletKeys(sender))).tag;
+}
+
 /** Role keys of a program's PDA owner, no signing secret. */
 export function pdaKeys(holder: ShieldedPda): LocalKeys & RingKeys {
   const viewing = holder.viewingKey();
@@ -586,12 +596,12 @@ export async function expanded(fixture: Fixture, proven: ProvenRingTransfer, rai
   );
   const bytes = instruction.data?.subarray(1) ?? new Uint8Array();
   const data = RingTransactData.parse(bytes, rail);
-  expect(hex(RingTransactData.encode(data))).toBe(hex(bytes));
+  expect(bytesToHex(RingTransactData.encode(data))).toBe(bytesToHex(bytes));
   const call = fixture.sppCalls.at(-1);
   if (call === undefined) throw new Error("no SPP proof");
   const config = { auditorPubkey: fixture.auditor.publicKey().toBytes() };
-  expect(hex(encodeRingTransactInstructionData(RingTransactData.expand(data, config)))).toBe(
-    hex(encodeRingTransactInstructionData(call.data)),
+  expect(bytesToHex(encodeRingTransactInstructionData(RingTransactData.expand(data, config)))).toBe(
+    bytesToHex(encodeRingTransactInstructionData(call.data)),
   );
   expect(
     RingTransactData.externalDataHash(
@@ -601,6 +611,35 @@ export async function expanded(fixture: Fixture, proven: ProvenRingTransfer, rai
     ),
   ).toEqual(call.proofInputs.externalData.hash());
   return { instruction, data, call };
+}
+
+/** The ring row Photon serves for the frame the fixture proved last. */
+export function indexedFrame(fixture: Fixture): IndexedShieldedTransaction {
+  const call = fixture.sppCalls.at(-1);
+  if (call === undefined) throw new Error("no SPP proof");
+  const { proofInputs } = call;
+  const { externalData } = proofInputs;
+  return {
+    slot: 3n,
+    txSignature: getBase58Decoder().decode(new Uint8Array(64).fill(9)) as never,
+    eventIndex: 0,
+    txViewingPublicKey: externalData.txViewingPublicKey,
+    salt: externalData.salt,
+    outputSlots: externalData.outputs.map((output, index) => ({
+      viewTag: externalData.resolvedOwnerTags[index] ?? new Uint8Array(32),
+      outputContext: {
+        hash: output.utxoHash,
+        tree: TREE,
+        treeId: TREE_ID,
+        leafIndex: BigInt(index),
+      },
+      payload: output.data ?? new Uint8Array(),
+    })) as IndexedShieldedTransaction["outputSlots"],
+    messages: externalData.messages,
+    nullifiers: proofInputs.inputUtxos.map((spent) => spent.nullifier()),
+    proofless: false,
+    ringProgramId: fixture.ringProgramId,
+  };
 }
 
 type AccountEntry = Readonly<{ address: Address; role: AccountRole }>;

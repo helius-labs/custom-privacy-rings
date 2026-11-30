@@ -1,6 +1,9 @@
 use zolana_ring_client::rpc::{HealthResponse, ReaderGrantMode};
 
-use crate::{grants::Grants, hub::Hub, upstream::TransactionSource};
+use ring_service_core::upstream::TransactionSource;
+
+use crate::hub::Hub;
+pub use ring_audit::grants::Grants;
 
 pub(crate) fn health<S: TransactionSource>(hub: &Hub<S>) -> HealthResponse {
     let relay = hub.relay();
@@ -32,15 +35,20 @@ mod tests {
     use solana_signer::Signer;
 
     use super::*;
-    use crate::{
-        config::{GrantRowsSecret, ReaderGrantStore, RootSecret},
-        database::Store,
-        enrollment_applier::{EnrollmentApplier, EnrollmentApplierParts},
-        hub::{HubBuilder, ServiceIdentity},
-        relay_services::RelayServicesInit,
-        storage_chain::LiveStorageChain,
+    use ring_service_core::{
+        database::{ServiceStore, Store},
+        keys::{GrantRowsSecret, RootSecret},
         upstream::{ChainSource, Upstreams},
     };
+
+    use ring_writer::{
+        enrollment_applier::{EnrollmentApplier, EnrollmentApplierParts},
+        record_update::ReaderGrantStore,
+        storage_chain::LiveStorageChain,
+    };
+
+    use crate::hub::{HubBuilder, ServiceIdentity};
+    use ring_relay::relay_services::RelayServicesInit;
 
     const UNREACHABLE: &str = "http://127.0.0.1:1";
     const UPSTREAMS: Upstreams<'static> = Upstreams {
@@ -74,7 +82,7 @@ mod tests {
                 budget_lamports,
                 ring_budget_lamports: budget_lamports,
                 max_rings: 1,
-                store: None,
+                store: Store::in_memory().await.expect("store"),
             }
             .applier()
             .await
@@ -82,9 +90,10 @@ mod tests {
         )
     }
 
-    fn body(builder: HubBuilder<ChainSource>) -> serde_json::Value {
+    async fn body(builder: HubBuilder<ChainSource>) -> serde_json::Value {
         let hub = builder
             .derived(RootSecret::from_bytes([7; 32]).expect("root"))
+            .await
             .expect("hub");
         serde_json::to_value(health(&hub)).expect("health body")
     }
@@ -95,21 +104,25 @@ mod tests {
         let relay = RelayServicesInit {
             fee_payer: Arc::new(key(4)),
             store: store.clone(),
-            rpc_url: UNREACHABLE,
-            indexer_url: UNREACHABLE,
+            upstreams: Upstreams {
+                indexer_url: UNREACHABLE,
+                rpc_url: UNREACHABLE,
+                timeout: Duration::from_secs(1),
+            },
             prover_url: UNREACHABLE,
         }
-        .build();
+        .build()
+        .expect("relay services");
         let full = builder()
-            .with_store(store)
+            .with_store(ServiceStore::Durable(store))
             .with_storage_chain(chain(), Arc::new(key(2)))
             .with_co_signer(Arc::new(key(3)))
             .with_reader_grants(ReaderGrantStore::Database)
             .with_grant_rows_key(GrantRowsSecret::from_bytes([6; 32]))
-            .with_relay_services(relay)
+            .with_relay(relay)
             .with_enrollment_applier(enrollment_writer(1).await);
         assert_eq!(
-            body(full),
+            body(full).await,
             json!({
                 "mode": "derived",
                 "servicePubkey": key(1).pubkey().to_string(),
@@ -124,7 +137,7 @@ mod tests {
             })
         );
 
-        let unfunded = body(builder().with_enrollment_applier(enrollment_writer(0).await));
+        let unfunded = body(builder().with_enrollment_applier(enrollment_writer(0).await)).await;
         assert_eq!(
             unfunded["enrollmentWriterPubkey"],
             json!(key(5).pubkey().to_string())
@@ -132,7 +145,7 @@ mod tests {
         assert_eq!(unfunded["enrollmentWrites"], json!(false));
 
         assert_eq!(
-            body(builder()),
+            body(builder()).await,
             json!({
                 "mode": "derived",
                 "servicePubkey": key(1).pubkey().to_string(),

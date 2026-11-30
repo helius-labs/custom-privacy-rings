@@ -5,9 +5,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/consensys/gnark-crypto/ecc"
-	"github.com/consensys/gnark/test"
-
 	"github.com/helius-labs/zolana-custom-rings/prover/circuits/audit"
 	"github.com/helius-labs/zolana-custom-rings/prover/circuits/shared"
 	"github.com/helius-labs/zolana-custom-rings/prover/ringtest"
@@ -73,7 +70,7 @@ func TestRecordPublishesItsKeyOnAnExitAlone(t *testing.T) {
 	for i, want := range []struct {
 		kind byte
 		len  int
-	}{{audit.KindRing, audit.RingRecordLen}, {audit.KindRing | audit.KindZeroKey, audit.RingRecordLen}, {exitKind, audit.RecordLen}, {audit.KindDummy, audit.RingRecordLen}} {
+	}{{audit.KindRing, audit.RingRecordLen}, {audit.KindRing | audit.KindZeroKey, audit.RingRecordLen}, {exitKind, audit.RecordLen}, {ringaudit.KindDummy, audit.RingRecordLen}} {
 		if p.Records[i][0] != want.kind || len(stream.Record(i)) != want.len {
 			t.Fatalf("slot %d: kind %d over %d bytes, want %d over %d", i, p.Records[i][0], len(stream.Record(i)), want.kind, want.len)
 		}
@@ -137,7 +134,7 @@ func TestExitCarriesNoRingData(t *testing.T) {
 	c.RequireSolved(t, s.Circuit(t))
 	s.Outputs[exit].Utxo.RingDataHash = big.NewInt(0x5ca1e)
 	c.Refuse(t, s.Circuit(t))
-	ringtest.RequireRefused(t, test.IsSolved(ringaudit.NewSectionCircuit(plainShape), s.Circuit(t), ecc.BN254.ScalarField()), "audit.LayoutFlags.assertHashes")
+	ringtest.RequireUnsolved(t, ringaudit.NewSectionCircuit(plainShape), s.Circuit(t), "audit.LayoutFlags.assertHashes")
 }
 
 // The record chain hashes each slot's published length, a key tail added, dropped or replaced names bytes the proof never bound.
@@ -173,7 +170,7 @@ func TestKindFollowsTheSlot(t *testing.T) {
 	s := ringaudit.NewSection(t, plainShape)
 	const ring, zeroKey, exit, dummy = 0, 1, 2, 3
 	for name, edit := range map[string]func(*ringaudit.Plaintexts){
-		"kind 0 on a live ring slot": func(p *ringaudit.Plaintexts) { p.Records[ring][0] = audit.KindDummy },
+		"kind 0 on a live ring slot": func(p *ringaudit.Plaintexts) { p.Records[ring][0] = ringaudit.KindDummy },
 		"kind 1 on a dummy":          func(p *ringaudit.Plaintexts) { p.Records[dummy][0] = audit.KindRing },
 		"kind 2 on a ring slot":      func(p *ringaudit.Plaintexts) { p.Records[zeroKey][0] = audit.KindExit },
 		"kind 1 on an exit":          func(p *ringaudit.Plaintexts) { p.Records[exit][0] = audit.KindRing },
@@ -254,7 +251,7 @@ func TestRecordsAreSealedToTheSealedRecipientKey(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			circuit := s.Circuit(t)
 			ringtest.SetBytes(circuit.Outputs[0].RecipientKey[:], key[:])
-			ringtest.RequireRefused(t, test.IsSolved(ringaudit.NewSectionCircuit(plainShape), circuit, ecc.BN254.ScalarField()), "shared.SlotSeal.Seal")
+			ringtest.RequireUnsolved(t, ringaudit.NewSectionCircuit(plainShape), circuit, "shared.SlotSeal.Seal")
 		})
 	}
 }

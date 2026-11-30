@@ -84,8 +84,8 @@ type ruleParts struct {
 
 var (
 	subjects = map[string]uint64{"output_owner": policy.SubjectOutputOwner, "sender": policy.SubjectSender, "asset": policy.SubjectAsset}
-	modes    = map[string]uint64{"present": policy.ModePresent, "absent": policy.ModeAbsent}
-	guards   = map[string]uint64{"always": policy.GuardAlways, "above_amount": policy.GuardAboveAmount, "above_amount_by_asset": policy.GuardAboveAmountByAsset}
+	modes    = map[string]uint64{"present": policy.ModePresent, "absent": ringpolicy.ModeAbsent}
+	guards   = map[string]uint64{"always": 0, "above_amount": policy.GuardAboveAmount, "above_amount_by_asset": policy.GuardAboveAmountByAsset}
 )
 
 type tableCircuit struct {
@@ -141,13 +141,9 @@ func TestPolicyTableMatchesRustVectors(t *testing.T) {
 			if host := ringpolicy.TableHash(t, table); host.Cmp(hash) != 0 {
 				t.Fatalf("host hash %x, the vector has %x", host, hash)
 			}
-			if err := test.IsSolved(&tableCircuit{}, &tableCircuit{Table: table, PolicyHash: hash}, ecc.BN254.ScalarField()); err != nil {
-				t.Fatal(err)
-			}
+			ringtest.RequireSolved(t, &tableCircuit{}, &tableCircuit{Table: table, PolicyHash: hash})
 			other := new(big.Int).Add(hash, big.NewInt(1))
-			if test.IsSolved(&tableCircuit{}, &tableCircuit{Table: table, PolicyHash: other}, ecc.BN254.ScalarField()) == nil {
-				t.Fatal("a table opened under another policy_hash")
-			}
+			ringtest.RequireUnsolved(t, &tableCircuit{}, &tableCircuit{Table: table, PolicyHash: other})
 		})
 	}
 }

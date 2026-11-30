@@ -1,6 +1,7 @@
 //! `ring.toml`, the answers `new` recorded.
 
 use std::{
+    collections::HashMap,
     fmt,
     path::{Path, PathBuf},
     str::FromStr,
@@ -8,26 +9,27 @@ use std::{
 
 use anyhow::{anyhow, ensure, Context as _, Result};
 use custom_ring_interface::{RingMode, RingRole};
-use custom_ring_sdk::CoSignScope;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use solana_address::{error::ParseAddressError, Address};
 use spr_client::{prover::tee::TeePolicy, AsyncProverClient};
 use spr_transaction::SOL_MINT;
 use toml_edit::{DocumentMut, Item};
+use zolana_ring_client::CoSignScope;
 
 pub use crate::operator_manifest::OperatorManifest;
 use crate::{
     context::expanded,
     file,
-    macros::{named_enum, serde_via_str},
+    macros::named_enum,
     policy::{render, PolicySpec},
 };
 
-pub const RING_TOML: &str = "ring.toml";
+pub(crate) const RING_TOML: &str = "ring.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct RingConfig {
+pub(crate) struct RingConfig {
     pub name: String,
     /// `--target` overrides it for one command.
     pub target: Target,
@@ -49,7 +51,7 @@ pub struct RingConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct CoSignerSpec {
+pub(crate) struct CoSignerSpec {
     pub key: Base58Address,
     pub scope: Vec<CoSignClass>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -57,19 +59,19 @@ pub struct CoSignerSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ThresholdSpec {
+pub(crate) struct ThresholdSpec {
     pub mint: Base58Address,
     pub above: u64,
 }
 
 /// `sol` in any case names the native token, base58 any other mint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Mint(pub Address);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SerializeDisplay, DeserializeFromStr)]
+pub(crate) struct Mint(pub Address);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Base58Address(pub Address);
-
-serde_via_str!(Mint, Base58Address);
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr,
+)]
+pub(crate) struct Base58Address(pub Address);
 
 named_enum! {
     pub enum Target("target") {
@@ -88,7 +90,7 @@ named_enum! {
 }
 
 named_enum! {
-    pub enum CoSignClass("operation class") {
+    pub(crate) enum CoSignClass("operation class") {
         Transfers = "transfers",
         Deposits = "deposits",
         Withdrawals = "withdrawals",
@@ -96,7 +98,7 @@ named_enum! {
 }
 
 named_enum! {
-    pub enum RoleName("ring role") {
+    pub(crate) enum RoleName("ring role") {
         Admin = "admin",
         Policy = "policy",
         Pauser = "pauser",
@@ -106,7 +108,7 @@ named_enum! {
 }
 
 named_enum! {
-    pub enum Service("service") {
+    pub(crate) enum Service("service") {
         Rpc = "rpc",
         Indexer = "indexer",
         Prover = "prover",
@@ -123,16 +125,16 @@ named_enum! {
         deserialize = "T: Deserialize<'de> + Default"
     )
 )]
-pub struct PerCluster<T> {
+pub(crate) struct PerCluster<T> {
     #[serde(default, skip_serializing_if = "is_default")]
     pub localnet: T,
     #[serde(default, skip_serializing_if = "is_default")]
     pub devnet: T,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Urls {
+pub(crate) struct Urls {
     pub rpc: String,
     pub indexer: String,
     pub prover: String,
@@ -144,6 +146,12 @@ pub struct Urls {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring_rpc_pubkey: Option<String>,
 }
+
+// A service URL may carry an API key in its userinfo, path or query.
+zolana_ring_keys::redacted_debug!(Urls {
+    shown: [prover_tee_policy, ring_rpc_pubkey],
+    hidden: [rpc, indexer, prover, ring_rpc],
+});
 
 impl ModeName {
     pub const fn of(mode: RingMode) -> Self {
@@ -212,9 +220,10 @@ impl FromStr for Mint {
 
 impl fmt::Display for Mint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 == SOL_MINT {
-            true => f.write_str("sol"),
-            false => fmt::Display::fmt(&self.0, f),
+        if self.0 == SOL_MINT {
+            f.write_str("sol")
+        } else {
+            fmt::Display::fmt(&self.0, f)
         }
     }
 }
@@ -304,12 +313,26 @@ impl Urls {
         Self::local_address(url).is_some_and(|ip| ip.is_loopback())
     }
 
+    pub(crate) fn is_loopback_host(host: &str) -> bool {
+        Self::host_address(host).is_some_and(|ip| ip.is_loopback())
+    }
+
     fn local_address(url: &str) -> Option<std::net::IpAddr> {
         let url = reqwest::Url::parse(url).ok()?;
-        match url.host_str()? {
-            "localhost" => Some(std::net::Ipv4Addr::LOCALHOST.into()),
-            host => host.trim_matches(['[', ']']).parse().ok(),
+        Self::host_address(url.host_str()?)
+    }
+
+    fn host_address(host: &str) -> Option<std::net::IpAddr> {
+        let host = host.trim_end_matches('.');
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost"
+            || lower.strip_suffix(".localhost").is_some_and(|prefix| {
+                !prefix.is_empty() && prefix.split('.').all(|label| !label.is_empty())
+            })
+        {
+            return Some(std::net::Ipv4Addr::LOCALHOST.into());
         }
+        host.trim_matches(['[', ']']).parse().ok()
     }
 
     pub fn ring_rpc_is_local(&self) -> bool {
@@ -329,7 +352,7 @@ impl RingConfig {
     /// `.env` next to ring.toml fills `${NAME}` placeholders, the environment wins.
     pub fn load(path: &Path) -> Result<Self> {
         let mut config: Self = parse_ring_toml(path)?;
-        load_dotenv(&path.with_file_name(".env"))?;
+        let dotenv = load_dotenv(&path.with_file_name(".env"))?;
         for urls in [&mut config.localnet, &mut config.devnet] {
             for url in [
                 &mut urls.rpc,
@@ -337,7 +360,7 @@ impl RingConfig {
                 &mut urls.prover,
                 &mut urls.ring_rpc,
             ] {
-                *url = expand_env(url)?;
+                *url = expand_env(url, &dotenv)?;
             }
         }
         Ok(config)
@@ -385,36 +408,19 @@ fn edit(path: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Res
     file::write(path, document.to_string())
 }
 
-pub fn redact_url(url: &str) -> String {
+pub(crate) fn redact_url(url: &str) -> String {
     reqwest::Url::parse(url)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| "invalid URL".to_owned())
 }
 
-pub fn redact_text(text: &str) -> String {
-    const KEY: &str = "api-key=";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(KEY) {
-        let after = start + KEY.len();
-        out.push_str(&rest[..after]);
-        out.push('…');
-        let value_end = rest[after..]
-            .find(|c: char| c == '&' || c == ')' || c == '"' || c.is_whitespace())
-            .map_or(rest.len(), |end| after + end);
-        rest = &rest[value_end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-pub fn read_tee_policy(path: &Path) -> Result<TeePolicy> {
+pub(crate) fn read_tee_policy(path: &Path) -> Result<TeePolicy> {
     let json = file::read(path)?;
     TeePolicy::from_file_json(&json)
         .with_context(|| format!("cannot parse the TEE policy {}", path.display()))
 }
 
-pub fn expand_tilde(path: &Path) -> Result<PathBuf> {
+pub(crate) fn expand_tilde(path: &Path) -> Result<PathBuf> {
     let Ok(rest) = path.strip_prefix("~") else {
         return Ok(path.to_path_buf());
     };
@@ -432,10 +438,11 @@ pub(crate) fn parse_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))
 }
 
-/// Never overrides a variable already set.
-fn load_dotenv(path: &Path) -> Result<()> {
+/// The values stay out of the process environment every spawned child inherits.
+fn load_dotenv(path: &Path) -> Result<HashMap<String, String>> {
+    let mut values = HashMap::new();
     if !path.exists() {
-        return Ok(());
+        return Ok(values);
     }
     for line in file::read(path)?.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -445,15 +452,15 @@ fn load_dotenv(path: &Path) -> Result<()> {
             .split_once('=')
             .with_context(|| format!("{} line is not KEY=VALUE, {line}", path.display()))?;
         let key = key.trim().strip_prefix("export ").unwrap_or(key.trim());
-        if std::env::var_os(key).is_none() {
-            std::env::set_var(key, value.trim().trim_matches('"'));
-        }
+        values
+            .entry(key.to_owned())
+            .or_insert_with(|| value.trim().trim_matches('"').to_owned());
     }
-    Ok(())
+    Ok(values)
 }
 
 /// An unset name is an error, a URL never goes out with a placeholder.
-fn expand_env(text: &str) -> Result<String> {
+fn expand_env(text: &str, dotenv: &HashMap<String, String>) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("${") {
@@ -464,7 +471,9 @@ fn expand_env(text: &str) -> Result<String> {
             .ok_or_else(|| anyhow!("unclosed placeholder in {text}"))?;
         let name = &after[..end];
         let value = std::env::var(name)
-            .map_err(|_| anyhow!("{name} is not set, put it in .env next to ring.toml"))?;
+            .ok()
+            .or_else(|| dotenv.get(name).cloned())
+            .ok_or_else(|| anyhow!("{name} is not set, put it in .env next to ring.toml"))?;
         out.push_str(&value);
         rest = &after[end + 1..];
     }
@@ -475,6 +484,7 @@ fn expand_env(text: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operator_manifest::tests::scratch_dir;
 
     const EXAMPLE: &str = r#"
 name = "demo-ring"
@@ -498,8 +508,7 @@ ring_rpc = "http://127.0.0.1:8785"
     #[test]
     fn a_cluster_tee_policy_reads_beside_ring_toml_and_a_pinned_one_replaces_it() {
         let policy = probe_policy();
-        let dir = std::env::temp_dir().join(format!("ring-cluster-tee-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("cluster-tee");
         let loopback = |policy_file: Option<&str>| Urls {
             prover_tee_policy: policy_file.map(PathBuf::from),
             ..prover_urls("http://127.0.0.1:3001")
@@ -533,8 +542,7 @@ ring_rpc = "http://127.0.0.1:8785"
     fn a_tee_policy_file_reads_bare_or_as_a_deployment_pin() {
         let policy = probe_policy();
         let bare = serde_json::to_string(&policy).unwrap();
-        let dir = std::env::temp_dir().join(format!("ring-tee-policy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("tee-policy");
         for (name, json) in [
             ("bare", bare.clone()),
             ("pinned", format!(r#"{{"deployment":{bare}}}"#)),
@@ -664,10 +672,13 @@ ring_rpc = "http://127.0.0.1:8785"
         };
         assert!(local("http://127.0.0.1:8785"));
         assert!(local("http://localhost:8785/"));
+        assert!(local("http://rpc.localhost:8785/"));
         assert!(local("http://[::1]:8785"));
         assert!(local("http://0.0.0.0:8785"));
         assert!(!local("https://d24brah9h1i4q9.cloudfront.net"));
         assert!(!local("http://ring.example.com:8785"));
+        assert!(!local("http://.localhost:8785"));
+        assert!(!local("http://..localhost:8785"));
         // A host that merely starts with a loopback name is not one.
         assert!(!local("http://localhost.example.com:8785"));
     }
@@ -692,18 +703,60 @@ ring_rpc = "http://127.0.0.1:8785"
     }
 
     #[test]
+    fn ring_toml_spells_each_value_as_the_command_line_does() {
+        #[derive(Debug, PartialEq, Deserialize, Serialize)]
+        struct Spelled {
+            target: Target,
+            sol: Mint,
+            mint: Mint,
+            address: Base58Address,
+            list: crate::ListName,
+        }
+        let mint = Address::new_from_array([7; 32]);
+        let text = format!(
+            "target = \"devnet\"\nsol = \"sol\"\nmint = \"{mint}\"\naddress = \"{mint}\"\nlist = \"private-block\"\n"
+        );
+        let spelled: Spelled = toml::from_str(&text).unwrap();
+        assert_eq!(toml::to_string(&spelled).unwrap(), text);
+        assert_eq!(
+            spelled.sol,
+            toml::from_str::<Spelled>(&text.replace("\"sol\"", "\"SOL\""))
+                .unwrap()
+                .sol
+        );
+        let refused = toml::from_str::<Spelled>(&text.replace("private-block", "pending"));
+        assert!(refused.unwrap_err().to_string().contains("pending"));
+    }
+
+    #[test]
     fn redaction_masks_query_strings_and_api_keys() {
         assert_eq!(
             redact_url("https://devnet.helius-rpc.com/?api-key=secret"),
             "https://devnet.helius-rpc.com"
         );
         assert_eq!(redact_url("http://127.0.0.1:8899"), "http://127.0.0.1:8899");
+        let redacted = |text: &str| zolana_ring_indexer::redact::redacted(&text);
         assert_eq!(
-            redact_text("error sending request for url (https://x/?api-key=abc&x=1): timeout"),
-            "error sending request for url (https://x/?api-key=…&x=1): timeout"
+            redacted("error sending request for url (https://x/?api-key=abc&x=1): timeout"),
+            "error sending request for url (https://x/?api-key=redacted&x=1): timeout"
         );
-        assert_eq!(redact_text("api-key=abc"), "api-key=…");
-        assert_eq!(redact_text("no key here"), "no key here");
+        assert_eq!(redacted("no key here"), "no key here");
+    }
+
+    #[test]
+    fn urls_debug_prints_no_service_url() {
+        let secret = "https://user:pass@rpc.example.com/v2/path-token?api-key=query-key";
+        let urls = Urls {
+            rpc: secret.to_owned(),
+            indexer: secret.to_owned(),
+            prover: secret.to_owned(),
+            ring_rpc: secret.to_owned(),
+            ..prover_urls(secret)
+        };
+        let printed = format!("{urls:?}");
+        for part in ["pass", "path-token", "query-key"] {
+            assert!(!printed.contains(part), "{printed}");
+        }
     }
 
     #[test]
@@ -736,8 +789,7 @@ ring_rpc = "http://127.0.0.1:8785"
 
     #[test]
     fn set_target_rewrites_only_the_target_line() {
-        let dir = std::env::temp_dir().join(format!("ring-toml-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = scratch_dir("toml");
         let path = dir.join("ring.toml");
         std::fs::write(
             &path,
@@ -756,21 +808,43 @@ ring_rpc = "http://127.0.0.1:8785"
     }
 
     #[test]
+    fn a_dotenv_key_fills_its_placeholder_and_stays_out_of_the_environment() {
+        let dir = scratch_dir("dotenv");
+        let path = dir.join("ring.toml");
+        let keyed = EXAMPLE.replacen(
+            "https://api.devnet.solana.com",
+            "https://rpc.example/?api-key=${RING_TEST_DOTENV_KEY}",
+            1,
+        );
+        std::fs::write(&path, keyed).expect("ring.toml");
+        std::fs::write(
+            dir.join(".env"),
+            "export RING_TEST_DOTENV_KEY=\"k2\"\nRING_TEST_DOTENV_KEY=k3\n",
+        )
+        .expect(".env");
+        let config = RingConfig::load(&path).expect("load");
+        assert_eq!(config.devnet.rpc, "https://rpc.example/?api-key=k2");
+        assert_eq!(std::env::var_os("RING_TEST_DOTENV_KEY"), None);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
     fn urls_expand_env_placeholders_and_refuse_unset_ones() {
         std::env::set_var("RING_TEST_KEY", "k1");
+        let dotenv = HashMap::from([("RING_TEST_KEY".to_owned(), "k2".to_owned())]);
         assert_eq!(
-            expand_env("https://x/?api-key=${RING_TEST_KEY}").expect("expand"),
+            expand_env("https://x/?api-key=${RING_TEST_KEY}", &dotenv).expect("expand"),
             "https://x/?api-key=k1"
         );
         assert_eq!(
-            expand_env("http://127.0.0.1:8899").expect("plain"),
+            expand_env("http://127.0.0.1:8899", &dotenv).expect("plain"),
             "http://127.0.0.1:8899"
         );
-        assert!(expand_env("${RING_TEST_UNSET_KEY}")
+        assert!(expand_env("${RING_TEST_UNSET_KEY}", &dotenv)
             .expect_err("unset")
             .to_string()
             .starts_with("RING_TEST_UNSET_KEY is not set"));
-        assert!(expand_env("${RING_TEST_KEY")
+        assert!(expand_env("${RING_TEST_KEY", &dotenv)
             .expect_err("unclosed")
             .to_string()
             .starts_with("unclosed placeholder"));

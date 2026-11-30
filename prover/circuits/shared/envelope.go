@@ -36,9 +36,6 @@
 //  2. The agreement is the one between EphSk and AuditorPk. The auditor's secret opens it from eph_u
 //     when eph_u is EphSk's key, SealStream derives that key and a SealSalted caller holds it.
 //  3. Auditor and Eph hold the packed keys that schedule read.
-//
-// Read after shared/disclosure.go, ringgadget/bytes.go, shared/derivation.go.
-// Read before audit/audit.go, merge.go, registry/register_key.go.
 
 package shared
 
@@ -102,7 +99,7 @@ func (e Envelope) seal(api frontend.API, sealed Sealed, secret frontend.Variable
 	return sealed
 }
 
-// SlotSeal keys its stream with DeliveredSlot::secret in program-libs/interface/src/codec/stream.rs, no constraint ties recipient_u to the intended recipient.
+// SlotSeal keys its stream with DeliveredSlot::secret in sdk-libs/keys/src/slot_secret.rs, no constraint ties recipient_u to the intended recipient.
 //
 //	dh     = X25519(eph_sk, recipient_u)
 //	secret = Poseidon(CRDS, pack_be(dh), Eph, pack_be(0x04 ‖ recipient_u), salt, index, n0)

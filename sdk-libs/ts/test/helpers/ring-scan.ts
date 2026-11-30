@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { getBase58Decoder, type Address, type Signature } from "@solana/kit";
 
 import {
@@ -23,7 +24,8 @@ import {
   type WalletUtxo,
 } from "@heliuslabs/spr/transaction";
 
-import { AnonymousPlan, RingOutputRail } from "../../src/operations/payments/output-rail.js";
+import { RingOutputRail } from "../../src/operations/payments/output-rail.js";
+import { AnonymousPlan } from "../../src/protocol/transaction/anonymous-plan.js";
 import { sealAudit } from "../../src/proof/audit-proof.js";
 import { auditorMessageData } from "../../src/crypto/audit/audit.js";
 import { frameKeyShape } from "../../src/protocol/proof/transfer-shapes.js";
@@ -72,10 +74,6 @@ export function signature(leaf: bigint): Signature {
   return getBase58Decoder().decode(bytes) as Signature;
 }
 
-export function hex(value: Uint8Array): string {
-  return Buffer.from(value).toString("hex");
-}
-
 /** Serves the by-ring read as Photon does, ordered by `(slot, signature)`, `limit` counting transactions. */
 export class ScanIndexer {
   readonly transactions: IndexedShieldedTransaction[] = [];
@@ -117,13 +115,13 @@ export class ScanIndexer {
       },
       getEncryptedUtxosByTags: async () => ({ context, paginationToken: null, data: [] }),
       getShieldedTransactionsByNullifiers: async (request: GetByNullifiersRequest) => {
-        const wanted = new Set(request.nullifiers.map(hex));
+        const wanted = new Set(request.nullifiers.map(bytesToHex));
         return {
           context,
           paginationToken: null,
           data: transactionItems(
             this.transactions.filter((tx) =>
-              tx.nullifiers.some((nullifier) => wanted.has(hex(nullifier))),
+              tx.nullifiers.some((nullifier) => wanted.has(bytesToHex(nullifier))),
             ),
           ),
         };
@@ -243,7 +241,7 @@ export class ScanWallet {
     payments: readonly Pay[],
     options: Readonly<{ compact?: boolean; slot?: bigint }> = {},
   ): SealedTransfer {
-    // An output to the sender is a bundle cell, not a payment.
+    // An output to the sender reads as change, the plan holds no payment for it.
     const plan = payments
       .filter((pay) => !pay.to.viewingPublicKey.equals(this.address.viewingPublicKey))
       .reduce(
@@ -353,7 +351,7 @@ export function output(tx: IndexedShieldedTransaction, position: number): Bytes3
 }
 
 export function found(scan: Pick<AnonymousScan, "found">): readonly string[] {
-  return scan.found.map((utxo) => hex(utxo.utxoHash));
+  return scan.found.map((utxo) => bytesToHex(utxo.utxoHash));
 }
 
 /** A ring note's record sealed to `owner` under `slotSecret`, the body a reader opens. */

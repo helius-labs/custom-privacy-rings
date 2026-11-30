@@ -25,7 +25,7 @@ import {
   type RingAuditReader,
 } from "../audit/audit.js";
 import { RingError } from "../../protocol/error.js";
-import { RowOrigins } from "../audit/row-origins.js";
+import { RingModeOrigin, RowOrigins } from "../audit/row-origins.js";
 import { readRingPages, scanLimits } from "../../rpc/history.js";
 import type { SkippedRingTransaction } from "../../rpc/ring-rpc.js";
 import {
@@ -36,10 +36,11 @@ import {
 import { outputTreeId } from "../../protocol/membership/trees.js";
 import { ringIdField } from "../../crypto/derivation/ring-stream.js";
 import { zeroKeyNullifier } from "../../state/exposed-notes.js";
+import { defined } from "../../protocol/defined.js";
 
 export type RingRecoveryClient = RingAuditReader;
 
-export const RECOVERY_INPUT_SAMPLE_LIMIT = 64;
+const RECOVERY_INPUT_SAMPLE_LIMIT = 64;
 
 /** Mirrors Rust `MemberRecovery`, a source member's notes from the auditor's view and its nullifier key. */
 export interface RingRecoveryParams {
@@ -114,7 +115,10 @@ export async function recoverRingMemberNotes(
     throw new RingError("RING_NULLIFIER_KEY_MISMATCH");
   const member = input.source.ownerHash();
   let state = input.progress === undefined ? EMPTY_STATE : resumedState(input.progress, member);
-  const origin = input.origin ?? new RpcTransactionOrigin(input.client.solanaRpc);
+  const origin = new RingModeOrigin(
+    input.origin ?? new RpcTransactionOrigin(input.client.solanaRpc),
+    input.client,
+  );
   const rows = new RowOrigins(origin, input.ringProgramId, context);
   // 1. One page at a time, the cursor names the last row read and the next call starts after it.
   const reach = await readRingPages(
@@ -247,8 +251,10 @@ function applyRows(
   for (const transaction of audited) {
     // No stream classifies a nullifier, an address or padding one marks no note it never matches.
     for (const { nullifier } of transaction.inputs) found.realInputs.push(nullifier);
-    // An unopened record could hide a source UTXO, a payload error keeps its record.
-    const [unopened] = transaction.payloadErrors.filter((error) => error.kind !== "payload");
+    // An unopened record could hide a source UTXO, Rust `AuditedTransaction::unopened`.
+    const unopened = transaction.payloadErrors.find((error) =>
+      transaction.outputs.every((output) => output.slotIndex !== error.slotIndex),
+    );
     if (unopened !== undefined)
       throw new RingError("RING_AUDIT_OUTPUT_MISMATCH", {
         details: { reason: "unopened", slotIndex: unopened.slotIndex },
@@ -451,8 +457,7 @@ function sourceWalletUtxo(
     utxo,
     outputContext,
     nullifier: sourceNullifier(input, nullifierPk, outputContext.hash, utxo.blinding),
-    ...(dataHash === undefined ? {} : { dataHash }),
-    ...(ringDataHash === undefined ? {} : { ringDataHash }),
+    ...defined({ dataHash, ringDataHash }),
     spent: false,
   });
   const commitment = utxo.hash(nullifierPk, outputTreeId(outputContext), dataHash, ringDataHash);

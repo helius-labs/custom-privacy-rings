@@ -1,13 +1,13 @@
 use anyhow::Result;
-use custom_ring_sdk::{LocalSigners, SubmissionSigners};
 use solana_hash::Hash;
 use solana_message::VersionedMessage;
-use solana_signer::SignerError;
-use spr_client::{rpc::compile_message, Rpc};
+use solana_signer::{null_signer::NullSigner, SignerError};
+use spr_client::{rpc::compile_message, sign_transaction, Rpc};
 use thiserror::Error;
 use zolana_operator_custody::{
     presigned_transaction, signed_transaction, CollectedSignature, OperatorSigner,
 };
+use zolana_ring_client::{LocalSigners, SubmissionSigners};
 
 use super::{
     line, Address, Context, Instruction, RingError, RingOperation, RingRpcClient, RingSubmission,
@@ -140,7 +140,7 @@ impl MemberSigners<'_> {
                     wallet: self.wallet,
                     cosigner,
                     ring: ctx.ring.program_id(),
-                    rpc: ctx.ring_rpc(),
+                    rpc: ctx.ring_rpc()?,
                 },
             }
             .settle(&ctx.zolana),
@@ -238,11 +238,24 @@ impl SubmissionSigners for CoSigned<'_> {
                 })
             })
             .collect::<Result<Vec<_>, SignerError>>()?;
+        // The co-signer signs last, its slot stays zero in the transaction it reads.
+        let transaction = {
+            let unsigned = NullSigner::new(&expected);
+            let presigned: Vec<&dyn Signer> = signatures
+                .iter()
+                .map(|signature| signature as &dyn Signer)
+                .chain([&unsigned as &dyn Signer])
+                .collect();
+            let transaction =
+                sign_transaction(message.clone(), &presigned).map_err(signer_failure)?;
+            wincode::serialize(&transaction).map_err(signer_failure)?
+        };
         let (rpc, ring) = (self.rpc.clone(), self.ring);
-        let answer = tokio::task::spawn_blocking(move || rpc.co_sign_transaction(ring, bytes))
-            .await
-            .map_err(signer_failure)?
-            .map_err(signer_failure)?;
+        let answer =
+            tokio::task::spawn_blocking(move || rpc.co_sign_transaction(ring, transaction))
+                .await
+                .map_err(signer_failure)?
+                .map_err(signer_failure)?;
         signatures.push(named_co_signer(expected, answer).map_err(signer_failure)?);
         presigned_transaction(message, &signatures)
             .map(|transaction| transaction.signatures)
@@ -299,8 +312,6 @@ fn signer_failure(error: impl Into<anyhow::Error>) -> RingError {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
-
     use solana_instruction::AccountMeta;
     use solana_keypair::Keypair;
     use spr_client::ComputeBudgetConfig;
@@ -331,9 +342,7 @@ mod tests {
     }
 
     fn unreachable_ring_rpc() -> RingRpcClient {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let url = format!("http://{}", listener.local_addr().expect("address"));
-        RingRpcClient::new(&url)
+        RingRpcClient::new("http://127.0.0.1:1").expect("loopback")
     }
 
     #[test]

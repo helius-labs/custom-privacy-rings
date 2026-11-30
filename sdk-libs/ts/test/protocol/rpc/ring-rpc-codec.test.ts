@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { RingListSaltRequest, RingRpc, listSaltAttestation } from "../../../src/rpc/ring-rpc.js";
 import {
   RingMergeSettingsRequest,
@@ -6,6 +7,7 @@ import {
 } from "../../../src/ring-advanced.js";
 import { encodeGetListSaltRequest } from "../../../src/protocol/ring-rpc/ring-rpc-codec.js";
 import { ringRpcRefusalName } from "../../../src/protocol/ring-rpc/ring-rpc-refusal.js";
+import { slotTag } from "../../../src/crypto/derivation/ring-stream.js";
 import type { RelayIntent } from "../../../src/protocol/ring-rpc/ring-rpc-types.js";
 import { readFileSync } from "node:fs";
 
@@ -13,14 +15,20 @@ import {
   createKeyPairSignerFromPrivateKeyBytes,
   getBase58Decoder,
   getBase58Encoder,
+  getBase64EncodedWireTransaction,
 } from "@solana/kit";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it, vi } from "vitest";
 
 import { SPL_TOKEN_PROGRAM_ID } from "@heliuslabs/spr/interface";
 import type { Address, Bytes32, Bytes33, Signature } from "@heliuslabs/spr/interface";
-import { addressBytes, type indexerTypes } from "@heliuslabs/spr/internal";
+import {
+  addressBytes,
+  compileUnsignedTransaction,
+  type indexerTypes,
+} from "@heliuslabs/spr/internal";
 import { SOL_MINT } from "@heliuslabs/spr/transaction";
+import { BLOCKHASH } from "../../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
 import { ShieldedKeypair, SigningKey, ViewingKey } from "@heliuslabs/spr/keypair";
 import {
   decodeCoSignListEntry,
@@ -41,7 +49,7 @@ import {
   depositRequestDigest,
   mergeRequestDigest,
 } from "../../../src/protocol/ring-rpc/relay-proof-inputs.js";
-import { P256ReaderKey } from "../../../src/operations/management/reader-access.js";
+import { P256ReaderKey } from "../../../src/protocol/membership/reader-access.js";
 import {
   RingAuthorityTransferRequest,
   RingReaderGrantRequest,
@@ -93,7 +101,6 @@ describe("relay_enroll_inputs.json", () => {
       "utf8",
     ),
   ) as Readonly<Record<string, string>>;
-  const hex = (value: Uint8Array) => Buffer.from(value).toString("hex");
   const request = (intent: RelayIntent) => ({
     ring: filled(1, 32) as Address,
     quote: { feePayer: filled(2, 32) as Address, validUntilSlot: 4242n },
@@ -128,8 +135,8 @@ describe("relay_enroll_inputs.json", () => {
 
   it("hashes the digests a depositor and an owner sign as Rust", () => {
     const encoded = Uint8Array.of(3, 4, 5);
-    expect(hex(depositRequestDigest(encoded))).toBe(vector["deposit_request_digest"]);
-    expect(hex(mergeRequestDigest(encoded))).toBe(vector["merge_request_digest"]);
+    expect(bytesToHex(depositRequestDigest(encoded))).toBe(vector["deposit_request_digest"]);
+    expect(bytesToHex(mergeRequestDigest(encoded))).toBe(vector["merge_request_digest"]);
   });
 
   it("refuses an intent with no signature", () => {
@@ -190,14 +197,39 @@ describe("getListSalt", () => {
     expect(JSON.stringify(encodeGetListSaltRequest(request))).toBe(vector.wire);
   });
 
-  it("reads a salt and an owner with no row", async () => {
+  it("returns both salts as served and rejects a non-canonical one", async () => {
     const { request } = await signed();
-    const salt = new Uint8Array(32).fill(9);
-    const text = getBase58Decoder().decode(salt);
-    await expect(answering({ result: { listSalt: text } }).getListSalt(request)).resolves.toEqual(
-      salt,
-    );
-    await expect(answering({ result: {} }).getListSalt(request)).resolves.toBeUndefined();
+    const listSalt = new Uint8Array(32).fill(9);
+    const ringSalt = new Uint8Array(32).fill(7);
+    const listText = getBase58Decoder().decode(listSalt);
+    const ringText = getBase58Decoder().decode(ringSalt);
+
+    const both = await answering({
+      result: { listSalt: listText, ringSalt: ringText },
+    }).getListSalt(request);
+    expect(both).toEqual({ listSalt, ringSalt });
+    expect(Object.isFrozen(both)).toBe(true);
+    // A ring salt never reads as the owner's salt.
+    const ringOnly = await answering({ result: { ringSalt: ringText } }).getListSalt(request);
+    expect(ringOnly).toEqual({ ringSalt });
+    expect("listSalt" in ringOnly).toBe(false);
+    const ownerOnly = await answering({ result: { listSalt: listText } }).getListSalt(request);
+    expect(ownerOnly).toEqual({ listSalt });
+    expect("ringSalt" in ownerOnly).toBe(false);
+    expect(await answering({ result: {} }).getListSalt(request)).toEqual({});
+
+    const nonCanonical = getBase58Decoder().decode(new Uint8Array(32).fill(0xff));
+    for (const [result, path] of [
+      [{ listSalt: nonCanonical }, "result.listSalt"],
+      [{ ringSalt: nonCanonical }, "result.ringSalt"],
+      [{ listSalt: listText, ringSalt: nonCanonical }, "result.ringSalt"],
+      [{ listSalt: nonCanonical, ringSalt: ringText }, "result.listSalt"],
+    ] as const)
+      await expect(answering({ result }).getListSalt(request)).rejects.toMatchObject({
+        code: "RING_RPC",
+        details: { path },
+      });
+    expect(() => RingListSaltRequest.forOwner(target, "bad-owner" as Address)).toThrow("RING_RPC");
   });
 
   it("names -32226 as a signer writing no salted list", async () => {
@@ -241,7 +273,14 @@ describe("prepareAuthorityTransfer", () => {
         },
         { recipient: filled(12, 32) as Address, mint: filled(0, 32) as Address, amount: 40n },
       ],
-      payments: [{ recipient: address(9), mint: filled(3, 32) as Address, amount: 250n }],
+      payments: [
+        {
+          recipient: address(9),
+          mint: filled(3, 32) as Address,
+          amount: 250n,
+          tag: slotTag(new Uint8Array(32).fill(13) as Bytes32),
+        },
+      ],
     };
     const message = authorityTransferAttestation({
       target,
@@ -255,12 +294,20 @@ describe("prepareAuthorityTransfer", () => {
       (array as Uint8Array).fill(4);
       return array;
     });
-    const signed = await RingAuthorityTransferRequest.forTransfer(target, transfer)
+    const key = ViewingKey.fromBytes(new Uint8Array(32).fill(6) as Bytes32).secretBytes();
+    const expectedKey = key.slice();
+    const request = RingAuthorityTransferRequest.forTransfer(target, transfer)
       .at(1_700_000_000n)
-      .withTxViewingKey(ViewingKey.fromBytes(new Uint8Array(32).fill(6) as Bytes32).secretBytes())
-      .sign(delegate)
-      .finally(() => nonce.mockRestore());
+      .withTxViewingKey(key);
+    key.fill(0);
+    const signed = await request.sign(delegate).finally(() => nonce.mockRestore());
+    expect(signed.txViewingKey).toEqual(expectedKey);
     expect(JSON.stringify(encodePrepareAuthorityTransferRequest(signed))).toBe(vector.wire);
+    expect(() =>
+      RingAuthorityTransferRequest.forTransfer(target, transfer).withTxViewingKey(
+        new Uint8Array(31) as Bytes32,
+      ),
+    ).toThrow("RING_RPC");
   });
 });
 
@@ -338,9 +385,16 @@ describe("policy authority requests", () => {
         vector.listAfter.wire,
       );
       expect(JSON.stringify(encodeRefuseListApprovalRequest(refuse))).toBe(vector.refuse.wire);
+      const creation = JSON.parse(
+        readFileSync(
+          new URL("../../../../../test-vectors/rpc/records_creation_message.json", import.meta.url),
+          "utf8",
+        ),
+      ) as { message: string };
       const createRecords = await signCreateRecordsRegistryRequest(
         target,
         authority,
+        Uint8Array.from(Buffer.from(creation.message, "hex")),
         1_700_000_000n,
       );
       expect(JSON.stringify(encodeCreateRecordsRegistryRequest(createRecords))).toBe(
@@ -537,6 +591,35 @@ describe("setMergeSettings", () => {
     });
   });
 
+  it("sends and reads a u64 past 2^53 in its exact digits", async () => {
+    const u64Max = (1n << 64n) - 1n;
+    const owner = await createKeyPairSignerFromPrivateKeyBytes(new Uint8Array(32).fill(8));
+    const request = await RingMergeSettingsRequest.forSettings(target, {
+      ...settings,
+      minAverageAmount: u64Max,
+    })
+      .at(timestamp)
+      .sign(owner);
+    const bodies: string[] = [];
+    const rpc = new RingRpc("http://ring.example", {
+      allowInsecureHttp: true,
+      fetch: (async (_url: unknown, init?: RequestInit) => {
+        bodies.push(String(init?.body));
+        return new Response(
+          `{"jsonrpc":"2.0","id":1,"result":{"mint":"${SOL_MINT}","targetNoteCount":4,"minAverageAmount":18446744073709551615}}`,
+          { headers: { "content-type": "application/json" } },
+        );
+      }) as typeof globalThis.fetch,
+    });
+    await expect(rpc.setMergeSettings(request)).resolves.toEqual({
+      ...settings,
+      minAverageAmount: u64Max,
+    });
+    expect(bodies[0]).toContain(
+      `"settings":{"mint":"${SOL_MINT}","targetNoteCount":4,"minAverageAmount":18446744073709551615},"timestamp":1700000000,`,
+    );
+  });
+
   it("refuses settings the Rust request cannot carry before any signature", () => {
     expect(() =>
       RingMergeSettingsRequest.forSettings(target, { ...settings, targetNoteCount: 2 ** 32 }),
@@ -581,19 +664,19 @@ describe("co-sign", () => {
   it("encodes each request in the Rust field order", () => {
     expect(
       JSON.stringify(
-        encodeCoSignTransactionRequest({ ring, message: "AwQF" as indexerTypes.Base64String }),
+        encodeCoSignTransactionRequest({ ring, transaction: "AwQF" as indexerTypes.Base64String }),
       ),
-    ).toBe(`{"ring":"${ring}","message":"AwQF"}`);
+    ).toBe(`{"ring":"${ring}","transaction":"AwQF"}`);
     expect(
       JSON.stringify(
         encodeCoSignTransactionRequest({
           ring,
-          message: "AwQF" as indexerTypes.Base64String,
+          transaction: "AwQF" as indexerTypes.Base64String,
           approvedTransfer: { data: "NwcI" as indexerTypes.Base64String, accounts: [ring] },
         }),
       ),
     ).toBe(
-      `{"ring":"${ring}","message":"AwQF","approvedTransfer":{"data":"NwcI","accounts":["${ring}"]}}`,
+      `{"ring":"${ring}","transaction":"AwQF","approvedTransfer":{"data":"NwcI","accounts":["${ring}"]}}`,
     );
     expect(
       JSON.stringify(
@@ -631,7 +714,7 @@ describe("co-sign", () => {
       }),
     ).toThrow();
     expect(() =>
-      encodeCoSignTransactionRequest({ ring, message: "*" as indexerTypes.Base64String }),
+      encodeCoSignTransactionRequest({ ring, transaction: "*" as indexerTypes.Base64String }),
     ).toThrow();
   });
 
@@ -748,14 +831,33 @@ describe("co-sign", () => {
     }
   });
 
-  it("sends each method and names a refusal", async () => {
+  it("sends each method, verifies co-signatures, and names a refusal", async () => {
     const sent: unknown[] = [];
-    const signer = filled(8, 32) as Address;
-    const signature = filled(6, 64) as Signature;
-    const message = "AwQF" as indexerTypes.Base64String;
+    const coSignerSecret = new Uint8Array(32).fill(8);
+    const signer = base58.decode(ed25519.getPublicKey(coSignerSecret)) as Address;
+    const unsigned = compileUnsignedTransaction({
+      feePayer: filled(2, 32) as Address,
+      lifetime: BLOCKHASH,
+      instructions: [{ programAddress: ring, data: Uint8Array.of(1) }],
+      computeUnitLimit: 1_000,
+    });
+    const transaction = getBase64EncodedWireTransaction(
+      unsigned,
+    ) as string as indexerTypes.Base64String;
+    const messageBytes = new Uint8Array(unsigned.messageBytes);
+    const signature = base58.decode(ed25519.sign(messageBytes, coSignerSecret)) as Signature;
     await expect(
-      answering({ result: { signer, signature } }, sent).coSignTransaction({ ring, message }),
+      answering({ result: { signer, signature } }, sent).coSignTransaction({ ring, transaction }),
     ).resolves.toEqual({ signer, signature });
+    await expect(
+      answering({ result: { signer, signature: filled(6, 64) as Signature } }).coSignTransaction({
+        ring,
+        transaction,
+      }),
+    ).rejects.toMatchObject({
+      code: "RING_RPC",
+      details: { method: "coSignTransaction", reason: "invalid cosignature" },
+    });
     const edit = {
       ring,
       edit: "set",
@@ -772,14 +874,14 @@ describe("co-sign", () => {
       }),
     ).resolves.toEqual({ entries: [entry], nextCursor: entry });
     expect(sent).toMatchObject([
-      { method: "coSignTransaction", params: { ring, message } },
+      { method: "coSignTransaction", params: { ring, transaction } },
       { method: "editCoSignList", params: { ring, edit: "set", list: "allow", kind: "asset" } },
       { method: "getCoSignLists", params: { ring } },
     ]);
     await expect(
       answering({ error: { code: -32168, message: "blocked" } }).coSignTransaction({
         ring,
-        message,
+        transaction,
       }),
     ).rejects.toMatchObject({
       code: "RING_RPC_REFUSED",
@@ -789,18 +891,25 @@ describe("co-sign", () => {
 });
 
 describe("ring rpc refusals", () => {
-  it("names -32167 to -32169, -32174 and -32175 as the co-sign list refusals", () => {
+  it("names -32167 to -32169 and -32175 as the co-sign list refusals and leaves -32174 unnamed", () => {
     expect([-32167, -32168, -32169, -32174, -32175].map(ringRpcRefusalName)).toEqual([
       "frozen",
       "blocked",
       "notAllowed",
-      "customRefused",
+      undefined,
       "listSubject",
     ]);
   });
 
-  it("names -32176 as a simulation without exactly one approved transfer call", () => {
+  it("names -32176 to -32179 as the co-sign simulation, blockhash, reservation and signature refusals", () => {
     expect(ringRpcRefusalName(-32176)).toBe("approvedCallNotOnce");
+    expect(ringRpcRefusalName(-32177)).toBe("staleBlockhash");
+    expect(ringRpcRefusalName(-32178)).toBe("inputReserved");
+    expect(ringRpcRefusalName(-32179)).toBe("missingSignature");
+  });
+
+  it("names -32261 as a records creation the service did not build and frees -32260", () => {
+    expect([-32260, -32261].map(ringRpcRefusalName)).toEqual([undefined, "recordsMessageMismatch"]);
   });
 
   it("names -32227 and -32228 as delegate notes outside the requested sources", () => {

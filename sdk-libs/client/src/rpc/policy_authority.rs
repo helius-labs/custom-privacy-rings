@@ -5,7 +5,10 @@ use solana_address::Address;
 use solana_signer::Signer;
 use spr_indexer_api::{Base64String, Hash, SerializablePubkey, SerializableSignature};
 
-use super::{base64, Attestation, ReadTarget, RecordUpdateId, RequestBuildError, SignedRequest};
+use super::{
+    base64, Attestation, ReadTarget, RecordUpdateId, RequestBuildError, RequestSignature,
+    SignedRequest,
+};
 
 const POLICY_AUTHORITY_DOMAIN: &str = "zolana/ring-rpc-policy-authority";
 
@@ -45,6 +48,8 @@ pub struct RefuseListApprovalRequest {
 pub struct CreateRecordsRegistryRequest {
     pub ring: SerializablePubkey,
     pub auth: PolicyAuthorityAuth,
+    /// The serialized v1 creation message, paid by `auth.authority`.
+    pub message: Base64String,
 }
 
 /// Signed by the policy authority alone, it names the enrollment writer the service runs.
@@ -65,6 +70,9 @@ pub struct RegisterEnrollmentRingResponse {}
 pub struct CreateRecordsRegistryResponse {
     pub registry: SerializablePubkey,
     pub storage_authority: SerializablePubkey,
+    /// The storage authority's signature over the request message, absent once the registry exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SerializableSignature>,
 }
 
 /// Oldest first.
@@ -108,8 +116,11 @@ pub struct RefuseListApproval {
     pub update_id: RecordUpdateId,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CreateRecords;
+/// The signed line names no message bytes, the service signs only the creation it builds itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRecords {
+    pub message: Base64String,
+}
 
 /// `writer` is the service's `EnrollmentWriter` key, read from its health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +203,7 @@ impl PolicyAuthorityAction for CreateRecords {
         CreateRecordsRegistryRequest {
             ring: ring.into(),
             auth,
+            message: self.message,
         }
     }
 }
@@ -227,10 +239,11 @@ impl<A: PolicyAuthorityAction> Attestation for PolicyAuthorityAttestation<A> {
 impl<A: PolicyAuthorityAction> SignedRequest<PolicyAuthorityAttestation<A>> {
     /// `authority` must be the attestation's authority, the service checks the signature against it.
     pub fn sign<S: Signer + ?Sized>(self, authority: &S) -> Result<A::Request, RequestBuildError> {
-        let (timestamp, message) = self.message()?;
-        let signature = authority
-            .try_sign_message(&message)
-            .map_err(RequestBuildError::Signature)?;
+        let RequestSignature {
+            timestamp,
+            nonce,
+            signature,
+        } = self.signed_by(authority)?;
         let PolicyAuthorityAttestation {
             target,
             authority,
@@ -241,7 +254,7 @@ impl<A: PolicyAuthorityAction> SignedRequest<PolicyAuthorityAttestation<A>> {
             PolicyAuthorityAuth {
                 authority: authority.into(),
                 timestamp,
-                nonce: self.nonce.to_vec().into(),
+                nonce,
                 signature: signature.into(),
             },
         ))
@@ -290,12 +303,19 @@ impl CreateRecordsRegistryRequest {
     pub fn create(
         target: ReadTarget,
         authority: Address,
+        action: CreateRecords,
     ) -> SignedRequest<PolicyAuthorityAttestation<CreateRecords>> {
         SignedRequest::new(PolicyAuthorityAttestation {
             target,
             authority,
-            action: CreateRecords,
+            action,
         })
+    }
+
+    pub fn action(&self) -> CreateRecords {
+        CreateRecords {
+            message: self.message.clone(),
+        }
     }
 }
 

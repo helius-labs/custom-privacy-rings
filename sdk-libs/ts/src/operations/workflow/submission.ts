@@ -4,10 +4,12 @@ import {
   assertIsTransactionWithinSizeLimit,
   getSignatureFromTransaction,
   isSolanaError,
+  partiallySignTransactionWithSigners,
   sendTransactionWithoutConfirmingFactory,
   signTransactionWithSigners,
   SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
   SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+  SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED,
   SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
   type Address,
   type Signature,
@@ -22,7 +24,6 @@ import {
   compileUnsignedTransaction,
 } from "@heliuslabs/spr/internal";
 import type { BlockhashProvider, ChainReader, KitRpcAccess } from "@heliuslabs/spr/client";
-import type { ViewingHistory } from "../../state/viewing-history.js";
 import { savePersistedWallet, type WalletPersistence } from "@heliuslabs/spr/wallet";
 import type { Bytes32, RequestContext, Transaction } from "@heliuslabs/spr/interface";
 import {
@@ -37,6 +38,7 @@ import type {
 } from "../../rpc/ports.js";
 import { fetchRingPolicy, fetchStorageRegistry } from "../../protocol/membership/config.js";
 import { RingError, RingProgramError } from "../../protocol/error.js";
+import { signsLast } from "../../rpc/ring-rpc-co-signer.js";
 import { fetchTrackingRegistry } from "../../rpc/tracking-resolver.js";
 import { ringComputeUnitLimit } from "../management/admin.js";
 import type { OwnerDebit } from "../../protocol/membership/owner-debits.js";
@@ -51,6 +53,7 @@ import {
   type RingBoundState,
   type RingTransactionFrame,
 } from "./pipeline.js";
+import { defined } from "../../protocol/defined.js";
 
 /** Keeps the signed intent and validity bounds of one transaction attempt. */
 export interface RingSubmissionAttempt extends RingBoundState {
@@ -58,8 +61,6 @@ export interface RingSubmissionAttempt extends RingBoundState {
   readonly lastValidBlockHeight: bigint;
   readonly intentHash: Bytes32;
   readonly ringInstructionIndex: number;
-  /** The anonymous depositor's viewing history past the attempt's tag, every attempt the same. */
-  readonly viewingHistory?: ViewingHistory;
   /** Absent off a transfer. */
   readonly chargedOutflows?: readonly OwnerDebit[];
 }
@@ -195,11 +196,6 @@ export class RingTransactionSubmission {
     this.#utxoHashes = (input.utxoHashes ?? []).map((hash) => new Uint8Array(hash) as Bytes32);
   }
 
-  /** An anonymous depositor stores it before the first `send`. */
-  get viewingHistory(): ViewingHistory | undefined {
-    return this.#attempt.viewingHistory;
-  }
-
   /** @internal The reservation `build` records outlives every attempt. */
   static async fromBuilder(
     input: Readonly<{
@@ -225,7 +221,7 @@ export class RingTransactionSubmission {
       first,
       build,
       wallet: input.wallet,
-      ...(input.registry === undefined ? {} : { registry: input.registry }),
+      ...defined({ registry: input.registry }),
       ...(retry.reservation === undefined
         ? {}
         : {
@@ -578,13 +574,15 @@ export function createKitRingSubmissionTransport(
   return {
     // The kit refuses a signer the message does not name.
     sign: async (transaction, context) =>
-      runKitRpc("signTransaction", context, (abortSignal) =>
-        signTransactionWithSigners(
-          heldSigners.filter((signer) => signer.address in transaction.signatures),
+      runKitRpc("signTransaction", context, async (abortSignal) => {
+        const named = heldSigners.filter((signer) => signer.address in transaction.signatures);
+        const signed = await partiallySignTransactionWithSigners(
+          named.filter((signer) => !signsLast(signer)),
           transaction,
           { abortSignal },
-        ),
-      ),
+        );
+        return signTransactionWithSigners(named.filter(signsLast), signed, { abortSignal });
+      }),
     send: async (transaction, context) => {
       assertIsFullySignedTransaction(transaction);
       assertIsTransactionWithinSizeLimit(transaction);
@@ -644,6 +642,12 @@ function preflightRefusal(cause: unknown): RingSubmissionStatus | undefined {
   )
     return undefined;
   const refusal: unknown = cause.cause;
+  // The transaction can have landed, its status read settles it.
+  if (
+    refusal === undefined ||
+    isSolanaError(refusal, SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED)
+  )
+    return undefined;
   // A blockhash past its window rebuilds as Rust `reproof_fixes` does.
   if (isSolanaError(refusal, SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND))
     return { kind: "expired" };

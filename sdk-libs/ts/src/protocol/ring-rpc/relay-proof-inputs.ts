@@ -6,6 +6,7 @@ import {
   SHIELDED_ADDRESS_LENGTH,
   Writer,
   X25519_PUBLIC_KEY_LENGTH,
+  ZERO_NULLIFIER_PK,
   addressBytes,
   byteVector,
   concatBytes,
@@ -46,10 +47,10 @@ import {
   type SettlementTransfer,
 } from "@heliuslabs/spr/transaction";
 
-import { AnonymousPlan } from "../../operations/payments/output-rail.js";
-import type { CoOwner } from "../../operations/payments/ring-spend.js";
-import type { RingListSalt } from "../../proof/policy-proof.js";
+import { AnonymousPlan } from "../transaction/anonymous-plan.js";
+import type { RingListSalt } from "../membership/policy.js";
 import { RingError } from "../error.js";
+import { defined } from "../defined.js";
 
 /** Rust `RelayRail`. */
 export type RelayRail =
@@ -75,6 +76,12 @@ export type RelayLegAccounts =
       userTokenAccount: Address;
       tokenProgram: Address;
     }>;
+
+/** A public co-owner of later inputs, it signs the transaction and one prover holds its secret. */
+export interface CoOwner {
+  readonly owner: Address;
+  readonly nullifierKey: NullifierKey;
+}
 
 /** Rust `RelayProofInputs`. */
 export interface RelayProofInputs {
@@ -146,10 +153,13 @@ export function encodeRelayProofInputs(value: RelayProofInputs): Uint8Array {
     .u8(disclosed.length, "coOwners.length");
   for (const { owner, nullifierKey } of disclosed) {
     const secret = nullifierKey.secretBytes();
-    writer
-      .bytes(addressBytes(owner), 32, "coOwner.owner")
-      .bytes(secret, BLINDING_LENGTH, "coOwner.nullifierSecret");
-    secret.fill(0);
+    try {
+      writer
+        .bytes(addressBytes(owner), 32, "coOwner.owner")
+        .bytes(secret, BLINDING_LENGTH, "coOwner.nullifierSecret");
+    } finally {
+      secret.fill(0);
+    }
   }
   if (value.approvalBlinder === undefined) writer.u8(0, "approvalBlinder");
   else writer.u8(1, "approvalBlinder").bytes(value.approvalBlinder, 32, "approvalBlinder");
@@ -202,6 +212,7 @@ export function mergeRequestDigest(encoded: Uint8Array): Bytes32 {
 
 /** The caller wipes the returned bytes, they hold the nullifier secret. */
 export function encodeRelayMergeInputs(value: RelayMergeInputs): Uint8Array {
+  if (equalBytes(value.sender.nullifierPublicKey, ZERO_NULLIFIER_PK)) throw refused("nullifierKey");
   const writer = new Writer();
   const nullifierSecret = value.nullifierKey.secretBytes();
   try {
@@ -237,61 +248,73 @@ export async function decodeRelayProofInputs(
   const rail = readRail(reader);
   const ringProgramId = reader.address("ringProgramId");
   const sender = ShieldedAddress.fromBytes(reader.bytes(SHIELDED_ADDRESS_LENGTH, "sender"));
-  const nullifierKey = NullifierKey.fromSecret(
-    reader.bytes(BLINDING_LENGTH, "nullifierSecret") as Bytes31,
-  );
-  const txViewingKey = ViewingKey.fromBytes(reader.hash("txViewingSecret"));
-  if (!equalBytes(nullifierKey.publicKey(), sender.nullifierPublicKey))
-    throw refused("nullifierKey");
-  const leafIndexes: bigint[] = [];
-  const unresolved = reader.list("inputs", () => {
-    const { input, leafIndex } = readInput(reader, sender, nullifierKey);
-    leafIndexes.push(leafIndex);
-    return input;
-  });
-  const outputs = reader.list("outputs", () => readOutput(reader));
-  const external = readExternalData(reader);
-  const blindingSeed = reader.hash("blindingSeed");
-  const outputTreeId = reader.u16("outputTreeId");
-  const listSalts = reader.list("listSalts", () =>
-    Object.freeze({ owner: reader.hash("listSalts.owner"), salt: reader.hash("listSalts.salt") }),
-  );
-  const wideOwners = reader.u8("wideOwners") === 1;
-  const coOwners = reader.list("coOwners", () =>
-    Object.freeze({
-      owner: reader.address("coOwner.owner"),
-      nullifierKey: NullifierKey.fromSecret(
+  let nullifierKey: NullifierKey | undefined;
+  let txViewingKey: ViewingKey | undefined;
+  const coOwners: CoOwner[] = [];
+  try {
+    nullifierKey = NullifierKey.fromSecret(
+      reader.bytes(BLINDING_LENGTH, "nullifierSecret") as Bytes31,
+    );
+    txViewingKey = ViewingKey.fromBytes(reader.hash("txViewingSecret"));
+    if (!equalBytes(nullifierKey.publicKey(), sender.nullifierPublicKey))
+      throw refused("nullifierKey");
+    const senderKey = nullifierKey;
+    const leafIndexes: bigint[] = [];
+    const unresolved = reader.list("inputs", () => {
+      const { input, leafIndex } = readInput(reader, sender, senderKey);
+      leafIndexes.push(leafIndex);
+      return input;
+    });
+    const outputs = reader.list("outputs", () => readOutput(reader));
+    const external = readExternalData(reader);
+    const blindingSeed = reader.hash("blindingSeed");
+    const outputTreeId = reader.u16("outputTreeId");
+    const listSalts = reader.list("listSalts", () =>
+      Object.freeze({ owner: reader.hash("listSalts.owner"), salt: reader.hash("listSalts.salt") }),
+    );
+    const wideOwnersByte = reader.u8("wideOwners");
+    if (wideOwnersByte > 1) throw refused("wideOwners", wideOwnersByte);
+    const wideOwners = wideOwnersByte === 1;
+    reader.list("coOwners", () => {
+      const owner = reader.address("coOwner.owner");
+      const key = NullifierKey.fromSecret(
         reader.bytes(BLINDING_LENGTH, "coOwner.nullifierSecret") as Bytes31,
-      ),
-    }),
-  );
-  const approvalBlinder = readApprovalBlinder(reader);
-  reader.done();
-  const inputs = unresolved.map((input) => input(coOwners));
-  const legs = await Promise.all(external.legs.map(settlementLeg));
-  const externalData = createExternalData({
-    ...external.fields,
-    interfaceTransfers: legs.map((leg) => leg.transfer),
-  });
-  return Object.freeze({
-    rail,
-    ringProgramId,
-    sender,
-    nullifierKey,
-    txViewingKey,
-    inputs,
-    leafIndexes,
-    outputs,
-    externalData,
-    interfaceTransferAccounts: legs.map((leg) => leg.accounts),
-    blindingSeed,
-    outputTreeId,
-    wideOwners,
-    assets,
-    listSalts,
-    coOwners,
-    ...(approvalBlinder === undefined ? {} : { approvalBlinder }),
-  });
+      );
+      coOwners.push(Object.freeze({ owner, nullifierKey: key }));
+    });
+    const approvalBlinder = readApprovalBlinder(reader);
+    reader.done();
+    const inputs = unresolved.map((input) => input(coOwners));
+    const legs = await Promise.all(external.legs.map(settlementLeg));
+    const externalData = createExternalData({
+      ...external.fields,
+      interfaceTransfers: legs.map((leg) => leg.transfer),
+    });
+    return Object.freeze({
+      rail,
+      ringProgramId,
+      sender,
+      nullifierKey,
+      txViewingKey,
+      inputs,
+      leafIndexes,
+      outputs,
+      externalData,
+      interfaceTransferAccounts: legs.map((leg) => leg.accounts),
+      blindingSeed,
+      outputTreeId,
+      wideOwners,
+      assets,
+      listSalts,
+      coOwners: Object.freeze(coOwners),
+      ...defined({ approvalBlinder }),
+    });
+  } catch (error) {
+    nullifierKey?.destroy();
+    txViewingKey?.destroy();
+    for (const { nullifierKey: coOwnerKey } of coOwners) coOwnerKey.destroy();
+    throw error;
+  }
 }
 
 /** A wincode `Option`, any tag past one is not a canonical frame. */
@@ -329,7 +352,6 @@ function writePlan(writer: Writer, plan: AnonymousPlan): void {
   writer.u8(plan.payments.length, "plan.payments.length");
   for (const payment of plan.payments)
     writer.bytes(payment.recipient.toBytes(), X25519_PUBLIC_KEY_LENGTH, "plan.payment.recipient");
-  for (const preimage of plan.dummyPreimages()) writer.bytes(preimage, 32, "plan.dummyPreimage");
 }
 
 /** A spend of the sender or a held co-owner, a dummy or compact padding, the service derives hash and nullifier. */
@@ -515,7 +537,7 @@ function optionalAddress(writer: Writer, address: Address | undefined, name: str
 
 function refused(reason: string, index?: number): RingError {
   return new RingError("RING_RELAY_PROOF_INPUTS", {
-    details: { reason, ...(index === undefined ? {} : { index }) },
+    details: { reason, ...defined({ index }) },
   });
 }
 
@@ -537,18 +559,13 @@ class WireReader extends Reader {
   }
 }
 
+/** A reply and every tag already sit sealed in the external data, the wire carries neither. */
 function readPlan(reader: WireReader): AnonymousPlan {
-  const payments = reader.list("plan.payments", () => ({
-    recipient: X25519PublicKey.fromBytes(
-      reader.bytes(X25519_PUBLIC_KEY_LENGTH, "plan.payment.recipient"),
+  return AnonymousPlan.fromRecipients(
+    reader.list("plan.payments", () =>
+      X25519PublicKey.fromBytes(reader.bytes(X25519_PUBLIC_KEY_LENGTH, "plan.payment.recipient")),
     ),
-    // A reply already sits sealed in the external data, the wire carries no plaintext.
-    reply: null,
-  }));
-  const dummyPreimages = AnonymousPlan.create()
-    .dummyPreimages()
-    .map(() => reader.hash("plan.dummyPreimage"));
-  return AnonymousPlan.fromDummyPreimages(payments, dummyPreimages);
+  );
 }
 
 function readRail(reader: WireReader): RelayRail {
@@ -564,7 +581,7 @@ function readRail(reader: WireReader): RelayRail {
       return Object.freeze({
         kind: "anonymous",
         plan,
-        ...(exitTokenOwner === undefined ? {} : { exitTokenOwner }),
+        ...defined({ exitTokenOwner }),
         ownerExposed: ownerExposed === 1,
       });
     }
@@ -573,11 +590,11 @@ function readRail(reader: WireReader): RelayRail {
     case 2: {
       const delegate = reader.address("delegate");
       const plan = reader.option("plan", () => readPlan(reader));
-      return Object.freeze({ kind: "delegate", delegate, ...(plan === undefined ? {} : { plan }) });
+      return Object.freeze({ kind: "delegate", delegate, ...defined({ plan }) });
     }
     case 3: {
       const plan = reader.option("plan", () => readPlan(reader));
-      return Object.freeze({ kind: "deposit", ...(plan === undefined ? {} : { plan }) });
+      return Object.freeze({ kind: "deposit", ...defined({ plan }) });
     }
     default:
       throw refused("rail", tag);
@@ -627,7 +644,7 @@ function readInput(
       amount,
       blinding,
       data,
-      ...(ringProgramId === undefined ? {} : { ringProgramId }),
+      ...defined({ ringProgramId }),
     });
     const nullifierPublicKey = key.publicKey();
     const utxoHash = utxo.proofInput(nullifierPublicKey, treeId, dataHash, ringDataHash).hash();
@@ -636,8 +653,7 @@ function readInput(
       nullifierPublicKey,
       nullifier: utxo.nullifier(utxoHash, key),
       treeId,
-      ...(dataHash === undefined ? {} : { dataHash }),
-      ...(ringDataHash === undefined ? {} : { ringDataHash }),
+      ...defined({ dataHash, ringDataHash }),
     });
   };
   return { input, leafIndex };
@@ -666,11 +682,7 @@ function readOutput(reader: WireReader): ProofOutputUtxo {
     amount,
     blinding,
     data,
-    ...(ringProgramId === undefined ? {} : { ringProgramId }),
-    ...(ringDataHash === undefined ? {} : { ringDataHash }),
-    ...(dataHash === undefined ? {} : { dataHash }),
-    ...(ownerAddress === undefined ? {} : { ownerAddress }),
-    ...(ownerTag === undefined ? {} : { ownerTag }),
+    ...defined({ ringProgramId, ringDataHash, dataHash, ownerAddress, ownerTag }),
     ...(compact ? { compact } : {}),
   });
 }
@@ -693,7 +705,7 @@ function readExternalData(reader: WireReader): Readonly<{
     const utxoHash = reader.hash("output.utxoHash");
     const ownerTag = readOwnerTag(reader);
     const data = reader.option("output.data", () => reader.byteVector("output.data"));
-    return { utxoHash, ownerTag, ...(data === undefined ? {} : { data }) };
+    return { utxoHash, ownerTag, ...defined({ data }) };
   });
   const resolvedOwnerTags = reader.list("resolvedOwnerTags", () => reader.hash("resolvedOwnerTag"));
   const messages = reader.list("messages", () => ({
@@ -704,8 +716,7 @@ function readExternalData(reader: WireReader): Readonly<{
     fields: {
       instructionDiscriminator,
       expiryUnixTs,
-      ...(dataHash === undefined ? {} : { dataHash }),
-      ...(ringDataHash === undefined ? {} : { ringDataHash }),
+      ...defined({ dataHash, ringDataHash }),
       txViewingPublicKey,
       salt,
       outputs,

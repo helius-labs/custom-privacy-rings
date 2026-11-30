@@ -1,8 +1,13 @@
 import { readFileSync } from "node:fs";
 
+import { ed25519 } from "@noble/curves/ed25519.js";
 import {
+  AccountRole,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
   address,
   generateKeyPairSigner,
+  getBase58Decoder,
+  getSolanaErrorFromJsonRpcError,
   signTransactionWithSigners,
   type Address,
 } from "@solana/kit";
@@ -10,7 +15,6 @@ import { describe, expect, it, vi } from "vitest";
 import { ClientError } from "@heliuslabs/spr/client";
 import { compileUnsignedTransaction } from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
-import { X25519Keypair } from "@heliuslabs/spr/keypair";
 import type { RingSubmissionStatus, RingSubmissionTransport } from "../../../src/rpc/ports.js";
 import { RingProgramError } from "../../../src/protocol/error.js";
 import {
@@ -20,7 +24,8 @@ import {
   type RingSubmissionAttempt,
 } from "../../../src/operations/workflow/submission.js";
 import { ringPolicyPda } from "../../../src/protocol/pda/index.js";
-import { ViewingHistory } from "../../../src/state/viewing-history.js";
+import type { CoSignTransactionRequest } from "../../../src/protocol/ring-rpc/ring-rpc-types.js";
+import { ringRpcCoSigner } from "../../../src/rpc/ring-rpc-co-signer.js";
 import { BLOCKHASH, kitReads } from "../../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
 import type { RpcAccount } from "@heliuslabs/spr/client";
 import {
@@ -40,7 +45,7 @@ const STALE_ROOT: RingSubmissionStatus = {
 /** The `(CustomRingError, Reproof)` rows of the Rust SDK's one retry table, as TS codes. */
 const RUST_REPROOF = [
   ...readFileSync(
-    new URL("../../../../sdk/src/operations/submission.rs", import.meta.url),
+    new URL("../../../../client/src/transport/submission.rs", import.meta.url),
     "utf8",
   ).matchAll(/^ {4}\(CustomRingError::(\w+), Reproof::(Fixes|IfMoved)\),$/gmu),
 ].map(([, error = "", reproof = ""]) => {
@@ -93,23 +98,11 @@ const PROOF_REJECTED: RingSubmissionStatus = {
   customCode: RingProgramError.proofVerificationFailed,
 };
 
-/** The viewing history an anonymous attempt of `version` advanced to. */
-function viewingHistory(version: number): ViewingHistory {
-  return ViewingHistory.create(
-    X25519Keypair.fromBytes(new Uint8Array(32).fill(version + 1)).publicKey(),
-    BigInt(version),
-  );
-}
-
-async function fixture(
-  roots?: RingSubmissionAttempt["roots"],
-  histories?: (version: number) => ViewingHistory,
-) {
+async function fixture(roots?: RingSubmissionAttempt["roots"]) {
   const payer = await generateKeyPairSigner();
   let version = 0;
   const build = vi.fn(async (): Promise<RingSubmissionAttempt> => ({
     ...(roots === undefined ? {} : { roots }),
-    ...(histories === undefined ? {} : { viewingHistory: histories(version) }),
     transaction: compileUnsignedTransaction({
       feePayer: payer.address,
       lifetime: BLOCKHASH,
@@ -136,6 +129,53 @@ async function fixture(
 }
 
 describe("ring submission ownership", () => {
+  it("asks a Ring RPC co-signer last, its request carries the other signature", async () => {
+    const base58 = getBase58Decoder();
+    const payer = await generateKeyPairSigner();
+    const secretKey = new Uint8Array(32).fill(8);
+    const coSignerAddress = base58.decode(ed25519.getPublicKey(secretKey)) as Address;
+    const transaction = compileUnsignedTransaction({
+      feePayer: payer.address,
+      lifetime: BLOCKHASH,
+      instructions: [
+        {
+          programAddress: MEMO,
+          accounts: [{ address: coSignerAddress, role: AccountRole.READONLY_SIGNER }],
+          data: Uint8Array.of(1),
+        },
+      ],
+      computeUnitLimit: 1_000,
+    });
+    const message = new Uint8Array(transaction.messageBytes);
+    const requests: CoSignTransactionRequest[] = [];
+    const coSigner = ringRpcCoSigner({
+      rpc: {
+        coSignTransaction: async (request) => {
+          requests.push(request);
+          return {
+            signer: coSignerAddress,
+            signature: base58.decode(ed25519.sign(message, secretKey)) as never,
+          };
+        },
+      },
+      ring: MEMO,
+      signer: coSignerAddress,
+    });
+    const transport = createKitRingSubmissionTransport(kitReads({ solanaRpc: {} }), [
+      coSigner,
+      payer,
+    ]);
+
+    const signed = await transport.sign(transaction);
+
+    const payerSignature = signed.signatures[payer.address];
+    if (payerSignature == null) throw new Error("no payer signature");
+    expect(Buffer.from(requests[0]?.transaction ?? "", "base64")).toEqual(
+      Buffer.from([...message, ...payerSignature, ...new Uint8Array(64)]),
+    );
+    expect(signed.signatures[coSignerAddress]).toEqual(ed25519.sign(message, secretKey));
+  });
+
   it("signs only an attempt its charged outflows were read from", async () => {
     const f = await fixture();
     const submission = new RingTransactionSubmission({ first: await f.build(), build: f.build });
@@ -218,9 +258,8 @@ describe("ring submission ownership", () => {
     expect(f.release).toHaveBeenCalledTimes(1);
   });
 
-  it("exposes the viewing history of the current attempt, a rebuild replaces it", async () => {
-    const f = await fixture(undefined, viewingHistory);
-    expect(f.submission.viewingHistory?.toJson()).toBe(viewingHistory(0).toJson());
+  it("confirms the attempt it rebuilt after a stale root", async () => {
+    const f = await fixture();
     let sent = 0;
     const result = await f.submission.send({
       sign: f.sign,
@@ -228,7 +267,7 @@ describe("ring submission ownership", () => {
       status: async () => (++sent === 1 ? STALE_ROOT : { kind: "confirmed", slot: 7n }),
     });
     expect(result).toMatchObject({ kind: "confirmed", attempts: 2, slot: 7n });
-    expect(f.submission.viewingHistory?.toJson()).toBe(viewingHistory(1).toJson());
+    expect(f.build).toHaveBeenCalledTimes(2);
   });
 
   it("classifies stale proofs by the rows of Rust `REPROOF`", () => {
@@ -263,6 +302,39 @@ describe("ring submission ownership", () => {
     expect(status).not.toHaveBeenCalled();
     expect(f.build).toHaveBeenCalledTimes(3);
     expect(f.release).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { refusal: "already processed", data: { err: "AlreadyProcessed" } },
+    { refusal: "with no transaction error", data: {} },
+  ])("confirms a transaction its preflight refuses $refusal by its status", async ({ data }) => {
+    const f = await fixture();
+    const sendTransaction = vi.fn(async () => {
+      throw getSolanaErrorFromJsonRpcError({
+        code: SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+        message: "Transaction simulation failed",
+        data: { accounts: null, logs: [], unitsConsumed: 0n, ...data },
+      });
+    });
+    const client = kitReads({
+      solanaRpc: {
+        sendTransaction: () => ({ send: sendTransaction }),
+        getSignatureStatuses: () => ({
+          send: async () => ({
+            context: { slot: 100n },
+            value: [{ slot: 99n, confirmations: 1n, err: null, confirmationStatus: "confirmed" }],
+          }),
+        }),
+      },
+    });
+    const result = await f.submission.send({
+      ...createKitRingSubmissionTransport(client, []),
+      sign: f.sign,
+    });
+    expect(result).toMatchObject({ kind: "confirmed", slot: 99n, attempts: 1 });
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+    expect(f.build).toHaveBeenCalledTimes(1);
+    expect(f.release).not.toHaveBeenCalled();
   });
 
   it("does not retry the same numeric error from a different instruction", async () => {

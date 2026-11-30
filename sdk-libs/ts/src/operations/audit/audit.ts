@@ -43,7 +43,6 @@ import {
 import {
   saltedAuditorSchedule,
   auditorViewTag,
-  openTransactionViewingSecret,
   parseAuditorMessage,
   type AuditorMessage,
 } from "../../crypto/audit/audit.js";
@@ -67,7 +66,7 @@ import {
   type TransactionOrigin,
 } from "../../protocol/transaction/origin.js";
 import { isAnonymousFrame, type RingRail } from "../../protocol/transaction/transact.js";
-import { RowOrigins, rowEventIndex } from "./row-origins.js";
+import { RingModeOrigin, RowOrigins, rowEventIndex } from "./row-origins.js";
 import { openRingMerge } from "./audit-merge.js";
 import { ringBlindingSeed, ringOutputBlinding } from "../../crypto/derivation/blinding.js";
 import { dummyUtxoHash, fieldUtxoHash } from "../../protocol/membership/utxo-hash.js";
@@ -77,6 +76,7 @@ import {
   type OwnerNullifierKey,
   type RegisteredKeysClient,
 } from "./owner-keys.js";
+import { defined } from "../../protocol/defined.js";
 
 /**
  * Rust `AuditedUtxo`, a proven record under its published commitment. The ring proof binds every
@@ -119,11 +119,8 @@ export interface AuditedRingOutput {
   readonly opening: OutputOpening;
 }
 
-/**
- * Rust `OutputPayloadErrorKind`. `disclosure` and `commitment` leave the slot unopened, `payload`
- * keeps the record in `outputs` without its data hashes.
- */
-export type OutputPayloadErrorKind = "disclosure" | "commitment" | "payload";
+/** Rust `OutputPayloadErrorKind`, a slot also in `outputs` keeps its proven record without its data hashes. */
+export type OutputPayloadErrorKind = "disclosure" | "commitment";
 
 export interface OutputPayloadError {
   readonly slotIndex: number;
@@ -194,8 +191,6 @@ export interface AuditedRingTransaction {
 /** Rust `UtxoOwner`. */
 export type UtxoOwner =
   | Readonly<{ kind: "keyed"; nullifierPk: Bytes32 }>
-  /** A deposit capsule discloses the owner hash alone. */
-  | Readonly<{ kind: "deposited"; ownerHash: Bytes32 }>
   /** A ring record publishes no nonzero key, `resolveKnownUtxo` keys it under the owner's registered key. */
   | Readonly<{ kind: "unresolved" }>;
 
@@ -321,7 +316,7 @@ export type RingAuditReader = KitRpcAccess &
 const DEFAULT_PAGE_SIZE = 100;
 const DEFAULT_MAX_PAGES = 32;
 
-/** The program keeps the auditor's message last, a sender bundle before it may carry any tag. */
+/** The program keeps the auditor's message last, an application message before it may carry any tag. */
 export function auditorMessage(
   transaction: IndexedShieldedTransaction,
   auditorPublicKey: X25519PublicKey,
@@ -332,15 +327,6 @@ export function auditorMessage(
       details: { reason: "missing" },
     });
   return message.data;
-}
-
-/** The envelope's key alone, a full audit reads it from `openAuditEnvelope`. */
-export function recoverTransactionViewingKey(
-  auditor: X25519Keypair,
-  message: AuditorMessage,
-  salt: Bytes16,
-): ViewingKey {
-  return canonicalViewingKey(openTransactionViewingSecret(auditor, message, salt));
 }
 
 export interface TransactionAuditInput {
@@ -452,7 +438,9 @@ export function openRingTransfer(input: TransactionAuditInput): OpenedRingAudit 
           }),
         );
       if (!opened.ok || opened.payload === false)
-        payloadErrors.push(Object.freeze({ slotIndex, kind: opened.ok ? "payload" : opened.kind }));
+        payloadErrors.push(
+          Object.freeze({ slotIndex, kind: opened.ok ? "commitment" : opened.kind }),
+        );
     });
     // The auditor's own index places each nullifier, the stream names none.
     const inputs = transaction.nullifiers.map((nullifier) =>
@@ -475,10 +463,10 @@ export function openRingTransfer(input: TransactionAuditInput): OpenedRingAudit 
         outputCommitments: Object.freeze(
           transaction.outputSlots.map((slot) => slot.outputContext.hash),
         ),
-        ...(sender === undefined ? {} : { sender }),
+        ...defined({ sender }),
         inputs: Object.freeze(inputs),
         entries,
-        ...(voucher === undefined ? {} : { voucher }),
+        ...defined({ voucher }),
       }),
     });
   } finally {
@@ -519,7 +507,6 @@ export function openedUtxo(utxo: AuditedUtxo, treeId: number): KnownUtxo {
 /** Rust `KnownUtxo::audited`, the opening without its tree. */
 function auditedUtxo(utxo: KnownUtxo): AuditedUtxo {
   const { owner, treeId: _treeId, ...fields } = utxo;
-  if (owner.kind === "deposited") throw auditRefusal("deposited output");
   return Object.freeze({
     ...fields,
     ...(owner.kind === "keyed" ? { nullifierPk: owner.nullifierPk } : {}),
@@ -594,7 +581,7 @@ export function resolveRingOwners(
   if (!changed) return transaction;
   const payloadErrors = [
     ...transaction.payloadErrors,
-    ...failed.map((slotIndex) => Object.freeze({ slotIndex, kind: "payload" as const })),
+    ...failed.map((slotIndex) => Object.freeze({ slotIndex, kind: "commitment" as const })),
   ].sort((left, right) => left.slotIndex - right.slotIndex);
   return Object.freeze({
     ...transaction,
@@ -627,21 +614,9 @@ export function knownUtxoOwnerHash(
   switch (utxo.owner.kind) {
     case "keyed":
       return ownerHash(solanaOwnerIdentity(utxo.ownerKey), utxo.owner.nullifierPk) as Bytes32;
-    case "deposited":
-      return utxo.owner.ownerHash;
     case "unresolved":
       return undefined;
   }
-}
-
-/** Rust `AuditedTransaction::has_unknown_assets`, a registry refresh may name the mint, a delivered slot opens only after it. */
-export function hasUnknownAssets(transaction: AuditedRingTransaction): boolean {
-  return (
-    auditedUtxos(transaction).some(({ utxo }) => utxo.mint === undefined) ||
-    transaction.inputs.some(
-      (input) => input.opening.kind === "opened" && input.opening.mint === undefined,
-    )
-  );
 }
 
 /** Mirrors Rust `RingScan::audit`, each tagged event attributed through its confirmed call stack. */
@@ -662,7 +637,10 @@ export async function auditRing(
   context?: RequestContext,
 ): Promise<RingAuditPage> {
   await initializePoseidon();
-  const origin = input.origin ?? new RpcTransactionOrigin(input.client.solanaRpc);
+  const origin = new RingModeOrigin(
+    input.origin ?? new RpcTransactionOrigin(input.client.solanaRpc),
+    input.client,
+  );
   const rows = new RowOrigins(origin, input.ringProgramId, context);
   const history: ConfirmedRingTransaction[] = [];
   const { nextCursor } = await readRingHistory(
@@ -674,14 +652,14 @@ export async function auditRing(
         pageSize: input.pageSize ?? DEFAULT_PAGE_SIZE,
         maxPages: input.maxPages ?? DEFAULT_MAX_PAGES,
       }),
-      ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+      ...defined({ cursor: input.cursor }),
     },
     (confirmed) => history.push(confirmed),
     context,
   );
   const known = new KnownUtxoIndex([], {
     ...(input.knownUtxos === undefined ? {} : { fallback: input.knownUtxos }),
-    ...(input.secrets === undefined ? {} : { secrets: input.secrets }),
+    ...defined({ secrets: input.secrets }),
   });
   // 1. Decrypt every row, each output joins the index as it opens.
   const opened = openedHistory({
@@ -712,7 +690,7 @@ export async function auditRing(
   return Object.freeze({
     transactions,
     skipped: Object.freeze(rows.skipped),
-    ...(nextCursor === undefined ? {} : { nextCursor }),
+    ...defined({ nextCursor }),
   });
 }
 
@@ -787,7 +765,7 @@ function settledHistory(
       const sender = senderNamed
         ? (audited.sender ?? senderOfKnown(inputs, known))
         : audited.sender;
-      return Object.freeze({ ...audited, ...(sender === undefined ? {} : { sender }), inputs });
+      return Object.freeze({ ...audited, ...defined({ sender }), inputs });
     }),
   );
 }
@@ -1028,7 +1006,7 @@ function ringInput(utxo: KnownUtxo): InputOpening {
   return Object.freeze({
     kind: "opened",
     asset: utxo.asset,
-    ...(utxo.mint === undefined ? {} : { mint: utxo.mint }),
+    ...defined({ mint: utxo.mint }),
     amount: utxo.amount,
     blinding: utxo.blinding,
   });

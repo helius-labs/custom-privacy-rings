@@ -38,11 +38,6 @@ export const RECIPIENT_KEY_BLOCKS = 2;
 /** `u16be(len)` ahead of a payload. */
 export const PAYLOAD_LENGTH_LEN = 2;
 
-/** Rust `pack_be_chunks`, the fields `length` bytes pack into. */
-export function packedChunks(length: number): number {
-  return Math.ceil(length / DISCLOSURE_CHUNK_BYTES);
-}
-
 /** A record's kind without its zero-key bit, the circuit derives it from the slot's domain and ring id, Rust `RecordKind`. */
 export const RecordKind = Object.freeze({ dummy: 0, ring: 1, exit: 2 } as const);
 export type RecordKind = (typeof RecordKind)[keyof typeof RecordKind];
@@ -71,7 +66,7 @@ export function publishedRecordLen(form: RecordForm, kind: RecordKind): number {
 }
 
 /** A data frame's payload follows the record at its length prefix or longer, any other body ends at the record, Rust `RecordForm::fits_recipient_body`. */
-export function fitsRecipientBody(form: RecordForm, bodyLength: number): boolean {
+function fitsRecipientBody(form: RecordForm, bodyLength: number): boolean {
   const recordLength = publishedRecordLen(form, RecordKind.ring);
   return form.data ? bodyLength >= recordLength + PAYLOAD_LENGTH_LEN : bodyLength === recordLength;
 }

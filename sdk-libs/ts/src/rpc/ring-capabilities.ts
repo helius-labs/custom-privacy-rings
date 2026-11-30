@@ -9,14 +9,12 @@ import {
   RING_PROVING_KEY_SHA256S,
   type RingKeyCircuit,
 } from "../protocol/proof/proving-keys.js";
+import { defined } from "../protocol/defined.js";
 
 export const RING_FEATURES = ["transfer", "deposit", "merge", "enroll", "applyRecords"] as const;
 export type RingFeature = (typeof RING_FEATURES)[number];
 
-/**
- * `unpinned` the SDK pins no key for it, `missing` the prover leaves the keys out, `mismatched` the
- * prover's keys differ from the pins, `unverified` the catalog check failed before reaching them.
- */
+/** `unverified` when the catalog check failed ahead of the keys. */
 export type RingCapabilityReason = "unpinned" | "missing" | "mismatched" | "unverified";
 
 export type RingCapability =
@@ -146,7 +144,7 @@ function unavailable(
     available: false,
     reason,
     keyNames: Object.freeze([...keyNames]),
-    ...(code === undefined ? {} : { code }),
+    ...defined({ code }),
   });
 }
 

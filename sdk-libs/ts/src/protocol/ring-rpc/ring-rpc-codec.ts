@@ -3,11 +3,12 @@ import type { Bytes32 } from "@heliuslabs/spr/interface";
 import { RingError } from "../error.js";
 import { getBase58Decoder } from "@solana/kit";
 
-import { U64_MAX, indexerCodec, indexerScalars } from "@heliuslabs/spr/internal";
+import { indexerCodec, indexerScalars } from "@heliuslabs/spr/internal";
 import type { indexerTypes } from "@heliuslabs/spr/internal";
 import type { ShieldedAddress } from "@heliuslabs/spr/keypair";
 
 import { encodeMintPolicy } from "../indexer/indexer-codec.js";
+import { schemaWire, toU64 } from "../wire-primitives.js";
 import type {
   AuthorityTransfer,
   AuthorityPayment,
@@ -66,19 +67,7 @@ const CO_SIGN_SUBJECT_KINDS = [
 ] as const satisfies readonly CoSignSubjectKind[];
 const CO_SIGN_LIST_EDITS = ["set", "remove"] as const satisfies readonly CoSignListEdit[];
 
-function toU64(value: bigint, path: string): number {
-  return toWireInteger(value, path, 0n, U64_MAX);
-}
-
-function u64(value: unknown, path: string): bigint {
-  return wireInteger(value, path, 0n, U64_MAX);
-}
-
-function text(value: unknown, path: string): string {
-  if (typeof value !== "string")
-    return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", path, "a string", value);
-  return value;
-}
+const { text, u64 } = schemaWire;
 
 /** Rust `GetRelayQuoteRequest`. */
 export function encodeRelayQuoteRequest(value: RelayQuoteRequest): WireObject {
@@ -239,9 +228,7 @@ export function encodeSubmitRecordUpdateRequest(value: SubmitRecordUpdateRequest
         encodeRecordUpdateEntry(entry, `update.entries[${String(index)}]`),
       ),
       validUntilSlot: toU64(value.update.validUntilSlot, "update.validUntilSlot"),
-      ...((value.update.awaitedLists ?? 0n) === 0n
-        ? {}
-        : { awaitedLists: toU64(value.update.awaitedLists ?? 0n, "update.awaitedLists") }),
+      awaitedLists: toU64(value.update.awaitedLists, "update.awaitedLists"),
     },
     signer: checkedAddress(value.signer, "signer"),
     signature: checkedSignature(value.signature, "signature"),
@@ -407,6 +394,7 @@ export function encodeCreateRecordsRegistryRequest(
   return {
     ring: checkedAddress(value.ring, "ring"),
     auth: encodePolicyAuthorityAuth(value.auth),
+    message: checkedBase64(value.message, "message"),
   };
 }
 
@@ -427,10 +415,12 @@ export function decodeRegisterEnrollmentRingResponse(value: unknown): void {
 
 /** Rust `CreateRecordsRegistryResponse`. */
 export function decodeRecordsRegistry(value: unknown): RecordsRegistry {
-  const row = object(value, "$", ["registry", "storageAuthority"]);
+  const row = object(value, "$", ["registry", "storageAuthority", "signature"]);
+  const signature = row["signature"];
   return {
     registry: checkedAddress(row["registry"], "registry"),
     storageAuthority: checkedAddress(row["storageAuthority"], "storageAuthority"),
+    ...(signature === undefined ? {} : { signature: checkedSignature(signature, "signature") }),
   };
 }
 
@@ -467,7 +457,7 @@ export function decodePendingListApprovalsPage(value: unknown): PendingListAppro
 export function encodeCoSignTransactionRequest(value: CoSignTransactionRequest): WireObject {
   return {
     ring: checkedAddress(value.ring, "ring"),
-    message: checkedBase64(value.message, "message"),
+    transaction: checkedBase64(value.transaction, "transaction"),
     ...(value.approvedTransfer === undefined
       ? {}
       : {
@@ -572,7 +562,7 @@ export function encodePrepareAuthorityTransferRequest(
     ring: checkedAddress(value.ring, "ring"),
     delegate: checkedAddress(value.delegate, "delegate"),
     transfer: encodeAuthorityTransfer(value.transfer),
-    txViewingKey: getBase64Decoder().decode(checkedTxKey(value.txViewingKey)),
+    txViewingKey: getBase64Decoder().decode(checked32(value.txViewingKey, "txViewingKey")),
     timestamp: toU64(value.timestamp, "timestamp"),
     nonce: checkedBase64(value.nonce, "nonce"),
     signature: checkedSignature(value.signature, "signature"),
@@ -591,9 +581,9 @@ export function encodeGetListSaltRequest(value: GetListSaltRequest): WireObject 
   };
 }
 
-function checkedTxKey(key: Bytes32): Bytes32 {
-  if (key.length !== 32) throw new RingError("RING_RPC", { details: { path: "txViewingKey" } });
-  return key;
+function checked32(bytes: Bytes32, path: string): Bytes32 {
+  if (bytes.length !== 32) throw new RingError("RING_RPC", { details: { path } });
+  return bytes;
 }
 
 function encodeAuthorityPayment(payment: AuthorityPayment, path: string): WireObject {
@@ -601,6 +591,9 @@ function encodeAuthorityPayment(payment: AuthorityPayment, path: string): WireOb
     recipient: shieldedAddressText(payment.recipient),
     mint: checkedAddress(payment.mint, `${path}.mint`),
     amount: toU64(payment.amount, `${path}.amount`),
+    ...(payment.tag === undefined
+      ? {}
+      : { tag: base58.decode(checked32(payment.tag, `${path}.tag`)) }),
   };
 }
 

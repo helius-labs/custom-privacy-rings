@@ -48,7 +48,6 @@ pub enum Command {
     /// Record devnet in ring.toml and probe the deployed services.
     Devnet,
     /// Record localnet in ring.toml and start the validator, Photon, the prover and the ring rpc.
-    #[command(alias = "dev")]
     Localnet(LocalnetArgs),
     /// Deploy the released program under the authority, or upgrade it in place.
     #[command(args_conflicts_with_subcommands = true)]
@@ -314,6 +313,12 @@ pub struct AddressArgs {
     pub mint: Option<Mint>,
     #[arg(long)]
     pub label: Option<String>,
+    /// Prints the bare address with no request tag. A payment to it carries the member's public viewing key tag, every observer reads its recipient.
+    #[arg(long)]
+    pub bootstrap: bool,
+    /// The requests minted before a restore from the seed alone. A sync then reads them and the next request takes an index past them.
+    #[arg(long)]
+    pub request_count: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -390,9 +395,12 @@ pub struct TransferArgs {
     /// The fewest output slots, dummies fill what the payments and the change leave.
     #[arg(long)]
     pub outputs: Option<usize>,
-    /// Attach the sender's address to each anonymous payment, an unauthenticated claim the recipient must confirm.
-    #[arg(long)]
+    /// Require the sender's address on each anonymous payment, the transfer fails when it is too large to carry the address.
+    #[arg(long, conflicts_with = "no_reply")]
     pub reply: bool,
+    /// Leave the sender's address out of each anonymous payment, by default a transfer with room for it names the sender to each recipient as an unauthenticated claim.
+    #[arg(long)]
+    pub no_reply: bool,
     /// An anonymous ring pays each shielded recipient a default-ring note, the value leaves the ring.
     #[arg(long)]
     pub default_ring: bool,
@@ -411,6 +419,9 @@ pub struct BalanceArgs {
     /// Registered mint, `sol` by default.
     #[arg(long)]
     pub mint: Option<Mint>,
+    /// Also reads the ring's whole history and opens every body under each held key. It finds a note no listed tag names, after a restore from the seed or a payment under a wrong tag.
+    #[arg(long)]
+    pub recover: bool,
 }
 
 #[derive(Debug, Args)]
@@ -441,7 +452,7 @@ pub struct MergeArgs {
     #[arg(
         long,
         default_value_t = MERGE_DEFAULT_INPUT_COUNT as u64,
-        value_parser = clap::value_parser!(u64).range(2..=custom_ring_sdk::MAX_RING_MERGE_INPUTS as u64)
+        value_parser = clap::value_parser!(u64).range(2..=zolana_ring_client::MAX_RING_MERGE_INPUTS as u64)
     )]
     pub count: u64,
     #[command(flatten)]
@@ -449,8 +460,7 @@ pub struct MergeArgs {
 }
 
 /// The arguments a command defaults to, what the pipeline runs each step with.
-pub fn defaults<T: Args + FromArgMatches>() -> T {
+pub fn defaults<T: Args + FromArgMatches>() -> Result<T, clap::Error> {
     let command = T::augment_args(clap::Command::new("defaults"));
-    T::from_arg_matches(&command.get_matches_from(["defaults"]))
-        .expect("every argument has a default")
+    T::from_arg_matches(&command.try_get_matches_from(["defaults"])?)
 }

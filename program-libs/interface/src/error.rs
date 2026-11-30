@@ -1,6 +1,4 @@
 //! Every refusal of the ring program, one enum for the program and its clients.
-//!
-//! Read after `program-libs/interface/src/lib.rs`. Read before `program-libs/interface/tests/error_codes.rs`.
 
 use solana_program_error::ProgramError;
 use spr_hasher::HasherError;
@@ -69,21 +67,14 @@ ring_errors! {
     MemberWrittenListRule = 8233 => "a policy rule reads a list its members write",
     RingAuthOutOfSlot = 8234 => "the ring authority PDA sits outside its SPP slot",
     InvalidRingProofPoint = 8238 => "a ring proof point does not decompress",
-    UnexpectedMemberRegistryRoot = 8240 => "the statement binds no member registry root",
     UnexpectedApproval = 8241 => "a delegate frame carries no approval bit",
     InvalidSettlementAccounts = 8242 => "settlement accounts do not match the public legs",
     TooManyPublicLegs = 8243 => "too many public legs",
-    AnonymousExitTokenAccountShared = 8247 =>
-        "an anonymous SPL withdrawal's token account must have no delegate and no close authority",
-    AnonymousExitAccountHasData = 8248 =>
-        "an anonymous SOL withdrawal must leave to a system account without data",
-    AnonymousExitTokenAccountOnCurve = 8249 =>
-        "an anonymous SPL withdrawal's token account address must be off the ed25519 curve",
     AnonymousExitTokenAccountInvalid = 8250 =>
         "an anonymous SPL withdrawal's destination is no initialized token program account",
     OutputBodyLength = 8253 => "a ring output body exceeds its length prefix",
     OutputCountOutOfRange = 8257 => "the published output count is zero or above the key's capacity",
-    TooManyApplicationMessages = 8269 => "application messages exceed what SPP takes beside the auditor message and the sender bundle",
+    TooManyApplicationMessages = 8269 => "application messages exceed what SPP takes beside the auditor message",
     ReplyLength = 8259 => "reply metadata is shorter than its keys or misses one reply per body-bearing slot",
     RecordsRegistryOtherRing = 8266 => "the records registry serves another ring",
     ListNotPolicyReadable = 8255 => "a policy rule reads a list outside the policy lists",

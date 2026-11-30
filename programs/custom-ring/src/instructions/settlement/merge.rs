@@ -13,12 +13,10 @@
 //! No list, guard, cap or co-signer rule applies, a merge keeps one owner's value in one asset.
 //!
 //! The instruction relies on SPP for the merge proof, the nullifiers, and the activation and pause of `RingConfig`.
-//!
-//! Read after `instructions/accounts/loader.rs`. Read before `prover/circuits/merge.go`.
 
 use custom_ring_interface::{
     key_catalog::RingCircuit, CustomRingError, CustomRingMergeIxDataRef, MergePublicInput,
-    RootRead, RING_MERGE_PAYER_INDEX, RING_MERGE_RING_CONFIG_INDEX, VIEWING_PUBKEY_TAG,
+    RingPolicy, RootRead, RING_MERGE_PAYER_INDEX, RING_MERGE_RING_CONFIG_INDEX, VIEWING_PUBKEY_TAG,
 };
 use pinocchio::{
     sysvars::{clock::Clock, Sysvar},
@@ -31,7 +29,7 @@ use zolana_ring_policy::ring_id_field;
 
 use crate::instructions::{
     instruction_runtime::RingAuth,
-    loader::{check_funding_signer, load_policy, validate_spp_program, RegistrySlots},
+    loader::{check_funding_signer, load, validate_spp_program, RegistrySlots},
     verifier::{ring_key, RingProof},
 };
 
@@ -45,7 +43,7 @@ pub fn process_merge_ix(
     let request = CustomRingMergeIxDataRef::from_bytes(data)?;
 
     let mut iter = AccountIterator::new(accounts);
-    let ring = load_policy(program_id, iter.next_account("ring")?)?;
+    let ring = load::<RingPolicy>(program_id, iter.next_account("ring")?)?;
     // 1. A merge runs no rules, a restrictive policy update cannot fail it.
     let registries = RegistrySlots {
         ring: &ring,
@@ -57,6 +55,7 @@ pub fn process_merge_ix(
     let ring_auth =
         RingAuth::derive(program_id)?.check_slot(spp_accounts, RING_MERGE_RING_CONFIG_INDEX)?;
     check_funding_signer(spp_accounts, RING_MERGE_PAYER_INDEX)?;
+    validate_spp_program(spp_accounts)?;
     if request.eph_pk[0] != VIEWING_PUBKEY_TAG {
         return Err(CustomRingError::InvalidMergeDisclosure.into());
     }
@@ -97,6 +96,5 @@ pub fn process_merge_ix(
     .verify()?;
     // 6. SPP's proof binds the ring data hash and no ciphertext, the statement above bound it.
     let forwarded = request.forwarded(&spp_body);
-    validate_spp_program(spp_accounts)?;
     ring_auth.invoke(spp_accounts, &forwarded)
 }

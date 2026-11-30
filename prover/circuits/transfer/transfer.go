@@ -7,11 +7,6 @@
 // predicates over those openings. The program verifies it, then calls SPP on the same frame, in
 // programs/custom-ring/src/instructions/transfer/processor.rs.
 //
-// Read after zolana/prover/server/circuits/spp_transaction/shared/transaction.go, the statement
-// the ring extends. Read before, in the order Define calls them, shared/utxo.go, audit/audit.go,
-// policy/voucher.go, transfer/input.go, policy/record_pool.go, policy/tracking.go,
-// transfer/owners.go, policy/policy.go. Then prover/ring/ring.go, outside Define.
-//
 // Both proofs reopen private_tx_hash over the note, output and address chains and the transaction blinding.
 // The ring derives that blinding from the sealed key and the statement's first nullifier, and SPP derives
 // it and every output blinding from one seed and its own first nullifier, so the shared hash holds SPP's
@@ -190,7 +185,7 @@ func (c *TransferCircuit) Define(api frontend.API) error {
 	stream := c.Shape.Stream()
 	// The voucher signs the notes step 6 binds and the legs the policy binds, one set of key wires feeds the stream and the policy, so the auditor reads the signer the sender rules held.
 	layout := stream.AssertLayout(api, c.Layout)
-	vouch := c.Voucher.Open(api, rc, layout.Vouched, shared.VouchDigest(api, c.PrivateTxHash, c.WithdrawalHash))
+	vouch := c.Voucher.Open(api, rc, layout.Vouched, shared.VouchDigest(api, c.RingProgramID, c.PrivateTxHash, c.WithdrawalHash))
 	w := audit.AuditWires{FirstNullifier: c.FirstNullifier, RingProgramID: c.RingProgramID, TxViewingSk: c.TxViewingSk, AuditorPk: c.AuditorPk, Salt: c.Salt, Layout: c.Layout, Vouched: vouch.Active, Voucher: vouch.Key}
 	envelope := w.OpenEnvelope(api, rc)
 	opened := stream.OpenSlots(api, rc, layout, c.Outputs, c.OutputCount)

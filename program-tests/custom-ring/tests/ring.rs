@@ -18,8 +18,8 @@
 //! through a native async client, and lands the native proof (see [`AsyncHopParity`]).
 //!
 //! [`anonymous::an_anonymous_ring_hides_owners_and_preserves_auditor_access`] pays ring
-//! addresses under bootstrap, request and shared view tags, and fresh wallets find every
-//! payment, the change and a merge by exact tags.
+//! addresses under their bootstrap view tags, and fresh wallets find every deposit and
+//! payment by exact tags, the change and a merge by the notes they spend.
 //!
 //! [`transfers::ring_value_leaves_and_enters_through_audited_transfers`] crosses the ring
 //! boundary in both directions under the auditor and pins that a note of
@@ -74,15 +74,8 @@ use std::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use custom_ring_cli::{wait_for, Landing, ModeName, Probe};
 use custom_ring_interface::{
-    ring_body_output, ring_sender_bundle_output_body, AnonymousProofData, CustomRingError,
-    RingMode, RingPolicy, RingRail, RingRole, RingTransactData, RING_POLICY, RING_POLICY_PDA_SEED,
-};
-use custom_ring_sdk::{
-    compute_unit_limit, AnonymousTransfer, CoSignScope, CustomRing, CustomRingMerge,
-    CustomRingTransfer, CustomRingTransferInput, DelegateOutput, DelegateTransfer,
-    DelegateTransferInput, DepositRecipient, InstructionTag, MergeProofInput, ProvenRingTransfer,
-    RingClient, RingDeposit, RingDepositReceipt, RingError, RingMergeOperation, RingOperation,
-    RingRegistration,
+    AnonymousProofData, CustomRingError, RailAuthorization, RingMode, RingPolicy, RingRail,
+    RingRole, RingTransactData, RING_POLICY, RING_POLICY_PDA_SEED,
 };
 use custom_ring_test_validator::{
     cli::{merged, RingProject, RingToml},
@@ -91,13 +84,18 @@ use custom_ring_test_validator::{
         RegistryWrite, RingNotes, StorageRecords, EMPTY, LIMIT_CAP, LIMIT_COSIGN_ABOVE,
     },
     ring_rpc::RingRpcSpec,
-    ring_wallet::RingWallet,
+    ring_wallet::{fresh_wallet_tags, RingWallet},
     shared::{
         custom_ring_program_id, prover_url, send, send_expecting_rejection, setup,
         setup_with_programs, AuthorityRail, ExpectRejection, RegisterRing, RejectedTransact,
         RingRoleKeys, SendAs, TestEnv, Tier, WalletSync, USDC_ASSET_ID,
     },
 };
+use ring_audit::RingAuditError;
+use ring_service_core::authorize::Unauthorized;
+use ring_service_core::keys::RootSecret;
+use ring_service_core::upstream::{ChainSource, TransactionSource, Upstreams};
+use ring_service_core::ServiceError;
 use solana_address::Address;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
@@ -143,15 +141,18 @@ use spr_transaction::{
 use spr_tree::TreeAccount;
 use spr_user_registry_interface::user_registry_program_id;
 use zolana_ring_client::{
-    auditor_view_tag, rpc::CreateAuditorKeyRequest, AuditedTransaction, AuditedUtxo, KnownUtxo,
-    OutputOpening, RecoveryStep, RingRecovery, RingScan, SourceMember, ViewingHistory,
+    auditor_view_tag, compute_unit_limit, rpc::CreateAuditorKeyRequest, AnonymousTransfer,
+    AuditedTransaction, AuditedUtxo, CoSignScope, CustomRing, CustomRingMerge, CustomRingTransfer,
+    CustomRingTransferInput, DelegateOutput, DelegateTransfer, DelegateTransferInput,
+    DepositRecipient, FrameEncode, InstructionTag, KnownUtxo, ListWriteData, MergeProofInput,
+    OutputOpening, ProvenRingTransfer, RecoveryStep, RingClient, RingDeposit, RingDepositReceipt,
+    RingError, RingMergeOperation, RingOperation, RingRecovery, RingRegistration, RingScan,
+    SourceMember, ViewingHistory,
 };
-use zolana_ring_keys::{RingAddress, RingPaymentRequest};
+use zolana_ring_keys::ring_body_output;
+use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest};
 use zolana_ring_policy::{ListId, Member, Rule, RuleTable, Subject};
-use zolana_ring_rpc::{
-    ChainSource, Hub, RingRpcError, RootSecret, ServiceIdentity, TransactionSource, Unauthorized,
-    Upstreams,
-};
+use zolana_ring_rpc::{Hub, ServiceIdentity};
 
 /// Lamports moved by the two transaction-shape probes. Small enough that the
 /// payer's airdrop covers both plus fees.
@@ -212,7 +213,7 @@ const USDC_FINAL_CHANGE: u64 = USDC_EXIT_CHANGE - USDC_WITHDRAW_AMOUNT - USDC_FI
 
 fn cli_merge_fragments(amounts: &[u64]) -> Result<()> {
     let count = amounts.len().to_string();
-    let merged_count = amounts.len().min(custom_ring_sdk::MAX_RING_MERGE_INPUTS);
+    let merged_count = amounts.len().min(zolana_ring_client::MAX_RING_MERGE_INPUTS);
     let total: u64 = amounts[..merged_count].iter().sum();
     let env = setup()?;
     let tree = env.register_default_tree()?;
@@ -242,6 +243,7 @@ fn cli_merge_fragments(amounts: &[u64]) -> Result<()> {
         env: &env,
     }
     .submit(&project.enrollment_rpc())?;
+    let tags = fresh_wallet_tags(&sender)?;
     for &amount in amounts {
         let deposit = RingDeposit {
             ring,
@@ -252,6 +254,7 @@ fn cli_merge_fragments(amounts: &[u64]) -> Result<()> {
             amount,
             cosigner: None,
             list_salt: None,
+            tags: Some(&tags),
         };
         let receipt = env.run(deposit.send(env.client.ring_client()))?;
         custom_ring_cli::wait_for_indexed_transaction(&env.client, receipt.signature)?;
@@ -272,7 +275,7 @@ fn cli_merge_fragments(amounts: &[u64]) -> Result<()> {
         assert!(output.contains(&line), "{line} in\n{output}");
     }
 
-    let mut wallet = RingWallet::new(&sender, env.ring_assets()?, ring.program_id());
+    let mut wallet = RingWallet::new(&sender, env.ring_assets()?);
     wallet.sync(&env)?;
     let mut actual: Vec<_> = wallet.unspent().map(|note| note.utxo.amount).collect();
     let mut expected = amounts[merged_count..].to_vec();
@@ -352,7 +355,7 @@ impl DelegateAppointment<'_> {
     fn send(self, env: &TestEnv) -> Result<()> {
         let admin = RingRoleKeys::of(&env.payer).admin;
         env.client.rpc().create_and_send_transaction(
-            &[custom_ring_sdk::SetDelegate {
+            &[zolana_ring_client::SetDelegate {
                 ring: self.ring,
                 authority: admin.pubkey(),
                 delegate: self.delegate.pubkey(),
@@ -444,7 +447,10 @@ fn assert_anonymous_spp_rail(instruction: &Instruction, owner: &[u8; 32]) -> Res
         "the in-proof owner proves on SPP's anonymous rail"
     );
     ensure!(
-        data.in_proof_owner.map(|published| *published.owner) == Some(*owner),
+        matches!(
+            data.authorization,
+            RailAuthorization::ConfidentialInProof(published) if published.owner == *owner
+        ),
         "the frame publishes the in-proof owner"
     );
     Ok(())
@@ -549,9 +555,12 @@ fn opened(audited: &AuditedTransaction) -> Vec<Opened> {
 fn ring_amounts(audited: &AuditedTransaction) -> Result<Vec<u64>> {
     opened(audited)
         .into_iter()
-        .map(|opened| match opened.exit {
-            false => Ok(opened.amount),
-            true => Err(anyhow!("slot {} left the ring", opened.slot_index)),
+        .map(|opened| {
+            if opened.exit {
+                Err(anyhow!("slot {} left the ring", opened.slot_index))
+            } else {
+                Ok(opened.amount)
+            }
         })
         .collect()
 }
@@ -869,12 +878,13 @@ impl<'a> AnonymousPayment<'a> {
             transaction,
         })
         .with_anonymous_signer(&self.sender.signing_key)
-        .with_payment(custom_ring_sdk::AnonymousPayment {
+        .with_payment(zolana_ring_client::AnonymousPayment {
             to: self.to,
             asset: Mint::SOL,
             amount: self.amount,
             reply: None,
-            data: custom_ring_sdk::NoteData::default(),
+            data: zolana_ring_client::NoteData::default(),
+            request_tag: None,
         })?
         .with_shape(shape)?)
     }

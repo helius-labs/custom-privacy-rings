@@ -7,9 +7,6 @@
 //! statement and the CPI data read one parse, a statement over bytes other than the settled ones would
 //! prove nothing about them.
 //!
-//! Read after `docs/design/owner-rails.md`, `program-libs/interface/src/accounts/state.rs`. Read before
-//! `program-libs/interface/src/proof/statement.rs`, `programs/custom-ring/src/instructions/transfer/processor.rs`.
-//!
 //! The sections in wire order, each with what it is to SPP.
 //! 1. Byte 0, [`transact_flag`], one bit per optional section. SPP never sees it.
 //! 2. Bytes 1 to 3, `FrameHeader`, SPP's shape index, the nullifier count `n` and the published slot count `m`, flags in their top bits. SPP's selector and vector lengths follow from them.
@@ -22,14 +19,13 @@
 //! 9. The exit bitmap over `m`.
 //! 10. One [`RingOutput`] per slot, SPP's `utxo_hash`, `owner_tag` and `data`, then the slot's record at the length its kind takes under the frame's [`RecordForm`]. A non-exit slot carries a short tag and its record opens the ring's scheme 10 body. An exit carries the full tag, its record goes to the auditor message and SPP's scheme 3 body follows.
 //! 11. [`Replies`] under `REPLY_METADATA`, appended to each scheme 10 body inside SPP's `data`.
-//! 12. [`FramedSenderBundle`] on an anonymous frame, SPP's first message under scheme 9.
-//! 13. The envelope and the recipient keys, then the voucher's sealed key under `output_flag::VOUCHED`. With the exits' records, the auditor message, SPP's last message, with the auditor's `u` as its view tag.
-//! 14. `private_tx_hash`. SPP's, the ring proof reopens it over the slots it opened.
-//! 15. [`AnonymousProofData`] or [`InProofOwner`]. The BSB22 commitment and default owner tag of SPP's anonymous selector, and the in proof owner's key for the statement.
-//! 16. `spp_proof`. SPP's, with `b` compressed, and the expansion decompresses it.
-//! 17. The nullifiers and input trees. SPP's `inputs` and `tree_contexts`.
+//! 12. The envelope and the recipient keys, then the voucher's sealed key under `output_flag::VOUCHED`. With the exits' records, the auditor message, SPP's last message, with the auditor's `u` as its view tag.
+//! 13. `private_tx_hash`. SPP's, the ring proof reopens it over the slots it opened.
+//! 14. [`AnonymousProofData`] or [`InProofOwner`]. The BSB22 commitment and default owner tag of SPP's anonymous selector, and the in proof owner's key for the statement.
+//! 15. `spp_proof`. SPP's, with `b` compressed, and the expansion decompresses it.
+//! 16. The nullifiers and input trees. SPP's `inputs` and `tree_contexts`.
 //!
-//! What binds what. SPP's external data hash covers `TransactIxData` through `messages` and the settlement accounts, so every section from 6 to 13 it receives but the cached selector, and it binds bytes alone. The ring statement covers every record, the envelope, the recipient keys, the salt, the viewing key, the first nullifier and the published input count. SPP's proof holds an exit's tag to its owner. No proof constrains a non-exit slot's tag, a payload past a record, the sender bundle or a reply.
+//! What binds what. SPP's external data hash covers `TransactIxData` through `messages` and the settlement accounts, so every section from 6 to 12 it receives but the cached selector, and it binds bytes alone. The ring statement covers every record, the envelope, the recipient keys, the salt, the viewing key, the first nullifier and the published input count. SPP's proof holds an exit's tag to its owner. No proof constrains a non-exit slot's tag, a payload past a record or a reply.
 
 #[path = "transact/expansion.rs"]
 mod expansion;
@@ -39,18 +35,12 @@ use spl_token_2022_interface::{
     extension::{permanent_delegate::get_permanent_delegate, PodStateWithExtensions},
     pod::PodMint,
 };
-use spr_hasher::{
-    primitives::{hash_bytes, solana_owner_identity},
-    HasherError,
-};
+use spr_hasher::primitives::hash_bytes;
 use spr_interface::{
     error::ShieldedPoolError,
     instruction::{
         instruction_data::{
-            transact::{
-                AnonymousRingEddsaProofData, Bsb22Commitment, CacheAccess, CacheWrite,
-                MAX_CACHE_WRITES,
-            },
+            transact::{AnonymousRingEddsaProofData, Bsb22Commitment, CacheAccess},
             validate_interface_transfers,
         },
         tag::{RING_AUTHORITY_TRANSACT, RING_TRANSACT},
@@ -59,24 +49,26 @@ use spr_interface::{
     shape::{Shape, SPP_SUPPORTED_SHAPES},
     N_PUBLIC_SLOTS, SPL_TOKEN_2022_PROGRAM_ID,
 };
-use wincode::{containers, len::FixIntLen, Serialize};
 
 use crate::{
     anonymous_exit::ANONYMOUS_PARTIES,
-    audit_stream::{AuditStreamLayout, RecordForm, RecordKind, MIN_REPLY_LEN, SENDER_BUNDLE_LEN},
+    audit_stream::{AuditStreamLayout, RecordForm, RecordKind, MIN_REPLY_LEN},
     bytes::Bytes,
-    cosign::ApprovalMask,
+    cosign::{ApprovalMask, CoSignOperation, CoSignRequirement},
     disclosure::AuditLayout,
     error::CustomRingError,
-    key_catalog::{FrameKey, RecordPools, RingCircuit, TransferShape, TransferSpend},
+    key_catalog::{
+        FrameKey, RecordPools, RingCircuit, TransferShape, TransferSpend, TRANSFER_SHAPES,
+    },
     output::CONFIDENTIAL_DATA_FREE_BODY_LEN,
+    spp::leg_class,
     statement::{
         AuditHead, ConfidentialSender, SignerSet, TransferFamily, TransferRoots, TransferStatement,
     },
     storage::Revision,
-    stream::{framed_slot_tag, slot_tag, unframed_slot_tag, SLOT_TAG_LEN},
-    CustomRingProof, InstructionTag, LiveRoots, PlainGroth16Proof, RingMode, RingPolicy, RootRead,
-    TAGGED_X25519_KEY_LEN,
+    stream::{slot_tag, unframed_slot_tag},
+    CoSignScope, CustomRingProof, InstructionTag, LiveRoots, PlainGroth16Proof, RingMode,
+    RingPolicy, RootRead, TAGGED_X25519_KEY_LEN,
 };
 
 const ZERO_FIELD: [u8; 32] = [0; 32];
@@ -98,44 +90,6 @@ pub enum RingRail {
     Delegate,
     /// `AuthorityTransfer` on an anonymous ring, the anonymous frame keeps victim and recipients hidden.
     AnonymousDelegate,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RailSigner {
-    /// The confidential rail's owner signer run.
-    Owners,
-    /// The anonymous rail, the payer, the owner run, the co-signers and the funders sign.
-    Payer,
-    Delegate {
-        anonymous_ring: bool,
-    },
-}
-
-impl RailSigner {
-    pub fn new(tag: InstructionTag, ring: &RingPolicy) -> Result<Self, CustomRingError> {
-        match RingRail::of(tag, ring.mode()?)? {
-            RingRail::Anonymous => Ok(Self::Payer),
-            RingRail::Confidential => Ok(Self::Owners),
-            rail @ (RingRail::Delegate | RingRail::AnonymousDelegate) => Ok(Self::Delegate {
-                anonymous_ring: rail == RingRail::AnonymousDelegate,
-            }),
-        }
-    }
-
-    pub const fn rail(self) -> RingRail {
-        match self {
-            Self::Owners => RingRail::Confidential,
-            Self::Payer => RingRail::Anonymous,
-            Self::Delegate {
-                anonymous_ring: false,
-                ..
-            } => RingRail::Delegate,
-            Self::Delegate {
-                anonymous_ring: true,
-                ..
-            } => RingRail::AnonymousDelegate,
-        }
-    }
 }
 
 #[must_use]
@@ -164,10 +118,6 @@ impl MintDelegate<'_> {
 }
 
 impl RingRail {
-    pub fn new(tag: InstructionTag, ring: &RingPolicy) -> Result<Self, CustomRingError> {
-        RailSigner::new(tag, ring).map(RailSigner::rail)
-    }
-
     pub fn of(tag: InstructionTag, mode: RingMode) -> Result<Self, CustomRingError> {
         match tag {
             InstructionTag::Transfer => Ok(Self::transfer(mode)),
@@ -237,7 +187,7 @@ impl RingRail {
     }
 
     /// The key the header names, before the outputs are read.
-    fn key_shape(self, header: &FrameHeader) -> Result<TransferShape, CustomRingError> {
+    pub fn key_shape(self, header: &FrameHeader) -> Result<TransferShape, CustomRingError> {
         let supported = self
             .spp_rail(header.flags.public_owners)
             .supports(Shape::new(
@@ -276,7 +226,7 @@ impl core::fmt::Display for RingRail {
 /// The data of `Transfer` and `AuthorityTransfer`, every count ahead of the sections it sizes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RingTransactData<'a> {
-    pub rail: RingRail,
+    pub authorization: RailAuthorization,
     /// SPP shape inputs.
     pub n_in: u8,
     /// SPP shape outputs, the key's `N`.
@@ -284,18 +234,14 @@ pub struct RingTransactData<'a> {
     /// The ring's, verified ahead of the SPP call.
     pub proof: &'a CustomRingProof,
     pub tracking_revision: Revision,
-    /// Present exactly on a ring with own records, off the delegate rails.
-    pub own_revision: Option<Revision>,
-    /// Present exactly on a policy ring, off the delegate rails.
-    pub policy: Option<PolicyProof>,
-    /// Token owners checked on chain in SPL withdrawal order, present with `own_revision`.
+    /// `TrackingOnly` on the delegate rails, `roots` refuses a root the ring does not read.
+    pub named_roots: NamedRoots,
+    /// Token owners checked on chain in SPL withdrawal order, empty without an own root.
     pub spl_withdrawal_owners: &'a [[u8; 32]],
     /// The proof computes the mask, the program demands a co-signer per set bit.
     pub approval: ApprovalMask,
     /// The statement's `R == 0`, the frame spends no note.
     pub no_spend: bool,
-    /// The anonymous rail with every live owner a published signer, SPP's confidential rail settles it.
-    pub public_owners: bool,
     /// SPP's expiry, the expansion widens it.
     pub expiry_unix_ts: u32,
     /// SPP's `tx_viewing_pk` without its tag, the proof holds every published blinding to the secret the envelope seals.
@@ -317,8 +263,6 @@ pub struct RingTransactData<'a> {
     pub outputs: Vec<RingOutput<'a>>,
     /// Set exactly under `REPLY_METADATA`.
     pub replies: Option<Replies<'a>>,
-    /// Present exactly on an anonymous frame.
-    pub sender: Option<FramedSenderBundle<'a>>,
     /// `envelope_ct`, the transmitted length is the stream layout's.
     pub envelope: &'a [u8],
     /// One sealed key per published slot, in slot order, then the voucher's key under `vouched`.
@@ -327,10 +271,6 @@ pub struct RingTransactData<'a> {
     pub vouched: bool,
     /// SPP's, the proof reopens it over the slots it opened and ties both proofs to one transaction.
     pub private_tx_hash: &'a [u8; 32],
-    /// Present exactly on the anonymous rail with a hidden sender.
-    pub anonymous: Option<AnonymousProofData<'a>>,
-    /// Set exactly on the in-proof owner rail, SPP's anonymous rail of a confidential ring.
-    pub in_proof_owner: Option<InProofOwner<'a>>,
     /// SPP's with `b` compressed, `expand` decompresses it for SPP's verifier.
     pub spp_proof: &'a PlainGroth16Proof,
     /// One per published SPP input, including address and dummy slots.
@@ -339,9 +279,71 @@ pub struct RingTransactData<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PolicyProof {
-    /// Set exactly when a source names a curator registry.
-    pub curator_revision: Option<Revision>,
+pub enum RailAuthorization {
+    ConfidentialSigner,
+    /// SPP's anonymous rail of a confidential ring.
+    ConfidentialInProof(InProofOwner),
+    AnonymousHidden(AnonymousProofData),
+    /// Every live owner a published signer, SPP's confidential rail settles it.
+    AnonymousPublic,
+    Delegate,
+    AnonymousDelegate,
+}
+
+impl RailAuthorization {
+    pub const fn rail(self) -> RingRail {
+        match self {
+            Self::ConfidentialSigner | Self::ConfidentialInProof(_) => RingRail::Confidential,
+            Self::AnonymousHidden(_) | Self::AnonymousPublic => RingRail::Anonymous,
+            Self::Delegate => RingRail::Delegate,
+            Self::AnonymousDelegate => RingRail::AnonymousDelegate,
+        }
+    }
+
+    fn circuit(self, n_in: u8, n_out: u8) -> CircuitId {
+        match self {
+            Self::ConfidentialInProof(owner) => {
+                RingRail::Anonymous.circuit(n_in, n_out, owner.proof_data())
+            }
+            Self::AnonymousHidden(hidden) => {
+                RingRail::Anonymous.circuit(n_in, n_out, hidden.proof_data())
+            }
+            Self::ConfidentialSigner | Self::AnonymousPublic => {
+                RingRail::Confidential.circuit(n_in, n_out, NO_PROOF_DATA)
+            }
+            Self::Delegate | Self::AnonymousDelegate => {
+                RingRail::Delegate.circuit(n_in, n_out, NO_PROOF_DATA)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedRoots {
+    TrackingOnly,
+    /// The own records' root, thresholds without rules.
+    Own(Revision),
+    /// The policy hash over the own root, and a curator root when a source names one.
+    Policy {
+        own: Revision,
+        curator: Option<Revision>,
+    },
+}
+
+impl NamedRoots {
+    pub const fn own(self) -> Option<Revision> {
+        match self {
+            Self::TrackingOnly => None,
+            Self::Own(own) | Self::Policy { own, .. } => Some(own),
+        }
+    }
+
+    pub const fn curator(self) -> Option<Revision> {
+        match self {
+            Self::Policy { curator, .. } => curator,
+            Self::TrackingOnly | Self::Own(_) => None,
+        }
+    }
 }
 
 /// One application message, forwarded ahead of the auditor's.
@@ -367,19 +369,19 @@ pub struct FrameExtensions<'a> {
 
 /// The owner SPP's anonymous rail verifies and hides, the frame names its key and the statement binds its identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InProofOwner<'a> {
-    pub owner: &'a [u8; 32],
-    pub commitment: &'a [u8; 32],
-    pub commitment_pok: &'a [u8; 32],
+pub struct InProofOwner {
+    pub owner: [u8; 32],
+    pub commitment: [u8; 32],
+    pub commitment_pok: [u8; 32],
 }
 
-impl InProofOwner<'_> {
+impl InProofOwner {
     /// Ring notes only, a default-ring input would publish the owner SPP hides.
-    fn proof_data(&self) -> AnonymousRingEddsaProofData {
+    const fn proof_data(&self) -> AnonymousRingEddsaProofData {
         AnonymousRingEddsaProofData {
             bsb22_commitment: Bsb22Commitment {
-                commitment: *self.commitment,
-                commitment_pok: *self.commitment_pok,
+                commitment: self.commitment,
+                commitment_pok: self.commitment_pok,
             },
             default_owner_tag: None,
         }
@@ -387,11 +389,23 @@ impl InProofOwner<'_> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnonymousProofData<'a> {
-    pub commitment: &'a [u8; 32],
-    pub commitment_pok: &'a [u8; 32],
+pub struct AnonymousProofData {
+    pub commitment: [u8; 32],
+    pub commitment_pok: [u8; 32],
     /// The hidden owner's default-ring key.
-    pub default_owner_tag: Option<&'a [u8; 32]>,
+    pub default_owner_tag: Option<[u8; 32]>,
+}
+
+impl AnonymousProofData {
+    const fn proof_data(&self) -> AnonymousRingEddsaProofData {
+        AnonymousRingEddsaProofData {
+            bsb22_commitment: Bsb22Commitment {
+                commitment: self.commitment,
+                commitment_pok: self.commitment_pok,
+            },
+            default_owner_tag: self.default_owner_tag,
+        }
+    }
 }
 
 /// The tree contexts inputs spend from.
@@ -407,6 +421,13 @@ pub enum InputTrees {
 }
 
 impl InputTrees {
+    pub const fn count(self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Two { .. } => 2,
+        }
+    }
+
     fn tree_index(self, input: usize) -> u8 {
         match self {
             Self::One(_) => 0,
@@ -462,7 +483,7 @@ impl<'a> RingOutput<'a> {
     }
 
     /// The bytes past the record, a payload or an exit's scheme 3 body.
-    const fn extra_len(&self) -> usize {
+    pub const fn extra_len(&self) -> usize {
         match self.body {
             SlotBody::Recipient(body) => body.len().saturating_sub(self.record.len()),
             SlotBody::Exit(body) => body.len(),
@@ -485,13 +506,6 @@ impl<'a> RingOutput<'a> {
                 SlotBody::Exit(_) => true,
             }
     }
-}
-
-/// Sender bundle, forwarded under its tag as the first SPP message at [`SENDER_BUNDLE_LEN`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FramedSenderBundle<'a> {
-    pub tag: &'a [u8; 32],
-    pub body: &'a [u8],
 }
 
 /// Every reply of a frame, one length so a hidden dummy matches a recipient.
@@ -521,50 +535,12 @@ impl<'a> Replies<'a> {
     }
 
     fn checked(self, bodies: usize) -> Result<Self, CustomRingError> {
-        match usize::from(self.len).checked_mul(bodies) == Some(self.region.len()) {
-            true => Ok(self),
-            false => Err(CustomRingError::ReplyLength),
+        if usize::from(self.len).checked_mul(bodies) == Some(self.region.len()) {
+            Ok(self)
+        } else {
+            Err(CustomRingError::ReplyLength)
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckedAuthorization<'a> {
-    ConfidentialSigner,
-    ConfidentialInProof(InProofOwner<'a>),
-    AnonymousHidden(AnonymousProofData<'a>),
-    AnonymousPublic,
-    Delegate,
-    AnonymousDelegate,
-}
-
-impl<'a> CheckedAuthorization<'a> {
-    fn new(data: &RingTransactData<'a>) -> Result<Self, CustomRingError> {
-        if data.anonymous.is_some() != (data.rail == RingRail::Anonymous && !data.public_owners)
-            || (data.in_proof_owner.is_some() && data.rail != RingRail::Confidential)
-        {
-            return Err(CustomRingError::FlagNotAllowed);
-        }
-        match data.rail {
-            RingRail::Confidential => Ok(match data.in_proof_owner {
-                Some(owner) => Self::ConfidentialInProof(owner),
-                None => Self::ConfidentialSigner,
-            }),
-            RingRail::Anonymous => match data.anonymous {
-                Some(proof) => Ok(Self::AnonymousHidden(proof)),
-                None => Ok(Self::AnonymousPublic),
-            },
-            RingRail::Delegate => Ok(Self::Delegate),
-            RingRail::AnonymousDelegate => Ok(Self::AnonymousDelegate),
-        }
-    }
-}
-
-/// One public leg's committed accounts, the asset account then the user account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Settlement<'a> {
-    pub asset_account: &'a [u8; 32],
-    pub user_account: &'a [u8; 32],
 }
 
 /// The stream layout is always the one the data's own frame selects.
@@ -572,7 +548,6 @@ pub struct Settlement<'a> {
 pub struct ParsedTransact<'a> {
     data: RingTransactData<'a>,
     stream: AuditStreamLayout,
-    authorization: CheckedAuthorization<'a>,
 }
 
 impl<'a> ParsedTransact<'a> {
@@ -580,16 +555,8 @@ impl<'a> ParsedTransact<'a> {
         // 1. The selected key fixes the stream capacity before any section length is accepted.
         let stream = data.audit_stream()?;
         // 2. The retained data agrees with the rail and stream, proof and account checks remain external.
-        let authorization = data.validate_under(stream)?;
-        Ok(Self {
-            data,
-            stream,
-            authorization,
-        })
-    }
-
-    pub const fn authorization(&self) -> CheckedAuthorization<'a> {
-        self.authorization
+        data.validate_under(stream)?;
+        Ok(Self { data, stream })
     }
 
     pub const fn data(&self) -> &RingTransactData<'a> {
@@ -609,21 +576,21 @@ impl<'a> ParsedTransact<'a> {
         binding: TransferBinding<'s>,
     ) -> Result<TransferStatement<'s>, CustomRingError> {
         let data = &self.data;
-        // 1. The accepted authorization selects the statement rail, incompatible raw proof fields cannot select another rail.
-        let family = match self.authorization {
-            CheckedAuthorization::ConfidentialSigner => TransferFamily::Confidential {
+        // 1. The authorization selects the statement rail.
+        let family = match data.authorization {
+            RailAuthorization::ConfidentialSigner => TransferFamily::Confidential {
                 sender: ConfidentialSender::Signer,
             },
-            CheckedAuthorization::ConfidentialInProof(_) => TransferFamily::Confidential {
+            RailAuthorization::ConfidentialInProof(_) => TransferFamily::Confidential {
                 sender: ConfidentialSender::InProof(binding.sender),
             },
-            CheckedAuthorization::Delegate => TransferFamily::Confidential {
+            RailAuthorization::Delegate => TransferFamily::Confidential {
                 sender: ConfidentialSender::Authority,
             },
             authorization => TransferFamily::Anonymous {
                 party_identities: binding.party_identities,
-                public_owners: matches!(authorization, CheckedAuthorization::AnonymousPublic),
-                delegate: matches!(authorization, CheckedAuthorization::AnonymousDelegate),
+                public_owners: matches!(authorization, RailAuthorization::AnonymousPublic),
+                delegate: matches!(authorization, RailAuthorization::AnonymousDelegate),
             },
         };
         // 2. Ciphertexts, the first nullifier and the published count come from the same frame sent to SPP.
@@ -692,33 +659,39 @@ impl<'a> RingTransactData<'a> {
         let approval = ApprovalMask::new(bytes.byte()?).ok_or(CustomRingError::FlagNotAllowed)?;
         let proof = bytes.pod()?;
         let tracking_revision = *bytes.pod()?;
-        let own_revision = flags
-            .reads_own_root()
-            .then(|| bytes.pod().copied())
-            .transpose()?;
-        let policy = match flags.has(transact_flag::POLICY) {
-            false => None,
-            true => Some(PolicyProof {
-                curator_revision: flags
-                    .has(transact_flag::CURATOR)
-                    .then(|| bytes.pod().copied())
-                    .transpose()?,
-            }),
+        // `check` holds a curator to the policy section and the policy section to the own root.
+        let named_roots = if flags.reads_own_root() {
+            let own = *bytes.pod()?;
+            if flags.has(transact_flag::POLICY) {
+                NamedRoots::Policy {
+                    own,
+                    curator: flags
+                        .has(transact_flag::CURATOR)
+                        .then(|| bytes.pod().copied())
+                        .transpose()?,
+                }
+            } else {
+                NamedRoots::Own(own)
+            }
+        } else {
+            NamedRoots::TrackingOnly
         };
         // 3. SPP's head and public legs pass as sent, `check_extensions` refuses a field off the rail.
         let expiry_unix_ts = bytes.u32()?;
         let tx_viewing_u = bytes.array()?;
         let salt = bytes.array()?;
-        let extensions = match flags.has(transact_flag::EXTENSIONS) {
-            false => FrameExtensions::default(),
-            true => FrameExtensions::read(&mut bytes, rail)?,
+        let extensions = if flags.has(transact_flag::EXTENSIONS) {
+            FrameExtensions::read(&mut bytes)?
+        } else {
+            FrameExtensions::default()
         };
         check_extensions(&extensions, rail)?;
         let shape = rail.key_shape(&header)?;
         let interface_transfers = bytes.interface_transfers()?;
-        let spl_withdrawal_owners = match flags.reads_own_root() {
-            true => bytes.fields(crate::spl_withdrawal_count(&interface_transfers))?,
-            false => &[],
+        let spl_withdrawal_owners = if flags.reads_own_root() {
+            bytes.pod_slice(crate::spl_withdrawal_count(&interface_transfers))?
+        } else {
+            &[]
         };
         // 4. Every slot carries a record, the bitmap names the exits.
         let exits = bytes.bitmap(output_count)?;
@@ -743,103 +716,93 @@ impl<'a> RingTransactData<'a> {
                 (false, false) => 0,
             };
             let hash = bytes.array()?;
-            let owner_tag = match exit {
-                true => *bytes.array()?,
-                false => unframed_slot_tag(bytes.array()?),
+            let owner_tag = if exit {
+                *bytes.array()?
+            } else {
+                unframed_slot_tag(bytes.array()?)
             };
-            outputs.push(match exit {
-                true => RingOutput {
+            outputs.push(if exit {
+                RingOutput {
                     hash,
                     owner_tag,
                     record: bytes.take(form.published_len(RecordKind::Exit))?,
                     body: SlotBody::Exit(bytes.take(extra)?),
-                },
-                false => {
-                    let record_len = form.published_len(RecordKind::Ring);
-                    let body = bytes.take(record_len + extra)?;
-                    RingOutput {
-                        hash,
-                        owner_tag,
-                        record: &body[..record_len],
-                        body: SlotBody::Recipient(body),
-                    }
+                }
+            } else {
+                let record_len = form.published_len(RecordKind::Ring);
+                let body = bytes.take(record_len + extra)?;
+                RingOutput {
+                    hash,
+                    owner_tag,
+                    record: &body[..record_len],
+                    body: SlotBody::Recipient(body),
                 }
             });
         }
         // 6. One reply length per frame, a hidden dummy then matches a recipient.
-        let replies = match flags.has(transact_flag::REPLY_METADATA) {
-            false => None,
-            true => {
-                let len = bytes.u16()?;
-                let bodies = outputs
-                    .iter()
-                    .filter(|output| output.bears_recipient_body())
-                    .count();
-                Some(Replies::new(len, bytes.take(usize::from(len) * bodies)?)?.checked(bodies)?)
-            }
+        let replies = if flags.has(transact_flag::REPLY_METADATA) {
+            let len = bytes.u16()?;
+            let bodies = outputs
+                .iter()
+                .filter(|output| output.bears_recipient_body())
+                .count();
+            Some(Replies::new(len, bytes.take(usize::from(len) * bodies)?)?.checked(bodies)?)
+        } else {
+            None
         };
-        // 7. The bundle has one length, the frame spends no byte on it.
-        let sender = match rail.anonymous_frame() {
-            true => Some(FramedSenderBundle {
-                tag: bytes.array()?,
-                body: bytes.take(SENDER_BUNDLE_LEN)?,
-            }),
-            false => None,
-        };
-        // 8. The auditor's envelope and the recipient keys, their lengths follow `n` and `m`.
+        // 7. The auditor's envelope and the recipient keys, their lengths follow `n` and `m`.
         let envelope = bytes.take(stream.envelope().len)?;
         let recipient_keys = bytes.take(stream.keys_len())?;
-        // 9. SPP's proof data, nullifiers and trees. A byte past them refuses.
+        // 8. SPP's proof data, nullifiers and trees. A byte past them refuses.
         let private_tx_hash = bytes.array()?;
-        let anonymous = (rail == RingRail::Anonymous && !header.flags.public_owners)
-            .then(|| {
-                Ok::<_, CustomRingError>(AnonymousProofData {
-                    commitment: bytes.array()?,
-                    commitment_pok: bytes.array()?,
-                    default_owner_tag: header
-                        .flags
-                        .default_owner_tag
-                        .then(|| bytes.array())
-                        .transpose()?,
+        // `check` admits the in-proof owner on the confidential rail alone, the shape flags on the anonymous rail alone.
+        let authorization = match rail {
+            RingRail::Confidential if flags.has(transact_flag::OWNER_IN_PROOF) => {
+                RailAuthorization::ConfidentialInProof(InProofOwner {
+                    owner: *bytes.array()?,
+                    commitment: *bytes.array()?,
+                    commitment_pok: *bytes.array()?,
                 })
-            })
-            .transpose()?;
-        let in_proof_owner = match flags.has(transact_flag::OWNER_IN_PROOF) {
-            false => None,
-            true => Some(InProofOwner {
-                owner: bytes.array()?,
-                commitment: bytes.array()?,
-                commitment_pok: bytes.array()?,
+            }
+            RingRail::Confidential => RailAuthorization::ConfidentialSigner,
+            RingRail::Anonymous if header.flags.public_owners => RailAuthorization::AnonymousPublic,
+            RingRail::Anonymous => RailAuthorization::AnonymousHidden(AnonymousProofData {
+                commitment: *bytes.array()?,
+                commitment_pok: *bytes.array()?,
+                default_owner_tag: header
+                    .flags
+                    .default_owner_tag
+                    .then(|| bytes.array().copied())
+                    .transpose()?,
             }),
+            RingRail::Delegate => RailAuthorization::Delegate,
+            RingRail::AnonymousDelegate => RailAuthorization::AnonymousDelegate,
         };
         let spp_proof = bytes.pod()?;
-        let nullifiers = bytes.fields(usize::from(input_count))?;
-        let input_trees = match flags.has(transact_flag::SECOND_TREE) {
-            false => InputTrees::One(bytes.tree_context()?),
-            true => {
-                let second_inputs = bytes.bitmap(usize::from(input_count))?;
-                InputTrees::Two {
-                    first: bytes.tree_context()?,
-                    second: bytes.tree_context()?,
-                    second_inputs,
-                }
+        let nullifiers = bytes.pod_slice(usize::from(input_count))?;
+        let input_trees = if flags.has(transact_flag::SECOND_TREE) {
+            let second_inputs = bytes.bitmap(usize::from(input_count))?;
+            InputTrees::Two {
+                first: bytes.schema()?,
+                second: bytes.schema()?,
+                second_inputs,
             }
+        } else {
+            InputTrees::One(bytes.schema()?)
         };
         if !bytes.rest().is_empty() {
             return Err(CustomRingError::RingTransactLength);
         }
         let data = Self {
-            rail,
+            authorization,
             n_in: header.n_in,
             n_out: header.n_out,
             proof,
             tracking_revision,
-            own_revision,
-            policy,
+            named_roots,
             spl_withdrawal_owners,
             approval,
             no_spend: flags.has(transact_flag::NO_SPEND),
-            public_owners: header.flags.public_owners,
             expiry_unix_ts,
             tx_viewing_u,
             salt,
@@ -851,145 +814,38 @@ impl<'a> RingTransactData<'a> {
             wide_owners: header.flags.wide_owners,
             outputs,
             replies,
-            sender,
             envelope,
             recipient_keys,
             vouched: header.flags.vouched,
             private_tx_hash,
-            anonymous,
-            in_proof_owner,
             spp_proof,
             nullifiers,
             input_trees,
         };
-        ParsedTransact::new(data)
+        // 9. The read fixed every flag, count and length, one payload width and SPP's leg rules remain.
+        data.check_payload_width(stream.records)?;
+        check_public_legs(&data.interface_transfers)?;
+        Ok(ParsedTransact { data, stream })
     }
 
-    /// The bytes `parse` reads back, refusing what it refuses.
-    pub fn encode(&self) -> Result<Vec<u8>, CustomRingError> {
-        self.encode_under(self.rail.key_shape(&FrameHeader::of(self)?)?)
-    }
-
-    /// For catalog sizing, `parse` refuses a `shape` off the catalog.
-    pub fn encode_under(&self, shape: TransferShape) -> Result<Vec<u8>, CustomRingError> {
+    /// The gate of host-built data, `parse` implies each check.
+    pub fn validate_under(&self, stream: AuditStreamLayout) -> Result<(), CustomRingError> {
+        // 1. Policy sections, replies and extensions must belong to the rail.
         let flags = self.flags();
+        flags.check(self.rail())?;
         let header = FrameHeader::of(self)?;
-        let stream = self.stream_under(shape);
-        self.validate_under(stream)?;
-        let interface_transfers =
-            <containers::Vec<InterfaceTransfer, FixIntLen<u8>> as Serialize>::serialize(
-                &self.interface_transfers,
-            )
-            .map_err(|_| CustomRingError::InvalidInstructionData)?;
-        let mut out = Vec::with_capacity(self.frame_len(stream, interface_transfers.len())?);
-        out.push(flags.0);
-        out.extend(header.bytes()?);
-        out.push(self.approval.bits());
-        out.extend_from_slice(bytemuck::bytes_of(self.proof));
-        out.extend_from_slice(&self.tracking_revision.0);
-        if let Some(revision) = self.own_revision {
-            out.extend_from_slice(&revision.0);
-        }
-        if let Some(revision) = self.policy.and_then(|policy| policy.curator_revision) {
-            out.extend_from_slice(&revision.0);
-        }
-        out.extend_from_slice(&self.expiry_unix_ts.to_le_bytes());
-        out.extend_from_slice(self.tx_viewing_u);
-        out.extend_from_slice(self.salt);
-        if !self.extensions.is_empty() {
-            self.extensions.write(&mut out)?;
-        }
-        out.extend_from_slice(&interface_transfers);
-        out.extend_from_slice(self.spl_withdrawal_owners.as_flattened());
-        push_bitmap(&mut out, self.outputs.iter().map(RingOutput::is_exit));
-        for output in &self.outputs {
-            if self.has_data {
-                let len = u16::try_from(output.extra_len())
-                    .map_err(|_| CustomRingError::OutputBodyLength)?;
-                out.extend_from_slice(&len.to_le_bytes());
-            }
-            out.extend_from_slice(output.hash);
-            match output.body {
-                SlotBody::Exit(body) => {
-                    out.extend_from_slice(&output.owner_tag);
-                    out.extend_from_slice(output.record);
-                    out.extend_from_slice(body);
-                }
-                SlotBody::Recipient(body) => {
-                    out.extend_from_slice(&framed_slot_tag(&output.owner_tag));
-                    out.extend_from_slice(body);
-                }
-            }
-        }
-        if let Some(replies) = self.replies {
-            out.extend_from_slice(&replies.len.to_le_bytes());
-            out.extend_from_slice(replies.region);
-        }
-        if let Some(sender) = self.sender {
-            out.extend_from_slice(sender.tag);
-            out.extend_from_slice(sender.body);
-        }
-        out.extend_from_slice(self.envelope);
-        out.extend_from_slice(self.recipient_keys);
-        out.extend_from_slice(self.private_tx_hash);
-        if let Some(anonymous) = &self.anonymous {
-            out.extend_from_slice(anonymous.commitment);
-            out.extend_from_slice(anonymous.commitment_pok);
-            if let Some(tag) = anonymous.default_owner_tag {
-                out.extend_from_slice(tag);
-            }
-        }
-        if let Some(owner) = &self.in_proof_owner {
-            out.extend_from_slice(owner.owner);
-            out.extend_from_slice(owner.commitment);
-            out.extend_from_slice(owner.commitment_pok);
-        }
-        out.extend_from_slice(bytemuck::bytes_of(self.spp_proof));
-        out.extend_from_slice(self.nullifiers.as_flattened());
-        match self.input_trees {
-            InputTrees::One(context) => push_tree_context(&mut out, context)?,
-            InputTrees::Two {
-                first,
-                second,
-                second_inputs,
-            } => {
-                push_bitmap(
-                    &mut out,
-                    (0..self.nullifiers.len()).map(|input| (second_inputs >> input) & 1 == 1),
-                );
-                push_tree_context(&mut out, first)?;
-                push_tree_context(&mut out, second)?;
-            }
-        }
-        Ok(out)
-    }
-
-    fn validate_under(
-        &self,
-        stream: AuditStreamLayout,
-    ) -> Result<CheckedAuthorization<'a>, CustomRingError> {
-        // 1. Proof fields, policy sections and extensions must belong to the selected authorization rail.
-        let authorization = CheckedAuthorization::new(self)?;
-        let flags = self.flags();
-        flags.check(self.rail)?;
-        let header = FrameHeader::of(self)?;
-        check_extensions(&self.extensions, self.rail)?;
+        check_extensions(&self.extensions, self.rail())?;
         // 2. Published counts fit the stream, each required section has the length selected by its flags.
         // Replies contain one complete chunk per recipient body, nonexit tags retain their canonical leading zeros.
         stream.checked()?;
         let form = self.record_form();
         self.check_payload_width(form)?;
-        let anonymous_frame = self.rail.anonymous_frame();
-        let owners_expected = match flags.reads_own_root() {
-            true => crate::spl_withdrawal_count(&self.interface_transfers),
-            false => 0,
+        let owners_expected = if flags.reads_own_root() {
+            crate::spl_withdrawal_count(&self.interface_transfers)
+        } else {
+            0
         };
-        if self.own_revision.is_some() != flags.reads_own_root()
-            || self.spl_withdrawal_owners.len() != owners_expected
-            || self.sender.is_some() != anonymous_frame
-            || self
-                .sender
-                .is_some_and(|sender| sender.body.len() != SENDER_BUNDLE_LEN)
+        if self.spl_withdrawal_owners.len() != owners_expected
             || self.envelope.len() != stream.envelope().len
             || self.recipient_keys.len() != stream.keys_len()
             || !self.outputs.iter().all(|output| {
@@ -1034,8 +890,7 @@ impl<'a> RingTransactData<'a> {
         {
             return Err(CustomRingError::OutputBodyLength);
         }
-        check_public_legs(&self.interface_transfers)?;
-        Ok(authorization)
+        check_public_legs(&self.interface_transfers)
     }
 
     /// Under `has_data` every recipient payload has one width, a payload of its own width would mark its slot.
@@ -1055,75 +910,6 @@ impl<'a> RingTransactData<'a> {
         Ok(())
     }
 
-    fn frame_len(
-        &self,
-        stream: AuditStreamLayout,
-        interface_transfers: usize,
-    ) -> Result<usize, CustomRingError> {
-        const FIELD: usize = 32;
-        let revision = core::mem::size_of::<Revision>();
-        let policy = self
-            .policy
-            .map_or(0, |policy| policy.curator_revision.map_or(0, |_| revision));
-        let sender = self.sender.map_or(0, |sender| FIELD + sender.body.len());
-        let replies = self.replies.map_or(0, |replies| 2 + replies.region.len());
-        let anonymous = self.anonymous.map_or(0, |anonymous| {
-            FIELD * (2 + usize::from(anonymous.default_owner_tag.is_some()))
-        });
-        let in_proof_owner = self.in_proof_owner.map_or(0, |_| 3 * FIELD);
-        let inputs = self.nullifiers.len();
-        let trees = match self.input_trees {
-            InputTrees::One(context) => tree_context_len(context)?,
-            InputTrees::Two { first, second, .. } => {
-                inputs.div_ceil(8) + tree_context_len(first)? + tree_context_len(second)?
-            }
-        };
-        let extensions = match self.extensions.is_empty() {
-            true => 0,
-            false => self.extensions.frame_len(),
-        };
-        let form = self.record_form();
-        let slots = self
-            .outputs
-            .iter()
-            .map(|output| {
-                let len_prefix = match self.has_data {
-                    true => 2,
-                    false => 0,
-                };
-                let tag = if output.is_exit() {
-                    FIELD
-                } else {
-                    SLOT_TAG_LEN
-                };
-                len_prefix + FIELD + tag + output.body.record_len(form) + output.extra_len()
-            })
-            .sum::<usize>();
-        Ok(1 + 3
-            + 1
-            + core::mem::size_of::<CustomRingProof>()
-            + revision
-            + self.own_revision.map_or(0, |_| revision)
-            + policy
-            + FIELD * self.spl_withdrawal_owners.len()
-            + 4
-            + FIELD
-            + 16
-            + extensions
-            + interface_transfers
-            + self.outputs.len().div_ceil(8)
-            + slots
-            + replies
-            + sender
-            + stream.sealed_len()
-            + FIELD
-            + anonymous
-            + in_proof_owner
-            + core::mem::size_of::<PlainGroth16Proof>()
-            + FIELD * inputs
-            + trees)
-    }
-
     /// Refuses a frame whose sections disagree with what the rail reads of the ring.
     pub fn roots(
         &self,
@@ -1131,26 +917,24 @@ impl<'a> RingTransactData<'a> {
         roots: &LiveRoots<'_>,
     ) -> Result<TransferRoots, CustomRingError> {
         // 1. The frame carries a section exactly where the rail reads that root, no bit the prover sets opens or skips a read.
-        let read = RootRead::transfer(ring, self.rail.is_delegate());
-        let policy = match (self.policy, read == RootRead::Policy) {
-            (None, false) => None,
-            (Some(_), false) => return Err(CustomRingError::UnexpectedPolicyProof),
-            (None, true) => return Err(CustomRingError::MissingPolicyProof),
-            (Some(proof), true) => Some(proof),
-        };
-        let curator_revision = match (
-            policy.and_then(|proof| proof.curator_revision),
-            ring.curator_registry(read),
-        ) {
+        let read = RootRead::transfer(ring, self.rail().is_delegate());
+        let policy = matches!(self.named_roots, NamedRoots::Policy { .. });
+        if policy && read != RootRead::Policy {
+            return Err(CustomRingError::UnexpectedPolicyProof);
+        }
+        if !policy && read == RootRead::Policy {
+            return Err(CustomRingError::MissingPolicyProof);
+        }
+        let curator_revision = match (self.named_roots.curator(), ring.curator_registry(read)) {
             (None, None) => None,
             (Some(revision), Some(_)) => Some(revision),
             _ => return Err(CustomRingError::FlagNotAllowed),
         };
-        if self.own_revision.is_some() != (read != RootRead::None) {
+        if self.named_roots.own().is_some() != (read != RootRead::None) {
             return Err(CustomRingError::FlagNotAllowed);
         }
         // 2. The delegate's proof clears the mask, a set bit has no proof behind it.
-        if !self.approval.is_empty() && self.rail.is_delegate() {
+        if !self.approval.is_empty() && self.rail().is_delegate() {
             return Err(CustomRingError::UnexpectedApproval);
         }
         // 3. Each root comes from its bound registry at the named revision, a retired root fails here ahead of the proof.
@@ -1158,10 +942,10 @@ impl<'a> RingTransactData<'a> {
             tracking_root: roots.tracking(self.tracking_revision)?,
             ..TransferRoots::default()
         };
-        if policy.is_some() {
+        if policy {
             bound.policy_hash = *ring.policy_hash()?;
         }
-        if let Some(revision) = self.own_revision {
+        if let Some(revision) = self.named_roots.own() {
             bound.own_root = roots.own(revision)?;
         }
         if let Some(revision) = curator_revision {
@@ -1173,7 +957,7 @@ impl<'a> RingTransactData<'a> {
     pub fn transfer_circuit(&self, legs: usize) -> Result<RingCircuit, CustomRingError> {
         // The proof holds the live owners to the key's rows, the frame names only the key.
         RingCircuit::transfer(TransferSpend {
-            rail: self.rail,
+            rail: self.rail(),
             inputs: self.nullifiers.len(),
             outputs: usize::from(self.n_out),
             spends_default_ring: self.entry,
@@ -1185,48 +969,36 @@ impl<'a> RingTransactData<'a> {
         .ok_or(CustomRingError::RingShapeUnkeyed)
     }
 
-    /// The run SPP reads as owner signers, between the nullifier PDAs and the settlement groups.
-    pub fn owner_signers<'s, T>(
-        &self,
-        spp: &'s [T],
-        settlements: usize,
-    ) -> Result<&'s [T], CustomRingError> {
-        let trees = match self.input_trees {
-            InputTrees::One(_) => 1,
-            InputTrees::Two { .. } => 2,
-        };
-        let start = crate::RING_TRANSACT_ACCOUNT_PREFIX_LEN + trees + self.nullifiers.len();
-        // The cached selector's accounts follow the settlement groups, a run read through them would
-        // take a cache as an unsigned owner and every cached frame would refuse.
-        let cache_accounts = self.extensions.cache.map_or(0, |access| {
+    /// The accounts of the cached selector, they end SPP's list.
+    pub fn cache_accounts(&self) -> usize {
+        self.extensions.cache.map_or(0, |access| {
             usize::from(access.read_bitmap != 0) + 2 * usize::from(access.writes_cache())
-        });
-        spp.len()
-            .checked_sub(settlements + cache_accounts)
-            .and_then(|end| spp.get(start..end))
-            .ok_or(CustomRingError::InvalidSettlementAccounts)
+        })
+    }
+
+    /// The legs and the frame's spend and approval bits set the demand, a delegate owes no co-signer.
+    pub fn co_sign_requirement(&self, ring: &RingPolicy) -> Option<CoSignRequirement> {
+        if self.rail().is_delegate() {
+            return None;
+        }
+        CoSignOperation {
+            spends_note: !self.no_spend,
+            public_legs: self
+                .interface_transfers
+                .iter()
+                .fold(CoSignScope::NONE, |classes, transfer| {
+                    classes | leg_class(transfer)
+                }),
+            approval: self.approval,
+        }
+        .demand()
+        .requirement(ring)
     }
 
     /// The SPP selector of the data's shape and rail.
     pub fn circuit(&self) -> CircuitId {
-        // 1. An in-proof owner settles on SPP's anonymous rail though its ring is confidential, a public-owner frame on the confidential rail though its ring is anonymous.
-        let circuit = match &self.in_proof_owner {
-            Some(owner) => RingRail::Anonymous.circuit(self.n_in, self.n_out, owner.proof_data()),
-            None => {
-                let proof_data =
-                    self.anonymous
-                        .map_or(NO_PROOF_DATA, |anonymous| AnonymousRingEddsaProofData {
-                            bsb22_commitment: Bsb22Commitment {
-                                commitment: *anonymous.commitment,
-                                commitment_pok: *anonymous.commitment_pok,
-                            },
-                            default_owner_tag: anonymous.default_owner_tag.copied(),
-                        });
-                self.rail
-                    .spp_rail(self.public_owners)
-                    .circuit(self.n_in, self.n_out, proof_data)
-            }
-        };
+        // 1. The authorization picks SPP's rail.
+        let circuit = self.authorization.circuit(self.n_in, self.n_out);
         // 2. Cached access picks SPP's variant of that rail.
         match (circuit, self.extensions.cache) {
             (CircuitId::ConfidentialRingEddsa(n_in, n_out, slots), Some(access)) => {
@@ -1239,17 +1011,14 @@ impl<'a> RingTransactData<'a> {
         }
     }
 
+    pub const fn rail(&self) -> RingRail {
+        self.authorization.rail()
+    }
+
     pub fn first_nullifier(&self) -> Result<&'a [u8; 32], CustomRingError> {
         self.nullifiers
             .first()
             .ok_or(CustomRingError::RingTransactLength)
-    }
-
-    /// The in-proof owner's identity, `None` off that rail.
-    pub fn in_proof_sender(&self) -> Result<Option<[u8; 32]>, HasherError> {
-        self.in_proof_owner
-            .map(|owner| solana_owner_identity(owner.owner))
-            .transpose()
     }
 
     pub const fn record_form(&self) -> RecordForm {
@@ -1269,7 +1038,7 @@ impl<'a> RingTransactData<'a> {
 
     /// Every ciphertext length of the transfer, refusing a frame no key serves.
     pub fn audit_stream(&self) -> Result<AuditStreamLayout, CustomRingError> {
-        let shape = self.rail.key_shape(&FrameHeader::of(self)?)?;
+        let shape = self.rail().key_shape(&FrameHeader::of(self)?)?;
         Ok(self.stream_under(shape))
     }
 
@@ -1304,17 +1073,22 @@ impl<'a> RingTransactData<'a> {
         )
     }
 
-    fn flags(&self) -> TransactFlags {
+    pub fn flags(&self) -> TransactFlags {
         let bits = [
-            (self.policy.is_some(), transact_flag::POLICY),
             (
-                self.policy
-                    .is_some_and(|policy| policy.curator_revision.is_some()),
-                transact_flag::CURATOR,
+                matches!(self.named_roots, NamedRoots::Policy { .. }),
+                transact_flag::POLICY,
             ),
+            (self.named_roots.curator().is_some(), transact_flag::CURATOR),
             (self.no_spend, transact_flag::NO_SPEND),
-            (self.in_proof_owner.is_some(), transact_flag::OWNER_IN_PROOF),
-            (self.own_revision.is_some(), transact_flag::OWN_ROOT),
+            (
+                matches!(
+                    self.authorization,
+                    RailAuthorization::ConfidentialInProof(_)
+                ),
+                transact_flag::OWNER_IN_PROOF,
+            ),
+            (self.named_roots.own().is_some(), transact_flag::OWN_ROOT),
             (
                 matches!(self.input_trees, InputTrees::Two { .. }),
                 transact_flag::SECOND_TREE,
@@ -1331,11 +1105,11 @@ impl<'a> RingTransactData<'a> {
 }
 
 impl<'a> FrameExtensions<'a> {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
-    fn read(bytes: &mut Bytes<'a>, rail: RingRail) -> Result<Self, CustomRingError> {
+    fn read(bytes: &mut Bytes<'a>) -> Result<Self, CustomRingError> {
         let flags = bytes.byte()?;
         if flags & !extension_flag::KNOWN != 0 {
             return Err(CustomRingError::FlagNotAllowed);
@@ -1347,26 +1121,25 @@ impl<'a> FrameExtensions<'a> {
         let ring_data_hash = has(extension_flag::RING_DATA_HASH)
             .then(|| bytes.array())
             .transpose()?;
-        let messages = match has(extension_flag::MESSAGES) {
-            false => Vec::new(),
-            true => {
-                let count = usize::from(bytes.byte()?);
-                check_message_count(count, rail)?;
-                // The bump allocator keeps every growth step, so the list takes its exact size once.
-                let mut messages = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let view_tag = bytes.array()?;
-                    let len = bytes.u16()?;
-                    messages.push(AppMessage {
-                        view_tag,
-                        data: bytes.take(usize::from(len))?,
-                    });
-                }
-                messages
+        let messages = if has(extension_flag::MESSAGES) {
+            let count = usize::from(bytes.byte()?);
+            check_message_count(count)?;
+            // The bump allocator keeps every growth step, so the list takes its exact size once.
+            let mut messages = Vec::with_capacity(count);
+            for _ in 0..count {
+                let view_tag = bytes.array()?;
+                let len = bytes.u16()?;
+                messages.push(AppMessage {
+                    view_tag,
+                    data: bytes.take(usize::from(len))?,
+                });
             }
+            messages
+        } else {
+            Vec::new()
         };
         let cache = has(extension_flag::CACHE)
-            .then(|| read_cache_access(bytes))
+            .then(|| bytes.schema())
             .transpose()?;
         let approval_totals = has(extension_flag::APPROVAL_TOTALS)
             .then(|| bytes.array())
@@ -1379,64 +1152,6 @@ impl<'a> FrameExtensions<'a> {
             approval_totals,
         })
     }
-
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), CustomRingError> {
-        let flag = |set: bool, bit: u8| if set { bit } else { 0 };
-        out.push(
-            flag(self.data_hash.is_some(), extension_flag::DATA_HASH)
-                | flag(
-                    self.ring_data_hash.is_some(),
-                    extension_flag::RING_DATA_HASH,
-                )
-                | flag(!self.messages.is_empty(), extension_flag::MESSAGES)
-                | flag(self.cache.is_some(), extension_flag::CACHE)
-                | flag(
-                    self.approval_totals.is_some(),
-                    extension_flag::APPROVAL_TOTALS,
-                ),
-        );
-        if let Some(hash) = self.data_hash {
-            out.extend_from_slice(hash);
-        }
-        if let Some(hash) = self.ring_data_hash {
-            out.extend_from_slice(hash);
-        }
-        if !self.messages.is_empty() {
-            out.push(count_byte(self.messages.len())?);
-            for message in &self.messages {
-                let len = u16::try_from(message.data.len())
-                    .map_err(|_| CustomRingError::OutputBodyLength)?;
-                out.extend_from_slice(message.view_tag);
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(message.data);
-            }
-        }
-        if let Some(cache) = &self.cache {
-            write_cache_access(cache, out);
-        }
-        if let Some(totals) = self.approval_totals {
-            out.extend_from_slice(totals);
-        }
-        Ok(())
-    }
-
-    fn frame_len(&self) -> usize {
-        const FIELD: usize = 32;
-        1 + self.data_hash.map_or(0, |_| FIELD)
-            + self.ring_data_hash.map_or(0, |_| FIELD)
-            + self.approval_totals.map_or(0, |_| FIELD)
-            + match self.messages.is_empty() {
-                true => 0,
-                false => {
-                    1 + self
-                        .messages
-                        .iter()
-                        .map(|message| FIELD + 2 + message.data.len())
-                        .sum::<usize>()
-                }
-            }
-            + self.cache.map_or(0, |_| CACHE_ACCESS_LEN)
-    }
 }
 
 /// The byte leading [`FrameExtensions`], one bit per optional field in wire order.
@@ -1447,28 +1162,6 @@ pub mod extension_flag {
     pub const CACHE: u8 = 1 << 3;
     pub const APPROVAL_TOTALS: u8 = 1 << 4;
     pub const KNOWN: u8 = DATA_HASH | RING_DATA_HASH | MESSAGES | CACHE | APPROVAL_TOTALS;
-}
-
-const CACHE_ACCESS_LEN: usize = 8 + 2 * MAX_CACHE_WRITES;
-
-fn read_cache_access(bytes: &mut Bytes<'_>) -> Result<CacheAccess, CustomRingError> {
-    let read_bitmap = u64::from_le_bytes(*bytes.array()?);
-    let mut write_slots = CacheAccess::NO_WRITES;
-    for write in &mut write_slots {
-        let [output, slot] = *bytes.array()?;
-        *write = CacheWrite { output, slot };
-    }
-    Ok(CacheAccess {
-        read_bitmap,
-        write_slots,
-    })
-}
-
-fn write_cache_access(cache: &CacheAccess, out: &mut Vec<u8>) {
-    out.extend_from_slice(&cache.read_bitmap.to_le_bytes());
-    for write in &cache.write_slots {
-        out.extend_from_slice(&[write.output, write.slot]);
-    }
 }
 
 /// Byte 0 of the compact data, one bit per optional section.
@@ -1490,20 +1183,17 @@ pub mod transact_flag {
 
 /// Byte 1, the index into `SPP_SUPPORTED_SHAPES` below these flags.
 pub mod shape_flag {
-    pub const BYTE: usize = 1;
     pub const DEFAULT_OWNER_TAG: u8 = 1 << 6;
     pub const PUBLIC_OWNERS: u8 = 1 << 7;
 }
 
 /// Byte 2, the published input count below these flags.
 pub mod input_flag {
-    pub const BYTE: usize = 2;
     /// Every record publishes `data_hash`, one length per slot for the bytes past its record.
     pub const HAS_DATA: u8 = 1 << 6;
     pub const ENTRY: u8 = 1 << 7;
 }
 
-pub const OUTPUT_COUNT_BYTE: usize = 3;
 /// Byte 3, the published slot count below these flags.
 pub mod output_flag {
     /// Every non-exit record publishes `ring_data_hash`.
@@ -1515,10 +1205,9 @@ pub mod output_flag {
     /// The proof's key opens its full owner rows.
     pub const WIDE_OWNERS: u8 = 1 << 7;
 }
-pub const APPROVAL_BYTE: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TransactFlags(u8);
+pub struct TransactFlags(pub u8);
 
 impl TransactFlags {
     const fn has(self, bit: u8) -> bool {
@@ -1548,22 +1237,18 @@ impl TransactFlags {
     }
 }
 
-/// The runtime's ceiling on CPI instruction data, the expanded SPP call must fit it.
-pub const MAX_CPI_DATA_LEN: usize = 10 * 1024;
-
 /// SPP's `messages` vector has a `u8` length.
 pub const MAX_SPP_MESSAGES: usize = u8::MAX as usize;
 
-/// SPP also receives the auditor message and an anonymous frame's sender bundle as messages.
-pub const fn max_application_messages(rail: RingRail) -> usize {
-    MAX_SPP_MESSAGES - 1 - rail.anonymous_frame() as usize
-}
+/// SPP also receives the auditor message.
+pub const MAX_APPLICATION_MESSAGES: usize = MAX_SPP_MESSAGES - 1;
 
 /// Runs ahead of the message list's allocation, the SPP encoder never meets an excess.
-fn check_message_count(count: usize, rail: RingRail) -> Result<(), CustomRingError> {
-    match count <= max_application_messages(rail) {
-        true => Ok(()),
-        false => Err(CustomRingError::TooManyApplicationMessages),
+fn check_message_count(count: usize) -> Result<(), CustomRingError> {
+    if count <= MAX_APPLICATION_MESSAGES {
+        Ok(())
+    } else {
+        Err(CustomRingError::TooManyApplicationMessages)
     }
 }
 
@@ -1583,12 +1268,12 @@ fn check_extensions(
     if rail.is_delegate() && extensions.cache.is_some() {
         return Err(CustomRingError::FlagNotAllowed);
     }
-    check_message_count(extensions.messages.len(), rail)
+    check_message_count(extensions.messages.len())
 }
 
 /// Bytes 1 to 3 of the compact data, the SPP shape's index and the input count below their flags, then `m`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FrameHeader {
+pub struct FrameHeader {
     n_in: u8,
     n_out: u8,
     input_count: u8,
@@ -1626,9 +1311,9 @@ impl FrameHeader {
         Ok(header)
     }
 
-    fn of(data: &RingTransactData<'_>) -> Result<Self, CustomRingError> {
+    pub fn of(data: &RingTransactData<'_>) -> Result<Self, CustomRingError> {
         let flags = FrameFlags::of(data);
-        flags.check(data.rail)?;
+        flags.check(data.rail())?;
         let header = Self {
             n_in: data.n_in,
             n_out: data.n_out,
@@ -1641,13 +1326,14 @@ impl FrameHeader {
     }
 
     const fn check_output_count(self) -> Result<(), CustomRingError> {
-        match self.output_count >= 1 && self.output_count <= self.n_out {
-            true => Ok(()),
-            false => Err(CustomRingError::OutputCountOutOfRange),
+        if self.output_count >= 1 && self.output_count <= self.n_out {
+            Ok(())
+        } else {
+            Err(CustomRingError::OutputCountOutOfRange)
         }
     }
 
-    fn bytes(self) -> Result<[u8; 3], CustomRingError> {
+    pub fn bytes(self) -> Result<[u8; 3], CustomRingError> {
         let shape = Shape::new(usize::from(self.n_in), usize::from(self.n_out));
         let index = SPP_SUPPORTED_SHAPES
             .iter()
@@ -1683,6 +1369,15 @@ const _: () = {
     }
 };
 
+// `parse` leaves out `AuditStreamLayout::checked`, each key's input class fits a `u64` bitmap.
+const _: () = {
+    let mut index = 0;
+    while index < TRANSFER_SHAPES.len() {
+        assert!(TRANSFER_SHAPES[index].inputs as u32 <= u64::BITS);
+        index += 1;
+    }
+};
+
 const _: () = assert!(
     SPP_SUPPORTED_SHAPES.len() <= FrameHeader::LOW as usize + 1
         && spr_interface::MAX_TRANSACT_INPUTS <= FrameHeader::LOW as usize
@@ -1709,10 +1404,14 @@ struct FrameFlags {
 impl FrameFlags {
     fn of(data: &RingTransactData<'_>) -> Self {
         Self {
-            default_owner_tag: data
-                .anonymous
-                .is_some_and(|anonymous| anonymous.default_owner_tag.is_some()),
-            public_owners: data.public_owners,
+            default_owner_tag: matches!(
+                data.authorization,
+                RailAuthorization::AnonymousHidden(AnonymousProofData {
+                    default_owner_tag: Some(_),
+                    ..
+                })
+            ),
+            public_owners: matches!(data.authorization, RailAuthorization::AnonymousPublic),
             has_data: data.has_data,
             entry: data.entry,
             ring_data: data.ring_data,
@@ -1732,12 +1431,13 @@ impl FrameFlags {
     fn check(self, rail: RingRail) -> Result<(), CustomRingError> {
         let off_anonymous =
             rail != RingRail::Anonymous && (self.default_owner_tag || self.public_owners);
-        match off_anonymous
+        if off_anonymous
             || (self.public_owners && self.default_owner_tag)
             || (self.entry && rail.is_delegate())
         {
-            true => Err(CustomRingError::FlagNotAllowed),
-            false => Ok(()),
+            Err(CustomRingError::FlagNotAllowed)
+        } else {
+            Ok(())
         }
     }
 }
@@ -1748,25 +1448,4 @@ fn invalid<E>(_: E) -> CustomRingError {
 
 fn count_byte(count: usize) -> Result<u8, CustomRingError> {
     u8::try_from(count).map_err(|_| CustomRingError::RingTransactLength)
-}
-
-fn push_bitmap(out: &mut Vec<u8>, bits: impl ExactSizeIterator<Item = bool>) {
-    let mut bytes = vec![0u8; bits.len().div_ceil(8)];
-    for (index, _) in bits.enumerate().filter(|(_, set)| *set) {
-        bytes[index / 8] |= 1 << (index % 8);
-    }
-    out.extend_from_slice(&bytes);
-}
-
-fn tree_context_len(context: TreeContext) -> Result<usize, CustomRingError> {
-    let size = wincode::serialized_size(&context).map_err(invalid)?;
-    usize::try_from(size).map_err(invalid)
-}
-
-fn push_tree_context(out: &mut Vec<u8>, context: TreeContext) -> Result<(), CustomRingError> {
-    out.extend(
-        <TreeContext as Serialize>::serialize(&context)
-            .map_err(|_| CustomRingError::InvalidInstructionData)?,
-    );
-    Ok(())
 }

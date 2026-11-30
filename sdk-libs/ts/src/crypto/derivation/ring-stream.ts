@@ -27,11 +27,12 @@ export function deliveredSlotSecret(slot: DeliveredSlot): Bytes32 {
     ...packBytesBe(slot.recipientViewingKey.toBytes()),
   ];
   const tail = slotTail(slot);
-  return domainHash(RingDomain.deliveredSlotSecret, [
-    ...packedSecret(slot.agreement, "agreement"),
-    ...keys,
-    ...tail,
-  ]);
+  const agreement = packedSecret(slot.agreement, "agreement");
+  try {
+    return domainHash(RingDomain.deliveredSlotSecret, [...agreement, ...keys, ...tail]);
+  } finally {
+    for (const limb of agreement) limb.fill(0);
+  }
 }
 
 /** The sealer's and the sent row reader's view of the secret, the agreement wiped once hashed. */
@@ -67,8 +68,9 @@ export function slotTag(tag: Bytes32): Bytes32 {
   return unframedSlotTag(framedSlotTag(tag));
 }
 
+/** A tag of another length would frame as zero bytes. */
 export function framedSlotTag(tag: Bytes32): Uint8Array {
-  return tag.slice(32 - SLOT_TAG_LEN);
+  return checkedBytes<Bytes32>(tag, 32, "slot tag").slice(32 - SLOT_TAG_LEN);
 }
 
 export function unframedSlotTag(framed: Uint8Array): Bytes32 {
@@ -77,34 +79,9 @@ export function unframedSlotTag(framed: Uint8Array): Bytes32 {
   return tag as Bytes32;
 }
 
-/**
- * A confidential output's tag, stable per recipient key, since the confidential rail hides
- * amounts and leaves the recipient linkable to anyone who holds its address.
- */
-export function confidentialSlotTag(viewingU: Bytes32): Bytes32 {
+/** Rust `bootstrap_slot_tag`, every holder of the address links the slots under it. */
+export function bootstrapSlotTag(viewingU: Bytes32): Bytes32 {
   return slotTag(viewingU);
-}
-
-/**
- * An anonymous payment's tag, fresh per transaction and slot, since a tag stable per recipient
- * would link every payment to one recipient in public.
- */
-export function anonymousSlotTag(slotSecret: Bytes32): Bytes32 {
-  return slotTag(recipientTag(slotSecret));
-}
-
-/** `Poseidon(CRRT, slot_secret)`, published for a live recipient and proven against its body's secret. */
-export function recipientTag(slotSecret: Bytes32): Bytes32 {
-  return domainHash(RingDomain.recipientTagDomain, [
-    checkedBytes<Bytes32>(slotSecret, 32, "slot secret"),
-  ]);
-}
-
-/** `Poseidon(CRST, slot_secret)` at index `m`, the domain keeps it apart from every recipient tag. */
-export function bundleTag(slotSecret: Bytes32): Bytes32 {
-  return domainHash(RingDomain.senderTagDomain, [
-    checkedBytes<Bytes32>(slotSecret, 32, "slot secret"),
-  ]);
 }
 
 /** Rust `ring_id_field`, `hash_bytes` of the ring program address. */

@@ -2,8 +2,6 @@
 //!
 //! SPP accepts a ring's call on that one signature. `PlacedRingAuth` exists only after an address
 //! check, and every signed call goes through it. A forwarded list also passes the slot check.
-//!
-//! Read after `instructions/transfer/verify.rs`. Read before `instructions/accounts/loader.rs`.
 
 use custom_ring_interface::{CustomRingError, RingAccount};
 use pinocchio::{
@@ -17,6 +15,9 @@ use spr_interface::{RING_AUTH_PDA_SEED, SHIELDED_POOL_PROGRAM_ID};
 use wincode::{config::DefaultConfig, SchemaRead};
 
 const _: () = assert!(custom_ring_interface::MAX_SPP_CPI_ACCOUNTS == MAX_CPI_ACCOUNTS);
+
+/// Seeds of the longest PDA here and its bump.
+const MAX_SIGNER_SEEDS: usize = 3;
 
 /// Instruction data of `T`, trailing bytes refused.
 #[inline(never)]
@@ -47,67 +48,39 @@ pub(crate) struct Pda<'a, const N: usize> {
 }
 
 impl<const N: usize> Pda<'_, N> {
-    /// The canonical bump, `T::ADDRESS` for another address.
-    pub fn bump<T: RingAccount>(&self, address: &Address) -> Result<u8, CustomRingError> {
-        self.canonical(address).ok_or(T::ADDRESS)
-    }
+    const FITS: () = assert!(N < MAX_SIGNER_SEEDS);
 
-    pub fn canonical(&self, address: &Address) -> Option<u8> {
-        Address::derive_program_address(self.seeds, self.program_id)
-            .filter(|(derived, _)| address_eq(address, derived))
-            .map(|(_, bump)| bump)
-    }
-
-    /// Creates `T`'s account at the canonical address, refusing an occupied one.
+    /// Creates `T`'s account at the canonical address and returns its bump, refusing an occupied one.
     #[inline(never)]
     pub fn create<T: RingAccount>(
         &self,
         payer: &AccountView,
         account: &mut AccountView,
     ) -> Result<u8, ProgramError> {
-        let bump = self.bump::<T>(account.address())?;
+        let () = Self::FITS;
+        let (_, bump) = Address::derive_program_address(self.seeds, self.program_id)
+            .filter(|(derived, _)| address_eq(account.address(), derived))
+            .ok_or(T::INVALID)?;
         if account.data_len() != 0 {
             return Err(T::EXISTS.into());
         }
-        self.allocate(PdaAllocation {
-            payer,
-            account,
-            space: T::SIZE,
-            bump,
-        })?;
-        Ok(bump)
-    }
-
-    pub fn allocate(&self, allocation: PdaAllocation<'_>) -> ProgramResult {
-        let PdaAllocation {
-            payer,
-            account,
-            space,
-            bump,
-        } = allocation;
         let bump_seed = [bump];
-        let signer: Vec<Seed> = self
-            .seeds
-            .iter()
-            .map(|seed| Seed::from(*seed))
-            .chain([Seed::from(&bump_seed)])
-            .collect();
+        // The slot past the last seed keeps the bump, the slice below ends on it.
+        let mut signer_seeds: [Seed; MAX_SIGNER_SEEDS] =
+            core::array::from_fn(|_| Seed::from(&bump_seed));
+        for (slot, seed) in signer_seeds.iter_mut().zip(self.seeds) {
+            *slot = Seed::from(*seed);
+        }
         pinocchio_system::create_account_with_minimum_balance_signed(
             account,
-            space,
+            T::SIZE,
             self.program_id,
             payer,
             None,
-            &[Signer::from(signer.as_slice())],
-        )
+            &[Signer::from(&signer_seeds[..=N])],
+        )?;
+        Ok(bump)
     }
-}
-
-pub(crate) struct PdaAllocation<'a> {
-    pub payer: &'a AccountView,
-    pub account: &'a mut AccountView,
-    pub space: usize,
-    pub bump: u8,
 }
 
 /// Refunds the rent and closes, `mismatch` when the recipient is the account.

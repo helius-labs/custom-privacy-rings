@@ -5,7 +5,8 @@ tagged with its program id. The zolana shielded pool (SPP) moves a ring note
 only on an instruction the ring program signs. Every transfer proves that the
 ring's auditor can open it, and a policy ring also proves its rule table. A
 confidential ring hides assets and amounts. An anonymous ring also hides
-senders and recipients.
+senders, and it hides a recipient whose payment takes a request tag, see
+[privacy](docs/design/privacy.md#anonymous-rings).
 
 ## Split with zolana
 
@@ -30,9 +31,10 @@ authorized delegate move a member's notes. See the [spec](docs/spec.md),
 
 ## Roles
 
-Four role keys govern a ring. The admin rotates the roles and appoints the
+Five role keys govern a ring. The admin rotates the roles and appoints the
 delegate, the policy authority sets the policy and the lists, the pauser pauses
-the ring and the co-signer admin sets the co-signers. The auditor opens ring
+the ring, the co-signer admin sets the co-signers and the enrollment writer
+sends the enrollment batches. The auditor opens ring
 activity, and members own notes and may write their own registry records. A curator supplies
 lists to another ring's policy. A delegate can move notes only through the
 ring's delegate checks; an authorized reader can query the ring RPC without

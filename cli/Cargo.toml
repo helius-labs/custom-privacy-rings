@@ -25,12 +25,12 @@ bytemuck = { workspace = true }
 clap = { workspace = true }
 console = { workspace = true }
 custom-ring-interface = { workspace = true }
-custom-ring-sdk = { workspace = true, features = ["solana-rpc"] }
 dialoguer = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "json"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_with = { workspace = true }
 sha2 = { workspace = true }
 solana-account = { workspace = true }
 solana-address = { workspace = true }
@@ -57,15 +57,15 @@ spr-client = { workspace = true, features = ["solana-rpc"] }
 spr-indexer-api = { workspace = true }
 spr-interface = { workspace = true }
 spr-keypair = { workspace = true }
-zolana-ring-client = { workspace = true, features = ["rpc", "solana-rpc"] }
+zolana-ring-client = { workspace = true, features = ["operations", "solana-rpc"] }
 zolana-ring-indexer = { workspace = true }
 zolana-ring-keys = { workspace = true }
 zolana-ring-policy = { workspace = true }
 zolana-ring-transaction = { workspace = true }
 zolana-secret-file = { workspace = true }
+zeroize = { workspace = true }
 spr-transaction = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 zolana-operator-custody = { workspace = true, features = ["test-fixtures"] }
 solana-rpc-client-api = { workspace = true }
-spr-event = { workspace = true }

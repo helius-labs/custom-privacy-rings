@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { address, getBase58Decoder, type Address, type Signature } from "@solana/kit";
+import {
+  address,
+  getBase58Decoder,
+  getBase58Encoder,
+  type Address,
+  type Signature,
+} from "@solana/kit";
 import { encodeRingTransactInstructionData } from "../../../src/protocol/proof/circuit.js";
 
 import {
@@ -47,8 +53,11 @@ import {
 } from "../../../src/crypto/audit/merge-disclosure.js";
 import { solanaRpcReads } from "../../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
 import { ringFrame, ringInstructionData } from "../../helpers/ring-frame.js";
+import { ownedAccount, ringPolicyData } from "../../helpers/ring-accounts.js";
+import { RingModeOrigin } from "../../../src/operations/audit/row-origins.js";
+import { ringPolicyPda } from "../../../src/protocol/pda/index.js";
 
-// Mirrors sdk-libs/client/tests/origin.rs.
+// Mirrors sdk-libs/client/src/codec/origin/tests.rs.
 const RING = address("zYYvj4LTBF4Lz2FBhDaAbJ7CsVWvHjyanxQJPmN2dSU");
 const OTHER = address("ComputeBudget111111111111111111111111111111");
 const POOL = SHIELDED_POOL_PROGRAM_ID;
@@ -222,42 +231,36 @@ function confirmedTransaction(
 }
 
 describe("confirmedInstructionGroups", () => {
-  it("indexes a lookup table's loaded addresses after the static keys", () => {
-    const loaded = { writable: [OTHER], readonly: [POOL] };
-    expect(
-      confirmedInstructionGroups(
-        confirmedTransaction(loaded, {
-          writableIndexes: [3],
-          readonlyIndexes: [9],
-        }),
-      ),
-    ).toEqual(confirmedInstructionGroups(confirmedTransaction({ writable: [], readonly: [] })));
-  });
-
-  it("refuses loaded addresses that differ from the lookups the message names", () => {
-    const loaded = { writable: [OTHER], readonly: [POOL] };
-    for (const transaction of [
-      confirmedTransaction(loaded),
-      confirmedTransaction(
-        { writable: [], readonly: [] },
-        { writableIndexes: [3], readonlyIndexes: [9] },
-      ),
-      confirmedTransaction(loaded, {
-        writableIndexes: [3, 4],
-        readonlyIndexes: [9],
-      }),
-    ])
+  it("refuses a lookup table, a loaded address and any version but 1", () => {
+    const none = { writable: [], readonly: [] };
+    const lookup = { writableIndexes: [3], readonlyIndexes: [9] };
+    const refused = (transaction: unknown, path: string) =>
       expect(() => confirmedInstructionGroups(transaction)).toThrow(
-        expect.objectContaining({ code: "RING_ORIGIN_DECODE" }),
+        expect.objectContaining({ code: "RING_ORIGIN_DECODE", details: { path } }),
       );
-    const missing = confirmedTransaction(loaded, {
-      writableIndexes: [3],
-      readonlyIndexes: [9],
-    }) as { meta: Record<string, unknown> };
-    delete missing.meta["loadedAddresses"];
-    expect(() => confirmedInstructionGroups(missing)).toThrow(
-      expect.objectContaining({ code: "RING_ORIGIN_DECODE" }),
+    // A version 0 transaction whose loaded addresses match its lookups index-for-index.
+    const versionZero = {
+      ...(confirmedTransaction({ writable: [OTHER], readonly: [POOL] }, lookup) as object),
+      version: 0,
+    };
+    refused(versionZero, "transaction.version");
+    refused({ ...versionZero, version: 1 }, "message.addressTableLookups");
+    refused(confirmedTransaction(none, lookup), "message.addressTableLookups");
+    refused(
+      confirmedTransaction(none, { writableIndexes: [], readonlyIndexes: [] }),
+      "message.addressTableLookups",
     );
+    refused(
+      confirmedTransaction({ writable: [OTHER], readonly: [] }),
+      "meta.loadedAddresses.writable",
+    );
+    refused(
+      confirmedTransaction({ writable: [], readonly: [POOL] }),
+      "meta.loadedAddresses.readonly",
+    );
+    for (const version of ["legacy", 0, 2, 1n, "1", undefined])
+      refused({ ...(confirmedTransaction(none) as object), version }, "transaction.version");
+    expect(confirmedInstructionGroups(confirmedTransaction(none))).toHaveLength(1);
   });
 
   it("reads program ids from the message account keys", () => {
@@ -331,7 +334,7 @@ const SETTLEMENT_KEYS: readonly Address[] = [
 const keyIndex = (account: Address) => SETTLEMENT_KEYS.indexOf(account);
 const zeros = (length: number) => new Uint8Array(length);
 
-// Rust pins all payloads to TransactIxData::serialize in client/tests/origin.rs.
+// Rust pins all payloads to TransactIxData::serialize in sdk-libs/client/src/codec/origin/tests.rs.
 describe("cached ring settlement wire vectors", () => {
   const vectors = readFileSync(
     new URL("../../../../../test-vectors/settlement/cached_ring_settlement.hex", import.meta.url),
@@ -444,7 +447,7 @@ function settlementTransaction(outer: readonly unknown[], inner: readonly unknow
       err: null,
       innerInstructions: inner.length === 0 ? [] : [{ index: 0, instructions: inner }],
     },
-    version: 0,
+    version: 1,
   };
 }
 
@@ -542,6 +545,23 @@ describe("confirmedRingWithdrawals", () => {
     expect(confirmedRingWithdrawals(transaction, RING)).toEqual([SOL_LEG]);
   });
 
+  it("refuses an interface transfer of an unknown kind", () => {
+    const pool = poolInstruction(
+      [{ kind: "solWithdrawal", amount: 7n }],
+      [SOL_INTERFACE, RECIPIENT],
+    ) as Readonly<{ data: string }>;
+    const data = getBase58Encoder().encode(pool.data).slice();
+    // The tag, expiry, viewing key, salt and transfer count precede the kind.
+    data[1 + 8 + 33 + 16 + 1] = 4;
+    const transaction = settlementTransaction(
+      [callerInstruction(RING)],
+      [{ ...pool, data: getBase58Decoder().decode(data) }],
+    );
+    expect(() => confirmedRingWithdrawals(transaction, RING)).toThrow(
+      expect.objectContaining({ code: "RING_ORIGIN_DECODE" }),
+    );
+  });
+
   it("leaves a SOL deposit out", () => {
     const transaction = settlementTransaction(
       [callerInstruction(RING)],
@@ -614,7 +634,7 @@ describe("confirmedRingWithdrawals", () => {
   });
 
   it("names the withdrawals of an anonymous ring transact", () => {
-    // sdk-libs/client/tests/origin.rs pins the same payload.
+    // sdk-libs/client/src/codec/origin/tests.rs pins the same payload.
     const hex = readFileSync(
       new URL(
         "../../../../../test-vectors/settlement/anonymous_ring_settlement.hex",
@@ -834,6 +854,7 @@ function confirmedEvent(
         },
       ],
     },
+    version: 1,
   };
 }
 
@@ -962,11 +983,12 @@ describe("RpcTransactionOrigin", () => {
     },
   );
 
+  // An authority frame without replies parses under both ring modes, both read `delegate` here.
   it.each([
     [55, InstructionTag.ringTransact, false, "confidential"],
     [55, InstructionTag.ringTransact, true, "anonymous"],
     [56, InstructionTag.ringAuthorityTransact, false, "delegate"],
-    [56, InstructionTag.ringAuthorityTransact, true, "anonymousDelegate"],
+    [56, InstructionTag.ringAuthorityTransact, true, "delegate"],
   ] as const)("binds tag %i to its rail, anonymous %s", async (outer, tag, anonymous, rail) => {
     const { indexed, confirmed, frame, ringData } = transferFixture(1, tag, { anonymous });
     expect(ringData[0]).toBe(outer);
@@ -978,6 +1000,45 @@ describe("RpcTransactionOrigin", () => {
       rail,
       layout: RingTransactData.streamLayout(frame),
     });
+  });
+
+  it.each([
+    ["anonymous", "anonymousDelegate"],
+    ["confidential", "delegate"],
+  ] as const)(
+    "names an authority frame's rail from the %s ring account, read once",
+    async (mode, rail) => {
+      const [policy, bump] = await ringPolicyPda(RING);
+      const getAccount = vi.fn(async (account: Address) =>
+        account === policy ? ownedAccount(RING, ringPolicyData({ bump, mode })) : undefined,
+      );
+      const { indexed, confirmed } = transferFixture(1, InstructionTag.ringAuthorityTransact, {
+        anonymous: mode === "anonymous",
+      });
+      const origin = new RingModeOrigin(new RpcTransactionOrigin(rpcWith(confirmed)), {
+        getAccount,
+      });
+      for (const _ of [0, 1])
+        await expect(origin.confirmedTransaction(indexed, RING)).resolves.toMatchObject({ rail });
+      expect(getAccount).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("reads no ring account for a transfer frame and fails an authority frame without one", async () => {
+    const getAccount = vi.fn(async () => undefined);
+    const transfer = transferFixture(1, InstructionTag.ringTransact, { anonymous: true });
+    await expect(
+      new RingModeOrigin(new RpcTransactionOrigin(rpcWith(transfer.confirmed)), {
+        getAccount,
+      }).confirmedTransaction(transfer.indexed, RING),
+    ).resolves.toMatchObject({ rail: "anonymous" });
+    expect(getAccount).not.toHaveBeenCalled();
+    const moved = transferFixture(1, InstructionTag.ringAuthorityTransact);
+    await expect(
+      new RingModeOrigin(new RpcTransactionOrigin(rpcWith(moved.confirmed)), {
+        getAccount,
+      }).confirmedTransaction(moved.indexed, RING),
+    ).rejects.toMatchObject({ code: "RING_POLICY_MISSING" });
   });
 
   describe("tag 57", () => {

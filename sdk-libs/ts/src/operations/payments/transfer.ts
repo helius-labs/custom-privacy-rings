@@ -43,13 +43,14 @@ import {
 } from "../../protocol/transaction/intent.js";
 import type { Wallet, WalletUtxo } from "@heliuslabs/spr/transaction";
 import { ringSpendTransfer } from "./ring-spend.js";
-import type { RingListSalt } from "../../proof/policy-proof.js";
+import type { RingListSalt } from "../../protocol/membership/policy.js";
 import { frameKeyShape, TRANSFER_SHAPES } from "../../protocol/proof/transfer-shapes.js";
 import type { ReplyMetadata } from "../../protocol/codec/anonymous-delivery.js";
 import { RingAddress, RingPaymentRequest } from "../../crypto/keys/ring-address.js";
 
 import {
   carriesNoData,
+  payeeOf,
   type AnonymousPayment,
   type AnonymousSpendSigner,
   type OwnerExposure,
@@ -69,6 +70,7 @@ import {
 } from "./transfer-rails.js";
 import type { RelayQuote, TokenAccountSetup } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import { isZeroKeyNote } from "../../state/exposed-notes.js";
+import type { TransferTags } from "../../state/viewing-history.js";
 import {
   ringIntentMismatch,
   ringProofInputs,
@@ -84,6 +86,7 @@ import {
   type RingSubmissionBuildState,
 } from "../workflow/submission.js";
 import { resolveRingOutputTree } from "../../protocol/membership/trees.js";
+import { defined } from "../../protocol/defined.js";
 
 export type RingTransferClient = CustomRingTransferClient & BlockhashProvider;
 
@@ -107,6 +110,8 @@ export interface AnonymousSpendOwner {
   readonly exitTokenOwner?: Address;
   /** `AnonymousTransfer.withOwnerExposure`, `refused` when unset. */
   readonly ownerExposure?: OwnerExposure;
+  /** The wallet's sender tag, an entry is refused without it. */
+  readonly tags?: TransferTags;
 }
 
 export interface AnonymousRingSpend extends RingRelaySpend, AnonymousSpendOwner {}
@@ -152,6 +157,8 @@ export interface RingPublicSpend {
   readonly wallet: Address;
   /** `null` sends no reply, named on every anonymous payment. */
   readonly reply?: ReplyMetadata | null;
+  /** The wallet's sender tag on an anonymous ring. */
+  readonly tags?: TransferTags;
 }
 
 export type RingPublicOwnerRail = Readonly<{
@@ -176,7 +183,7 @@ export type RingAnonymousRelayRail = Readonly<{
 export type RingRelaySpendParams<
   P extends Omit<RingSpendParams, "amount"> = RingSpendParams,
   R extends RingRelayRail = RingRelayRail,
-> = Omit<P, "feePayer" | "cosigner" | "priorityFeeLamports"> & R;
+> = Omit<P, "feePayer" | "cosigners" | "priorityFeeLamports"> & R;
 
 /** The owner signs after reading `relay.chargedOutflows()`. */
 export type PreparedSpendRelay = PreparedRingRelay;
@@ -223,32 +230,19 @@ export interface RingWithdrawalTransactionParams extends RingSpendParams {
 }
 
 /** Unsigned, the fee payer and any co-signer sign. */
+/** Unsigned, the fee payer and any co-signer sign. */
 export async function buildRingTransferTransaction(
   input: (RingTransferTransactionParams | RingMultiTransferParams) & RingOwnerRail,
   context?: RequestContext,
 ): Promise<Transaction> {
-  return (
-    await buildRingSend(
-      { params: paidSpend(input), rail: ownerRail(input), destination: "ring", retry: {} },
-      context,
-    )
-  ).transaction;
+  return buildSpendTransaction(paidSpend(input), input, ringSend, context);
 }
 
 export function createRingTransferSubmission(
   input: (RingTransferTransactionParams | RingMultiTransferParams) & RingDirectRail,
   context?: RequestContext,
 ): Promise<RingTransactionSubmission> {
-  const params = paidSpend(input);
-  return RingTransactionSubmission.fromBuilder(
-    {
-      wallet: input.wallet,
-      registry: input.client,
-      build: (retry, buildContext) =>
-        buildRingSend({ params, rail: input, destination: "ring", retry }, buildContext),
-    },
-    context,
-  );
+  return createSpendSubmission(paidSpend(input), input, ringSend, context);
 }
 
 /**
@@ -259,28 +253,14 @@ export async function buildRingExitTransaction(
   input: RingExitTransactionParams & RingOwnerRail,
   context?: RequestContext,
 ): Promise<Transaction> {
-  return (
-    await buildRingSend(
-      { params: paidSpend(input), rail: ownerRail(input), destination: "default", retry: {} },
-      context,
-    )
-  ).transaction;
+  return buildSpendTransaction(paidSpend(input), input, defaultSend, context);
 }
 
 export function createRingExitSubmission(
   input: RingExitTransactionParams & RingDirectRail,
   context?: RequestContext,
 ): Promise<RingTransactionSubmission> {
-  const params = paidSpend(input);
-  return RingTransactionSubmission.fromBuilder(
-    {
-      wallet: input.wallet,
-      registry: input.client,
-      build: (retry, buildContext) =>
-        buildRingSend({ params, rail: input, destination: "default", retry }, buildContext),
-    },
-    context,
-  );
+  return createSpendSubmission(paidSpend(input), input, defaultSend, context);
 }
 
 /** Default UTXOs of the sender enter the ring as its own ring notes. */
@@ -288,23 +268,14 @@ export async function buildRingEntryTransaction(
   input: RingEntryTransactionParams & RingOwnerRail,
   context?: RequestContext,
 ): Promise<Transaction> {
-  return (await buildRingEntry({ params: input, rail: ownerRail(input), retry: {} }, context))
-    .transaction;
+  return buildSpendTransaction(input, input, entryStrategy, context);
 }
 
 export function createRingEntrySubmission(
   input: RingEntryTransactionParams & RingDirectRail,
   context?: RequestContext,
 ): Promise<RingTransactionSubmission> {
-  return RingTransactionSubmission.fromBuilder(
-    {
-      wallet: input.wallet,
-      registry: input.client,
-      build: (retry, buildContext) =>
-        buildRingEntry({ params: input, rail: input, retry }, buildContext),
-    },
-    context,
-  );
+  return createSpendSubmission(input, input, entryStrategy, context);
 }
 
 /**
@@ -315,23 +286,14 @@ export async function buildRingWithdrawalTransaction(
   input: RingWithdrawalTransactionParams & RingOwnerRail,
   context?: RequestContext,
 ): Promise<Transaction> {
-  return (await buildRingWithdrawal({ params: input, rail: ownerRail(input), retry: {} }, context))
-    .transaction;
+  return buildSpendTransaction(input, input, withdrawalStrategy, context);
 }
 
 export function createRingWithdrawalSubmission(
   input: RingWithdrawalTransactionParams & RingDirectRail,
   context?: RequestContext,
 ): Promise<RingTransactionSubmission> {
-  return RingTransactionSubmission.fromBuilder(
-    {
-      wallet: input.wallet,
-      registry: input.client,
-      build: (retry, buildContext) =>
-        buildRingWithdrawal({ params: input, rail: input, retry }, buildContext),
-    },
-    context,
-  );
+  return createSpendSubmission(input, input, withdrawalStrategy, context);
 }
 
 /** Ring RPC reads the paths and records, proves and sends. */
@@ -342,7 +304,7 @@ export function prepareRingTransferRelay<R extends RingRelayRail>(
   context?: RequestContext,
 ): Promise<PreparedSpendRelay> {
   const params = paidSpend(input);
-  return relayRingSpend({ params, strategy: sendStrategy(params, "ring") }, context);
+  return relayRingSpend({ params, strategy: ringSend(params) }, context);
 }
 
 export function prepareRingExitRelay<R extends RingRelayRail>(
@@ -350,7 +312,7 @@ export function prepareRingExitRelay<R extends RingRelayRail>(
   context?: RequestContext,
 ): Promise<PreparedSpendRelay> {
   const params = paidSpend(input);
-  return relayRingSpend({ params, strategy: sendStrategy(params, "default") }, context);
+  return relayRingSpend({ params, strategy: defaultSend(params) }, context);
 }
 
 /** Anonymous rings alone, the in-proof owner of a confidential relay refuses every default-ring note. */
@@ -445,49 +407,58 @@ function ownerRail(input: RingOwnerRail): RingOwnerRail {
   return input.inProofOwner === undefined ? {} : { inProofOwner: input.inProofOwner };
 }
 
-function buildRingSend(
+/** The strategy one operation stages its spend under, read again on every build. */
+type SpendOperation<Spend, Resolved> = (spend: Spend) => RingSpendStrategy<Resolved>;
+
+const ringSend = (spend: SendParams) => sendStrategy(spend, "ring");
+
+const defaultSend = (spend: SendParams) => sendStrategy(spend, "default");
+
+function buildDirectSpend<Spend extends RingSpendParams, Resolved>(
   input: Readonly<{
-    params: RingSpendParams & PaidSpend;
+    params: Spend;
     rail: RingDirectRail;
-    destination: "ring" | "default";
+    operation: SpendOperation<Spend & SendRails, Resolved>;
     retry: RingSubmissionBuildState;
   }>,
   context: RequestContext | undefined,
 ): Promise<RingSubmissionAttempt> {
-  const { params, rail, destination, retry } = input;
-  const send = {
+  const { params, rail, retry } = input;
+  const railed = {
     ...params,
-    ...(rail.anonymous === undefined ? {} : { anonymous: rail.anonymous }),
-    ...(rail.spendPublic === undefined ? {} : { spendPublic: rail.spendPublic }),
+    ...defined({ anonymous: rail.anonymous, spendPublic: rail.spendPublic }),
   };
-  return buildRingSpend(
-    { params, rail, strategy: sendStrategy(send, destination), retry },
+  return buildRingSpend({ params, rail, strategy: input.operation(railed), retry }, context);
+}
+
+async function buildSpendTransaction<Spend extends RingSpendParams, Resolved>(
+  params: Spend,
+  rail: RingOwnerRail,
+  operation: SpendOperation<Spend & SendRails, Resolved>,
+  context: RequestContext | undefined,
+): Promise<Transaction> {
+  const attempt = await buildDirectSpend(
+    { params, rail: ownerRail(rail), operation, retry: {} },
     context,
   );
+  return attempt.transaction;
 }
 
-function buildRingEntry(
-  input: Readonly<{
-    params: RingEntryTransactionParams;
-    rail: RingDirectRail;
-    retry: RingSubmissionBuildState;
-  }>,
+function createSpendSubmission<Spend extends RingSpendParams, Resolved>(
+  params: Spend,
+  rail: RingDirectRail,
+  operation: SpendOperation<Spend & SendRails, Resolved>,
   context: RequestContext | undefined,
-): Promise<RingSubmissionAttempt> {
-  const { params, rail, retry } = input;
-  return buildRingSpend({ params, rail, strategy: entryStrategy(params), retry }, context);
-}
-
-function buildRingWithdrawal(
-  input: Readonly<{
-    params: RingWithdrawalTransactionParams;
-    rail: RingDirectRail;
-    retry: RingSubmissionBuildState;
-  }>,
-  context: RequestContext | undefined,
-): Promise<RingSubmissionAttempt> {
-  const { params, rail, retry } = input;
-  return buildRingSpend({ params, rail, strategy: withdrawalStrategy(params), retry }, context);
+): Promise<RingTransactionSubmission> {
+  return RingTransactionSubmission.fromBuilder(
+    {
+      wallet: params.wallet,
+      registry: params.client,
+      build: (retry, buildContext) =>
+        buildDirectSpend({ params, rail, operation, retry }, buildContext),
+    },
+    context,
+  );
 }
 
 /** A spend whose recipients are its payments, `amount` their sum. */
@@ -507,8 +478,9 @@ function paidSpend<
   return { ...input, amount, payments };
 }
 
-type SendParams = PaidSpend &
-  Readonly<{ anonymous?: AnonymousSpendOwner; spendPublic?: RingPublicSpend }>;
+type SendRails = Readonly<{ anonymous?: AnonymousSpendOwner; spendPublic?: RingPublicSpend }>;
+
+type SendParams = PaidSpend & SendRails;
 
 function sendStrategy(
   params: SendParams,
@@ -541,7 +513,7 @@ function sendStrategy(
             transfer.send(resolved, asset, amount);
             return { recipient: resolved, amount };
           }
-          payment(resolved.to, asset, amount, resolved.reply);
+          payment({ ...resolved, asset, amount });
           return { recipient: resolved.to, amount };
         });
         return {
@@ -558,7 +530,7 @@ function sendStrategy(
       const [resolved] = recipients;
       if (resolved === undefined) throw new RingError("RING_ZERO_AMOUNT", { details: { asset } });
       if (!(resolved instanceof ShieldedAddress)) {
-        payment(resolved.to, asset, params.amount, resolved.reply);
+        payment({ ...resolved, asset, amount: params.amount });
         return {
           intent: {
             kind: "ringAnonymousTransfer",
@@ -634,9 +606,7 @@ function withdrawalStrategy(params: WithdrawalParams): RingSpendStrategy<
           payer: params.feePayer,
           recipient: params.recipient,
           asset,
-          ...(params.splTokenProgram === undefined
-            ? {}
-            : { splTokenProgram: params.splTokenProgram }),
+          ...defined({ splTokenProgram: params.splTokenProgram }),
         }),
       ]);
       return { settlement, setupInstructions };
@@ -688,17 +658,12 @@ interface RingSpendStrategy<R> {
       asset: Address;
       owner: ShieldedAddress;
       /** Pays a ring address on the anonymous rail. */
-      payment: (
-        to: RingAddress,
-        asset: Address,
-        amount: bigint,
-        reply: ReplyMetadata | null,
-      ) => void;
+      payment: (paid: AnonymousPayment) => void;
     }>,
   ): RingSpendPlan;
 }
 
-type SpendBase = Omit<RingSpendParams, "feePayer" | "cosigner" | "priorityFeeLamports">;
+type SpendBase = Omit<RingSpendParams, "feePayer" | "cosigners" | "priorityFeeLamports">;
 
 /** The spend selected, reserved and configured, before its rail proves or relays it. */
 interface StagedSpend {
@@ -744,12 +709,10 @@ async function buildRingSpend<R>(
     const { plan, owner } = staged;
     const approval: RingTransferApproval = {
       transaction: {
-        ...(params.priorityFeeLamports === undefined
-          ? {}
-          : { priorityFeeLamports: params.priorityFeeLamports }),
-        ...(plan.setupInstructions === undefined
-          ? {}
-          : { setupInstructions: plan.setupInstructions }),
+        ...defined({
+          priorityFeeLamports: params.priorityFeeLamports,
+          setupInstructions: plan.setupInstructions,
+        }),
       },
       approve: async ({ prepared }) => {
         await approveSpend({ params, feePayer: params.feePayer, plan, owner, prepared });
@@ -801,10 +764,7 @@ async function relayRingSpend<S, R extends RingRelayRail>(
       quote: spend.quote,
       nullifierKey: spend.nullifierKey,
       notes: staged.selected,
-      ...(plan.tokenAccountSetup === undefined
-        ? {}
-        : { tokenAccountSetup: plan.tokenAccountSetup }),
-      ...(spend.sealRow === undefined ? {} : { sealRow: spend.sealRow }),
+      ...defined({ tokenAccountSetup: plan.tokenAccountSetup, sealRow: spend.sealRow }),
     };
     const approval: RingTransferApproval = {
       transaction: {},
@@ -845,9 +805,11 @@ function proveDirect(
 ): Promise<ProvenRingTransfer> {
   const { staged, rail, approval } = input;
   if (rail.spendPublic !== undefined) {
+    const { wallet, tags } = rail.spendPublic;
+    const named = staged.rail.spendPublic(wallet);
     const paying = staged.anonymousPayments.reduce(
-      (named, payment) => named.withPayment(payment),
-      staged.rail.spendPublic(rail.spendPublic.wallet),
+      (tagged, payment) => tagged.withPayment(payment),
+      tags === undefined ? named : named.withTags(tags),
     );
     return paying.proveApproved(input.client, approval, context);
   }
@@ -859,9 +821,10 @@ function proveDirect(
 }
 
 function anonymousTransfer(staged: StagedSpend, owner: AnonymousSpendOwner): AnonymousTransfer {
+  const signed = staged.rail.withAnonymousSigner(owner.signer);
   const paying = staged.anonymousPayments.reduce(
-    (signed, payment) => signed.withPayment(payment),
-    staged.rail.withAnonymousSigner(owner.signer),
+    (tagged, payment) => tagged.withPayment(payment),
+    owner.tags === undefined ? signed : signed.withTags(owner.tags),
   );
   const exposed =
     owner.ownerExposure === undefined ? paying : paying.withOwnerExposure(owner.ownerExposure);
@@ -935,12 +898,12 @@ async function stageRingSpend<R>(
     selected,
     asset,
     owner,
-    payment: (to, paidAsset, amount, reply) => {
+    payment: (paid) => {
       if (!anonymousRing)
         throw new RingError("RING_NOT_ANONYMOUS", {
           details: { ringProgramId: params.ringProgramId },
         });
-      anonymousPayments.push({ to, asset: paidAsset, amount, reply });
+      anonymousPayments.push(paid);
     },
   });
   const planned = ringIntentHash(plan.intent);
@@ -952,9 +915,9 @@ async function stageRingSpend<R>(
     keys: params.keys,
     transfer,
     assets: params.wallet.registry,
-    ...(input.coSigners === undefined ? {} : { coSigners: input.coSigners }),
+    ...defined({ coSigners: input.coSigners }),
     listSalts: spendListSalts(params),
-    ...(params.ringSalt === undefined ? {} : { ringSalt: params.ringSalt }),
+    ...defined({ ringSalt: params.ringSalt }),
   });
   return Object.freeze({
     selected,
@@ -1074,10 +1037,7 @@ export function anonymousInputCap(selection: "ring" | "entry", payments = 1): nu
   return inputs;
 }
 
-type AnonymousRecipient = Readonly<{
-  to: RingAddress;
-  reply: ReplyMetadata | null;
-}>;
+type AnonymousRecipient = Pick<AnonymousPayment, "to" | "reply" | "requestTag">;
 
 /** One to `MAX_RING_TRANSFER_PAYMENTS` payments, each one nonzero. */
 function checkPayments(payments: readonly RingTransferPayment[]): void {
@@ -1098,13 +1058,14 @@ async function resolveSendRecipient(
 ): Promise<ShieldedAddress | AnonymousRecipient> {
   const { recipient } = paid;
   if (recipient instanceof RingAddress || recipient instanceof RingPaymentRequest) {
-    const to = recipient instanceof RingAddress ? recipient : recipient.address;
+    const payee = payeeOf(recipient);
+    const { to } = payee;
     if (destination !== "ring" || to.ringProgramId !== params.ringProgramId)
       throw new RingError("RING_FOREIGN_RING", {
         details: { address: to.ringProgramId, ring: params.ringProgramId },
       });
     checkRequestTerms(params, paid.amount, recipient);
-    return Object.freeze({ to, reply: replyChoice(params) });
+    return Object.freeze({ ...payee, reply: replyChoice(params) });
   }
   return resolveShieldedRecipient(
     { rpc: params.client, recipient },
@@ -1216,17 +1177,21 @@ export function ownerRingTransfers(input: RingTransfersInput): RingTransfers {
   });
 }
 
-/** Rust `AnonymousRingTransfers`, a payee missing from `payees` must be under the zero key. */
+/**
+ * Rust `AnonymousRingTransfers`, a payee missing from `payees` must be under the zero key.
+ * `tags` is the wallet's sender tag, core spends no ring note to find its change by.
+ */
 export function anonymousRingTransfers(
-  input: RingTransfersInput & Readonly<{ payees: readonly RingAddress[] }>,
+  input: RingTransfersInput &
+    Readonly<{ payees: readonly RingPaymentRequest[]; tags: TransferTags }>,
 ): RingTransfers {
-  const { payees, ...rest } = input;
+  const { payees, tags, ...rest } = input;
   return ringTransfers(rest, (take, { payment }, ring, signer) => {
     if (signer === undefined) throw new RingError("RING_ANONYMOUS_SIGNER_REQUIRED");
     const recipient = payment.recipient.toBytes();
-    const to =
+    const payee =
       payees.find(
-        (address) =>
+        ({ address }) =>
           address.ringProgramId === ring.ringProgramId &&
           equalBytes(address.recipient.toBytes(), recipient),
       ) ??
@@ -1237,6 +1202,12 @@ export function anonymousRingTransfers(
       });
     return take()
       .withAnonymousSigner(signer)
-      .withPayment({ to, asset: payment.asset, amount: payment.amount, reply: null });
+      .withTags(tags)
+      .withPayment({
+        ...payeeOf(payee),
+        asset: payment.asset,
+        amount: payment.amount,
+        reply: null,
+      });
   });
 }

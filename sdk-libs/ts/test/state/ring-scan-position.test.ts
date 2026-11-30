@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { encodeRingBodyOutput } from "../../src/protocol/transaction/output.js";
 import { describe, expect, it, vi } from "vitest";
 
@@ -13,17 +14,16 @@ import {
   Wallet,
 } from "@heliuslabs/spr/transaction";
 
-import { recipientTag, txKeySlotSecret, slotTag } from "../../src/crypto/derivation/ring-stream.js";
+import { bootstrapSlotTag, txKeySlotSecret } from "../../src/crypto/derivation/ring-stream.js";
 
 import { AnonymousSync } from "../../src/state/anonymous-sync.js";
 import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
 import { LocalRingKeys } from "../../src/state/ring-keys.js";
-import { StreamCounter, ViewingHistory } from "../../src/state/viewing-history.js";
+import { ViewingHistory } from "../../src/state/viewing-history.js";
 import { ClientError } from "@heliuslabs/spr/client";
 import {
   ASSETS,
   found,
-  hex,
   keypair,
   output,
   RING,
@@ -66,7 +66,7 @@ function unknownMintPayment(indexer: ScanIndexer, reader: ScanWallet, mint: Addr
     salt,
     outputSlots: [
       {
-        viewTag: slotTag(recipientTag(secret())),
+        viewTag: bootstrapSlotTag(owner.viewingPublicKey.u()),
         outputContext: { hash: utxoHash, tree: TREE, treeId: TREE_ID, leafIndex: 0n },
         payload: encodeRingBodyOutput(
           sealedNote(secret(), { owner, blinding, amount: 7n, mint }),
@@ -79,7 +79,7 @@ function unknownMintPayment(indexer: ScanIndexer, reader: ScanWallet, mint: Addr
     proofless: false,
     ringProgramId: RING,
   });
-  return hex(utxoHash);
+  return bytesToHex(utxoHash);
 }
 
 function anonymousWallet(owner: ScanWallet, history: ViewingHistory): AnonymousWallet {
@@ -126,7 +126,7 @@ describe("ring scan position", () => {
     const next = await bob.sync(indexer, first.history);
     expect(indexer.ringReads.at(-1)?.filters).toEqual({ slot: { gt: 40n } });
     expect(indexer.ringReads.at(-1)?.paginationToken).toBeUndefined();
-    expect(found(next)).toEqual([hex(output(late, 1))]);
+    expect(found(next)).toEqual([bytesToHex(output(late, 1))]);
   });
 
   it("keeps a final page's context below an earlier page's, and never lowers a stored position", async () => {
@@ -196,7 +196,7 @@ describe("ring scan position", () => {
     const history = ViewingHistory.create(bob.viewingKey, 0n).withRing(RING, 10n);
     const scan = await bob.sync(indexer, history);
     expect(indexer.ringReads[0]?.filters).toEqual({ slot: { gt: 10n } });
-    expect(found(scan)).toEqual([hex(output(paid, 1))]);
+    expect(found(scan)).toEqual([bytesToHex(output(paid, 1))]);
   });
 
   it("restarts from stored state with the same notes and no repeat", async () => {
@@ -216,21 +216,21 @@ describe("ring scan position", () => {
 });
 
 describe("atomic progress", () => {
-  it("keeps a counter taken during a scan, the next deposit tag never repeats", async () => {
+  it("keeps a request counter taken during a scan, the next request tag never repeats", async () => {
     const indexer = new ScanIndexer();
     const alice = new ScanWallet(1);
     const bob = new ScanWallet(2);
     await alice.pay(indexer, [{ to: bob.address, amount: 7n }], { slot: 9n });
     const wallet = anonymousWallet(bob, bob.fresh());
     const scan = await bob.sync(indexer, wallet.history());
-    const during = await wallet.history().senderTag(bob.keys);
+    const during = await wallet.history().requestTag(bob.keys);
     wallet.updateHistory(during.history);
     await wallet.absorb(scan);
-    expect(wallet.history().current().txCount).toBe(1n);
+    expect(wallet.history().current().requestCount).toBe(1n);
     expect(position(wallet.history())).toBe(9n);
     expect(wallet.notes().map((note) => note.utxo.amount)).toEqual([7n]);
-    const after = await wallet.history().senderTag(bob.keys);
-    expect(hex(after.tag)).not.toBe(hex(during.tag));
+    const after = await wallet.history().requestTag(bob.keys);
+    expect(bytesToHex(after.tag)).not.toBe(bytesToHex(during.tag));
   });
 
   it("keeps a key added during a scan, unread for the next sync", async () => {
@@ -248,7 +248,7 @@ describe("atomic progress", () => {
     expect(wallet.history().entry(bob.viewingKey)?.ringPosition(RING)).toBe(9n);
   });
 
-  it("keeps a sender confirmed and a ring added during a scan", async () => {
+  it("keeps a sender index taken and a ring added during a scan", async () => {
     const indexer = new ScanIndexer();
     const alice = new ScanWallet(1);
     const bob = new ScanWallet(2);
@@ -256,10 +256,11 @@ describe("atomic progress", () => {
     const wallet = anonymousWallet(bob, bob.fresh());
     const scan = await bob.sync(indexer, wallet.history());
     const ring = randomAddress();
-    wallet.updateHistory(wallet.history().withConfirmedSender(alice.viewingKey).withRing(ring));
+    await wallet.takeTransferTags(bob.keys);
+    wallet.updateHistory(wallet.history().withRing(ring));
     await wallet.absorb(scan);
     const entry = wallet.history().current();
-    expect(entry.knownSenders().some((key) => key.equals(alice.viewingKey))).toBe(true);
+    expect(entry.txCount).toBe(1n);
     expect(entry.ringPosition(ring)).toBeNull();
     expect(entry.ringPosition(RING)).toBe(9n);
   });
@@ -285,26 +286,40 @@ describe("atomic progress", () => {
     const bob = new ScanWallet(2);
     const base = bob.fresh();
     const wallet = anonymousWallet(bob, base);
-    wallet.updateHistory((await base.senderTag(bob.keys)).history);
+    const minted = (await base.requestTag(bob.keys)).history;
+    wallet.updateHistory(minted);
     expect(() => wallet.updateHistory(base)).toThrow("RING_SCAN_PROGRESS_MOVED");
-    expect(wallet.history().current().txCount).toBe(1n);
+    const selected = await minted.select(bob.keys);
+    wallet.updateHistory(selected.history);
+    expect(() => wallet.updateHistory(minted)).toThrow("RING_SCAN_PROGRESS_MOVED");
+    const { txCount, requestCount } = wallet.history().current();
+    expect([txCount, requestCount]).toEqual([1n, 1n]);
   });
 
   it("gives concurrent callers distinct tags and burns the index of a failed holder", async () => {
     const bob = new ScanWallet(2);
     const wallet = anonymousWallet(bob, bob.fresh());
-    const tags = await Promise.all([
-      wallet.takeSenderTag(bob.keys),
-      wallet.takeSenderTag(bob.keys),
-    ]);
-    expect(new Set(tags.map(hex)).size).toBe(2);
-    expect(wallet.history().current().txCount).toBe(2n);
     const failing = {
       ...bob.keys,
       viewTags: () => Promise.reject(new Error("holder offline")),
     } as unknown as typeof bob.keys;
-    await expect(wallet.takeSenderTag(failing)).rejects.toThrow("holder offline");
-    expect(wallet.history().current().txCount).toBe(3n);
+    const streams = [
+      {
+        take: (keys: typeof bob.keys) => wallet.takeRequestTag(keys),
+        count: () => wallet.history().current().requestCount,
+      },
+      {
+        take: async (keys: typeof bob.keys) => (await wallet.takeTransferTags(keys)).sender,
+        count: () => wallet.history().current().txCount,
+      },
+    ];
+    for (const { take, count } of streams) {
+      const tags = await Promise.all([take(bob.keys), take(bob.keys)]);
+      expect(new Set(tags.map(bytesToHex)).size).toBe(2);
+      expect(count()).toBe(2n);
+      await expect(take(failing)).rejects.toThrow("holder offline");
+      expect(count()).toBe(3n);
+    }
   });
 
   it("stores notes, spends, claims and the position in one document", async () => {
@@ -363,19 +378,18 @@ describe("atomic progress", () => {
   it("takes a counter or an added key through updateHistory and refuses a moved watermark", async () => {
     const bob = new ScanWallet(2);
     const wallet = anonymousWallet(bob, bob.fresh());
-    const { history: counted } = await wallet.history().senderTag(bob.keys);
+    const { history: counted } = await wallet.history().requestTag(bob.keys);
     wallet.updateHistory(counted);
-    expect(wallet.history().current().txCount).toBe(1n);
+    expect(wallet.history().current().requestCount).toBe(1n);
     const added = ViewingKey.generate().publicKey();
     wallet.updateHistory(wallet.history().withRotatedKey(added, 5n));
     expect(wallet.history().entry(added)?.ringPosition(RING)).toBeNull();
-    const entry = wallet.history().current();
-    const watermark = wallet
-      .history()
-      .withEntry(
-        wallet.history().entries.length - 1,
-        entry.withTxCounter(StreamCounter.restore({ next: 4n, scanned: 4n, pending: [] })),
-      );
+    const stored = '"request":{"next":1,"scanned":0}';
+    expect(wallet.history().toJson()).toContain(stored);
+    // Only a sync that read the rows moves a watermark, with its notes.
+    const watermark = ViewingHistory.fromJson(
+      wallet.history().toJson().replace(stored, '"request":{"next":4,"scanned":4}'),
+    );
     expect(() => wallet.updateHistory(watermark)).toThrow("RING_SCAN_PROGRESS_MOVED");
   });
 
@@ -394,7 +408,9 @@ describe("atomic progress", () => {
     );
     await wallet.absorb(scan);
     expect(wallet.notes()).toEqual([]);
-    expect(wallet.pendingOpenings().map((note) => hex(note.outputContext.hash))).toEqual([hash]);
+    expect(wallet.pendingOpenings().map((note) => bytesToHex(note.outputContext.hash))).toEqual([
+      hash,
+    ]);
     expect(await wallet.promotePending()).toEqual([]);
     const back = AnonymousWallet.fromJson(wallet.toJson());
     expect(back.pendingOpenings()).toHaveLength(1);
@@ -403,7 +419,7 @@ describe("atomic progress", () => {
     const reads = indexer.ringReads.length;
     expect((await back.promotePending()).map((note) => note.utxo.amount)).toEqual([7n]);
     expect(back.pendingOpenings()).toEqual([]);
-    expect(back.notes().map((note) => hex(note.outputContext.hash))).toEqual([hash]);
+    expect(back.notes().map((note) => bytesToHex(note.outputContext.hash))).toEqual([hash]);
     expect(indexer.ringReads).toHaveLength(reads);
   });
 
@@ -443,7 +459,7 @@ describe("viewing keys", () => {
       indexer.client(),
       history,
     );
-    expect(found(scan)).toEqual([hex(output(paid, 1))]);
+    expect(found(scan)).toEqual([bytesToHex(output(paid, 1))]);
     expect(indexer.ringReads).toHaveLength(1);
     expect(history.withRing(RING, 20n).entries.map((entry) => entry.ringPosition(RING))).toEqual([
       null,
@@ -487,7 +503,7 @@ describe("viewing keys", () => {
     expect(indexer.ringReads.map((read) => read.filters?.slot?.gt)).toEqual(
       expect.arrayContaining([undefined, 30n]),
     );
-    expect(found(scan)).toContain(hex(output(paid, 1)));
+    expect(found(scan)).toContain(bytesToHex(output(paid, 1)));
     expect(scan.history.entry(added.publicKey())?.ringPosition(RING)).toBe(35n);
     expect(scan.history.entry(bob.viewingKey)?.ringPosition(RING)).toBe(35n);
   });
@@ -539,9 +555,9 @@ describe("viewing keys", () => {
       RING,
     );
     expect(recovered.utxos.map((note) => note.utxo.amount)).toEqual([1n, 2n]);
-    expect(recovered.found.map((note) => hex(note.viewingPublicKey.toBytes()))).toEqual([
-      hex(bob.viewingKey.toBytes()),
-      hex(added.publicKey().toBytes()),
+    expect(recovered.found.map((note) => bytesToHex(note.viewingPublicKey.toBytes()))).toEqual([
+      bytesToHex(bob.viewingKey.toBytes()),
+      bytesToHex(added.publicKey().toBytes()),
     ]);
   });
 
@@ -558,7 +574,7 @@ describe("viewing keys", () => {
     expect(indexer.ringReads).toHaveLength(1);
   });
 
-  it("runs one agreement per transaction and key across every slot and the bundle", async () => {
+  it("runs one agreement per transaction and key across every slot", async () => {
     const indexer = new ScanIndexer();
     const alice = new ScanWallet(1);
     const bob = new ScanWallet(2);
@@ -590,7 +606,7 @@ describe("page too large", () => {
     ];
     indexer.responseLimit = 1;
     const scan = await bob.sync(indexer, bob.fresh());
-    expect(found(scan)).toEqual(paid.map((tx) => hex(output(tx, 1))));
+    expect(found(scan)).toEqual(paid.map((tx) => bytesToHex(output(tx, 1))));
     const asked = indexer.ringReads.map((read) => read.limit);
     expect(asked.slice(0, 2)).toEqual([1000, 500]);
     expect(asked.filter((limit) => limit === 1)).toHaveLength(2);

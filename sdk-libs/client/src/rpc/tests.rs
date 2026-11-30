@@ -4,12 +4,11 @@ use solana_keypair::Keypair;
 use solana_signature::Signature;
 use spr_keypair::{ShieldedAddress, ShieldedKeypair, SigningKey, ViewingKey};
 use spr_transaction::OutputContext;
-use zeroize::Zeroizing;
 
 use super::*;
 use crate::{
     AuditedEntryInput, OutputPayloadError,
-    OutputPayloadErrorKind::{self, Commitment, Disclosure, Payload},
+    OutputPayloadErrorKind::{self, Commitment, Disclosure},
 };
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -526,13 +525,13 @@ fn a_wallet_activity_page_keeps_its_wire_json() {
 fn payload_errors_keep_the_encoding_of_the_shared_vector() {
     // A new kind fails to compile here, `kinds` and the vector must then name it.
     let named = |kind: OutputPayloadErrorKind| match kind {
-        Disclosure | Commitment | Payload => kind,
+        Disclosure | Commitment => kind,
     };
-    let kinds = [Disclosure, Commitment, Payload].map(named);
+    let kinds = [Disclosure, Commitment].map(named);
     let slots = [(2, Commitment), (5, Disclosure)]
         .map(|(slot_index, kind)| DecryptedPayloadError { slot_index, kind });
     let written = serde_json::json!({
-        "description": "Payload errors of a DecryptedTransaction as the ring rpc serializes them. kinds names every OutputPayloadErrorKind, payload keeps the record in outputs. commitment_and_disclosure holds the errors of one transfer whose slot 2 record opens to another commitment and whose slot 5 record holds a value outside the field. Written by the sdk-libs/client rpc tests and decoded by the TypeScript RingRpc tests.",
+        "description": "Payload errors of a DecryptedTransaction as the ring rpc serializes them. kinds names every OutputPayloadErrorKind, a commitment error of a keyed record keeps the record in outputs. commitment_and_disclosure holds the errors of one transfer whose slot 2 record opens to another commitment and whose slot 5 record holds a value outside the field. Written by the sdk-libs/client rpc tests and decoded by the TypeScript RingRpc tests.",
         "kinds": kinds,
         "commitment_and_disclosure": slots,
     });
@@ -602,6 +601,32 @@ fn public_key_files_round_trip_and_reject_other_lengths() {
         read_auditor_pubkey(&short),
         Err(KeyFileError::PubkeyEncoding)
     ));
+    let oversized = dir.join("oversized.pub");
+    std::fs::write(&oversized, "a".repeat(256)).expect("oversized");
+    assert!(matches!(
+        read_auditor_pubkey(&oversized),
+        Err(KeyFileError::File(SecretFileError::TooLong { .. }))
+    ));
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.pub");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        assert!(matches!(
+            read_auditor_pubkey(&link),
+            Err(KeyFileError::File(SecretFileError::Read { .. }))
+        ));
+    }
+    assert!(matches!(
+        auditor_keypair(&[0; 32]),
+        Err(KeyFileError::ZeroAuditorKey)
+    ));
+    let mut first_bit = [0u8; 32];
+    first_bit[0] = 1;
+    let mut last_bit = [0u8; 32];
+    last_bit[31] = 1;
+    assert!(auditor_keypair(&first_bit).is_ok());
+    assert!(auditor_keypair(&last_bit).is_ok());
+    assert!(auditor_keypair(&[1; 32]).is_ok());
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
 
@@ -861,10 +886,7 @@ fn relay_proof_inputs() -> RelayProofInputs {
     use spr_instruction::instruction::{
         TransactInterfaceTransferAccounts, TransactSolTransferAccounts,
     };
-    use spr_interface::{
-        instruction::instruction_data::transact::{OwnerTag, TransactOutput},
-        MAX_OUTPUTS,
-    };
+    use spr_interface::instruction::instruction_data::transact::{OwnerTag, TransactOutput};
     use spr_keypair::{NullifierKey, ShieldedKeypair, SigningKey, X25519Keypair};
     use spr_transaction::{
         instructions::transact::{ExternalData, SettlementTransfer},
@@ -910,10 +932,7 @@ fn relay_proof_inputs() -> RelayProofInputs {
     };
     RelayProofInputs {
         rail: RelayRail::Anonymous {
-            plan: Box::new(AnonymousPlan::from_parts(
-                vec![owner.viewing_pubkey()],
-                [[25; 32]; MAX_OUTPUTS],
-            )),
+            plan: Box::new(AnonymousPlan::from_recipients([owner.viewing_pubkey()])),
             exit_token_owner: None,
             owner_exposed: false,
         },
@@ -1219,12 +1238,7 @@ fn shielded_address(seed: u8) -> ShieldedAddress {
 fn relay_deposit_inputs_encode_to_the_shared_vector() {
     let mut inputs = relay_proof_inputs();
     inputs.rail = RelayRail::Deposit {
-        plan: Some(Box::new(
-            zolana_ring_transaction::AnonymousPlan::from_parts(
-                Vec::new(),
-                [[25; 32]; spr_interface::MAX_OUTPUTS],
-            ),
-        )),
+        plan: Some(Box::new(zolana_ring_transaction::AnonymousPlan::new())),
     };
     inputs.inputs = vec![
         spr_transaction::utxo::SppProofInputUtxo::dummy_with_blinding([29; 32], 4).expect("dummy"),
@@ -1254,16 +1268,10 @@ fn relay_deposit_inputs_encode_to_the_shared_vector() {
     assert_eq!(read.rail.operation(), RelayOperation::Deposit);
 }
 
-/// The TypeScript encoder writes the same merge payload.
-#[test]
-fn relay_merge_inputs_encode_to_the_shared_vector() {
-    let vector: PayloadVector = serde_json::from_str(include_str!(
-        "../../../../test-vectors/rpc/relay_merge_inputs.json"
-    ))
-    .expect("vector");
+fn relay_merge_inputs() -> RelayMergeInputs {
     let spends = relay_proof_inputs();
     let spend = &spends.inputs[0];
-    let inputs = RelayMergeInputs {
+    RelayMergeInputs {
         ring_program_id: spends.ring_program_id,
         sender: spends.sender,
         nullifier_key: spends.nullifier_key.clone(),
@@ -1282,7 +1290,17 @@ fn relay_merge_inputs_encode_to_the_shared_vector() {
             tx_signature: Signature::default(),
             slot_index: 0,
         }],
-    };
+    }
+}
+
+/// The TypeScript encoder writes the same merge payload.
+#[test]
+fn relay_merge_inputs_encode_to_the_shared_vector() {
+    let vector: PayloadVector = serde_json::from_str(include_str!(
+        "../../../../test-vectors/rpc/relay_merge_inputs.json"
+    ))
+    .expect("vector");
+    let inputs = relay_merge_inputs();
     let encoded = inputs.encode().expect("encode");
     let text = |bytes: &[u8]| {
         serde_json::to_value(Base64String::from(bytes.to_vec()))
@@ -1298,7 +1316,7 @@ fn relay_merge_inputs_encode_to_the_shared_vector() {
         &text(&vector.proof_inputs.0),
     );
     let read = RelayMergeInputs::decode(&encoded).expect("decode");
-    assert_eq!(read.inputs[0].nullifier, spend.nullifier);
+    assert_eq!(read.inputs[0].nullifier, inputs.inputs[0].nullifier);
 }
 
 /// The TypeScript `relayRequestAttestation` writes the same text. `UPDATE_RING_VECTORS=1` rewrites it.
@@ -1311,10 +1329,6 @@ fn relay_request_attestations_match_the_shared_vector() {
     let file = "relay_request_attestation.json";
     let vector: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../test-vectors/rpc/relay_request_attestation.json"
-    ))
-    .expect("vector");
-    let merge_vector: PayloadVector = serde_json::from_str(include_str!(
-        "../../../../test-vectors/rpc/relay_merge_inputs.json"
     ))
     .expect("vector");
     let stored = |pointer: &str| {
@@ -1381,7 +1395,7 @@ fn relay_request_attestations_match_the_shared_vector() {
     let merge = RelayRequestAttestation::merge(
         target,
         owner.pubkey(),
-        &ProofInputBytes::new(Zeroizing::new(merge_vector.proof_inputs.0)),
+        &ProofInputBytes::new(relay_merge_inputs().encode().expect("encode")),
     )
     .message();
     pinned(
@@ -1419,6 +1433,7 @@ fn a_signed_authority_transfer_matches_the_shared_vector() {
                 recipient: shielded_address(10).into(),
                 mint: Address::new_from_array([3; 32]).into(),
                 amount: 20,
+                tag: None,
             }],
             withdrawals: vec![
                 super::AuthorityWithdrawal {
@@ -1441,6 +1456,7 @@ fn a_signed_authority_transfer_matches_the_shared_vector() {
                 recipient: shielded_address(9).into(),
                 mint: Address::new_from_array([3; 32]).into(),
                 amount: 250,
+                tag: Some(Hash(custom_ring_interface::stream::slot_tag([13; 32]))),
             }],
         },
     };
@@ -1617,7 +1633,21 @@ fn the_policy_authority_requests_match_the_shared_vector() {
         &serde_json::to_string(&refuse).expect("json"),
         &vector.refuse.wire,
     );
-    let create_records = CreateRecordsRegistryRequest::create(target(), authority.pubkey());
+    #[derive(Deserialize)]
+    struct Creation {
+        message: String,
+    }
+    let creation: Creation = serde_json::from_str(include_str!(
+        "../../../../test-vectors/rpc/records_creation_message.json"
+    ))
+    .expect("creation vector");
+    let create_records = CreateRecordsRegistryRequest::create(
+        target(),
+        authority.pubkey(),
+        CreateRecords {
+            message: hex::decode(creation.message).expect("hex").into(),
+        },
+    );
     pinned(
         file,
         "/createRecords/message",

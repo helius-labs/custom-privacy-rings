@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use solana_account::Account;
 use solana_account_decoder_client_types::UiAccount;
 use solana_address::Address;
+use solana_hash::Hash;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_rpc_client_api::{
     client_error::{reqwest, Error as ClientError, ErrorKind},
@@ -85,6 +86,10 @@ impl SolanaRpc {
     pub fn with_block_headers(mut self, block_headers: BlockHeaders) -> Self {
         self.block_headers = block_headers;
         self
+    }
+
+    pub async fn genesis_hash(&self) -> Result<Hash, RpcError> {
+        Ok(self.client.get_genesis_hash().await?)
     }
 
     pub async fn get_slot(&self) -> Result<u64, RpcError> {
@@ -208,7 +213,7 @@ fn normalize_fixture_header(
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{Read, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
     };
 
@@ -219,8 +224,22 @@ mod tests {
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 4096];
-            let _ = stream.read(&mut request).unwrap();
+            // A close over unread request bytes resets the answer.
+            let mut request = BufReader::new(&stream);
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                if line.trim_end().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            request.read_exact(&mut vec![0; content_length]).unwrap();
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()

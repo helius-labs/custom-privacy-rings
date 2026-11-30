@@ -11,7 +11,6 @@ use std::{
 
 use anyhow::{ensure, Context as _, Result};
 use custom_ring_interface::STORAGE_PROGRAM_ID;
-use serde::Deserialize;
 use solana_address::Address;
 use spr_client::SolanaRpc;
 use zolana_cli_common::{
@@ -22,9 +21,9 @@ use zolana_cli_common::{
 use zolana_operator_custody::{KmsEndpoint, RpcCustody};
 
 use crate::{
-    config::{parse_json, OperatorManifest, RingConfig, Target, Urls},
+    config::{parse_json, redact_url, OperatorManifest, RingConfig, Target, Urls},
     context, file, line, probe,
-    release::{RingKey, RingRelease, RING_KEYS},
+    release::{RingRelease, RING_KEYS},
     tool::{Tool, SOLANA_TEST_VALIDATOR, ZOLANA},
     ui::{self, icon},
     workspace::{Workspace, WRONG_TARGET},
@@ -36,7 +35,7 @@ pub struct GenesisProgram {
     pub address: Address,
     /// Relative to the workspace root.
     pub path: &'static str,
-    pub release_section: &'static str,
+    pub(crate) release_section: &'static str,
 }
 
 /// Mirrored by ring-genesis-programs in justfile.
@@ -62,13 +61,8 @@ const ENROLLMENT_BUDGET_LAMPORTS: &str = "1000000000";
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_secs(2);
 
-#[derive(Deserialize)]
-struct ProverHealth {
-    circuits: Vec<String>,
-}
-
 /// The target is recorded first, a failed bring-up still leaves ring.toml on localnet.
-pub fn run(config_path: &Path, config: &RingConfig, args: LocalnetArgs) -> Result<()> {
+pub(crate) fn run(config_path: &Path, config: &RingConfig, args: LocalnetArgs) -> Result<()> {
     probe::print_urls(config);
     if !args.no_start {
         bring_up(config, &context::config_root(config_path), true)?;
@@ -78,7 +72,7 @@ pub fn run(config_path: &Path, config: &RingConfig, args: LocalnetArgs) -> Resul
 }
 
 /// Localnet only, `devnet` probes its services instead of starting them.
-pub fn ensure(ctx: &Context) -> Result<()> {
+pub(crate) fn ensure(ctx: &Context) -> Result<()> {
     if ctx.config.target == Target::Localnet {
         bring_up(&ctx.config, &ctx.root, false)?;
     }
@@ -104,7 +98,10 @@ fn bring_up(config: &RingConfig, root: &Path, replace: bool) -> Result<()> {
     let [rpc, photon, prover, ring_rpc] = ports(urls)?;
     let release = RingRelease::from_lock()?;
     if answers(local(rpc)) {
-        line("validator", format_args!("{} answers", urls.rpc));
+        line(
+            "validator",
+            format_args!("{} answers", redact_url(&urls.rpc)),
+        );
     } else {
         ZOLANA.check_installed()?;
         SOLANA_TEST_VALIDATOR.check_installed()?;
@@ -120,9 +117,11 @@ fn bring_up(config: &RingConfig, root: &Path, replace: bool) -> Result<()> {
         };
         ZOLANA.named("zolana dev start").run(&mut start.command())?;
     }
-    check_prover_serves_custom_ring(&urls.prover)?;
     if !replace && answers(local(ring_rpc)) {
-        line("ring rpc", format_args!("{} answers", urls.ring_rpc));
+        line(
+            "ring rpc",
+            format_args!("{} answers", redact_url(&urls.ring_rpc)),
+        );
         return Ok(());
     }
     let (os, arch) = host_platform()?;
@@ -158,8 +157,7 @@ fn bring_up_workspace(
     let ports = ports(urls)?;
     let [rpc, indexer, prover, ring_rpc] = ports;
     if !replace {
-        answering(ports.into_iter().zip(services))?;
-        return check_prover_serves_custom_ring(&urls.prover);
+        return answering(ports.into_iter().zip(services));
     }
     let addr = local(ring_rpc);
     ensure!(!answers(addr), "{addr} stays busy, stop the listener on it");
@@ -207,7 +205,6 @@ fn bring_up_workspace(
             .named("workspace zolana dev prover start")
             .run(&mut command)?;
     }
-    check_prover_serves_custom_ring(&urls.prover)?;
     ui::heading(icon::RING, "workspace services ready");
     let next = "zolana-ring pipeline in a second terminal with the same environment";
     line("next", next);
@@ -261,7 +258,7 @@ impl RingIndexer<'_> {
             .stderr(open()?);
         spawn_owned(scope, "ring-indexer", &mut command)?;
         let ready = probe::service_url(&self.urls.indexer, "/ready");
-        let http = probe::http(POLL, POLL);
+        let http = probe::http(POLL, POLL)?;
         let served = wait_until(READY_TIMEOUT, POLL, || {
             http.get(&ready)
                 .send()
@@ -272,7 +269,7 @@ impl RingIndexer<'_> {
             served,
             "the ring indexer did not answer on {addr} within {READY_TIMEOUT:?}, see {shown}"
         );
-        let (url, photon) = (&self.urls.indexer, self.photon);
+        let (url, photon) = (redact_url(&self.urls.indexer), self.photon);
         line(
             "indexer",
             format_args!("{url} in front of photon on port {photon}"),
@@ -283,10 +280,11 @@ impl RingIndexer<'_> {
 
 fn answering<'a>(services: impl IntoIterator<Item = (u16, &'a String)>) -> Result<()> {
     for (port, url) in services {
-        let next = "run `zolana-ring dev` first";
+        let next = "run `zolana-ring localnet` first";
         ensure!(
             answers(local(port)),
-            "local workspace service is unavailable at {url}, {next}"
+            "local workspace service is unavailable at {}, {next}",
+            redact_url(url)
         );
     }
     Ok(())
@@ -300,7 +298,7 @@ fn local(port: u16) -> SocketAddr {
 fn ports(urls: &Urls) -> Result<[u16; 4]> {
     let port = |url: &str| {
         let hint = "localnet URLs are http://127.0.0.1:<port>";
-        Urls::port(url).with_context(|| format!("{url} carries no port, {hint}"))
+        Urls::port(url).with_context(|| format!("{} carries no port, {hint}", redact_url(url)))
     };
     let [rpc, indexer, prover, ring_rpc] = [&urls.rpc, &urls.indexer, &urls.prover, &urls.ring_rpc];
     Ok([port(rpc)?, port(indexer)?, port(prover)?, port(ring_rpc)?])
@@ -485,7 +483,7 @@ fn start_ring_rpc(
         ready,
         "the ring rpc did not answer on {addr} within {READY_TIMEOUT:?}, see {shown}"
     );
-    let (url, program) = (&config.urls().ring_rpc, config.program_id);
+    let (url, program) = (redact_url(&config.urls().ring_rpc), config.program_id);
     line("ring rpc", format_args!("{url} serving {program}, {shown}"));
     Ok(())
 }
@@ -497,24 +495,6 @@ fn prover_keys_dir() -> Result<PathBuf> {
     }
     let home = env::var_os("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home).join(".config/zolana/proving-keys"))
-}
-
-/// The prover of an older `zolana` release answers health without the ring circuit.
-fn check_prover_serves_custom_ring(prover_url: &str) -> Result<()> {
-    let url = probe::service_url(prover_url, "/health");
-    let health: ProverHealth = probe::http(POLL, READY_TIMEOUT)
-        .get(&url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .and_then(reqwest::blocking::Response::json)
-        .with_context(|| format!("cannot read the prover health at {url}"))?;
-    let serves = |key: &RingKey| health.circuits.iter().any(|name| name == key.name);
-    let newer = "install the zolana cli of a newer localnet release";
-    ensure!(
-        RING_KEYS.iter().all(serves),
-        "the prover at {url} serves no custom-ring circuit, {newer}"
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -534,8 +514,7 @@ mod tests {
             "name = \"x\"\ntarget = \"localnet\"\nprogram_id = \"11111111111111111111111111111111\"\noperator_manifest = \"operator.json\"\n\n[localnet]\nrpc = \"r\"\nindexer = \"i\"\nprover = \"p\"\nring_rpc = \"http://{addr}\"\n\n[devnet]\nrpc = \"r\"\nindexer = \"i\"\nprover = \"p\"\nring_rpc = \"g\"\n"
         ))
         .expect("ring.toml");
-        let scope = env::temp_dir().join(format!("ring-localnet-scope-{}", std::process::id()));
-        file::create_dir_all(&scope).expect("scope");
+        let scope = scratch_dir("localnet-scope");
         let command = Command::new("/nonexistent/ring-rpc");
         let error =
             start_ring_rpc(command, &config, addr.port(), &scope).expect_err("foreign listener");

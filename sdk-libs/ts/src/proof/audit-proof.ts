@@ -2,7 +2,6 @@
  * The audit section of a ring transfer, the auditor stream and its opened slots. Each published
  * input classifies once through `inputClassOf`. The ring proof opens the notes alone, in SPP's note
  * order, the envelope counts, entry records and owner rows read that order.
- * Read after `protocol/codec/audit-stream.ts`. Read before `proof/transfer-proof.ts`.
  */
 import { RING_SLOT_PADDING, ringInputOpening, ringOutputOpening } from "../rpc/prover/assembly.js";
 import {
@@ -14,7 +13,7 @@ import {
   ZERO_NULLIFIER_PK,
 } from "@heliuslabs/spr/internal";
 import { equalBytes } from "@heliuslabs/spr/internal";
-import type { Address, Bytes32, MessageData } from "@heliuslabs/spr/interface";
+import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { ProofInputUtxo, ProofOutputUtxo, TreeId } from "@heliuslabs/spr/transaction";
 import type {
@@ -22,7 +21,7 @@ import type {
   EntryOpeningProofInput,
   OutputOpeningProofInput,
   RingSlotOpening,
-} from "../rpc/prover/ring.js";
+} from "../protocol/proof/ring-proof-requests.js";
 import {
   EMPTY_ENTRY_RECORD,
   InputClass,
@@ -37,10 +36,10 @@ import {
 } from "../protocol/codec/ring-disclosure-layout.js";
 import { compareField } from "../protocol/membership/owner-debits.js";
 import { RingError } from "../protocol/error.js";
-import { auditorMessageData } from "../crypto/audit/audit.js";
 import { sealRingDisclosure, type RingDisclosure } from "../crypto/audit/ring-disclosure.js";
 
 import type { PublishedSlot, RingOutputRail } from "../operations/payments/output-rail.js";
+import { defined } from "../protocol/defined.js";
 
 /** The auditor stream every transfer statement binds, Rust `SealedAudit`. */
 export interface SealedAudit {
@@ -85,7 +84,7 @@ export function sealAudit(
         layout,
         recipientKeys: input.published.map((slot) => slot.recipientKey),
         inputs: input.inputs,
-        ...(input.voucher === undefined ? {} : { voucher: input.voucher }),
+        ...defined({ voucher: input.voucher }),
       }),
     });
     return Object.freeze({
@@ -103,11 +102,6 @@ export function sealAudit(
   }
 }
 
-/** The message the program expands under the auditor's view tag, Rust `SealedAudit::message`. */
-export function sealedAuditMessage(sealed: SealedAudit, auditor: X25519PublicKey): MessageData {
-  return auditorMessageData(sealed, auditor);
-}
-
 /** Every plaintext of one transfer's stream, pure over its values. */
 export function auditDisclosure(
   input: Readonly<{
@@ -123,7 +117,7 @@ export function auditDisclosure(
   return Object.freeze({
     envelope: auditEnvelopeOf(input.txViewingSecret, inputs, layout),
     recipientKeys: Object.freeze(input.recipientKeys.map((key) => key.u())),
-    ...(input.voucher === undefined ? {} : { voucher: input.voucher }),
+    ...defined({ voucher: input.voucher }),
   });
 }
 

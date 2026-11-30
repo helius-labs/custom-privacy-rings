@@ -242,7 +242,7 @@ type RecordWriteProofInput struct {
 	LowPath  []Field `json:"lowPath"`
 }
 
-type ApplyRecordsParams struct {
+type ApplyParams[W any] struct {
 	RequestHead
 	OldRoot      Field  `json:"oldRoot"`
 	NewRoot      Field  `json:"newRoot"`
@@ -252,11 +252,15 @@ type ApplyRecordsParams struct {
 	ChainEnd     Field  `json:"chainEnd"`
 	Count        uint8  `json:"count"`
 	// A nil write past Count assigns zeros.
-	Writes []*RecordWriteProofInput `json:"writes"`
+	Writes []*W `json:"writes"`
 }
 
-// TrackingWrite is the witness of one applied entry in write order.
-type TrackingWrite struct {
+type ApplyRecordsParams = ApplyParams[RecordWriteProofInput]
+
+type ApplyEnrollmentsParams = ApplyParams[TrackingWrite]
+
+// TrackingEntry mirrors registry.TrackingEntry field for field.
+type TrackingEntry struct {
 	Member      Field `json:"member"`
 	NullifierPk Field `json:"nullifierPk"`
 	CtHash      Field `json:"ctHash"`
@@ -265,7 +269,12 @@ type TrackingWrite struct {
 	// The leaf's viewing hash the owner signed against, zero on a first enrollment.
 	PriorViewingHash Field `json:"priorViewingHash"`
 	Proven           bool  `json:"proven"`
-	Present          bool  `json:"present"`
+}
+
+// TrackingWrite is the witness of one applied entry in write order.
+type TrackingWrite struct {
+	TrackingEntry
+	Present bool `json:"present"`
 	// The inserted leaf's index and path, zero on any other write.
 	Index uint64  `json:"index"`
 	Path  []Field `json:"path"`
@@ -293,19 +302,6 @@ type PrivateOwnerParams struct {
 	Record TrackingRecordParams `json:"record"`
 	Index  uint64               `json:"index"`
 	Path   []Field              `json:"path"`
-}
-
-type ApplyEnrollmentsParams struct {
-	RequestHead
-	OldRoot      Field  `json:"oldRoot"`
-	NewRoot      Field  `json:"newRoot"`
-	OldNextIndex uint64 `json:"oldNextIndex"`
-	NewNextIndex uint64 `json:"newNextIndex"`
-	ChainStart   Field  `json:"chainStart"`
-	ChainEnd     Field  `json:"chainEnd"`
-	Count        uint8  `json:"count"`
-	// A nil write past Count assigns zeros.
-	Writes []*TrackingWrite `json:"writes"`
 }
 
 type RegisterKeyParams struct {
@@ -351,6 +347,9 @@ type MergeParams struct {
 
 // Unmarshal refuses an unknown or repeated key, a missing key without omitempty and trailing data.
 func Unmarshal(data []byte, v any) error {
+	if len(data) > MaxBodyBytes {
+		return fmt.Errorf("custom-ring: request body exceeds %d bytes", MaxBodyBytes)
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := strictly(decoder, reflect.TypeOf(v).Elem(), 0); err != nil {
 		return fmt.Errorf("custom-ring: %w", err)
@@ -361,7 +360,11 @@ func Unmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
 
-const maxDepth = 32
+const (
+	MaxBodyBytes    = 8 << 20
+	maxDepth        = 32
+	maxJSONArrayLen = 4096
+)
 
 var unmarshaler = reflect.TypeFor[json.Unmarshaler]()
 
@@ -380,7 +383,7 @@ func strictly(decoder *json.Decoder, t reflect.Type, depth int) error {
 	}
 	custom := reflect.PointerTo(t).Implements(unmarshaler)
 	if token == nil {
-		if nullable || custom {
+		if nullable {
 			return nil
 		}
 		return errors.New("null value")
@@ -443,6 +446,9 @@ func strictArray(decoder *json.Decoder, t reflect.Type, token json.Token, depth 
 		return errors.New("expected an array")
 	}
 	for i := 0; decoder.More(); i++ {
+		if i >= maxJSONArrayLen {
+			return fmt.Errorf("array exceeds %d elements", maxJSONArrayLen)
+		}
 		if err := strictly(decoder, t.Elem(), depth+1); err != nil {
 			return fmt.Errorf("[%d]: %w", i, err)
 		}

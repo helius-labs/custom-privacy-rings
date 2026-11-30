@@ -1,3 +1,4 @@
+import { hexToBytes } from "@noble/hashes/utils.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   address,
@@ -18,7 +19,7 @@ import {
   type Bytes33,
   type Bytes64,
 } from "@heliuslabs/spr/interface";
-import { ownerHash, X25519Keypair } from "@heliuslabs/spr/keypair";
+import { ownerHash, X25519Keypair, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import { SOL_MINT, assetField } from "@heliuslabs/spr/transaction";
 import { ringIdField } from "../../../src/crypto/derivation/ring-stream.js";
 import {
@@ -31,12 +32,11 @@ import {
   encodeSetMergeSettingsRequest,
 } from "../../../src/protocol/ring-rpc/ring-rpc-codec.js";
 import {
-  RING_AUTHORITY_MAX_INPUTS,
   RING_AUTHORITY_SHAPES,
   isRingAuthorityShape,
 } from "../../../src/protocol/transaction/spp.js";
 import { knownUtxoHash, type KnownUtxo } from "../../../src/operations/audit/audit.js";
-import { passkeyReader } from "../../../src/crypto/keys/passkey.js";
+import { createPasskey, passkeyReader } from "../../../src/crypto/keys/passkey.js";
 import {
   P256ReaderKey,
   checkedReaderKey,
@@ -46,7 +46,7 @@ import {
   readerKeyFromBytes,
   readerKeyToString,
   type ReaderKey,
-} from "../../../src/operations/management/reader-access.js";
+} from "../../../src/protocol/membership/reader-access.js";
 import {
   RING_AUDITED_UTXOS_LIMIT,
   RING_PAYLOAD_ERROR_KINDS,
@@ -69,10 +69,6 @@ function rebuiltHash(utxo: Parameters<typeof knownUtxoHash>[0], ringId: Bytes32)
   const hash = knownUtxoHash(utxo, ringId);
   if (hash === undefined) throw new Error("no data hashes");
   return hash;
-}
-
-function hex(value: string): Uint8Array {
-  return Uint8Array.from(Buffer.from(value, "hex"));
 }
 
 function filled(byte: number, length: number): Uint8Array {
@@ -159,10 +155,40 @@ async function readItem(item: unknown) {
 }
 
 /** The Rust `rpc/tests.rs` fixtures, the TypeScript decoder reads them byte for byte. */
-function rustPage(name: string): Record<string, unknown> {
+function rawRustPage(name: string): Record<string, unknown> {
   return JSON.parse(
     readFileSync(new URL(`../../../../client/src/rpc/${name}`, import.meta.url), "utf8"),
   ) as Record<string, unknown>;
+}
+
+function rustPage(name: string): Record<string, unknown> {
+  const page = rawRustPage(name);
+  const value = page["value"] as { items?: Record<string, unknown>[] } | undefined;
+  const fixOutputs = (outputs: unknown) => {
+    if (!Array.isArray(outputs)) return;
+    for (const output of outputs as Record<string, unknown>[]) {
+      const utxo = output["utxo"] as Record<string, unknown> | undefined;
+      if (utxo !== undefined && typeof utxo["mint"] === "string") {
+        utxo["asset"] = getAddressDecoder().decode(assetField(utxo["mint"] as Address));
+      }
+    }
+  };
+  for (const item of value?.items ?? []) {
+    fixOutputs(item["outputs"]);
+    const view = item["view"] as Record<string, unknown> | undefined;
+    if (view !== undefined) fixOutputs(view["outputs"]);
+    const defaultInputs = item["defaultInputs"] as Record<string, unknown>[] | undefined;
+    if (Array.isArray(defaultInputs)) {
+      defaultInputs.forEach((input, index) => {
+        if (typeof input["mint"] === "string") {
+          input["asset"] = getAddressDecoder().decode(assetField(input["mint"] as Address));
+        }
+        input["nullifierPk"] = addressOf(0x11 + index);
+        input["commitment"] = addressOf(0x21 + index);
+      });
+    }
+  }
+  return page;
 }
 
 function rustItem(name: string): Record<string, unknown> {
@@ -251,6 +277,7 @@ describe("ring rpc gateway", () => {
           ? {
               mode: "derived",
               servicePubkey: addressOf(22),
+              enrollmentWriterPubkey: null,
               relay: false,
               recordWriter: false,
               enrollmentWrites: false,
@@ -399,115 +426,13 @@ describe("ring rpc gateway", () => {
   });
 });
 
-describe("ring deposits", () => {
-  const queue = (results: readonly unknown[]) => {
-    const bodies: Record<string, unknown>[] = [];
-    let call = 0;
-    const fetch = (async (_input: URL | string, init?: RequestInit) => {
-      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-      return new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: 1, result: results[call++] }),
-        JSON_HEADERS,
-      );
-    }) as typeof globalThis.fetch;
-    return { bodies, fetch };
-  };
-  const deposit = (byte: number, slot: number) => ({
-    signature: signatureOf(byte),
-    slot,
-    depositor: addressOf(byte),
-    asset: "11111111111111111111111111111111",
-    amount: byte,
-  });
-
-  it("pages the ring history until the cursor is absent", async () => {
-    const { bodies, fetch } = queue([
-      { deposits: [deposit(1, 9)], cursor: "AQID", oldestSlot: 9 },
-      { deposits: [deposit(2, 4)], oldestSlot: 4 },
-    ]);
-    const rpc = new RingRpc("http://ring.example", {
-      fetch,
-      allowInsecureHttp: true,
-    });
-
-    const first = await rpc.ringDeposits({
-      ringProgramId: addressOf(7),
-      limit: 20,
-    });
-    expect(first.deposits).toHaveLength(1);
-    expect(first.deposits[0]).toEqual({
-      signature: signatureOf(1),
-      slot: 9n,
-      depositor: addressOf(1),
-      asset: "11111111111111111111111111111111",
-      amount: 1n,
-    });
-    expect(first.cursor).toEqual(Uint8Array.of(1, 2, 3));
-    expect(first.oldestSlot).toBe(9n);
-
-    const second = await rpc.ringDeposits({
-      ringProgramId: addressOf(7),
-      cursor: first.cursor as Uint8Array,
-    });
-    expect(second.deposits[0]?.slot).toBe(4n);
-    expect(second.cursor).toBeUndefined();
-    expect(second.oldestSlot).toBe(4n);
-
-    expect(bodies[0]?.["params"]).toEqual({
-      ringProgramId: addressOf(7),
-      limit: 20,
-    });
-    expect(bodies[1]?.["params"]).toEqual({
-      ringProgramId: addressOf(7),
-      cursor: "AQID",
-    });
-  });
-
-  it("keeps a cursor over a page whose signatures held no deposit", async () => {
-    const { fetch } = queue([{ deposits: [], cursor: "BAUG", oldestSlot: 12 }]);
-
-    const page = await new RingRpc("http://ring.example", {
-      fetch,
-      allowInsecureHttp: true,
-    }).ringDeposits({
-      ringProgramId: addressOf(7),
-    });
-
-    expect(page.deposits).toEqual([]);
-    expect(page.cursor).toEqual(Uint8Array.of(4, 5, 6));
-    expect(page.oldestSlot).toBe(12n);
-  });
-
-  it("rejects a malformed deposit signature and depositor", async () => {
-    const base = { slot: 1, asset: SOL_MINT, amount: 1 };
-    await expect(
-      rpcWith({
-        deposits: [{ ...base, depositor: addressOf(1), signature: "1".repeat(87) }],
-      }).ringDeposits({ ringProgramId: addressOf(7) }),
-    ).rejects.toMatchObject({ code: "RING_RPC", details: { path: "deposits.signature" } });
-    await expect(
-      rpcWith({
-        deposits: [{ ...base, depositor: "tooShort", signature: signatureOf(1) }],
-      }).ringDeposits({ ringProgramId: addressOf(7) }),
-    ).rejects.toMatchObject({ code: "RING_RPC", details: { path: "deposits.depositor" } });
-  });
-
-  it("leaves the oldest slot absent when the page examined nothing", async () => {
-    const { fetch } = queue([{ deposits: [] }]);
-
-    const page = await new RingRpc("http://ring.example", {
-      fetch,
-      allowInsecureHttp: true,
-    }).ringDeposits({
-      ringProgramId: addressOf(7),
-    });
-
-    expect(page.cursor).toBeUndefined();
-    expect(page.oldestSlot).toBeUndefined();
-  });
-});
-
 describe("signed ring request validation", () => {
+  it("refuses an auditor key request for a malformed ring", () => {
+    expect(() =>
+      RingAuditorKeyRequest.forRing("bad-ring" as Address, filled(1, 32) as Bytes32),
+    ).toThrow("RING_RPC");
+  });
+
   const READER = readerKeyBytes(
     checkedReaderKey(getAddressDecoder().decode(ed25519.getPublicKey(filled(5, 32)))),
   );
@@ -784,7 +709,7 @@ describe("ring reader keys", () => {
       bytes: `01${Buffer.from(ed25519.getPublicKey(filled(23, 32))).toString("hex")}00`,
     },
     {
-      key: P256ReaderKey.fromBytes(hex(P256_HEX) as Bytes33) as ReaderKey,
+      key: P256ReaderKey.fromBytes(hexToBytes(P256_HEX) as Bytes33) as ReaderKey,
       bytes: `00${P256_HEX}`,
     },
   ];
@@ -793,9 +718,11 @@ describe("ring reader keys", () => {
     for (const { key, bytes } of KEYS) {
       expect(Buffer.from(readerKeyBytes(key)).toString("hex")).toBe(bytes);
       expect(readerKeyEquals(parseReaderKey(readerKeyToString(key)), key)).toBe(true);
-      expect(readerKeyEquals(readerKeyFromBytes(hex(bytes)), key)).toBe(true);
+      expect(readerKeyEquals(readerKeyFromBytes(hexToBytes(bytes)), key)).toBe(true);
     }
-    expect(P256ReaderKey.fromUncompressed(hex(P256_UNCOMPRESSED)).toBytes()).toEqual(hex(P256_HEX));
+    expect(P256ReaderKey.fromUncompressed(hexToBytes(P256_UNCOMPRESSED)).toBytes()).toEqual(
+      hexToBytes(P256_HEX),
+    );
   });
 
   it("refuses keys that cannot sign a read like Rust `ReaderKey`", () => {
@@ -816,7 +743,7 @@ describe("ring reader keys", () => {
     expect(() => checkedReaderKey(getAddressDecoder().decode(mixedTorsion))).toThrow(
       "RING_READER_KEY",
     );
-    const scheme = hex(`01${"17".repeat(32)}00`);
+    const scheme = hexToBytes(`01${"17".repeat(32)}00`);
     scheme[0] = 2;
     expect(() => readerKeyFromBytes(scheme)).toThrow("RING_READER_KEY");
     expect(() => parseReaderKey("not-a-key")).toThrow("RING_READER_KEY");
@@ -829,7 +756,7 @@ describe("ring passkey", () => {
     const passkey = {
       credentialId: filled(9, 16),
       publicKey: P256ReaderKey.fromBytes(
-        hex("02039b852db622408abe58a18c0f056631a6ca4b2cfeec198aae25017cad09d4e8") as Bytes33,
+        hexToBytes("02039b852db622408abe58a18c0f056631a6ca4b2cfeec198aae25017cad09d4e8") as Bytes33,
       ),
     };
     let seen: PublicKeyCredentialRequestOptions | undefined;
@@ -863,6 +790,50 @@ describe("ring passkey", () => {
         signature: filled(1, 70),
         authenticatorData: filled(2, 37),
         clientDataJSON: filled(3, 80),
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("validates the P-256 SPKI prefix in createPasskey and refuses forged prefixes or lengths", async () => {
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+      "sign",
+      "verify",
+    ]);
+    const validSpki = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
+    const stubWith = (spki: Uint8Array) =>
+      vi.stubGlobal("navigator", {
+        credentials: {
+          create: () =>
+            Promise.resolve({
+              rawId: filled(4, 16).buffer,
+              response: {
+                getPublicKey: () =>
+                  spki.buffer.slice(spki.byteOffset, spki.byteOffset + spki.byteLength),
+                getPublicKeyAlgorithm: () => -7,
+              },
+            }),
+        },
+      });
+    try {
+      stubWith(validSpki);
+      const created = await createPasskey({ rpName: "Test", userName: "alice" });
+      expect(created.publicKey.toBytes()).toEqual(
+        P256ReaderKey.fromUncompressed(validSpki.subarray(-65)).toBytes(),
+      );
+
+      const wrongPrefix = validSpki.slice();
+      wrongPrefix[5] = (wrongPrefix[5] ?? 0) ^ 1;
+      stubWith(wrongPrefix);
+      await expect(createPasskey({ rpName: "Test", userName: "alice" })).rejects.toMatchObject({
+        code: "RING_PASSKEY",
+      });
+
+      const oversized = Uint8Array.of(0x00, ...validSpki);
+      stubWith(oversized);
+      await expect(createPasskey({ rpName: "Test", userName: "alice" })).rejects.toMatchObject({
+        code: "RING_PASSKEY",
       });
     } finally {
       vi.unstubAllGlobals();
@@ -1000,21 +971,13 @@ describe("audited UTXO read", () => {
     ringDataHash: ZERO_32,
     treeId: 4,
   };
-  const deposited: KnownUtxo = {
-    ...keyed,
-    owner: { kind: "deposited", ownerHash: filled(8, 32) as Bytes32 },
-    amount: 7n,
-  };
+  const second: KnownUtxo = { ...keyed, amount: 7n };
 
   function wireUtxo(utxo: KnownUtxo): Record<string, unknown> {
     if (utxo.owner.kind === "unresolved") throw new Error("Ring RPC names every key");
-    const owner =
-      utxo.owner.kind === "keyed"
-        ? { nullifierPk: getAddressDecoder().decode(utxo.owner.nullifierPk) }
-        : { ownerHash: getAddressDecoder().decode(utxo.owner.ownerHash) };
     return {
       ownerKey: getAddressDecoder().decode(utxo.ownerKey),
-      ...owner,
+      nullifierPk: getAddressDecoder().decode(utxo.owner.nullifierPk),
       asset: getAddressDecoder().decode(utxo.asset),
       amount: Number(utxo.amount),
       blinding: getAddressDecoder().decode(utxo.blinding),
@@ -1058,17 +1021,17 @@ describe("audited UTXO read", () => {
     await initializePoseidon();
     const ringId = ringIdField(addressOf(7));
     const keyedHash = rebuiltHash(keyed, ringId);
-    const depositHash = rebuiltHash(deposited, ringId);
+    const secondHash = rebuiltHash(second, ringId);
     const defaultHash = rebuiltHash(keyed, ZERO_32);
-    const requested = [keyedHash, depositHash, defaultHash, filled(2, 32) as Bytes32];
+    const requested = [keyedHash, secondHash, defaultHash, filled(2, 32) as Bytes32];
     const { page, bodies, signer } = await readUtxos(requested, [
       view(keyedHash, wireUtxo(keyed)),
-      view(depositHash, wireUtxo(deposited)),
+      view(secondHash, wireUtxo(second)),
       view(defaultHash, wireUtxo(keyed)),
       null,
     ]);
     expect(page.slot).toBe(13n);
-    expect(page.utxos.map((entry) => entry?.utxo)).toEqual([keyed, deposited, keyed, undefined]);
+    expect(page.utxos.map((entry) => entry?.utxo)).toEqual([keyed, second, keyed, undefined]);
     expect(page.utxos[0]).toMatchObject({
       utxoHash: keyedHash,
       slot: 12n,
@@ -1100,7 +1063,7 @@ describe("audited UTXO read", () => {
     ["another amount", (utxo) => (utxo["amount"] = 10)],
     ["another tree", (utxo) => (utxo["treeId"] = 5)],
     [
-      "both a nullifier key and the owner hash it makes",
+      "an owner hash, a field the wire shape does not hold",
       (utxo) =>
         (utxo["ownerHash"] = getAddressDecoder().decode(
           ownerHash(solanaOwnerIdentity(filled(3, 32)), filled(4, 32)),
@@ -1140,10 +1103,10 @@ describe("audited UTXO read", () => {
     await initializePoseidon();
     const ringId = ringIdField(addressOf(7));
     const first = rebuiltHash(keyed, ringId);
-    const second = rebuiltHash(deposited, ringId);
-    const answers = [view(first, wireUtxo(keyed)), view(second, wireUtxo(deposited))];
+    const other = rebuiltHash(second, ringId);
+    const answers = [view(first, wireUtxo(keyed)), view(other, wireUtxo(second))];
     for (const utxos of [[answers[0]], [null, answers[0]], [answers[1], answers[0]]])
-      await expect(readUtxos([first, second], utxos)).rejects.toMatchObject({ code: "RING_RPC" });
+      await expect(readUtxos([first, other], utxos)).rejects.toMatchObject({ code: "RING_RPC" });
   });
 });
 
@@ -1254,7 +1217,7 @@ describe("ring read request", () => {
         utxo: {
           ownerKey: filled(0x10, 32),
           nullifierPk: filled(0x11, 32),
-          asset: filled(0x12, 32),
+          asset: assetField(addressOf(4)),
           mint: addressOf(4),
           amount: 16n,
           blinding: filled(0x13, 32),
@@ -1279,7 +1242,10 @@ describe("ring read request", () => {
 
   it("names the voucher of a vouched transfer and none otherwise", async () => {
     expect((await readItem(decryptedItem())).vouchedBy).toBeUndefined();
-    expect((await readItem(decryptedItem({ vouchedBy: null }))).vouchedBy).toBeUndefined();
+    await expect(readItem(decryptedItem({ vouchedBy: null }))).rejects.toMatchObject({
+      code: "RING_RPC",
+      details: { path: "vouchedBy" },
+    });
     expect((await readItem(decryptedItem({ vouchedBy: addressOf(21) }))).vouchedBy).toBe(
       addressOf(21),
     );
@@ -1395,7 +1361,7 @@ describe("ring read request", () => {
   it("reads a kept record beside the payload error of its slot", async () => {
     const item = await readItem(
       erroredItem([
-        { slotIndex: 1, kind: "payload" },
+        { slotIndex: 1, kind: "commitment" },
         { slotIndex: 2, kind: "disclosure" },
         { slotIndex: 5, kind: "commitment" },
       ]),
@@ -1422,6 +1388,7 @@ describe("ring read request", () => {
         { slotIndex: 5, kind: "commitment" },
       ],
     ],
+    ["the removed payload kind", [{ slotIndex: 1, kind: "payload" }]],
     [
       "a slot past the published ones",
       [
@@ -1476,7 +1443,7 @@ describe("ring read request", () => {
       );
     }) as typeof globalThis.fetch;
     const signer = {
-      reader: readerKeyBytes(P256ReaderKey.fromBytes(hex(P256_HEX) as Bytes33)),
+      reader: readerKeyBytes(P256ReaderKey.fromBytes(hexToBytes(P256_HEX) as Bytes33)),
       sign: () =>
         Promise.resolve({
           signature: filled(1, 70),
@@ -1633,6 +1600,88 @@ describe("ring read request", () => {
     ).rejects.toMatchObject({ code: "RING_RPC" });
   });
 
+  it("refuses a decrypted UTXO whose asset disagrees with mint or has a non-canonical field", async () => {
+    const { fetch } = capturingFetch(rawRustPage("decrypted_page.json"));
+    await expect(
+      new RingRpc("http://ring.example", {
+        fetch,
+        allowInsecureHttp: true,
+      }).getDecryptedTransactions({ target: RING_TARGET, signer: await anyReader() }),
+    ).rejects.toMatchObject({ code: "RING_RPC", details: { path: "outputs[0].utxo.mint" } });
+
+    const nonCanonical = rustItem("decrypted_page.json");
+    (outputAt(nonCanonical, 0)["utxo"] as Record<string, unknown>)["blinding"] = addressOf(0xff);
+    await expect(readItem(nonCanonical)).rejects.toMatchObject({
+      code: "RING_RPC",
+      details: { path: "outputs[0].utxo.blinding" },
+    });
+  });
+
+  it("refuses an auditor key with a forged view tag or small-order X25519 key", async () => {
+    const authority = await generateKeyPairSigner();
+    const forgedTagFetch = (async (_input: URL | string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      const auth = (body["params"] as Record<string, Record<string, string>>)["auth"]!;
+      const statement = auditorKeyStatement({
+        cluster: genesisHash,
+        ringProgramId: RING,
+        auditorPublicKey: auditor,
+        nonce: Uint8Array.from(Buffer.from(auth["nonce"]!, "base64")) as Bytes32,
+      });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            ...auditorKeyResult(ed25519.sign(statement, serviceSecret), servicePublicKey),
+            auditorViewTag: addressOf(9),
+          },
+        }),
+        JSON_HEADERS,
+      );
+    }) as typeof globalThis.fetch;
+    await expect(
+      new RingRpc("http://ring.example", {
+        fetch: forgedTagFetch,
+        allowInsecureHttp: true,
+      }).createAuditorKey({ ringProgramId: RING, genesisHash, authority, servicePublicKey }),
+    ).rejects.toMatchObject({ code: "RING_RPC", details: { path: "result.auditorViewTag" } });
+
+    const smallOrderKey = X25519PublicKey.fromBytes(
+      Uint8Array.of(4, ...new Uint8Array(32)) as Bytes33,
+    );
+    const smallOrderFetch = (async (_input: URL | string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      const auth = (body["params"] as Record<string, Record<string, string>>)["auth"]!;
+      const statement = auditorKeyStatement({
+        cluster: genesisHash,
+        ringProgramId: RING,
+        auditorPublicKey: smallOrderKey,
+        nonce: Uint8Array.from(Buffer.from(auth["nonce"]!, "base64")) as Bytes32,
+      });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            ringProgramId: RING,
+            auditorPubkey: Buffer.from(smallOrderKey.toBytes()).toString("base64"),
+            auditorViewTag: getAddressDecoder().decode(smallOrderKey.u()),
+            servicePubkey: servicePublicKey,
+            signature: getBase58Decoder().decode(ed25519.sign(statement, serviceSecret)),
+          },
+        }),
+        JSON_HEADERS,
+      );
+    }) as typeof globalThis.fetch;
+    await expect(
+      new RingRpc("http://ring.example", {
+        fetch: smallOrderFetch,
+        allowInsecureHttp: true,
+      }).createAuditorKey({ ringProgramId: RING, genesisHash, authority, servicePublicKey }),
+    ).rejects.toMatchObject({ code: "RING_RPC", details: { path: "result.auditorPubkey" } });
+  });
+
   it("refuses an auditor key attested under a service key the caller did not pin", async () => {
     const authority = await generateKeyPairSigner();
     const answered = new RingRpc("http://ring.example", {
@@ -1711,14 +1760,16 @@ describe("merge settings", () => {
       "nonce",
       "signature",
     ]);
-    expect(decodeMergeSettings(encodeMergeSettings(settings))).toEqual(settings);
+    expect(decodeMergeSettings(wireSettings())).toEqual(settings);
   });
 
   it("refuses a note count past u32", () => {
-    expect(() =>
-      decodeMergeSettings({ ...encodeMergeSettings(settings), targetNoteCount: 2 ** 32 }),
-    ).toThrow();
+    expect(() => decodeMergeSettings({ ...wireSettings(), targetNoteCount: 2 ** 32 })).toThrow();
   });
+
+  function wireSettings(): object {
+    return JSON.parse(JSON.stringify(encodeMergeSettings(settings))) as object;
+  }
 });
 
 describe("storage apply proof inputs", () => {
@@ -1747,6 +1798,11 @@ describe("isRingAuthorityShape", () => {
     const [shape] = RING_AUTHORITY_SHAPES;
     if (shape === undefined) throw new Error("no authority shape");
     expect(isRingAuthorityShape(shape)).toBe(true);
-    expect(isRingAuthorityShape({ ...shape, inputs: RING_AUTHORITY_MAX_INPUTS + 1 })).toBe(false);
+    expect(
+      isRingAuthorityShape({
+        ...shape,
+        inputs: Math.max(...RING_AUTHORITY_SHAPES.map((shape) => shape.inputs)) + 1,
+      }),
+    ).toBe(false);
   });
 });

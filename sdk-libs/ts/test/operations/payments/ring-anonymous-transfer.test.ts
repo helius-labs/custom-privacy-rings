@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { openingTotals } from "../../../src/protocol/membership/approval-totals.js";
 import {
   authorizeHiddenOwner,
@@ -33,7 +34,7 @@ import {
   associatedTokenAddress,
   splInterfaceWithBump,
 } from "@heliuslabs/spr/internal";
-import { buildRingPaymentTransaction, initializePoseidon } from "@heliuslabs/spr";
+import { buildRingPaymentTransaction, initializePoseidon, syncWallet } from "@heliuslabs/spr";
 import {
   SOL_INTERFACE,
   SPL_TOKEN_2022_PROGRAM_ID,
@@ -41,6 +42,7 @@ import {
   TransactWithdrawal,
   type Bytes31,
   type Bytes32,
+  type Bytes64,
 } from "@heliuslabs/spr/interface";
 import {
   NullifierKey,
@@ -72,7 +74,7 @@ import {
   ringIntentHash,
   type RingApprovalRequest,
 } from "../../../src/protocol/transaction/intent.js";
-import { ringProofCircuit } from "../../../src/rpc/prover/ring.js";
+import { ringProofCircuit } from "../../../src/protocol/proof/ring-proof-requests.js";
 import { ringCoSignerAddress, ringPolicyAddress } from "../../../src/protocol/pda/index.js";
 import { ringCircuitType } from "../../../src/protocol/proof/proving-keys.js";
 import { RingAddress, RingPaymentRequest } from "../../../src/crypto/keys/ring-address.js";
@@ -121,9 +123,8 @@ import {
   RingTransactData,
 } from "../../../src/protocol/transaction/transact.js";
 import {
-  bundleTag,
+  bootstrapSlotTag,
   deliveredSlotSecret,
-  recipientTag,
   slotTag,
 } from "../../../src/crypto/derivation/ring-stream.js";
 
@@ -140,6 +141,8 @@ import {
   checkFrameCounted,
   checkRingBlindings,
   expanded,
+  freshWalletTags,
+  indexedFrame,
   itemAt,
   noteInput,
   randomAddress,
@@ -150,6 +153,7 @@ import {
   type Fixture,
   type RingFixtureOptions,
 } from "../../helpers/ring-pipeline.js";
+import { ScanIndexer } from "../../helpers/ring-scan.js";
 import { type RingKeys } from "../../../src/state/ring-keys.js";
 import { openOutputSlot, openSealedDisclosure } from "../../../src/crypto/audit/ring-disclosure.js";
 import { x25519FromU } from "../../../src/crypto/keys/x25519.js";
@@ -161,10 +165,13 @@ import {
 import {
   MIN_REPLY_LEN,
   openReply,
-  openSenderBundle,
-  SENDER_BUNDLE_LEN,
+  sealNoReply,
   type ReplyMetadata,
 } from "../../../src/protocol/codec/anonymous-delivery.js";
+import { AnonymousWallet } from "../../../src/state/anonymous-wallet.js";
+import { syncRingWallet } from "../../../src/state/ring-sync.js";
+import { ViewingHistory, type TransferTags } from "../../../src/state/viewing-history.js";
+import { AnonymousPlan } from "../../../src/protocol/transaction/anonymous-plan.js";
 
 await initializePoseidon();
 
@@ -213,6 +220,8 @@ function rail(
     withdrawal?: TransactWithdrawal;
     /** False leaves the sender without a record address. */
     enrolled?: boolean;
+    /** The wallet's selection, an entry is refused without it. */
+    tags?: TransferTags;
   }>,
 ): AnonymousTransfer {
   const { fixture, sender } = input;
@@ -224,9 +233,17 @@ function rail(
     assets,
     ...(fixture.coSigner === undefined ? {} : { coSigners: [fixture.coSigner] }),
   });
-  return (
+  const signed = (
     input.withdrawal === undefined ? owner : owner.withWithdrawalAccounts(input.withdrawal)
   ).withAnonymousSigner(input.signer ?? signingKeySpendSigner(sender.signing));
+  return input.tags === undefined ? signed : signed.withTags(input.tags);
+}
+
+async function anonymousPayment() {
+  const fixture = await anonymousRing();
+  const sender = anonymousSender();
+  const bob = ShieldedKeypair.generate();
+  return { fixture, sender, bob, to: await addressOf(fixture, bob) };
 }
 
 async function addressOf(fixture: Fixture, owner: ShieldedKeypair): Promise<RingAddress> {
@@ -306,26 +323,16 @@ function openedBody(
   return { ...opened.record, data: payload ?? new Uint8Array() };
 }
 
-/** The amounts of the sender's change, each record sealed to its own key under a zero tag. */
+/** The amounts of the sender's change, each record sealed to its own key. */
 function changeAmounts(
+  fixture: Fixture,
   sender: ShieldedKeypair,
   data: RingTransactData,
   call: Fixture["sppCalls"][number],
 ): readonly bigint[] {
-  return data.outputs.flatMap((output, slot) =>
-    output.body.kind === "recipient" && output.ownerTag.every((byte) => byte === 0)
-      ? [openedBody(sender, data, call, slot).amount]
-      : [],
+  return bodyKinds(fixture, sender, data).flatMap((kind, slot) =>
+    kind === "change" ? [openedBody(sender, data, call, slot).amount] : [],
   );
-}
-
-function openedBundle(
-  sender: ShieldedKeypair,
-  data: RingTransactData,
-  call: Fixture["sppCalls"][number],
-) {
-  if (data.sender === undefined) throw new Error("no sender bundle");
-  return openSenderBundle(slotSecretOf(sender, data, call, data.outputs.length), data.sender.body);
 }
 
 /** `V_k` of each slot as the sender reads it back from the auditor stream its own key sealed. */
@@ -371,12 +378,16 @@ function tagOf(output: RingTransactData["outputs"][number] | undefined): Bytes32
   return output.ownerTag;
 }
 
-/** A zero-tag record is the sender's change, every other non-exit slot a recipient or a dummy. */
-function bodyKinds(data: RingTransactData): readonly string[] {
-  return data.outputs.map((output) =>
-    output.body.kind === "recipient" && output.ownerTag.every((byte) => byte === 0)
-      ? "change"
-      : output.body.kind,
+/** A record sealed to the sender's own key is its change, every other non-exit slot a recipient or a dummy. */
+function bodyKinds(
+  fixture: Fixture,
+  sender: ShieldedKeypair,
+  data: RingTransactData,
+): readonly string[] {
+  const own = bytesToHex(sender.shieldedAddress().viewingPublicKey.u());
+  const sealedTo = sentRecipientKeys(fixture, sender, data).map(bytesToHex);
+  return data.outputs.map((output, slot) =>
+    output.body.kind === "recipient" && sealedTo[slot] === own ? "change" : output.body.kind,
   );
 }
 
@@ -393,9 +404,7 @@ import { ringSpendTransfer } from "../../../src/operations/payments/ring-spend.j
 
 describe("anonymous ring payment", () => {
   it("carries a fresh digest its opening rebuilds in the frame and the request", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const to = await addressOf(fixture, ShieldedKeypair.generate());
+    const { fixture, sender, to } = await anonymousPayment();
     const prove = () =>
       rail({ fixture, sender, transfer: spend(fixture, sender) })
         .withExactApproval()
@@ -415,9 +424,7 @@ describe("anonymous ring payment", () => {
   });
 
   it("names a read cache and its selector, refuses a note it does not spend", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const to = await addressOf(fixture, ShieldedKeypair.generate());
+    const { fixture, sender, to } = await anonymousPayment();
     const anonymous = rail({ fixture, sender, transfer: spend(fixture, sender) }).withPayment({
       to,
       asset: SOL_MINT,
@@ -433,9 +440,7 @@ describe("anonymous ring payment", () => {
   });
 
   it("carries no digest and no opening unless asked", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const to = await addressOf(fixture, ShieldedKeypair.generate());
+    const { fixture, sender, to } = await anonymousPayment();
     const proven = await rail({ fixture, sender, transfer: spend(fixture, sender) })
       .withPayment({ to, asset: SOL_MINT, amount: 400n, reply: null })
       .prove(fixture.client);
@@ -443,11 +448,8 @@ describe("anonymous ring payment", () => {
     expect(proven.data.extensions.approvalTotals).toBeUndefined();
   });
 
-  it("publishes a zero tag on change, the slot secret tags on the payment and the bundle, the recipient opens its body and the auditor every hash", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const bob = ShieldedKeypair.generate();
-    const to = await addressOf(fixture, bob);
+  it("publishes random bytes on change and the recipient's bootstrap tag on the payment without a selection, the recipient opens its body and the auditor every hash", async () => {
+    const { fixture, sender, bob, to } = await anonymousPayment();
     const proven = await rail({
       fixture,
       sender,
@@ -463,16 +465,18 @@ describe("anonymous ring payment", () => {
     const { instruction, data, call } = await expanded(fixture, proven, "anonymous");
 
     expect(call.circuit.kind).toBe("ringAnonymous");
-    expect(bodyKinds(data)).toEqual(["change", "recipient"]);
+    expect(bodyKinds(fixture, sender.keypair, data)).toEqual(["change", "recipient"]);
     expect(data.entry).toBe(false);
     const [change, payment] = data.outputs;
     if (change === undefined || payment?.body.kind !== "recipient")
       throw new Error("no anonymous slots");
-    expect(change.ownerTag).toEqual(ZERO_KEY);
-    expect(payment.ownerTag).toEqual(slotTag(recipientTag(slotSecretOf(bob, data, call, 1))));
-    expect(data.sender?.tag).toEqual(
-      bundleTag(slotSecretOf(sender.keypair, data, call, data.outputs.length)),
+    // The note the wallet spends finds the change, its tag names no key.
+    expect(change.ownerTag).toEqual(slotTag(change.ownerTag));
+    expect(bytesToHex(change.ownerTag)).not.toBe(
+      bytesToHex(bootstrapSlotTag(sender.keypair.viewingPublicKey().u())),
     );
+    expect(bytesToHex(change.ownerTag)).not.toBe(bytesToHex(ZERO_KEY));
+    expect(payment.ownerTag).toEqual(bootstrapSlotTag(bob.viewingPublicKey().u()));
     expect(payment.record).toHaveLength(RING_RECORD_LEN);
     expect(payment.body.payload).toHaveLength(0);
     await checkAccounts(instruction, {
@@ -503,39 +507,136 @@ describe("anonymous ring payment", () => {
       ringProgramId: fixture.ringProgramId,
     });
     expect(note.hash(bob.nullifierPublicKey(), TREE_ID)).toEqual(payment.hash);
-    // The bundle carries the output seed alone, the sender reads each key from the stream.
-    expect(data.sender?.body).toHaveLength(SENDER_BUNDLE_LEN);
-    expect(openedBundle(sender.keypair, data, call).outputSeed).toHaveLength(32);
-    expect(changeAmounts(sender.keypair, data, call)).toEqual([9_600n]);
+    expect(changeAmounts(fixture, sender.keypair, data, call)).toEqual([9_600n]);
     expect(sentRecipientKeys(fixture, sender.keypair, data)).toEqual([
       sender.keypair.shieldedAddress().viewingPublicKey.u(),
       bob.shieldedAddress().viewingPublicKey.u(),
     ]);
-    expect(proven).not.toHaveProperty("viewingHistory");
   });
 
-  it("derives one tag per transfer key and never repeats it for a repeated recipient", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const to = await addressOf(fixture, ShieldedKeypair.generate());
-    const frame = async () => {
-      const proven = await rail({ fixture, sender, transfer: spend(fixture, sender) })
-        .withPayment({ to, asset: SOL_MINT, amount: 400n, reply: null })
-        .withPayment({ to, asset: SOL_MINT, amount: 300n, reply: null })
+  it("publishes the sender tag on change under the wallet's tags, each request's tag on its payment, and one recipient's bootstrap tag once in a frame", async () => {
+    const { fixture, sender, bob, to } = await anonymousPayment();
+    const frame = async (requestTags: readonly Bytes32[], tags?: TransferTags) => {
+      const requested = requestTags.map((requestTag) => ({ requestTag }));
+      const proven = await rail({
+        fixture,
+        sender,
+        transfer: spend(fixture, sender),
+        ...(tags === undefined ? {} : { tags }),
+      })
+        .withPayment({ to, asset: SOL_MINT, amount: 400n, reply: null, ...requested[0] })
+        .withPayment({ to, asset: SOL_MINT, amount: 300n, reply: null, ...requested[1] })
         .prove(fixture.client);
-      return (await expanded(fixture, proven, "anonymous")).data.outputs.slice(1, 3).map(tagOf);
+      const { data } = await expanded(fixture, proven, "anonymous");
+      return data.outputs.slice(0, 3).map(tagOf).map(bytesToHex);
     };
-    const [first, second] = await frame();
-    if (first === undefined || second === undefined) throw new Error("no slots");
-    expect(hex(first)).not.toBe(hex(second));
-    expect((await frame()).map(hex)).not.toContain(hex(first));
+    const bootstrap = bytesToHex(bootstrapSlotTag(bob.viewingPublicKey().u()));
+    // Equal tags would show two slots share an owner, one match returns the whole transaction.
+    const [, first, second] = await frame([]);
+    expect([first, second === bootstrap]).toEqual([bootstrap, false]);
+    const requests = [0x51, 0x52].map((byte) => new Uint8Array(32).fill(byte) as Bytes32);
+    const tags = await freshWalletTags(sender.keypair);
+    expect(await frame(requests, tags)).toEqual(
+      [tags.sender, ...requests.map(slotTag)].map(bytesToHex),
+    );
+  });
+
+  it("refuses an entry without the wallet's tags", async () => {
+    const { fixture, sender, to } = await anonymousPayment();
+    await expect(
+      rail({ fixture, sender, transfer: spend(fixture, sender, { ring: "default" }) })
+        .withPayment({ to, asset: SOL_MINT, amount: 400n, reply: null })
+        .prove(fixture.client),
+    ).rejects.toThrow(ringError("RING_SENDER_TAG_REQUIRED"));
+    noProofs(fixture);
+  });
+
+  it("refuses an entry under another key's tags and beside a co-owner's ring note without the sender tag", async () => {
+    const { fixture, sender, bob, to } = await anonymousPayment();
+    const payment = { to, asset: SOL_MINT, amount: 400n, reply: null };
+    await expect(
+      rail({
+        fixture,
+        sender,
+        transfer: spend(fixture, sender, { ring: "default" }),
+        tags: await freshWalletTags(bob),
+      })
+        .withPayment(payment)
+        .prove(fixture.client),
+    ).rejects.toThrow(ringError("RING_SENDER_TAG_REQUIRED"));
+    const coOwner = ShieldedKeypair.generate();
+    fixture.enroll(coOwner.shieldedAddress());
+    const transfer = ringSpendTransfer({
+      owner: sender.keypair.shieldedAddress(),
+      inputs: [
+        noteInput(sender.keypair, 5_000n),
+        noteInput(coOwner, 5_000n, fixture.ringProgramId),
+      ],
+      feePayer: fixture.authority,
+    });
+    transfer.withShape({ inputs: 2, outputs: 2 });
+    await expect(
+      rail({ fixture, sender, transfer })
+        .withCoOwner({
+          owner: coOwner.shieldedAddress().solanaAddress(),
+          nullifierKey: coOwner.nullifierKey(),
+        })
+        .withPayment(payment)
+        .prove(fixture.client),
+    ).rejects.toThrow(ringError("RING_SENDER_TAG_REQUIRED"));
+    noProofs(fixture);
+  });
+
+  it("finds an entry's change through its spend row, a core sync that reads the spend first leaves the ring sync none", async () => {
+    const { fixture, sender, to } = await anonymousPayment();
+    const spent = noteInput(sender.keypair, 10_000n);
+    const owner = sender.keypair.shieldedAddress();
+    await rail({
+      fixture,
+      sender,
+      transfer: new ConfidentialTransfer(owner, [spent], fixture.authority),
+      tags: await freshWalletTags(sender.keypair),
+    })
+      .withPayment({ to, asset: SOL_MINT, amount: 400n, reply: null })
+      .prove(fixture.client);
+    // The indexer answers no tag read, the spend of the held default-ring note returns the frame.
+    const indexer = new ScanIndexer();
+    indexer.publish(indexedFrame(fixture));
+    const holding = (): AnonymousWallet => {
+      const wallet = new Wallet({ identity: owner });
+      wallet._replace({
+        utxos: [
+          {
+            utxo: spent.utxo,
+            outputContext: { hash: spent.hash(), tree: TREE, treeId: TREE_ID, leafIndex: 0n },
+            nullifier: spent.nullifier(),
+            spent: false,
+          },
+        ],
+        transactions: [],
+        nullifiers: new Set(),
+      });
+      return AnonymousWallet.create(wallet, ViewingHistory.create(owner.viewingPublicKey, 0n));
+    };
+    const unspent = (ring: AnonymousWallet) =>
+      ring
+        .notes()
+        .filter((note) => !note.spent)
+        .map((note) => note.utxo.amount);
+    const read = { keys: walletKeys(sender.keypair), client: indexer.client() };
+    const first = holding();
+    await syncRingWallet({ wallet: first, ...read });
+    expect(indexer.ringReads).toEqual([]);
+    expect(unspent(first)).toEqual([9_600n]);
+    // A core sync that reads the spend first marks the note spent, `syncRingWallet` then reads no frame for it.
+    const late = holding();
+    await syncWallet({ wallet: late.wallet, ...read });
+    await syncRingWallet({ wallet: late, ...read });
+    expect(unspent(late)).toEqual([]);
   });
 
   it("leads with a zero SOL change when nothing returns to the sender", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const bob = ShieldedKeypair.generate();
-    const to = await addressOf(fixture, bob);
+    const { fixture, sender, to } = await anonymousPayment();
     const proven = await rail({
       fixture,
       sender,
@@ -549,18 +650,18 @@ describe("anonymous ring payment", () => {
       })
       .prove(fixture.client);
     const { data, call } = await expanded(fixture, proven, "anonymous");
-    expect(bodyKinds(data)[0]).toBe("change");
+    expect(bodyKinds(fixture, sender.keypair, data)[0]).toBe("change");
     const zero = itemAt(call.proofInputs.outputs, 0);
     expect([
       zero.amount,
       zero.asset,
-      hex(zero.ownerAddress?.toBytes() ?? new Uint8Array()),
-    ]).toEqual([0n, SOL_MINT, hex(sender.keypair.shieldedAddress().toBytes())]);
-    expect(changeAmounts(sender.keypair, data, call)).toEqual([0n]);
+      bytesToHex(zero.ownerAddress?.toBytes() ?? new Uint8Array()),
+    ]).toEqual([0n, SOL_MINT, bytesToHex(sender.keypair.shieldedAddress().toBytes())]);
+    expect(changeAmounts(fixture, sender.keypair, data, call)).toEqual([0n]);
     checkDisclosure(fixture, call, data);
   });
 
-  it("lists every slot in the sender bundle, an exit and a dummy under the zero key", async () => {
+  it("seals each slot to its reader's key, an exit to the auditor's, and tags a dummy with random bytes", async () => {
     const fixture = await anonymousRing();
     const sender = anonymousSender();
     const bob = ShieldedKeypair.generate();
@@ -576,7 +677,12 @@ describe("anonymous ring payment", () => {
     transfer.sendDefaultRing(outside.shieldedAddress(), SOL_MINT, 300n);
     const { data, call } = await expanded(fixture, await paying.prove(fixture.client), "anonymous");
 
-    expect(bodyKinds(data)).toEqual(["change", "recipient", "exit", "recipient"]);
+    expect(bodyKinds(fixture, sender.keypair, data)).toEqual([
+      "change",
+      "recipient",
+      "exit",
+      "recipient",
+    ]);
     expect(sentRecipientKeys(fixture, sender.keypair, data).slice(0, 3)).toEqual([
       sender.keypair.shieldedAddress().viewingPublicKey.u(),
       bob.shieldedAddress().viewingPublicKey.u(),
@@ -585,7 +691,7 @@ describe("anonymous ring payment", () => {
     const dummy = data.outputs[3];
     if (dummy?.body.kind !== "recipient") throw new Error("no dummy slot");
     expect(dummy.record).toHaveLength(RING_RECORD_LEN);
-    expect(hex(dummy.ownerTag)).not.toBe(hex(ZERO_KEY));
+    expect(bytesToHex(dummy.ownerTag)).not.toBe(bytesToHex(ZERO_KEY));
     expect(dummy.ownerTag).toEqual(slotTag(dummy.ownerTag));
     checkDisclosure(fixture, call, data);
   });
@@ -617,10 +723,7 @@ describe("anonymous ring payment", () => {
   });
 
   it("completes through a remote holder that forwards only port methods", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const bob = ShieldedKeypair.generate();
-    const to = await addressOf(fixture, bob);
+    const { fixture, sender, to } = await anonymousPayment();
     const local = walletKeys(sender.keypair);
     const called = new Set<string>();
     const track = <T>(name: string, value: T): T => {
@@ -636,7 +739,6 @@ describe("anonymous ring payment", () => {
       ringDeliverySecrets: (requests) =>
         track("ringDeliverySecrets", local.ringDeliverySecrets(requests)),
       listSalt: (ring) => track("listSalt", local.listSalt(ring)),
-      ringTagMatches: (frames) => track("ringTagMatches", local.ringTagMatches(frames)),
       viewTags: (requests) => track("viewTags", local.viewTags(requests)),
       prove: (inputs, context) => track("prove", local.prove(inputs, context)),
       proveMerge: (inputs, context) => track("proveMerge", local.proveMerge(inputs, context)),
@@ -659,6 +761,44 @@ describe("anonymous ring payment", () => {
     checkDisclosure(fixture, call, data);
     expect(call.authority).toBe(remote);
     expect([...called].sort()).toEqual(["address", "transactionKeys"]);
+  });
+});
+
+describe("anonymous plan tags", () => {
+  it("publishes each tag once in a frame and random bytes on a slot that would repeat one", () => {
+    const [sender, request] = [0x51, 0x52].map((byte) =>
+      slotTag(new Uint8Array(32).fill(byte) as Bytes32),
+    ) as [Bytes32, Bytes32];
+    const recipient = ShieldedKeypair.generate().viewingPublicKey();
+    const paid = (tag: Bytes32) =>
+      ({ kind: "payment", payment: { recipient, reply: null, tag } }) as const;
+    const change = { kind: "change" } as const;
+    const tags = AnonymousPlan.create()
+      .withSenderTag(sender)
+      .tags([
+        change,
+        change,
+        paid(sender),
+        paid(request),
+        paid(request),
+        { kind: "dummy" },
+        { kind: "exit" },
+      ]);
+    expect([tags[0], tags[3], tags[6]]).toEqual([sender, request, undefined]);
+    const published = tags.slice(0, 6).map((tag) => tag ?? ZERO_KEY);
+    expect(new Set(published.map(bytesToHex)).size).toBe(6);
+    expect(published).toEqual(published.map(slotTag));
+    // Without a sender tag no change slot names the wallet.
+    const [first, second] = AnonymousPlan.create().tags([change, change]);
+    expect(bytesToHex(first ?? ZERO_KEY)).not.toBe(bytesToHex(second ?? ZERO_KEY));
+  });
+
+  it("refuses a tag that is not 32 bytes", () => {
+    for (const length of [0, 8, 31, 33]) {
+      const tag = new Uint8Array(length) as Bytes32;
+      expect(() => slotTag(tag), `${length}`).toThrow();
+      expect(() => AnonymousPlan.create().withSenderTag(tag), `${length}`).toThrow();
+    }
   });
 });
 
@@ -701,7 +841,6 @@ describe("anonymous delivery slots", () => {
     );
 
     expect([data.nOut, data.outputs.length]).toEqual([4, 3]);
-    expect(data.sender?.body).toHaveLength(SENDER_BUNDLE_LEN);
     checkRingBlindings(call, data);
     const request = checkTransferProof(fixture, data);
     expect([request.outputCount, request.outputs.length]).toEqual([3, 4]);
@@ -718,7 +857,7 @@ describe("anonymous delivery slots", () => {
       await anonymous.prove(fixture.client),
       "anonymous",
     );
-    expect(bodyKinds(data)).toEqual(["change", "recipient"]);
+    expect(bodyKinds(fixture, sender.keypair, data)).toEqual(["change", "recipient"]);
     expect(itemAt(call.proofInputs.outputs, 0).ownerAddress?.toBytes()).toEqual(
       sender.keypair.shieldedAddress().toBytes(),
     );
@@ -739,8 +878,8 @@ describe("anonymous delivery slots", () => {
       await anonymous.prove(fixture.client),
       "anonymous",
     );
-    expect(bodyKinds(data)).toEqual(Array(4).fill("recipient"));
-    expect(changeAmounts(sender.keypair, data, call)).toEqual([]);
+    expect(bodyKinds(fixture, sender.keypair, data)).toEqual(Array(4).fill("recipient"));
+    expect(changeAmounts(fixture, sender.keypair, data, call)).toEqual([]);
     checkTransferProof(fixture, data);
   });
 
@@ -757,18 +896,23 @@ describe("anonymous delivery slots", () => {
     checkTransferProof(fixture, data);
   });
 
-  it("gives every body one reply length on any named reply, a dummy's bytes random", async () => {
+  it("gives every body one reply length on any named reply, the empty reply on a slot that names none and random bytes on a dummy", async () => {
     const sayer = ShieldedKeypair.generate();
     const build = async () => {
-      const { fixture, recipients, anonymous } = await paying([400n, 300n], {
+      const { fixture, sender, recipients, anonymous } = await paying([400n, 300n], {
         replies: [claim(sayer), null],
       });
       const shaped = anonymous.withShape({ inputs: 1, outputs: 4 });
       const expand = await expanded(fixture, await shaped.prove(fixture.client), "anonymous");
-      return { ...expand, recipients };
+      return { ...expand, fixture, sender, recipients };
     };
-    const { data, call, recipients } = await build();
-    expect(bodyKinds(data)).toEqual(["change", "recipient", "recipient", "recipient"]);
+    const { data, call, fixture, sender, recipients } = await build();
+    expect(bodyKinds(fixture, sender.keypair, data)).toEqual([
+      "change",
+      "recipient",
+      "recipient",
+      "recipient",
+    ]);
     const replies = replySlots(data);
     expect(data.replies?.length).toBeGreaterThanOrEqual(MIN_REPLY_LEN);
     // One reply per non-exit slot, the change's among them.
@@ -778,15 +922,23 @@ describe("anonymous delivery slots", () => {
     const opened = openReply(secret(itemAt(recipients, 0), 1), itemAt(replies, 1));
     expect(opened?.claimed.ownerKey).toEqual(sayer.shieldedAddress().signingPublicKey.ed25519());
     expect(opened?.claimed.viewingKey.u()).toEqual(sayer.shieldedAddress().viewingPublicKey.u());
-    // The slot that names none and the dummy hold random bytes, no reply opens from them.
-    expect(openReply(secret(itemAt(recipients, 1), 2), itemAt(replies, 2))).toBeUndefined();
+    // Random bytes on a slot its owner opens would decode as a reply by chance.
+    for (const [slot, owner] of [
+      [0, sender.keypair],
+      [2, itemAt(recipients, 1)],
+    ] as const) {
+      const sealed = itemAt(replies, slot);
+      expect(sealed, String(slot)).toEqual(sealNoReply(secret(owner, slot), sealed.length));
+      expect(openReply(secret(owner, slot), sealed), String(slot)).toBeUndefined();
+    }
+    // No owner opens the dummy.
     expect(itemAt(replies, 3).some((byte) => byte !== 0)).toBe(true);
     const again = await build();
     expect(replySlots(again.data)[3]).not.toEqual(replies[3]);
   });
 
-  it("carries random reply bytes on a change slot, no reply opens from them", async () => {
-    const { fixture, anonymous } = await paying([400n], {
+  it("gives the change slot reply bytes in a frame of one replied payment", async () => {
+    const { fixture, sender, anonymous } = await paying([400n], {
       replies: [claim(ShieldedKeypair.generate())],
     });
     const { data, call } = await expanded(
@@ -794,7 +946,7 @@ describe("anonymous delivery slots", () => {
       await anonymous.prove(fixture.client),
       "anonymous",
     );
-    expect(bodyKinds(data)).toEqual(["change", "recipient"]);
+    expect(bodyKinds(fixture, sender.keypair, data)).toEqual(["change", "recipient"]);
     expect(replySlots(data)).toHaveLength(2);
     expect(call.proofInputs.externalData.outputs[0]?.data).toBeDefined();
   });
@@ -872,7 +1024,7 @@ describe("anonymous ring exits and entries", () => {
     const proven = await rail({ fixture, sender, transfer }).prove(fixture.client);
     const { data, call } = await expanded(fixture, proven, "anonymous");
 
-    expect(bodyKinds(data)).toEqual(["change", "exit"]);
+    expect(bodyKinds(fixture, sender.keypair, data)).toEqual(["change", "exit"]);
     checkTransferProof(fixture, data);
     checkDisclosure(fixture, call, data);
     const exit = data.outputs[1];
@@ -891,13 +1043,13 @@ describe("anonymous ring exits and entries", () => {
   });
 
   it("spends a default-ring note under the entry key, every input opened in full", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const to = await addressOf(fixture, ShieldedKeypair.generate());
+    const { fixture, sender, to } = await anonymousPayment();
+    const tags = await freshWalletTags(sender.keypair);
     const proven = await rail({
       fixture,
       sender,
       transfer: spend(fixture, sender, { ring: "default" }),
+      tags,
     })
       .withPayment({
         to,
@@ -909,6 +1061,11 @@ describe("anonymous ring exits and entries", () => {
     const { data, call } = await expanded(fixture, proven, "anonymous");
 
     expect(data.entry).toBe(true);
+    // A core sync that reads the spend first leaves only the sender tag to find the change.
+    expect(data.outputs.slice(0, 2).map(tagOf)).toEqual([
+      tags.sender,
+      bootstrapSlotTag(to.recipient.viewingPublicKey.u()),
+    ]);
     // Input byte bit 7 names the entry key.
     expect((RingTransactData.encode(data)[2] ?? 0) & 0x80).toBe(0x80);
     checkTransferProof(fixture, data);
@@ -920,9 +1077,8 @@ describe("anonymous ring exits and entries", () => {
   });
 
   it("counts an entry's default owner tag, its setup instructions and fee before approval and any proof", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const to = await addressOf(fixture, ShieldedKeypair.generate());
+    const { fixture, sender, to } = await anonymousPayment();
+    const tags = await freshWalletTags(sender.keypair);
     await checkFrameCounted(fixture, {
       payer: fixture.authority,
       prove: (approval) =>
@@ -930,6 +1086,7 @@ describe("anonymous ring exits and entries", () => {
           fixture,
           sender,
           transfer: spend(fixture, sender, { ring: "default" }),
+          tags,
         })
           .withPayment({
             to,
@@ -961,7 +1118,12 @@ describe("anonymous ring exits and entries", () => {
       fixture.authority,
     );
     const to = await addressOf(fixture, ShieldedKeypair.generate());
-    const proven = await rail({ fixture, sender, transfer })
+    const proven = await rail({
+      fixture,
+      sender,
+      transfer,
+      tags: await freshWalletTags(sender.keypair),
+    })
       .withPayment({ to, asset: SOL_MINT, amount: 400n, reply: null })
       .prove(fixture.client);
     const { data, call } = await expanded(fixture, proven, "anonymous");
@@ -1072,9 +1234,9 @@ describe("anonymous ring exits and entries", () => {
     const identity = coOwner.shieldedAddress().signingPublicKey.ownerProofInputHash();
     expect(bindingSigners(request)).toEqual([identity]);
     // The rows ascend as field integers.
-    expect(request.rows.slice(0, 2).map(hex)).toEqual(
+    expect(request.rows.slice(0, 2).map(bytesToHex)).toEqual(
       [sender.keypair.shieldedAddress().signingPublicKey.ownerProofInputHash(), identity]
-        .map(hex)
+        .map(bytesToHex)
         .sort(),
     );
     checkDisclosure(fixture, call, data);
@@ -1114,7 +1276,12 @@ describe("anonymous ring exits and entries", () => {
       });
       transfer.withShape({ inputs: 2, outputs: 2 });
       const to = await addressOf(fixture, ShieldedKeypair.generate());
-      const proven = await rail({ fixture, sender, transfer })
+      const proven = await rail({
+        fixture,
+        sender,
+        transfer,
+        tags: await freshWalletTags(sender.keypair),
+      })
         .withCoOwner({
           owner: coOwner.shieldedAddress().solanaAddress(),
           nullifierKey: coOwner.nullifierKey(),
@@ -1163,9 +1330,11 @@ describe("anonymous ring exits and entries", () => {
       feePayer: fixture.authority,
     });
     transfer.withShape({ inputs: 2, outputs: 2 });
-    await expect(rail({ fixture, sender, transfer }).prove(fixture.client)).rejects.toThrow(
-      ringError("RING_MISSING_CO_OWNER_KEY", { index: 1 }),
-    );
+    await expect(
+      rail({ fixture, sender, transfer, tags: await freshWalletTags(sender.keypair) }).prove(
+        fixture.client,
+      ),
+    ).rejects.toThrow(ringError("RING_MISSING_CO_OWNER_KEY", { index: 1 }));
     noProofs(fixture);
   });
 
@@ -1186,10 +1355,7 @@ describe("anonymous ring exits and entries", () => {
 
   describe("a payment carrying data", () => {
     const pay = async (data: NoteData) => {
-      const fixture = await anonymousRing();
-      const sender = anonymousSender();
-      const bob = ShieldedKeypair.generate();
-      const to = await addressOf(fixture, bob);
+      const { fixture, sender, bob, to } = await anonymousPayment();
       const proven = await rail({ fixture, sender, transfer: spend(fixture, sender) })
         .withPayment({ to, asset: SOL_MINT, amount: 400n, reply: null, data })
         .prove(fixture.client);
@@ -1229,10 +1395,7 @@ describe("anonymous ring exits and entries", () => {
     });
 
     it("keeps a payment's data on its slot past an exit", async () => {
-      const fixture = await anonymousRing();
-      const sender = anonymousSender();
-      const bob = ShieldedKeypair.generate();
-      const to = await addressOf(fixture, bob);
+      const { fixture, sender, bob, to } = await anonymousPayment();
       const transfer = spend(fixture, sender);
       const leaving = ShieldedKeypair.generate();
       fixture.enroll(leaving.shieldedAddress());
@@ -1251,9 +1414,7 @@ describe("anonymous ring exits and entries", () => {
     });
 
     it("refuses application bytes under a zero hash before any proof", async () => {
-      const fixture = await anonymousRing();
-      const sender = anonymousSender();
-      const to = await addressOf(fixture, ShieldedKeypair.generate());
+      const { fixture, sender, to } = await anonymousPayment();
       const built = rail({ fixture, sender, transfer: spend(fixture, sender) });
       expect(() =>
         built.withPayment({
@@ -1274,10 +1435,7 @@ describe("anonymous ring exits and entries", () => {
   });
 
   it("refuses a recipient viewing key off its record", async () => {
-    const fixture = await anonymousRing();
-    const sender = anonymousSender();
-    const bob = ShieldedKeypair.generate();
-    const to = await addressOf(fixture, bob);
+    const { fixture, sender, bob, to } = await anonymousPayment();
     const enrolledElsewhere = bob.shieldedAddress();
     fixture.enroll(
       ShieldedAddress.fromPublicKeys(
@@ -1340,19 +1498,33 @@ describe("anonymous ring exits and entries", () => {
     noProofs(fixture);
   });
 
-  it("seals every change output to the sender's own key under a zero tag", async () => {
+  it("seals every change output to the sender's own key and publishes the sender tag on the first alone", async () => {
     const fixture = await anonymousRing();
     const sender = anonymousSender();
     const transfer = spend(fixture, sender);
     transfer.send(sender.keypair.shieldedAddress(), SOL_MINT, 100n);
     transfer.send(sender.keypair.shieldedAddress(), SOL_MINT, 200n);
-    const proven = await rail({ fixture, sender, transfer }).prove(fixture.client);
+    const tags = await freshWalletTags(sender.keypair);
+    const proven = await rail({ fixture, sender, transfer, tags }).prove(fixture.client);
     const { data, call } = await expanded(fixture, proven, "anonymous");
-    expect(bodyKinds(data).slice(0, 3)).toEqual(["change", "change", "change"]);
-    expect(changeAmounts(sender.keypair, data, call).toSorted()).toEqual([100n, 200n, 9_700n]);
+    expect(bodyKinds(fixture, sender.keypair, data).slice(0, 3)).toEqual([
+      "change",
+      "change",
+      "change",
+    ]);
+    expect(changeAmounts(fixture, sender.keypair, data, call).toSorted()).toEqual([
+      100n,
+      200n,
+      9_700n,
+    ]);
     expect(sentRecipientKeys(fixture, sender.keypair, data).slice(0, 3)).toEqual(
       Array(3).fill(sender.keypair.shieldedAddress().viewingPublicKey.u()),
     );
+    // Equal tags on two slots would link the slots the sender keeps.
+    const published = data.outputs.slice(0, 3).map(tagOf).map(bytesToHex);
+    expect(published[0]).toBe(bytesToHex(tags.sender));
+    expect(published.slice(1)).not.toContain(bytesToHex(tags.sender));
+    expect(new Set(published).size).toBe(3);
   });
 
   it("refuses change outputs past the transaction's output count before any proof", async () => {
@@ -1469,6 +1641,20 @@ describe("anonymous ring signer", () => {
       }).prove(ring.client),
       "RING_ANONYMOUS_SIGNER_MISMATCH",
     );
+    const validSigner = signingKeySpendSigner(sender.signing);
+    const badSigRing = await anonymousRing();
+    await expect(
+      rail({
+        fixture: badSigRing,
+        sender,
+        transfer: spend(badSigRing, sender),
+        signer: {
+          publicKey: () => validSigner.publicKey(),
+          sign: async () => new Uint8Array(63) as unknown as Bytes64,
+        } as AnonymousSpendSigner,
+      }).prove(badSigRing.client),
+    ).rejects.toThrow(ringError("RING_INVALID_LENGTH"));
+    expect(badSigRing.sppCalls).toHaveLength(0);
     await refused(
       ring,
       rail({
@@ -1607,6 +1793,11 @@ describe("anonymous ring relay", () => {
       nullifiers: new Set(),
     });
     const requests: RingApprovalRequest[] = [];
+    const recipient = ShieldedKeypair.generate();
+    const tags = await freshWalletTags(sender.keypair);
+    // A spend that may take no ring note proves under the wallet's selection alone.
+    const tagged =
+      input.entry === true || input.ring === "default" || input.defaultNotes !== undefined;
     const params = {
       client: recordReads(fixture),
       ringProgramId: fixture.ringProgramId,
@@ -1622,6 +1813,7 @@ describe("anonymous ring relay", () => {
         nullifierKey: sender.keypair.nullifierKey(),
         signer: signingKeySpendSigner(sender.signing),
         reply: null,
+        ...(tagged ? { tags } : {}),
         ...(input.ownerExposure === undefined ? {} : { ownerExposure: input.ownerExposure }),
       },
     };
@@ -1632,14 +1824,14 @@ describe("anonymous ring relay", () => {
           ? prepareRingWithdrawalRelay({ ...params, recipient: randomAddress() })
           : prepareRingTransferRelay({
               ...params,
-              recipient: await addressOf(fixture, ShieldedKeypair.generate()),
+              recipient: await addressOf(fixture, recipient),
               ...(input.ring === "default"
                 ? { inputs: "default" as const }
                 : input.defaultNotes === undefined
                   ? {}
                   : { inputs: "ring-or-default" as const }),
             });
-    return { fixture, requests, relay, params, sender };
+    return { fixture, requests, relay, params, sender, tags };
   }
 
   /** The client the relay stages with, every record read counted. */
@@ -1691,7 +1883,7 @@ describe("anonymous ring relay", () => {
   /** The inline owner tag of every output the payload publishes. */
   async function publishedTags(relay: PreparedRingRelay): Promise<readonly string[]> {
     return (await payload(relay)).externalData.outputs.map((output) =>
-      output.ownerTag.kind === "inline" ? hex(output.ownerTag.value) : "",
+      output.ownerTag.kind === "inline" ? bytesToHex(output.ownerTag.value) : "",
     );
   }
 
@@ -1777,7 +1969,7 @@ describe("anonymous ring relay", () => {
     });
 
     it("proves the 15 change in the ring, owned by the sender, from another payer", async () => {
-      const { fixture, params, relay, sender } = await anonymousSpend({
+      const { fixture, params, relay, sender, tags } = await anonymousSpend({
         notes: 0,
         amount: 25n,
         defaultNotes: [40n, 40n],
@@ -1789,7 +1981,7 @@ describe("anonymous ring relay", () => {
       await createRingEntrySubmission({
         ...plain,
         feePayer: payer.address,
-        anonymous: { signer: anonymous.signer, reply: anonymous.reply },
+        anonymous: { signer: anonymous.signer, reply: anonymous.reply, tags },
       });
       const outputs = fixture.sppCalls.at(-1)?.proofInputs.outputs ?? [];
       expect(entered(outputs, sender)).toEqual(
@@ -1917,22 +2109,60 @@ describe("anonymous ring relay", () => {
     expect(fixture.sppCalls.map((call) => call.circuit.kind)).toEqual(["ringAnonymous"]);
   });
 
-  it("takes fresh tags on a second relay, a reply teaches no state", async () => {
+  it("relays fresh random bytes on change and the recipient's bootstrap tag without a selection, a reply teaches no state", async () => {
     const { fixture, params, sender, relay } = await anonymousSpend({
       notes: 3,
       amount: 5n,
     });
     await relay;
     const to = await addressOf(fixture, ShieldedKeypair.generate());
-    const first = await prepareRingTransferRelay({
-      ...params,
-      recipient: to,
-      anonymous: { ...params.anonymous, reply: claim(sender.keypair) },
+    const first = await publishedTags(
+      await prepareRingTransferRelay({
+        ...params,
+        recipient: to,
+        anonymous: { ...params.anonymous, reply: claim(sender.keypair) },
+      }),
+    );
+    const second = await publishedTags(
+      await prepareRingTransferRelay({ ...params, recipient: to }),
+    );
+    const bootstrap = bytesToHex(bootstrapSlotTag(to.recipient.viewingPublicKey.u()));
+    expect([first[1], second[1]]).toEqual([bootstrap, bootstrap]);
+    expect(first[0]).not.toBe(second[0]);
+  });
+
+  it("relays a request payment under the request's tag and a bare address payment under the bootstrap tag without the wallet's tags, the sender tag on change with them", async () => {
+    const { fixture, params, sender, relay } = await anonymousSpend({ notes: 3, amount: 5n });
+    await relay;
+    const { amount: _amount, ...spend } = params;
+    const to = await addressOf(fixture, ShieldedKeypair.generate());
+    const request = new RingPaymentRequest({
+      address: await addressOf(fixture, ShieldedKeypair.generate()),
+      tag: new Uint8Array(32).fill(0x5a) as Bytes32,
     });
-    const second = await prepareRingTransferRelay({ ...params, recipient: to });
-    expect((await publishedTags(first))[0]).toBe(hex(ZERO_KEY));
-    expect((await publishedTags(second))[0]).toBe(hex(ZERO_KEY));
-    expect((await publishedTags(first))[1]).not.toBe((await publishedTags(second))[1]);
+    const published = async (anonymous: typeof params.anonymous) => {
+      const relayed = await prepareRingTransferRelay({
+        ...spend,
+        payments: [
+          { recipient: to, amount: 2n },
+          { recipient: request, amount: 3n },
+        ],
+        anonymous,
+      });
+      return (await publishedTags(relayed)).slice(0, 3);
+    };
+    const paid = [
+      bootstrapSlotTag(to.recipient.viewingPublicKey.u()),
+      slotTag(request.tag as Bytes32),
+    ].map(bytesToHex);
+    const tags = await freshWalletTags(sender.keypair);
+    const [change, ...untagged] = await published(params.anonymous);
+    expect(untagged).toEqual(paid);
+    expect(change).not.toBe(bytesToHex(tags.sender));
+    expect(await published({ ...params.anonymous, tags })).toEqual([
+      bytesToHex(tags.sender),
+      ...paid,
+    ]);
   });
 
   it("pays a request and refuses one the payment contradicts before approval", async () => {
@@ -2631,7 +2861,7 @@ describe("anonymous entry key bound", () => {
       fixture.authority,
     );
     const to = await addressOf(fixture, ShieldedKeypair.generate());
-    return rail({ fixture, sender, transfer })
+    return rail({ fixture, sender, transfer, tags: await freshWalletTags(sender.keypair) })
       .withPayment({
         to,
         asset: SOL_MINT,
@@ -2658,10 +2888,6 @@ describe("anonymous entry key bound", () => {
     noProofs(fixture);
   });
 });
-
-function hex(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("hex");
-}
 
 describe("ring payment adapters", () => {
   type Options = Readonly<{
@@ -2712,7 +2938,11 @@ describe("ring payment adapters", () => {
     const ring =
       options.ring === "confidential"
         ? ownerRingTransfers(input)
-        : anonymousRingTransfers({ ...input, payees: options.payee === "unknown" ? [] : [to] });
+        : anonymousRingTransfers({
+            ...input,
+            payees: options.payee === "unknown" ? [] : [new RingPaymentRequest({ address: to })],
+            tags: await freshWalletTags(sender.keypair),
+          });
     const owner = sender.keypair.shieldedAddress().solanaAddress();
     const proved = buildRingPaymentTransaction({
       client,

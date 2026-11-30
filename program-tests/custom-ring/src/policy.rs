@@ -15,12 +15,6 @@ use custom_ring_interface::{
     tracking::TrackingRegistry,
     RecordWriteData, RingPolicy, WriteRecordsIxData,
 };
-use custom_ring_sdk::{
-    CustomRing, CustomRingTransfer, CustomRingTransferInput, DepositAsset, DepositRecipient,
-    Enroll, EnrollBatch, EnrollmentRead, InitializeStorage, PrivateStorageWrite,
-    ProvenRingTransfer, RingDeposit, RingDepositReceipt, RingError, SaltedOwnerWrite,
-    StorageApplyProof, UpdateStorage,
-};
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signature::Signature;
@@ -32,7 +26,10 @@ use spr_transaction::{instructions::transact::ConfidentialTransaction, Utxo};
 use zolana_ring_client::{
     records::{owner_record_key, storage_apply_proof_inputs},
     rpc::SubmitEnrollmentRequest,
-    RegisteredKeys, RingIndexer, TrackingLeaf,
+    CustomRing, CustomRingTransfer, CustomRingTransferInput, DepositAsset, DepositRecipient,
+    Enroll, EnrollBatch, EnrollmentRead, InitializeStorage, ListWriteData, PrivateStorageWrite,
+    ProvenRingTransfer, RegisteredKeys, RingDeposit, RingDepositReceipt, RingError, RingIndexer,
+    SaltedOwnerWrite, StorageApplyProof, TrackingLeaf, UpdateStorage,
 };
 use zolana_ring_indexer::rpc::{GetStorageApplyProofInputsRequest, StorageWriteView};
 use zolana_ring_keys::ListSaltHolder;
@@ -40,8 +37,9 @@ use zolana_ring_policy::{
     ListChange, ListId, ListSet, Member, MintPolicy, Rule, RuleTable, Subject,
 };
 
-use crate::shared::{
-    custom_ring_program_id, send, setup_with_extra_rings, RegisterRing, TestEnv, Tier,
+use crate::{
+    ring_wallet::fresh_wallet_tags,
+    shared::{custom_ring_program_id, send, setup_with_extra_rings, RegisterRing, TestEnv, Tier},
 };
 
 pub const DEPOSIT: u64 = 1_000_000_000;
@@ -128,23 +126,21 @@ impl RingNotes<'_> {
     /// A separate depositor keeps an anonymous owner out of public signatures.
     pub fn deposit_from(self, payer: &(dyn Signer + Sync)) -> Result<Vec<Utxo>> {
         let recipient = DepositRecipient::Confidential(self.owner.shielded_address()?);
-        self.deposit_to(recipient, payer)
+        self.land_each(&self.deposit_with(recipient, payer))
     }
 
-    /// Notes of the owner's hidden identity on an anonymous ring, each a payment its sync finds.
+    /// Notes of the owner's hidden identity on an anonymous ring, each under the owner's first sender tag.
     pub fn deposit_hidden_from(self, payer: &(dyn Signer + Sync)) -> Result<Vec<Utxo>> {
         let recipient = DepositRecipient::Anonymous { keys: self.owner };
-        self.deposit_to(recipient, payer)
+        let tags = fresh_wallet_tags(self.owner)?;
+        self.land_each(&RingDeposit {
+            tags: Some(&tags),
+            ..self.deposit_with(recipient, payer)
+        })
     }
 
-    fn deposit_to(
-        self,
-        recipient: DepositRecipient<'_>,
-        payer: &(dyn Signer + Sync),
-    ) -> Result<Vec<Utxo>> {
-        (0..self.count)
-            .map(|_| self.land(&self.deposit_with(recipient, payer)))
-            .collect()
+    fn land_each(&self, deposit: &RingDeposit<'_>) -> Result<Vec<Utxo>> {
+        (0..self.count).map(|_| self.land(deposit)).collect()
     }
 
     fn deposit_with<'d>(
@@ -162,6 +158,7 @@ impl RingNotes<'_> {
             cosigner: None,
             // The salt the owner enrolled under, a salted list refuses an enrolled recipient with none.
             list_salt: self.owner.list_salt(&self.ring.program_id()).ok(),
+            tags: None,
         }
     }
 
@@ -192,9 +189,10 @@ pub struct PolicyTransfer<'a> {
 
 impl PolicyTransfer<'_> {
     pub fn prove(self, client: &Zolana) -> Result<ProvenRingTransfer, RingError> {
-        let tree_id = self
-            .env
-            .run(custom_ring_sdk::tree_id(client.as_async(), self.env.tree))?;
+        let tree_id = self.env.run(zolana_ring_client::tree_id(
+            client.as_async(),
+            self.env.tree,
+        ))?;
         let hash = self.note.hash(
             &self.sender.nullifier_key.pubkey()?,
             &[0; 32],
@@ -297,15 +295,16 @@ impl RegistryWrite<'_> {
     pub fn send(self) -> Result<()> {
         let env = self.env;
         let list = ListSet::single(self.list_id);
-        let lists = match self.present {
-            true => ListChange {
+        let lists = if self.present {
+            ListChange {
                 set: list,
                 clear: ListSet::EMPTY,
-            },
-            false => ListChange {
+            }
+        } else {
+            ListChange {
                 set: ListSet::EMPTY,
                 clear: list,
-            },
+            }
         }
         .check()?;
         let write = RecordWriteData {
@@ -605,9 +604,10 @@ impl StorageRecords<'_> {
                 Ok(response) => response,
                 Err(error) => {
                     let error = RingError::from(error);
-                    return match error.is_projection_lag() {
-                        true => Ok(Probe::Retry(error.into())),
-                        false => Err(error.into()),
+                    return if error.is_projection_lag() {
+                        Ok(Probe::Retry(error.into()))
+                    } else {
+                        Err(error.into())
                     };
                 }
             };
@@ -617,16 +617,17 @@ impl StorageRecords<'_> {
             let state = StorageRegistry::decode(&account.owner, &account.data)
                 .ok_or_else(|| anyhow::anyhow!("the ring's records are not a storage registry"))?;
             Ok(
-                match inputs.old_root == state.newest().hash
+                if inputs.old_root == state.newest().hash
                     && inputs.old_next_index == state.next_index()
                 {
-                    true => Probe::Ready((response, inputs, state)),
-                    false => Probe::NotYet,
+                    Probe::Ready((response, inputs, state))
+                } else {
+                    Probe::NotYet
                 },
             )
         })?;
-        let (apply, tracking_revision) = match owners.is_empty() {
-            true => (
+        let (apply, tracking_revision) = if owners.is_empty() {
+            (
                 env.run(
                     StorageApplyProof {
                         inputs: &inputs,
@@ -636,20 +637,19 @@ impl StorageRecords<'_> {
                     .prove(env.client.ring_client()),
                 )?,
                 None,
-            ),
-            false => {
-                let proven = env.run(
-                    PrivateStorageWrite {
-                        ring: self.ring,
-                        inputs: &inputs,
-                        registry: &state,
-                        asset_writes: &[],
-                        owners,
-                    }
-                    .prove(env.client.ring_client()),
-                )?;
-                (proven.apply, Some(proven.tracking_revision))
-            }
+            )
+        } else {
+            let proven = env.run(
+                PrivateStorageWrite {
+                    ring: self.ring,
+                    inputs: &inputs,
+                    registry: &state,
+                    asset_writes: &[],
+                    owners,
+                }
+                .prove(env.client.ring_client()),
+            )?;
+            (proven.apply, Some(proven.tracking_revision))
         };
         let update = UpdateStorage {
             authority,
@@ -657,8 +657,8 @@ impl StorageRecords<'_> {
             tracking_registry: state.tracking_registry,
             data: StorageUpdateIxData {
                 revision: Revision::from(response.revision),
-                writes: self.writes,
-                asset_writes: Vec::new(),
+                writes: &self.writes,
+                asset_writes: &[],
                 tracking_revision,
                 apply: &apply,
             },

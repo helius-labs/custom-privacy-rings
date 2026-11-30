@@ -2,11 +2,11 @@
 
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use custom_ring_interface::RingRole;
-use custom_ring_sdk::{
-    ClearCoSigner, CoSignScope, CustomRingCoSigner, RingRegistration, SetCoSigner, SetDelegate,
-};
 use solana_address::Address;
 use spr_keypair::X25519Keypair;
+use zolana_ring_client::{
+    ClearCoSigner, CoSignScope, CustomRingCoSigner, RingRegistration, SetCoSigner, SetDelegate,
+};
 use zolana_ring_policy::ListId;
 
 use crate::{
@@ -218,9 +218,10 @@ pub fn pause(ctx: &Context, paused: bool) -> Result<()> {
         (false, _) => {
             let payer = ctx.funded_authority()?;
             let pauser = ctx.role_signer(RingRole::Pauser)?;
-            let set = match paused {
-                true => ctx.ring.pause(pauser.address())?,
-                false => ctx.ring.resume(pauser.address())?,
+            let set = if paused {
+                ctx.ring.pause(pauser.address())?
+            } else {
+                ctx.ring.resume(pauser.address())?
             };
             ctx.send_operator(
                 Operators {
@@ -234,12 +235,13 @@ pub fn pause(ctx: &Context, paused: bool) -> Result<()> {
     };
     line("spp ring", outcome);
     let program = ctx.ring.program_id();
-    match paused {
-        true => ui::heading(
+    if paused {
+        ui::heading(
             icon::PAUSE,
             &format!("ring {program} refuses every operation"),
-        ),
-        false => ui::heading(icon::RESUME, &format!("ring {program} is open")),
+        );
+    } else {
+        ui::heading(icon::RESUME, &format!("ring {program} is open"));
     }
     Ok(())
 }

@@ -18,9 +18,11 @@ import {
   encodeBase58,
   equalBytes,
   meta,
+  signerAddress,
   solanaOwnerIdentity,
   treeAddress,
   ZERO_32,
+  type SettlementTransfer,
   type SignerAccount,
 } from "@heliuslabs/spr/internal";
 import { type RingProver } from "../../rpc/ports.js";
@@ -41,13 +43,16 @@ import type { RingTransactInstructionData } from "../../protocol/proof/circuit.j
 import type { ProvenAnonymousRingTransact } from "../../rpc/ports.js";
 import type { ShieldedAddress, ShieldedPublicKey } from "@heliuslabs/spr/keypair";
 import {
+  withdrawalLeg,
   ZERO_ADDRESS,
+  type PublicLeg,
+  type RelayFunderTerms,
   type RelayTransferTerms,
   type TokenAccountCreate,
 } from "../../rpc/relay-message.js";
 import { SppProofInputs, createExternalData } from "@heliuslabs/spr/transaction";
 import type { ProofInputUtxo, ProofOutputUtxo } from "@heliuslabs/spr/transaction";
-import { CUSTOM_RING_PROOF_LENGTH } from "../../protocol/proof/custom-ring-proof.js";
+import { CUSTOM_RING_PROOF_LENGTH } from "../../protocol/codec/ring-codecs.js";
 import {
   ringApprovedCoSignerMetas,
   ringAuthAddress,
@@ -58,6 +63,7 @@ import {
   approvedTransferCall,
   transferApprovals,
 } from "../../protocol/transaction/transfer-approval.js";
+import { transferLayout } from "../../protocol/transaction/transfer-layout.js";
 import type { ApprovedTransfer } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import { ringIdField } from "../../crypto/derivation/ring-stream.js";
 
@@ -67,9 +73,9 @@ import {
   isDefaultRingNote,
   ownerRows,
   sealAudit,
-  sealedAuditMessage,
   type SealedAudit,
 } from "../../proof/audit-proof.js";
+import { auditorMessageData } from "../../crypto/audit/audit.js";
 import { type RingPolicy } from "../../protocol/codec/ring-codecs.js";
 import {
   NO_DEMAND,
@@ -89,8 +95,8 @@ import {
   type BoundRoot,
   type PolicyInputs,
   type PolicyReadClient,
-  type RingListSalt,
 } from "../../proof/policy-proof.js";
+import { type RingListSalt } from "../../protocol/membership/policy.js";
 import {
   cacheAccessOf,
   checkOwnerSignerBound,
@@ -123,7 +129,6 @@ import {
   type FrameExtensions,
   type InputTrees,
   type PolicyProof,
-  type PublishedSenderBundle,
   type RingRail,
 } from "../../protocol/transaction/transact.js";
 import {
@@ -146,6 +151,7 @@ import {
   type PlannedTransfer,
   type SealRow,
 } from "./transfer-plan.js";
+import { defined } from "../../protocol/defined.js";
 
 /** The client a ring transfer reads the ring and proves with, every rail adds its SPP prover. */
 export type RingProvingClient = TreeContext &
@@ -384,7 +390,6 @@ export interface SealedTransfer {
   readonly published: readonly PublishedSlot[];
   /** The spent notes in SPP order, compact padding left out. */
   readonly inputs: readonly ProofInputUtxo[];
-  readonly senderBundle: PublishedSenderBundle | undefined;
   readonly shape: Shape;
   /** The owner signs its `messageHash`. */
   readonly proofInputs: SppProofInputs;
@@ -395,44 +400,21 @@ export function sealedTransferTerms(
     ringProgramId: Address;
     feePayer: Address;
     sealed: SealedTransfer;
-    ownerSigners: readonly Address[];
+    staged: Pick<StagedTransfer, "ownerSigners" | "deposits" | "withdrawal">;
     setup: readonly TokenAccountCreate[];
   }>,
 ): readonly RelayTransferTerms[] {
-  const { sealed, ringProgramId } = input;
+  const { sealed, staged, ringProgramId } = input;
   const { proofInputs } = sealed;
-  // Every signer reads every published slot, a dummy opens under the zero owner.
-  const slots = Object.freeze(
-    sealed.published.map(({ output }, slot) => {
-      const owner = output.ownerAddress;
-      return Object.freeze(
-        owner === undefined || output.isDummy()
-          ? {
-              slot,
-              owner: ZERO_ADDRESS,
-              nullifierPk: ZERO_32,
-              mint: ZERO_ADDRESS,
-              amount: 0n,
-              blinding: output.blinding,
-              treeId: proofInputs.outputTreeId,
-              dataHash: ZERO_32,
-              ringDataHash: ZERO_32,
-            }
-          : {
-              slot,
-              owner: encodeBase58(owner.signingPublicKey.confidentialViewTag()) as Address,
-              nullifierPk: owner.nullifierPublicKey,
-              mint: output.asset,
-              amount: output.amount,
-              blinding: output.blinding,
-              treeId: proofInputs.outputTreeId,
-              dataHash: output.dataHash ?? ZERO_32,
-              ringDataHash: output.ringDataHash ?? ZERO_32,
-            },
-      );
-    }),
+  const legs = Object.freeze(
+    stagedLegs({
+      transfers: proofInputs.externalData.interfaceTransfers,
+      deposits: staged.deposits ?? [],
+      withdrawal: staged.withdrawal,
+    }).map(({ leg }) => leg),
   );
-  return input.ownerSigners.map((signer) => {
+  const slots = Object.freeze(sealedSlots(sealed).map(({ opening }) => opening));
+  return staged.ownerSigners.map((signer) => {
     // A Solana address names a wallet or a PDA alike, a key rebuilt as Ed25519 never equals a PDA owner.
     const ownedBy = (owner: ShieldedPublicKey): boolean =>
       equalBytes(owner.confidentialViewTag(), addressBytes(signer));
@@ -446,9 +428,116 @@ export function sealedTransferTerms(
           .filter((spent) => !spent.isDummy() && ownedBy(spent.utxo.owner))
           .map((spent) => spent.nullifier()),
       ),
+      legs,
       setup: input.setup,
     });
   });
+}
+
+/** One term per funding key, each naming every published slot and every leg of the frame. */
+export function sealedFunderTerms(
+  input: Readonly<{
+    ringProgramId: Address;
+    feePayer: Address;
+    sealed: SealedTransfer;
+    deposits: readonly TransactDeposit[];
+  }>,
+): readonly RelayFunderTerms[] {
+  const { sealed } = input;
+  const run = stagedLegs({
+    transfers: sealed.proofInputs.externalData.interfaceTransfers,
+    deposits: input.deposits,
+    withdrawal: undefined,
+  });
+  const legs = Object.freeze(run.map(({ leg }) => leg));
+  const slots = Object.freeze(sealedSlots(sealed).map(({ published }) => published));
+  const funders = new Set(run.flatMap(({ funder }) => (funder === undefined ? [] : [funder])));
+  return [...funders].map((signer) =>
+    Object.freeze({
+      ring: input.ringProgramId,
+      feePayer: input.feePayer,
+      signer,
+      slots,
+      legs,
+      setup: [],
+    }),
+  );
+}
+
+function sealedSlots(sealed: SealedTransfer): readonly Readonly<{
+  opening: RelayTransferTerms["slots"][number];
+  published: RelayFunderTerms["slots"][number];
+}>[] {
+  const { proofInputs } = sealed;
+  // Every signer reads every published slot, a dummy opens under the zero owner.
+  return sealed.published.flatMap(({ output }, slot) => {
+    const owner = output.ownerAddress;
+    const published = proofInputs.externalData.outputs[slot];
+    if (published === undefined) return [];
+    const { ownerTag } = published;
+    const tagged = ownerTag.kind === "inline" ? { tag: ownerTag.value } : {};
+    return [
+      {
+        opening: Object.freeze({
+          ...(owner === undefined || output.isDummy()
+            ? {
+                slot,
+                owner: ZERO_ADDRESS,
+                nullifierPk: ZERO_32,
+                mint: ZERO_ADDRESS,
+                amount: 0n,
+                blinding: output.blinding,
+                treeId: proofInputs.outputTreeId,
+                dataHash: ZERO_32,
+                ringDataHash: ZERO_32,
+              }
+            : {
+                slot,
+                owner: encodeBase58(owner.signingPublicKey.confidentialViewTag()) as Address,
+                nullifierPk: owner.nullifierPublicKey,
+                mint: output.asset,
+                amount: output.amount,
+                blinding: output.blinding,
+                treeId: proofInputs.outputTreeId,
+                dataHash: output.dataHash ?? ZERO_32,
+                ringDataHash: output.ringDataHash ?? ZERO_32,
+              }),
+          ...tagged,
+        }),
+        published: Object.freeze({ hash: published.utxoHash, ...tagged }),
+      },
+    ];
+  });
+}
+
+/** The legs of the wallet's own staged transfer in frame order, a deposit with its funder. */
+export function stagedLegs(
+  input: Readonly<{
+    transfers: readonly SettlementTransfer[];
+    deposits: readonly TransactDeposit[];
+    withdrawal: TransactWithdrawal | undefined;
+  }>,
+): readonly Readonly<{ leg: PublicLeg; funder?: Address }>[] {
+  const deposits = input.deposits[Symbol.iterator]();
+  const legs = input.transfers.map((transfer) => {
+    if (!transfer.isDeposit) {
+      if (input.withdrawal === undefined) throw new RingError("RING_SETTLEMENT_ACCOUNTS_INVALID");
+      return { leg: withdrawalLeg(input.withdrawal, transfer.amount) };
+    }
+    const { value: deposit } = deposits.next() as IteratorResult<TransactDeposit, undefined>;
+    if (deposit === undefined) throw new RingError("RING_SETTLEMENT_ACCOUNTS_INVALID");
+    return {
+      leg: Object.freeze({
+        direction: "deposit" as const,
+        mint: deposit.kind === "sol" ? null : deposit.mint,
+        amount: transfer.amount,
+        accounts: Object.freeze(depositSettlementAccounts(deposit).map((meta) => meta.address)),
+      }),
+      funder: signerAddress(deposit.funder),
+    };
+  });
+  if (deposits.next().done !== true) throw new RingError("RING_SETTLEMENT_ACCOUNTS_INVALID");
+  return legs;
 }
 
 /** A missing withdrawal token account reads as the associated account of this owner. */
@@ -474,7 +563,7 @@ async function selectStagedKey(input: StagedTransferInput, context: RequestConte
     ...(input.voucher === undefined
       ? {}
       : { voucher: input.voucher.publicKey().ownerProofInputHash() }),
-    ...(input.ringSalt === undefined ? {} : { ringSalt: input.ringSalt }),
+    ...defined({ ringSalt: input.ringSalt }),
     ...tokenOwnerHint(spend.anonymous?.tokenOwner ?? staged.withdrawalOwner),
   };
   const demand = await policyDemand({ ...demandInput, rows: liveRows }, context);
@@ -574,7 +663,6 @@ function sealStagedTransfer(
   const shape = staged.proofInputs.checkShape();
   const inputs = publishedNotes(staged.proofInputs);
   const published = rail.publishedSlots(staged.proofInputs, sender, config.auditorPublicKey);
-  const senderBundle = rail.publishedSender(staged.proofInputs, sender.viewingPublicKey);
   const auditor = config.auditorPublicKey;
   // The auditor message precedes every hash over the external data.
   const sealed = sealAudit({
@@ -591,11 +679,10 @@ function sealStagedTransfer(
       plan,
       published,
       inputs,
-      senderBundle,
       shape,
       proofInputs: withAuditorMessage(
         staged.proofInputs,
-        sealedAuditMessage(sealed, auditor),
+        auditorMessageData(sealed, auditor),
         staged.extensions ?? NO_EXTENSIONS,
       ),
     });
@@ -617,7 +704,7 @@ async function assembleStagedTransfer<T>(
   const delegate = isDelegateRail(ringRail);
   const { demandInput, demand, addresses, plan } = await selectStagedKey(input, context);
   const { circuit } = plan;
-  const { sealed, published, inputs, senderBundle, shape, proofInputs } = sealStagedTransfer({
+  const { sealed, published, inputs, shape, proofInputs } = sealStagedTransfer({
     ...input,
     plan,
   });
@@ -682,12 +769,10 @@ async function assembleStagedTransfer<T>(
       inputTrees: Object.freeze(proofInputs.inputTreeIds().map(treeAddress)),
       outputTree: treeAddress(proofInputs.outputTreeId),
       ownerSigners: staged.ownerSigners,
-      ...(staged.deposits === undefined ? {} : { deposits: staged.deposits }),
-      ...(staged.withdrawal === undefined ? {} : { withdrawal: staged.withdrawal }),
+      ...defined({ deposits: staged.deposits, withdrawal: staged.withdrawal }),
       registries: ringRegistrySlots(config, transferRootRead(config, delegate)),
       coSigners,
-      ...(staged.coSignerForm === undefined ? {} : { coSignerForm: staged.coSignerForm }),
-      ...(spend.delegate === undefined ? {} : { delegate: spend.delegate }),
+      ...defined({ coSignerForm: staged.coSignerForm, delegate: spend.delegate }),
       ...(proofInputs.cacheAccounts.read === undefined
         ? {}
         : { cache: TransactCacheAccounts.read(proofInputs.cacheAccounts.read) }),
@@ -701,7 +786,7 @@ async function assembleStagedTransfer<T>(
     const frameExtensions: FrameExtensions = Object.freeze({
       ...staged.extensions,
       ...(approval === undefined ? {} : { approvalTotals: approval.digest }),
-      ...(cache === undefined ? {} : { cache }),
+      ...defined({ cache }),
     });
     const preview = previewData({
       rail: ringRail,
@@ -710,7 +795,6 @@ async function assembleStagedTransfer<T>(
       inputs,
       published,
       sealed,
-      ...(senderBundle === undefined ? {} : { sender: senderBundle }),
       txViewingU: rail.txViewingKey.publicKey().u(),
       privateTxHash,
       policy,
@@ -718,7 +802,7 @@ async function assembleStagedTransfer<T>(
       wideOwners: plan.wideOwners,
       publicOwners: spend.publicOwners === true,
       extensions: frameExtensions,
-      ...(spend.inProofOwner === undefined ? {} : { inProofOwner: spend.inProofOwner }),
+      ...defined({ inProofOwner: spend.inProofOwner }),
     });
     const publicInputHash = transferStatementHash(
       ringTransferStatement(preview, {
@@ -775,7 +859,7 @@ async function assembleStagedTransfer<T>(
         accounts,
         ringId,
         preview,
-        ...(approval === undefined ? {} : { approval }),
+        ...defined({ approval }),
       }),
     );
   } finally {
@@ -801,7 +885,7 @@ async function proveAssembled(
     recipientKeys: assembled.published.map((slot) => slot.recipientKey),
     voucher: await signVouch(
       input.voucher,
-      { privateTxHash, withdrawalHash: policyWithdrawalHash(policy.withdrawals) },
+      { ringId, privateTxHash, withdrawalHash: policyWithdrawalHash(policy.withdrawals) },
       context,
     ),
     auditor: config.auditorPublicKey,
@@ -814,7 +898,7 @@ async function proveAssembled(
     publicOwners: spend.publicOwners === true,
     partyIdentities: assembled.partyIdentities,
     signers: assembled.signers,
-    ...(assembled.approval === undefined ? {} : { approval: assembled.approval }),
+    ...defined({ approval: assembled.approval }),
   });
   let proofs: readonly [ProvenRingTransact | ProvenAnonymousRingTransact, Uint8Array];
   try {
@@ -872,33 +956,6 @@ export async function ringTransactInstruction(
       ? { ownerSigners: accounts.ownerSigners }
       : {}),
   };
-  const settled = {
-    ...signed,
-    ...(accounts.withdrawal === undefined ? {} : { withdrawal: accounts.withdrawal }),
-    ...(accounts.cache === undefined ? {} : { cache: accounts.cache }),
-  };
-  const deposits = accounts.deposits ?? [];
-  let sppAccounts = await ringTransactAccounts(settled);
-  if (deposits.length > 0) {
-    // SPP reads the deposit groups after the owner signers and ahead of the withdrawal and cache.
-    const head = await ringTransactAccounts(signed);
-    sppAccounts = [
-      ...head,
-      ...deposits.flatMap(depositSettlementAccounts),
-      ...sppAccounts.slice(head.length),
-    ];
-  }
-  if (accounts.coSignerForm === "approval")
-    // An owner off the curve signs inside its program's call alone, every other owner signs the transaction.
-    sppAccounts = sppAccounts.map((account) =>
-      accounts.ownerSigners.includes(account.address) && isOffCurveAddress(account.address)
-        ? { address: account.address, role: downgradeRoleToNonSigner(account.role) }
-        : account,
-    );
-  if (sppAccounts.length > MAX_SPP_CPI_ACCOUNTS)
-    throw new RingError("RING_TOO_MANY_SETTLEMENT_ACCOUNTS", {
-      details: { accounts: sppAccounts.length, limit: MAX_SPP_CPI_ACCOUNTS },
-    });
   const prefix: AccountMeta[] = [
     meta(ring, false, false),
     ...accounts.registries.map((registry) => meta(registry, false, false)),
@@ -908,6 +965,34 @@ export async function ringTransactInstruction(
   for (const coSigner of accounts.coSigners)
     prefix.push(...(await coSignerMetas(ringProgramId, coSigner)));
   if (accounts.delegate !== undefined) prefix.push(meta(accounts.delegate, true, false));
+  const deposits = (accounts.deposits ?? []).flatMap(depositSettlementAccounts);
+  const settled = await ringTransactAccounts({
+    ...signed,
+    ...defined({ withdrawal: accounts.withdrawal, cache: accounts.cache }),
+  });
+  const layout = transferLayout(
+    data,
+    accounts.registries.length,
+    prefix.length + settled.length + deposits.length,
+    { coSignerPairs: accounts.coSigners.length, delegateMint: false },
+  );
+  if (layout.spp !== prefix.length) throw new RingError("RING_SETTLEMENT_ACCOUNTS_INVALID");
+  const [run, runEnd] = [layout.owners.start - layout.spp, layout.owners.end - layout.spp];
+  // SPP reads the deposit groups after the owner signers and ahead of the withdrawal and cache.
+  const sppAccounts = [...settled.slice(0, runEnd), ...deposits, ...settled.slice(runEnd)].map(
+    (account, at) =>
+      // An owner off the curve signs inside its program's call alone, every other owner signs the transaction.
+      accounts.coSignerForm === "approval" &&
+      at >= run &&
+      at < runEnd &&
+      isOffCurveAddress(account.address)
+        ? { address: account.address, role: downgradeRoleToNonSigner(account.role) }
+        : account,
+  );
+  if (sppAccounts.length > MAX_SPP_CPI_ACCOUNTS)
+    throw new RingError("RING_TOO_MANY_SETTLEMENT_ACCOUNTS", {
+      details: { accounts: sppAccounts.length, limit: MAX_SPP_CPI_ACCOUNTS },
+    });
   const encoded = RingTransactData.encode(data);
   const bytes = new Uint8Array(1 + encoded.length);
   bytes[0] = transactTag(data.rail);
@@ -946,8 +1031,7 @@ function withAuditorMessage(
       instructionDiscriminator: external.instructionDiscriminator,
       expiryUnixTs: U32_MAX,
       interfaceTransfers: external.interfaceTransfers,
-      ...(extensions.dataHash === undefined ? {} : { dataHash: extensions.dataHash }),
-      ...(extensions.ringDataHash === undefined ? {} : { ringDataHash: extensions.ringDataHash }),
+      ...defined({ dataHash: extensions.dataHash, ringDataHash: extensions.ringDataHash }),
       txViewingPublicKey: external.txViewingPublicKey,
       salt: external.salt,
       outputs: external.outputs,
@@ -969,7 +1053,6 @@ function previewData(
     inputs: readonly ProofInputUtxo[];
     published: readonly PublishedSlot[];
     sealed: SealedAudit;
-    sender?: PublishedSenderBundle;
     txViewingU: Bytes32;
     privateTxHash: Bytes32;
     policy: PolicyInputs;
@@ -1026,7 +1109,6 @@ function previewData(
             region: concatBytes(...replies),
           }),
         }),
-    ...(input.sender === undefined ? {} : { sender: input.sender }),
     envelope: sealed.envelope,
     recipientKeys: concatBytes(
       ...sealed.recipientKeys,
@@ -1134,15 +1216,14 @@ function provenData(
   return Object.freeze({
     ...preview,
     proof: input.proof,
-    ...(anonymous === undefined ? {} : { anonymous }),
-    ...(inProofOwner === undefined ? {} : { inProofOwner }),
+    ...defined({ anonymous, inProofOwner }),
     sppProof,
     nullifiers: Object.freeze(nullifiers),
     inputTrees,
   });
 }
 
-export function spendsDefaultRing(proofInputs: SppProofInputs): boolean {
+function spendsDefaultRing(proofInputs: SppProofInputs): boolean {
   return proofInputs.inputUtxos.some(isDefaultRingNote);
 }
 
@@ -1190,7 +1271,7 @@ export function boundState(proven: ProvenRingTransfer): RingBoundState {
   return Object.freeze({
     ...(proven.roots.length === 0 ? {} : { roots: proven.roots }),
     trackingRoot: proven.trackingRoot,
-    ...(proven.policy === undefined ? {} : { policy: proven.policy }),
+    ...defined({ policy: proven.policy }),
   });
 }
 
