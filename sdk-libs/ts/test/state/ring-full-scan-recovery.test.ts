@@ -37,6 +37,7 @@ import {
   ScanIndexer,
   ScanWallet,
   sealedNote,
+  CONTEXT_FLOOR,
 } from "../helpers/ring-scan.js";
 
 await initializePoseidon();
@@ -190,7 +191,7 @@ describe("full scan recovery", () => {
     expect(capped.history.current().ringPosition(RING)).toBeUndefined();
     const restarted = await recover(bob, indexer);
     expect(restarted.utxos.map((note) => note.utxo.amount)).toEqual([1n, 2n]);
-    expect(indexer.ringReads.at(-1)?.filters).toBeUndefined();
+    expect(indexer.ringReads.at(-1)?.filters).toEqual({ slot: { lte: CONTEXT_FLOOR } });
   });
 
   it("recovers the change of a frame that returns value and of one that returns none", async () => {

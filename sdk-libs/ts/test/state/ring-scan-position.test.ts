@@ -31,6 +31,7 @@ import {
   ScanWallet,
   sealedNote,
   signature,
+  CONTEXT_FLOOR,
 } from "../helpers/ring-scan.js";
 import { randomAddress, TREE, TREE_ID } from "../helpers/ring-pipeline.js";
 
@@ -124,7 +125,7 @@ describe("ring scan position", () => {
     expect(position(first.history)).toBe(40n);
     const late = await alice.pay(indexer, [{ to: bob.address, amount: 2n }], { slot: 41n });
     const next = await bob.sync(indexer, first.history);
-    expect(indexer.ringReads.at(-1)?.filters).toEqual({ slot: { gt: 40n } });
+    expect(indexer.ringReads.at(-1)?.filters).toEqual({ slot: { gt: 40n, lte: CONTEXT_FLOOR } });
     expect(indexer.ringReads.at(-1)?.paginationToken).toBeUndefined();
     expect(found(next)).toEqual([bytesToHex(output(late, 1))]);
   });
@@ -195,7 +196,7 @@ describe("ring scan position", () => {
     const paid = await alice.pay(indexer, [{ to: bob.address, amount: 2n }], { slot: 11n });
     const history = ViewingHistory.create(bob.viewingKey, 0n).withRing(RING, 10n);
     const scan = await bob.sync(indexer, history);
-    expect(indexer.ringReads[0]?.filters).toEqual({ slot: { gt: 10n } });
+    expect(indexer.ringReads[0]?.filters).toEqual({ slot: { gt: 10n, lte: CONTEXT_FLOOR } });
     expect(found(scan)).toEqual([bytesToHex(output(paid, 1))]);
   });
 
@@ -211,7 +212,9 @@ describe("ring scan position", () => {
     expect(position(back.history())).toBe(last.slot);
     const again = await bob.sync(indexer, back.history());
     expect(again.found).toEqual([]);
-    expect(indexer.ringReads.at(-1)?.filters).toEqual({ slot: { gt: last.slot } });
+    expect(indexer.ringReads.at(-1)?.filters).toEqual({
+      slot: { gt: last.slot, lte: CONTEXT_FLOOR },
+    });
   });
 });
 

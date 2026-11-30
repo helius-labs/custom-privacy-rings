@@ -190,6 +190,7 @@ export const RING_ERROR_CODES = [
   "RING_SENDER_TAG_REQUIRED",
   "RING_DEPOSIT_BOOTSTRAP_TAG",
   "RING_REQUESTED_TAG_UNPUBLISHED",
+  "RING_FINALITY_BEHIND",
 ] as const;
 import { extractCauseCodes, hideCause, sanitizeDetails } from "@heliuslabs/spr/internal";
 import type { ErrorEnvelope } from "@heliuslabs/spr";

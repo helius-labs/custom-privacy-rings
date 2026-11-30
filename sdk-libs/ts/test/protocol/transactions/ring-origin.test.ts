@@ -4,6 +4,9 @@ import {
   address,
   getBase58Decoder,
   getBase58Encoder,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SLOT_SKIPPED,
+  SolanaError,
   type Address,
   type Signature,
 } from "@solana/kit";
@@ -952,7 +955,7 @@ describe("RpcTransactionOrigin", () => {
     );
   });
 
-  it("skips an explicit older version and retries a response without a version", async () => {
+  it("skips a transaction whose version is not 1", async () => {
     const { indexed, confirmed } = transferFixture();
     const { version: _, ...unversioned } = confirmed;
     for (const wire of [
@@ -966,9 +969,7 @@ describe("RpcTransactionOrigin", () => {
           getTransaction: () => ({ send: async () => wire }),
         }),
       );
-      if ("version" in wire) await expect(verify(indexed, RING)).resolves.toBeUndefined();
-      else
-        await expect(verify(indexed, RING)).rejects.toMatchObject({ code: "RING_ORIGIN_DECODE" });
+      await expect(verify(indexed, RING)).resolves.toBeUndefined();
     }
   });
 
@@ -992,6 +993,7 @@ describe("RpcTransactionOrigin", () => {
       commitment: "finalized",
       transactionDetails: "signatures",
       rewards: false,
+      maxSupportedTransactionVersion: 1,
     });
     expect(getTransaction).toHaveBeenCalledTimes(3);
   });
@@ -1015,6 +1017,67 @@ describe("RpcTransactionOrigin", () => {
       await expect(verify(indexed, RING)).rejects.toMatchObject({
         code: "RING_ORIGIN_UNAVAILABLE",
       });
+    }
+  });
+
+  it.each([
+    { name: "a slot the next finalized block skips", parentSlot: 6n, backed: false },
+    { name: "a slot the ledger pruned", parentSlot: 7n, backed: true },
+    { name: "a slot the RPC lists as a block", parentSlot: 6n, backed: true, listed: 7n },
+    { name: "a slot with no later finalized block", parentSlot: undefined, backed: true },
+  ])("resolves $name by the parent of the next finalized block", async (chain) => {
+    const { indexed } = transferFixture();
+    const next = chain.listed ?? indexed.slot + 2n;
+    for (const skipped of [
+      new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SLOT_SKIPPED, {
+        __serverMessage: "skipped",
+      }),
+      new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED, {
+        __serverMessage: "skipped",
+      }),
+    ]) {
+      const getBlock = vi.fn((slot: bigint) => ({
+        send: async () => {
+          if (slot === indexed.slot) throw skipped;
+          return { parentSlot: chain.parentSlot };
+        },
+      }));
+      const getBlocksWithLimit = vi.fn(() => ({
+        send: async () => (chain.parentSlot === undefined ? [] : [next]),
+      }));
+      const { verify } = await RpcTransactionOrigin.finalizedHistory(
+        solanaRpcReads({
+          getBlock,
+          getBlocksWithLimit,
+          getSlot: () => ({ send: async () => indexed.slot + 2n }),
+          getTransaction: () => ({ send: async () => null }),
+        }),
+      );
+      for (const _ of [1, 2])
+        if (chain.backed)
+          await expect(verify(indexed, RING)).rejects.toMatchObject({
+            code: "RING_ORIGIN_UNAVAILABLE",
+          });
+        else await expect(verify(indexed, RING)).resolves.toBeUndefined();
+      expect(getBlocksWithLimit).toHaveBeenCalledWith(indexed.slot, 1, {
+        commitment: "finalized",
+      });
+      if (!chain.backed) expect(getBlock).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("skips a finalized event of a ring whose frame does not parse", async () => {
+    const { indexed, source, event } = transferFixture();
+    for (const ringData of [new Uint8Array(), Uint8Array.of(0xee, 1, 2, 3)]) {
+      const { verify } = await RpcTransactionOrigin.finalizedHistory(
+        solanaRpcReads({
+          getSlot: () => ({ send: async () => indexed.slot }),
+          getTransaction: () => ({
+            send: async () => confirmedEvent(RING, [PAYER], source, event, ringData),
+          }),
+        }),
+      );
+      await expect(verify(indexed, RING)).resolves.toBeUndefined();
     }
   });
 

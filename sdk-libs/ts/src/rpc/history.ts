@@ -5,6 +5,8 @@ import {
   ClientError,
   type IndexerReader,
   type IndexerRpcConfig,
+  type Page,
+  type PageOptions,
   type PaginationToken,
 } from "@heliuslabs/spr/client";
 import { PAGE_LIMIT } from "@heliuslabs/spr/internal";
@@ -60,6 +62,54 @@ export function nextHistoryToken(
   if (token === null) return undefined;
   if (token === previous) throw new RingError("RING_HISTORY_PAGE_INVALID");
   return token;
+}
+
+export function throughSlot<T extends PageOptions>(request: T, slot: bigint): T {
+  const asked = request.filters?.slot?.lte;
+  const lte = asked !== undefined && asked < slot ? asked : slot;
+  return { ...request, filters: { ...request.filters, slot: { ...request.filters?.slot, lte } } };
+}
+
+/** The page's snapshot never names a slot past `finalized`, a row past it refuses the page. */
+export function finalizedPage<T extends { slot: bigint }>(
+  page: Page<T>,
+  finalized: bigint,
+): Page<T> {
+  const slot = page.context.slot < finalized ? page.context.slot : finalized;
+  if (page.data.some((item) => item.slot > slot)) throw new RingError("RING_HISTORY_PAGE_INVALID");
+  return { ...page, context: { ...page.context, slot } };
+}
+
+export type HistoryReads = Pick<
+  IndexerReader,
+  | "getShieldedTransactionsByTags"
+  | "getEncryptedUtxosByTags"
+  | "getShieldedTransactionsByNullifiers"
+>;
+
+/** Every read of `client` stops at the finalized `slot`. */
+export function finalizedReads(client: HistoryReads, slot: bigint): HistoryReads {
+  return {
+    getShieldedTransactionsByTags: async (request, config, context) =>
+      finalizedPage(
+        await client.getShieldedTransactionsByTags(throughSlot(request, slot), config, context),
+        slot,
+      ),
+    getEncryptedUtxosByTags: async (request, config, context) =>
+      finalizedPage(
+        await client.getEncryptedUtxosByTags(throughSlot(request, slot), config, context),
+        slot,
+      ),
+    getShieldedTransactionsByNullifiers: async (request, config, context) =>
+      finalizedPage(
+        await client.getShieldedTransactionsByNullifiers(
+          throughSlot(request, slot),
+          config,
+          context,
+        ),
+        slot,
+      ),
+  };
 }
 
 /** A limit outside its range is refused before any read. */

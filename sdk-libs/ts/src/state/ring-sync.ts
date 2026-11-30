@@ -7,8 +7,6 @@ import { syncWallet, type SyncReport, type SyncWalletInput } from "@heliuslabs/s
 import type {
   IndexerReader,
   IndexerRpcConfig,
-  PageOptions,
-  Page,
   GetShieldedTransactionsByTagsResponse,
 } from "@heliuslabs/spr/client";
 import {
@@ -48,7 +46,13 @@ import {
 } from "./ring-keys.js";
 import { isSmallOrder } from "../crypto/keys/x25519.js";
 import { answered, decoded, unseen } from "./batch.js";
-import { HalvingPageLimit, nextHistoryToken, TAGS_PER_REQUEST } from "../rpc/history.js";
+import {
+  finalizedPage,
+  HalvingPageLimit,
+  nextHistoryToken,
+  TAGS_PER_REQUEST,
+  throughSlot,
+} from "../rpc/history.js";
 import { isPendingNote } from "./ring-wallet.js";
 import type { SenderClaim } from "./anonymous-sync.js";
 import type { AnonymousWallet, FoundTag, SyncCommit } from "./anonymous-wallet.js";
@@ -160,11 +164,10 @@ export async function syncRingWallet(
     // 1. The core sync resumes from its checkpoints on a copy, nothing reaches the wallet before step 4.
     const staging = wallet._clone();
     const { client } = input;
-    const chain =
-      client.finalizedHistory?.(context) ??
-      (client.solanaRpc && RpcTransactionOrigin.finalizedHistory(client.solanaRpc, context));
-    if (chain === undefined) throw new RingError("RING_ORIGIN_UNAVAILABLE");
-    const reads = new RingReads(input, staging, await chain, context);
+    const chain = await finalizedHistoryOf(client, context);
+    const requireSlot = input.config?.requireSlot ?? client.indexerConfig?.requireSlot;
+    requireFinalized(chain, requireSlot);
+    const reads = new RingReads(input, staging, chain, context);
     const report = await syncWallet({ ...input, wallet: staging, client: reads.client }, context);
     // 2. Core opens the rows under each held key's listed tags past its position.
     const tagged = await reads.tagged(keys, history);
@@ -253,6 +256,26 @@ export async function syncRingWallet(
   });
 }
 
+/** The finalized history every wallet read verifies against. */
+export async function finalizedHistoryOf(
+  client: FinalizedHistorySource,
+  context: RequestContext | undefined,
+): Promise<FinalizedRingHistory> {
+  const chain =
+    client.finalizedHistory?.(context) ??
+    (client.solanaRpc && RpcTransactionOrigin.finalizedHistory(client.solanaRpc, context));
+  if (chain === undefined) throw new RingError("RING_ORIGIN_UNAVAILABLE");
+  return chain;
+}
+
+/** The caller waits for finality, no read covers a slot the chain can still drop. */
+export function requireFinalized(chain: FinalizedRingHistory, slot: bigint | undefined): void {
+  if (slot !== undefined && chain.slot < slot)
+    throw new RingError("RING_FINALITY_BEHIND", {
+      details: { requiredSlot: slot, finalizedSlot: chain.slot },
+    });
+}
+
 /** Distinct and sorted as core reports them. */
 function withAssetFields(
   fields: readonly Bytes32[],
@@ -266,8 +289,11 @@ function withAssetFields(
   return [...byKey].sort(([left], [right]) => (left < right ? -1 : 1)).map(([, field]) => field);
 }
 
+export type FinalizedHistorySource = Pick<SyncWalletInput["client"], "solanaRpc"> &
+  Readonly<{ finalizedHistory?: (context?: RequestContext) => Promise<FinalizedRingHistory> }>;
+
 export type RingSyncClient = SyncWalletInput["client"] &
-  Readonly<{ finalizedHistory?: (context?: RequestContext) => Promise<FinalizedRingHistory> }> &
+  FinalizedHistorySource &
   Pick<IndexerReader, "getShieldedTransactionsByNullifiers" | "getShieldedTransactionsByTags">;
 
 interface Site {
@@ -817,19 +843,6 @@ class RingReads {
       token = next;
     }
   }
-}
-
-function throughSlot<T extends PageOptions>(request: T, slot: bigint): T {
-  return {
-    ...request,
-    filters: { ...request.filters, slot: { ...request.filters?.slot, lte: slot } },
-  };
-}
-
-function finalizedPage<T extends { slot: bigint }>(page: Page<T>, finalized: bigint): Page<T> {
-  const slot = page.context.slot < finalized ? page.context.slot : finalized;
-  if (page.data.some((item) => item.slot > slot)) throw new RingError("RING_HISTORY_PAGE_INVALID");
-  return { ...page, context: { ...page.context, slot } };
 }
 
 function ringSpend(ring: Address, nullifier: Bytes32): string {

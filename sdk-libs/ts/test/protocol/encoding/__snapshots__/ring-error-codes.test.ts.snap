@@ -193,5 +193,6 @@ exports[`ring error codes > pins the public codes and their order 1`] = `
   "RING_SENDER_TAG_REQUIRED",
   "RING_DEPOSIT_BOOTSTRAP_TAG",
   "RING_REQUESTED_TAG_UNPUBLISHED",
+  "RING_FINALITY_BEHIND",
 ]
 `;

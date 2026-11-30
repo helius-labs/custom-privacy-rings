@@ -7,8 +7,9 @@ The custom ring surface of `@heliuslabs/zolana` 0.4.0-alpha moves into `@heliusl
 Breaking
 
 - Pass the trusted `storageAuthority` to `createRingRecords`. Pass the authenticated tracking entry to `openListSalt(entry, auditor)` to check its salt commitment.
-- Public owners and funders require `externalDataHash` from the wallet that sealed the transfer. Upgrade the SDK and Ring RPC together for `signMintTransfer`, which supplies mint delegates with the selected input openings.
-- Wallet sync verifies ring transfers and merges against finalized Solana history. Supply a history-capable `solanaRpc` or implement `finalizedHistory` on the sync client.
+- Public owners and funders require `externalDataHash` from the wallet that sealed the transfer. `signMintTransfer` supplies mint delegates with the selected input openings → upgrade the SDK and Ring RPC together.
+- `syncRingWallet` and every `AnonymousSync` scan keep a ring note or spend only from finalized Solana history, read no slot past the finalized slot, and fail with `RING_FINALITY_BEHIND` when `requireSlot` is past it → supply a history-capable `solanaRpc` or implement `finalizedHistory` on the client, and wait for finality before a sync that requires a slot.
+- `openNullifierKey` is gone → read a member's entry with `fetchRingSealedKey` and open its key with `openRingSealedKey`.
 - Zero-key transfer recipients must be absent at the selected tracking root. An enrolled recipient must receive under its registered nullifier key.
 - `PreparedRingDeposit.prepareRelay` and `prepareRingMergeRelay` take `ringRpc`, a `RingServiceTarget` of the cluster and the pinned service key, and the depositor and the merge owner sign the readable `relayRequestAttestation` text that names the ring, the signer, each deposit leg and the request digest, and Ring RPC refuses a signature over the bare digest → pass `ringRpc` and run Ring RPC of the same revision.
 - `AnonymousTransfer.prepareRelay` sends the `withOwnerExposure` choice to Ring RPC, and Ring RPC refuses a hidden owner that funds a leg, receives an exit or spends a zero-key note unless the choice is `"accepted"` → run Ring RPC of the same revision.

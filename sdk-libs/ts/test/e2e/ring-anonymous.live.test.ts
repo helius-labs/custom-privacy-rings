@@ -13,7 +13,7 @@ import {
   PreparedRingDeposit,
   RING_DEPOSIT_COMPUTE_UNIT_LIMIT,
 } from "../../src/ring/index.js";
-import { currentSlot, type Actor } from "./live-helpers.js";
+import type { Actor } from "./live-helpers.js";
 import {
   airdrop,
   auditedRingAmounts,
@@ -27,6 +27,7 @@ import {
   settle,
   waitForAudited,
   type ReadableRing,
+  finalizedCurrentSlot,
 } from "./ring-live-helpers.js";
 import type { RingKeys } from "../../src/state/ring-keys.js";
 import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
@@ -89,7 +90,7 @@ async function syncRing(ring: AnonymousRing, actor: Member): Promise<void> {
   const scan = await AnonymousSync.create(actor.keys, actor.wallet.registry)
     .withIndexerConfig({
       ...ring.client.indexerConfig,
-      requireSlot: await currentSlot(ring.client),
+      requireSlot: await finalizedCurrentSlot(ring.client),
     })
     .withHeldNotes(actor.wallet.utxos())
     .fetch(ring.client, actor.document.history());

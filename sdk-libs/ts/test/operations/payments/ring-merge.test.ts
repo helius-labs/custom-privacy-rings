@@ -446,6 +446,7 @@ describe("ring merge", () => {
       paginationToken: null,
     });
     const source = {
+      finalizedHistory: async () => ({ slot: 100n, verify: async () => undefined }),
       getEncryptedUtxosByTags: empty,
       getShieldedTransactionsByTags: empty,
       getShieldedTransactionsByNullifiers: empty,

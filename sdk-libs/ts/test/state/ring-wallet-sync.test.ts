@@ -419,6 +419,53 @@ describe("syncRingWallet", () => {
     ).toBe(15n);
   });
 
+  it("refuses a required slot above the finalized slot and reads nothing", async () => {
+    const owner = ShieldedKeypair.generate();
+    const wallet = ringWallet(owner);
+    const client = syncClient([{ ...ringBody(owner), slot: 15n }]);
+    client.tip.finalized = 10n;
+    const before = wallet.toJson();
+    await expect(
+      syncRingWallet({
+        wallet,
+        keys: LocalRingKeys.fromKeypair(owner),
+        client,
+        config: { requireSlot: 11n },
+      }),
+    ).rejects.toMatchObject({ code: "RING_FINALITY_BEHIND" });
+    expect(wallet.toJson()).toBe(before);
+    expect(client.getShieldedTransactionsByTags).not.toHaveBeenCalled();
+    await syncRingWallet({
+      wallet,
+      keys: LocalRingKeys.fromKeypair(owner),
+      client,
+      config: { requireSlot: 10n },
+    });
+    expect(wallet.history().current().tagPosition).toBe(10n);
+  });
+
+  it("keeps every stored position when the finalized slot is behind it", async () => {
+    const owner = ShieldedKeypair.generate();
+    const keys = LocalRingKeys.fromKeypair(owner);
+    const wallet = ringWallet(owner);
+    const client = syncClient([{ ...ringBody(owner), slot: 15n }]);
+    await syncRingWallet({ wallet, keys, client });
+    expect(wallet.history().current().tagPosition).toBe(20n);
+    const stored = wallet.toJson();
+    const reads = client.getShieldedTransactionsByTags.mock.calls.length;
+    client.tip.finalized = 19n;
+    await expect(syncRingWallet({ wallet, keys, client })).rejects.toMatchObject({
+      code: "WALLET_SYNC",
+    });
+    expect(wallet.toJson()).toBe(stored);
+    // The core read refuses first, the tag read never runs.
+    expect(client.getShieldedTransactionsByTags).toHaveBeenCalledTimes(reads + 1);
+    const history = wallet.history();
+    const viewing = keys.viewingPublicKeys();
+    expect(history._withTagPosition(viewing, 19n).toJson()).toBe(history.toJson());
+    expect(history._withTagPosition(viewing, 21n).current().tagPosition).toBe(21n);
+  });
+
   it("keeps the wallet unchanged without finalized history", async () => {
     const owner = ShieldedKeypair.generate();
     const wallet = ringWallet(owner);

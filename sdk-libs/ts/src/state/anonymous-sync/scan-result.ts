@@ -1,4 +1,4 @@
-import type { IndexerReader, IndexerRpcConfig } from "@heliuslabs/spr/client";
+import type { IndexerRpcConfig } from "@heliuslabs/spr/client";
 import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey, ShieldedAddress, ShieldedPublicKey } from "@heliuslabs/spr/keypair";
 import type {
@@ -8,10 +8,11 @@ import type {
   WalletUtxo,
 } from "@heliuslabs/spr/transaction";
 import type { ReplyClaim } from "../../protocol/codec/anonymous-delivery.js";
-import type { ScanLimits } from "../../rpc/history.js";
+import type { HistoryReads, ScanLimits } from "../../rpc/history.js";
 import type { AnonymousWallet } from "../anonymous-wallet.js";
 import type { RecoverySession } from "../recovery-session.js";
 import type { RingKeys } from "../ring-keys.js";
+import type { FinalizedHistorySource } from "../ring-sync.js";
 import { RingError } from "../../protocol/error.js";
 import type { ViewingHistory } from "../viewing-history.js";
 
@@ -122,12 +123,8 @@ export function consumeScan(
   return original.session;
 }
 
-export type AnonymousSyncClient = Pick<
-  IndexerReader,
-  | "getShieldedTransactionsByTags"
-  | "getEncryptedUtxosByTags"
-  | "getShieldedTransactionsByNullifiers"
->;
+/** The indexer names the candidates, the finalized history backs each row a scan keeps. */
+export type AnonymousSyncClient = HistoryReads & FinalizedHistorySource;
 
 export type SyncKeys = ShieldedKeys & RingKeys;
 

@@ -52,7 +52,8 @@ export const PAYER = randomAddress();
 export const SCAN_USDC = randomAddress();
 export const ASSETS = new AssetRegistry([[2n, SCAN_USDC]]);
 
-const CONTEXT_FLOOR = 1n << 40n;
+/** The finalized slot of a `ScanIndexer`, past every published row. */
+export const CONTEXT_FLOOR = 1n << 40n;
 const ZERO = new Uint8Array(32) as Bytes32;
 
 export function keypair(seed: number): ShieldedKeypair {

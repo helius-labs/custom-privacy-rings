@@ -1,7 +1,11 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { describe, expect, it, vi } from "vitest";
 import { initializePoseidon } from "@heliuslabs/spr";
-import { type GetByTagsRequest, type GetByNullifiersRequest } from "@heliuslabs/spr/client";
+import {
+  DEFAULT_INDEXER_POLL_CONFIG,
+  type GetByTagsRequest,
+  type GetByNullifiersRequest,
+} from "@heliuslabs/spr/client";
 import type { Bytes32, PageOptions } from "@heliuslabs/spr/interface";
 import { SOL_MINT, Wallet, type IndexedShieldedTransaction } from "@heliuslabs/spr/transaction";
 import { AnonymousSync, type AnonymousSyncClient } from "../../src/state/anonymous-sync.js";
@@ -19,9 +23,17 @@ class RecoverySource {
   readonly spendQueries: GetByNullifiersRequest[] = [];
   readonly tagQueries: GetByTagsRequest[] = [];
   contextSlot = 100n;
+  /** The finalized slot, the indexer's own slot when unset. */
+  finalizedSlot: bigint | undefined;
+  /** Rows the indexer serves and the finalized chain lacks. */
+  readonly forged = new Set<IndexedShieldedTransaction>();
 
   client(): AnonymousSyncClient {
     return {
+      finalizedHistory: async () => ({
+        slot: this.finalizedSlot ?? this.contextSlot,
+        verify: async (row) => (this.forged.has(row) ? undefined : row),
+      }),
       getEncryptedUtxosByTags: async (request) => {
         this.tagQueries.push(request);
         return { ...this.page([], request), data: [] };
@@ -109,6 +121,82 @@ async function complete(
 }
 
 describe("durable recovery", () => {
+  it("keeps no note and no spend from a row the finalized chain lacks", async () => {
+    const source = new RecoverySource();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    const paid = await alice.pay(source.indexer, [{ to: bob.address, amount: 10n }], { slot: 10n });
+    const sync = AnonymousSync.create(bob.keys, ASSETS);
+    const held = await complete(sync, source, wallet(bob));
+    const [note] = held.notes();
+    if (note === undefined) throw new Error("no note");
+    const phantom = await alice.pay(source.indexer, [{ to: bob.address, amount: 7n }], {
+      slot: 20n,
+    });
+    const spend = {
+      ...paid,
+      slot: 30n,
+      txSignature: signature(999n),
+      nullifiers: [note.nullifier],
+    };
+    source.indexer.publish(spend);
+    source.forged.add(phantom).add(spend);
+    for (const full of [false, true]) {
+      const scanned = await complete(sync, source, held, full);
+      expect(scanned.notes().map(({ utxo, spent }) => [utxo.amount, spent])).toEqual([
+        [10n, false],
+      ]);
+    }
+    const scan = await sync.fullScan(source.client(), bob.fresh(), RING);
+    expect(scan.utxos.map((utxo) => utxo.utxo.amount)).toEqual([10n]);
+    source.forged.clear();
+    const backed = await complete(sync.withFullRescan(), source, held);
+    expect(backed.notes().map(({ utxo, spent }) => [utxo.amount, spent])).toEqual([
+      [10n, true],
+      [7n, false],
+    ]);
+  });
+
+  it("moves no position past the finalized slot and refuses a slot the chain has not finalized", async () => {
+    const source = new RecoverySource();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    await alice.pay(source.indexer, [{ to: bob.address, amount: 10n }], { slot: 10n });
+    await alice.pay(source.indexer, [{ to: bob.address, amount: 20n }], { slot: 90n });
+    source.contextSlot = (1n << 64n) - 2n;
+    source.finalizedSlot = 50n;
+    const sync = AnonymousSync.create(bob.keys, ASSETS);
+    const held = await complete(sync, source, wallet(bob));
+    expect(held.notes().map((note) => note.utxo.amount)).toEqual([10n]);
+    expect(held.history().current().ringPosition(RING)).toBe(50n);
+    const scan = await sync.fetch(source.client(), bob.fresh());
+    expect(scan.history.current().ringPosition(RING)).toBe(50n);
+    expect(scan.utxos.map((note) => note.utxo.amount)).toEqual([10n]);
+    for (const query of [...source.ringQueries, ...source.spendQueries])
+      expect(query.filters?.slot?.lte).toBeLessThanOrEqual(50n);
+
+    const required = sync.withIndexerConfig({
+      poll: DEFAULT_INDEXER_POLL_CONFIG,
+      requireSlot: 51n,
+    });
+    const before = source.ringQueries.length;
+    for (const read of [
+      () => required.fetchWallet(source.client(), held),
+      () => required.fetch(source.client(), bob.fresh()),
+      () => required.fullScan(source.client(), bob.fresh(), RING),
+    ])
+      await expect(read()).rejects.toMatchObject({ code: "RING_FINALITY_BEHIND" });
+    source.finalizedSlot = 49n;
+    await expect(sync.fetchWallet(source.client(), held)).rejects.toMatchObject({
+      code: "RING_FINALITY_BEHIND",
+    });
+    expect(source.ringQueries).toHaveLength(before);
+    const { finalizedHistory: _, ...unverified } = source.client();
+    await expect(sync.fetchWallet(unverified, held)).rejects.toMatchObject({
+      code: "RING_ORIGIN_UNAVAILABLE",
+    });
+  });
+
   it("resumes a capped page after restart and keeps the fixed target", async () => {
     const source = new RecoverySource();
     const alice = new ScanWallet(1);
@@ -346,6 +434,7 @@ describe("durable recovery", () => {
     expect(restored._recoveryMinimumSlot()).toBe(200n);
     expect(JSON.parse(restored.toJson()).recoveryFloor).toBe("200");
     const document = restored.toJson();
+    source.finalizedSlot = 200n;
     source.contextSlot = 100n;
     await expect(sync.fetchWallet(source.client(), restored)).rejects.toThrow(
       "RING_HISTORY_PAGE_INVALID",
@@ -373,6 +462,7 @@ describe("durable recovery", () => {
       history,
     );
     held.wallet._setSyncCheckpoint("nullifiers", bytesToHex(field(1, 1)), 300n);
+    source.finalizedSlot = 300n;
     await expect(
       AnonymousSync.create(bob.keys, ASSETS).fetchWallet(source.client(), held),
     ).rejects.toThrow("RING_HISTORY_PAGE_INVALID");

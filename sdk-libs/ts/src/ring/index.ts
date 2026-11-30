@@ -134,7 +134,6 @@ export { NF_KEY_ENC_INFO } from "../crypto/audit/audit.js";
 export {
   fetchRingSealedKey,
   openListSalt,
-  openNullifierKey,
   openRingSealedKey,
   sealNullifierKey,
 } from "../operations/management/register-key.js";
@@ -192,7 +191,13 @@ export type {
 } from "../state/anonymous-sync.js";
 export type { PlannedPayment } from "../protocol/transaction/anonymous-plan.js";
 export { ringNoteCodec, syncRingWallet } from "../state/ring-sync.js";
-export type { RingNoteCodecInput, RingSyncClient, RingSyncInput } from "../state/ring-sync.js";
+export type {
+  FinalizedHistorySource,
+  RingNoteCodecInput,
+  RingSyncClient,
+  RingSyncInput,
+} from "../state/ring-sync.js";
+export type { HistoryReads } from "../rpc/history.js";
 export { LocalRingKeys, isRingKeys, ringWalletKeys } from "../state/ring-keys.js";
 export type {
   RingDeliveryRequest,

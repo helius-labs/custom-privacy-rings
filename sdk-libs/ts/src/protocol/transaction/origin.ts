@@ -1,5 +1,10 @@
 import { RingInstructionTag } from "./instruction-tag.js";
-import { getBase58Encoder } from "@solana/kit";
+import {
+  getBase58Encoder,
+  isSolanaError,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SLOT_SKIPPED,
+} from "@solana/kit";
 
 import {
   runKitRpc,
@@ -48,6 +53,20 @@ import { cacheAccountCount as cacheAccounts, settlementAccountCount } from "./tr
 import { defined } from "../defined.js";
 
 const base58Encoder = getBase58Encoder();
+
+const FINALIZED_BLOCK_CONFIG = Object.freeze({
+  commitment: "finalized",
+  rewards: false,
+  maxSupportedTransactionVersion: 1,
+} as const);
+
+/** Each also reads a slot the RPC no longer stores. */
+const SKIPPED_SLOT_CODES = [
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SLOT_SKIPPED,
+  SOLANA_ERROR__JSON_RPC__SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED,
+] as const;
+
+const SKIPPED_OR_PRUNED = "skippedOrPruned";
 
 /** Mirrors Rust `ConfirmedEventKind`, the confirmed instruction selects it, never indexer metadata. */
 export type ConfirmedEventKind = "transfer" | "merge";
@@ -440,17 +459,35 @@ export class RpcTransactionOrigin implements TransactionOrigin {
     return {
       slot,
       verify: async (transaction, ring, context) => {
+        // 1. A signature the finalized block of its slot does not list backs no row.
+        let confirmed: unknown;
         try {
-          return (await origin.confirmedTransaction(transaction, ring, context))?.transaction;
+          confirmed = await origin.#transaction(transaction.txSignature, context);
+        } catch (error) {
+          if (!(error instanceof MissingTransaction)) throw error;
+          if (block?.slot !== transaction.slot) {
+            const signatures = await origin.#blockSignatures(transaction.slot, context);
+            block = { slot: transaction.slot, signatures };
+          }
+          if (block.signatures.has(transaction.txSignature)) throw error;
+          return undefined;
+        }
+        // 2. Another slot or version backs no row, a response the RPC shaped wrong fails the read.
+        const wire = record(confirmed, "transaction");
+        if (wire["version"] !== 1 || confirmedSlot(wire) !== transaction.slot) return undefined;
+        let found: TrustedEvent | undefined;
+        try {
+          found = confirmedRingEvent(confirmed, transaction, ring);
         } catch (error) {
           if (error instanceof IndexedEventMismatch) return undefined;
-          if (error instanceof MissingTransaction) {
-            if (block?.slot !== transaction.slot) {
-              const signatures = await origin.#blockSignatures(transaction.slot, context);
-              block = { slot: transaction.slot, signatures };
-            }
-            if (!block.signatures.has(transaction.txSignature)) return undefined;
-          }
+          throw error;
+        }
+        if (found === undefined) return undefined;
+        // 3. Any ring lands a frame under a public tag, one that does not bind is no row of the wallet.
+        try {
+          return bindRingEvent(found, confirmed, transaction, ring)?.transaction;
+        } catch (error) {
+          if (error instanceof RingError) return undefined;
           throw error;
         }
       },
@@ -484,23 +521,42 @@ export class RpcTransactionOrigin implements TransactionOrigin {
     return pending;
   }
 
+  /** Empty for a slot the finalized chain skipped. */
   async #blockSignatures(slot: bigint, context?: RequestContext): Promise<ReadonlySet<Signature>> {
     try {
       const block = await runKitRpc("getBlock", context, (abortSignal) =>
         this.#rpc
-          .getBlock(slot, {
-            commitment: "finalized",
-            transactionDetails: "signatures",
-            rewards: false,
-          })
-          .send({ abortSignal }),
+          .getBlock(slot, { ...FINALIZED_BLOCK_CONFIG, transactionDetails: "signatures" })
+          .send({ abortSignal })
+          .catch((cause: unknown) => {
+            if (!SKIPPED_SLOT_CODES.some((code) => isSolanaError(cause, code))) throw cause;
+            return SKIPPED_OR_PRUNED as typeof SKIPPED_OR_PRUNED;
+          }),
       );
-      return new Set(
-        list(block?.signatures, "signatures").map((value) => decodeSignature(value, "signature")),
-      );
+      if (block !== SKIPPED_OR_PRUNED)
+        return new Set(
+          list(block?.signatures, "signatures").map((value) => decodeSignature(value, "signature")),
+        );
+      if (await this.#skipped(slot, context)) return new Set();
     } catch (cause) {
       throw new RingError("RING_ORIGIN_UNAVAILABLE", { details: { slot }, cause });
     }
+    throw new RingError("RING_ORIGIN_UNAVAILABLE", { details: { slot } });
+  }
+
+  /** The next finalized block's parent below `slot` proves the skip, a pruned ledger shows no such parent. */
+  async #skipped(slot: bigint, context?: RequestContext): Promise<boolean> {
+    const [next] = await runKitRpc("getBlocksWithLimit", context, (abortSignal) =>
+      this.#rpc.getBlocksWithLimit(slot, 1, { commitment: "finalized" }).send({ abortSignal }),
+    );
+    if (next === undefined || next <= slot) return false;
+    const block = await runKitRpc("getBlock", context, (abortSignal) =>
+      this.#rpc
+        .getBlock(next, { ...FINALIZED_BLOCK_CONFIG, transactionDetails: "none" })
+        .send({ abortSignal }),
+    );
+    const parent: unknown = block?.parentSlot;
+    return typeof parent === "bigint" && parent < slot;
   }
 
   async #fetch(signature: Signature, context?: RequestContext): Promise<unknown> {
@@ -615,18 +671,39 @@ function bindConfirmedTransaction(
   indexed: IndexedShieldedTransaction,
   ring: Address,
 ): ConfirmedRingTransaction | undefined {
+  const found = confirmedRingEvent(confirmed, indexed, ring);
+  return found === undefined ? undefined : bindRingEvent(found, confirmed, indexed, ring);
+}
+
+/** `undefined` for an event another program called. */
+function confirmedRingEvent(
+  confirmed: unknown,
+  indexed: IndexedShieldedTransaction,
+  ring: Address,
+): TrustedEvent | undefined {
   if (indexed.eventIndex === undefined) throw new IndexedEventMismatch("eventIndex");
-  const groups = confirmedInstructionGroups(confirmed);
-  const found = ringEventIn(groups, indexed.eventIndex, ring);
-  if (found === undefined) return undefined;
+  return ringEventIn(confirmedInstructionGroups(confirmed), indexed.eventIndex, ring);
+}
+
+function confirmedSlot(wire: Readonly<Record<string, unknown>>): bigint {
+  const rawSlot = wire["slot"];
+  // Solana Kit promotes RPC u64 values to bigint. Raw JSON fixtures use number/string.
+  const slot = typeof rawSlot === "bigint" ? rawSlot : integer(rawSlot, "slot");
+  if (slot < 0n || slot > 0xffff_ffff_ffff_ffffn) throw invalid("slot");
+  return slot;
+}
+
+function bindRingEvent(
+  found: TrustedEvent,
+  confirmed: unknown,
+  indexed: IndexedShieldedTransaction,
+  ring: Address,
+): ConfirmedRingTransaction | undefined {
   try {
     const data = readConfirmedEvent(found.source, found.event);
     if (data === undefined) return undefined;
     const { outputTree, firstLeaf } = data;
-    const rawSlot = record(confirmed, "transaction")["slot"];
-    // Solana Kit promotes RPC u64 values to bigint. Raw JSON fixtures use number/string.
-    const slot = typeof rawSlot === "bigint" ? rawSlot : integer(rawSlot, "slot");
-    if (slot < 0n || slot > 0xffff_ffff_ffff_ffffn) throw invalid("slot");
+    const slot = confirmedSlot(record(confirmed, "transaction"));
     if (
       indexed.slot !== slot ||
       indexed.proofless ||
@@ -681,7 +758,7 @@ function bindConfirmedTransaction(
     const transaction: IndexedShieldedTransaction = Object.freeze({
       slot,
       txSignature: indexed.txSignature,
-      eventIndex: indexed.eventIndex,
+      ...defined({ eventIndex: indexed.eventIndex }),
       ringProgramId: ring,
       proofless: false,
       ...(data.txViewingPk === undefined

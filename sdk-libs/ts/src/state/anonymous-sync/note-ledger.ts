@@ -54,7 +54,19 @@ export interface MergeReads {
   readonly ledger: NoteLedger;
   /** Output hash keys of the held notes. */
   readonly held: ReadonlySet<string>;
+  /** `false` for a row the finalized chain lacks. */
+  readonly backs: (row: IndexedShieldedTransaction) => Promise<boolean>;
   readonly context: RequestContext | undefined;
+}
+
+/** A spend marks a note only once the finalized chain holds its row. */
+export async function noteBackedSpends(
+  input: Pick<MergeReads, "ledger" | "backs">,
+  rows: readonly IndexedShieldedTransaction[],
+): Promise<void> {
+  const spends = [];
+  for (const row of input.ledger.ownSpends(rows)) if (await input.backs(row)) spends.push(row);
+  input.ledger.noteSpends(spends);
 }
 
 /** The merges spending the found and held ring notes, round after round. */
@@ -75,7 +87,7 @@ export async function openMerges(
     const spends = await spendsOf(frontier);
     await keepRingMerges(input, spends);
     await input.ledger.assignNullifiers(input.context);
-    input.ledger.noteSpends(spends);
+    await noteBackedSpends(input, spends);
   }
 }
 
@@ -98,6 +110,7 @@ export async function keepRingMerges(
       const key = bytesKey(hash);
       const utxo = opened.get(key);
       if (utxo === undefined || input.held.has(key) || ledger.isFound(hash)) continue;
+      if (!(await input.backs(merge))) break;
       const pending = registeredMint(input.assets, utxo.utxo.asset) === undefined;
       if (pending) ledger.unknownMint(utxo.utxo.asset);
       ledger.keep(
@@ -197,6 +210,14 @@ export class NoteLedger {
 
   isFound(hash: Bytes32): boolean {
     return this.#known.has(bytesKey(hash));
+  }
+
+  ownSpends(
+    transactions: readonly IndexedShieldedTransaction[],
+  ): readonly IndexedShieldedTransaction[] {
+    return transactions.filter((tx) =>
+      tx.nullifiers.some((nullifier) => this.#ownedNullifiers.has(bytesKey(nullifier))),
+    );
   }
 
   noteSpends(transactions: readonly IndexedShieldedTransaction[]): void {
