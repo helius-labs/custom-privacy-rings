@@ -144,6 +144,7 @@ struct InFlight {
 }
 
 /// The fee returns to the budget unless the batch is sent.
+#[must_use]
 struct ReservedBatch<'a> {
     writes: Vec<HeldWrite>,
     fee: EnrollmentFee<'a>,
