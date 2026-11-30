@@ -1492,3 +1492,190 @@ fn finalized_reads_use_the_blocking_clients_runtime() {
         .unwrap();
     assert_eq!(finalized, slot);
 }
+
+#[cfg(feature = "solana-rpc")]
+mod finalized_candidates {
+    use serde_json::{json, Value};
+    use solana_rpc_client::{
+        nonblocking::rpc_client::RpcClient,
+        rpc_sender::{RpcSender, RpcTransportStats},
+    };
+    use solana_rpc_client_api::{
+        client_error,
+        request::{RpcError, RpcRequest, RpcResponseErrorData},
+    };
+
+    use super::*;
+
+    const SLOT_SKIPPED: i64 = -32007;
+    const LONG_TERM_STORAGE_SLOT_SKIPPED: i64 = -32009;
+    const BLOCK_CLEANED_UP: i64 = -32001;
+    const CLAIMED_SLOT: u64 = 42;
+
+    type Reply = Result<Value, i64>;
+
+    struct Chain<F>(F);
+
+    #[async_trait::async_trait]
+    impl<F: Fn(RpcRequest, &Value) -> Reply + Send + Sync> RpcSender for Chain<F> {
+        async fn send(&self, request: RpcRequest, params: Value) -> client_error::Result<Value> {
+            (self.0)(request, &params).map_err(|code| {
+                RpcError::RpcResponseError {
+                    code,
+                    message: "refused".into(),
+                    data: RpcResponseErrorData::Empty,
+                }
+                .into()
+            })
+        }
+
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            RpcTransportStats::default()
+        }
+
+        fn url(&self) -> String {
+            String::new()
+        }
+    }
+
+    fn row(signature: Signature, slot: u64) -> ShieldedTransaction {
+        ShieldedTransaction {
+            slot,
+            tx_signature: signature,
+            event_index: Some(0),
+            tx_viewing_pk: None,
+            salt: None,
+            output_slots: Vec::new(),
+            messages: Vec::new(),
+            nullifiers: Vec::new(),
+            proofless: false,
+            ring_config: None,
+            ring_program_id: Some(RING),
+        }
+    }
+
+    async fn verified(
+        chain: impl Fn(RpcRequest, &Value) -> Reply + Send + Sync + 'static,
+        mut row: ShieldedTransaction,
+    ) -> Result<Option<ConfirmedEventKind>, AuditError> {
+        let rpc = RpcClient::new_sender(Chain(chain), Default::default());
+        verify_finalized_event(&FinalizedRpcOrigin::new(&rpc), &mut row).await
+    }
+
+    fn header(parent_slot: u64) -> Value {
+        json!({
+            "previousBlockhash": "11111111111111111111111111111111",
+            "blockhash": "11111111111111111111111111111111",
+            "parentSlot": parent_slot,
+        })
+    }
+
+    /// `getBlock` refuses the claimed slot with `refusal`, `next` answers `getBlocksWithLimit`.
+    fn chain_without_the_claimed_block(
+        refusal: i64,
+        next: Value,
+        parent_slot: u64,
+    ) -> impl Fn(RpcRequest, &Value) -> Reply + Send + Sync + 'static {
+        move |request, params| match request {
+            RpcRequest::GetTransaction => Ok(Value::Null),
+            RpcRequest::GetBlock if params[0] == CLAIMED_SLOT => Err(refusal),
+            RpcRequest::GetBlock => {
+                assert_eq!(params[1]["commitment"], "finalized");
+                Ok(header(parent_slot))
+            }
+            RpcRequest::GetBlocksWithLimit => {
+                assert_eq!(
+                    *params,
+                    json!([CLAIMED_SLOT, 1, { "commitment": "finalized" }])
+                );
+                Ok(next.clone())
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_at_a_slot_the_finalized_chain_skipped_resolves_to_no_event() {
+        for refusal in [SLOT_SKIPPED, LONG_TERM_STORAGE_SLOT_SKIPPED] {
+            let chain = chain_without_the_claimed_block(refusal, json!([45]), 41);
+            let fabricated = row(Signature::from([0x19; 64]), CLAIMED_SLOT);
+            assert_eq!(verified(chain, fabricated).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_block_without_a_parent_link_across_it_stays_unavailable() {
+        for (refusal, next, parent_slot) in [
+            // The next block's parent is not older than the claimed slot, a ledger gap.
+            (SLOT_SKIPPED, json!([45]), 44),
+            (SLOT_SKIPPED, json!([45]), CLAIMED_SLOT),
+            (SLOT_SKIPPED, json!([CLAIMED_SLOT]), 41),
+            (SLOT_SKIPPED, json!([40]), 39),
+            (SLOT_SKIPPED, json!([]), 41),
+            (BLOCK_CLEANED_UP, json!([45]), 41),
+        ] {
+            let chain = chain_without_the_claimed_block(refusal, next, parent_slot);
+            let hidden = row(Signature::from([0x19; 64]), CLAIMED_SLOT);
+            assert!(matches!(
+                verified(chain, hidden).await,
+                Err(AuditError::Unavailable { .. })
+            ));
+        }
+    }
+
+    fn transaction_with(edit: impl Fn(&mut Value)) -> Value {
+        let mut transaction = serde_json::to_value(withdrawing_transaction(
+            vec![InterfaceTransfer::SolWithdrawal { amount: 4_200 }],
+            vec![0, 5, 5, 2, 3, 4, 6, 7],
+        ))
+        .unwrap();
+        edit(&mut transaction);
+        transaction
+    }
+
+    fn serving(transaction: Value) -> impl Fn(RpcRequest, &Value) -> Reply + Send + Sync + 'static {
+        move |request, _| match request {
+            RpcRequest::GetTransaction => Ok(transaction.clone()),
+            other => panic!("unexpected {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finalized_transaction_that_cannot_back_its_row_resolves_to_no_event() {
+        let malformed_frame = bs58::encode([ring_tag::TRANSFER, 0xff]).into_string();
+        let edits: [&dyn Fn(&mut Value); 4] = [
+            &|transaction| transaction["version"] = Value::Null,
+            &|transaction| transaction["version"] = "legacy".into(),
+            &|transaction| {
+                transaction["version"] = Value::Null;
+                transaction["meta"] = Value::Null;
+            },
+            &|transaction| {
+                transaction["transaction"]["message"]["instructions"][0]["data"] =
+                    malformed_frame.clone().into();
+            },
+        ];
+        for edit in edits {
+            let chain = serving(transaction_with(edit));
+            let spoofed = row(Signature::from([6; 64]), 7);
+            assert_eq!(verified(chain, spoofed).await.unwrap(), None);
+        }
+        let settled = row(Signature::from([6; 64]), 7);
+        assert_eq!(
+            verified(serving(transaction_with(|_| ())), settled)
+                .await
+                .unwrap(),
+            Some(ConfirmedEventKind::Transfer)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_one_transaction_without_metadata_stays_unread() {
+        let chain = serving(transaction_with(|transaction| {
+            transaction["meta"] = Value::Null;
+        }));
+        let unreadable = row(Signature::from([6; 64]), 7);
+        let error = verified(chain, unreadable).await.unwrap_err();
+        assert_eq!(error.disposition(), crate::RowDisposition::Retry);
+    }
+}

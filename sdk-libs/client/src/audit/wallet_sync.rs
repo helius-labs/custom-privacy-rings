@@ -69,10 +69,25 @@ pub(crate) struct FinalizedWalletSources<'a, I: ?Sized, O: ?Sized> {
 }
 
 impl<'a, I: ?Sized, O: FinalizedTransactionOrigin + ?Sized> RingWalletSources<'a, I, O> {
+    /// Refuses a required slot the finalized chain has not reached, the caller waits.
     pub(crate) async fn finalized(
         &self,
-    ) -> Result<FinalizedWalletSources<'a, I, O>, crate::AuditError> {
-        let slot = self.origin.finalized_slot().await?;
+        config: Option<IndexerRpcConfig>,
+    ) -> Result<FinalizedWalletSources<'a, I, O>, AnonymousError> {
+        let slot = self
+            .origin
+            .finalized_slot()
+            .await
+            .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))?;
+        if let Some(required) = config
+            .and_then(|config| config.require_slot)
+            .filter(|required| *required > slot)
+        {
+            return Err(AnonymousError::FinalityBehind {
+                required,
+                finalized: slot,
+            });
+        }
         Ok(FinalizedWalletSources {
             indexer: self.indexer,
             origin: self.origin,
@@ -121,9 +136,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingWalletSync<'a, K> {
         sources: RingWalletSources<'s, Blocking<I>, O>,
         runtime: &spr_api::BlockingRuntime,
     ) -> Result<RingWalletScanned<'a, 's, K, I, O>, AnonymousError> {
-        let sources = runtime
-            .block_on(sources.finalized())
-            .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))?;
+        let sources = runtime.block_on(sources.finalized(Some(self.config)))?;
         let indexer = crate::tags::WalletIndex {
             indexer: sources.indexer.inner(),
             slot: sources.slot,
@@ -258,7 +271,7 @@ impl<
             Rail::History => {
                 let scan = AnonymousSync::new(keys, assets)
                     .with_indexer_config(self.sync.config)
-                    .fetch_wallet(self.sources.indexer, self.wallet)
+                    .recover_wallet(&self.sources, self.wallet)
                     .await?;
                 let unknown_mints = scan.decrypted().unknown_mints.clone();
                 self.wallet.absorb(scan)?;

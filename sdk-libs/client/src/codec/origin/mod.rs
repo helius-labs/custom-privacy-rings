@@ -14,7 +14,7 @@ use spr_interface::{
 };
 use spr_transaction::{ShieldedTransaction, SOL_MINT};
 
-use crate::AuditError;
+use crate::{AuditError, RowDisposition};
 use custom_ring_interface::{
     tag as ring_tag, transact_flag, AuditStreamLayout, CustomRingError, CustomRingMergeIxDataRef,
     InstructionTag, NamedRoots, ParsedTransact, RailAuthorization, RingMode, RingRail,
@@ -237,9 +237,7 @@ pub(crate) async fn verify_finalized_event(
         .await
     {
         Ok(origin) => origin,
-        Err(AuditError::InvalidEventIndex(_) | AuditError::ConfirmedEventMismatch) => {
-            return Ok(None)
-        }
+        Err(error) if error.disposition() == RowDisposition::Invalid => return Ok(None),
         Err(error) => return Err(error),
     };
     if origin.event.slot != Some(row.slot) || origin.bind_transaction(row, ring).is_err() {
@@ -530,8 +528,13 @@ mod rpc {
     use solana_commitment_config::CommitmentConfig;
     use solana_rpc_client::nonblocking::rpc_client::RpcClient;
     use solana_rpc_client_api::{
+        client_error::{Error as RpcClientError, ErrorKind},
         config::{RpcBlockConfig, RpcTransactionConfig},
-        request::RpcRequest,
+        custom_error::{
+            JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED,
+            JSON_RPC_SERVER_ERROR_SLOT_SKIPPED,
+        },
+        request::{RpcError, RpcRequest},
     };
     use solana_signature::Signature;
     use solana_transaction::versioned::TransactionVersion;
@@ -776,34 +779,9 @@ mod rpc {
                 return missing(&cached.signatures);
             }
             drop(block);
-            let config = RpcBlockConfig {
-                transaction_details: Some(TransactionDetails::Signatures),
-                commitment: Some(CommitmentConfig::finalized()),
-                rewards: Some(false),
-                max_supported_transaction_version: Some(1),
-                ..Default::default()
-            };
-            let block: UiConfirmedBlock = match self
-                .client
-                .send(
-                    RpcRequest::GetBlock,
-                    serde_json::json!([location.slot, config]),
-                )
-                .await
-            {
-                Ok(block) => block,
-                Err(error) => return unavailable(signature, error),
-            };
-            let Some(signatures) = block.signatures else {
-                return unavailable(signature, "finalized block signatures unavailable");
-            };
-            let signatures = match signatures
-                .into_iter()
-                .map(|entry| entry.parse())
-                .collect::<Result<HashSet<Signature>, _>>()
-            {
+            let signatures = match self.block_signatures(location.slot).await {
                 Ok(signatures) => signatures,
-                Err(error) => return unavailable(signature, error),
+                Err(message) => return unavailable(signature, message),
             };
             let result = missing(&signatures);
             *self.block.lock().await = Some(FinalizedBlockSignatures {
@@ -812,6 +790,72 @@ mod rpc {
             });
             result
         }
+
+        /// Empty for a slot the finalized chain skipped.
+        async fn block_signatures(&self, slot: u64) -> Result<HashSet<Signature>, String> {
+            let block = match self.block(slot, TransactionDetails::Signatures).await {
+                Ok(block) => block,
+                Err(refusal) if names_no_block(&refusal) => {
+                    return match self.skipped(slot).await {
+                        Ok(true) => Ok(HashSet::new()),
+                        Ok(false) => Err(refusal.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            block
+                .signatures
+                .ok_or("finalized block signatures unavailable")?
+                .into_iter()
+                .map(|entry| entry.parse().map_err(|error| format!("{error}")))
+                .collect()
+        }
+
+        /// The next finalized block links to a parent below `slot`, a ledger gap shows no such link.
+        async fn skipped(&self, slot: u64) -> Result<bool, RpcClientError> {
+            let next: Vec<u64> = self
+                .client
+                .send(
+                    RpcRequest::GetBlocksWithLimit,
+                    serde_json::json!([slot, 1, CommitmentConfig::finalized()]),
+                )
+                .await?;
+            let Some(next) = next.into_iter().next().filter(|next| *next > slot) else {
+                return Ok(false);
+            };
+            let block = self.block(next, TransactionDetails::None).await?;
+            Ok(block.parent_slot < slot)
+        }
+
+        async fn block(
+            &self,
+            slot: u64,
+            transaction_details: TransactionDetails,
+        ) -> Result<UiConfirmedBlock, RpcClientError> {
+            let config = RpcBlockConfig {
+                transaction_details: Some(transaction_details),
+                commitment: Some(CommitmentConfig::finalized()),
+                rewards: Some(false),
+                max_supported_transaction_version: Some(1),
+                ..Default::default()
+            };
+            self.client
+                .send(RpcRequest::GetBlock, serde_json::json!([slot, config]))
+                .await
+        }
+    }
+
+    /// Agave answers both codes for a skipped slot and for a slot its ledger lacks.
+    fn names_no_block(error: &RpcClientError) -> bool {
+        matches!(
+            error.kind(),
+            ErrorKind::RpcError(RpcError::RpcResponseError {
+                code: JSON_RPC_SERVER_ERROR_SLOT_SKIPPED
+                    | JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED,
+                ..
+            })
+        )
     }
 
     impl super::FinalizedTransactionOrigin for FinalizedRpcOrigin<'_> {
@@ -856,11 +900,7 @@ mod rpc {
             };
             validate_signature(signature, &transaction)?;
             if transaction.slot != location.slot
-                || transaction
-                    .transaction
-                    .version
-                    .as_ref()
-                    .is_some_and(|version| *version != TransactionVersion::Number(1))
+                || transaction.transaction.version != Some(TransactionVersion::Number(1))
                 || transaction
                     .transaction
                     .meta

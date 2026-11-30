@@ -1066,6 +1066,38 @@ fn both_rails_refuse_a_published_note_after_compact_padding() {
 }
 
 #[test]
+fn an_empty_slot_declared_ahead_of_the_sender_note_publishes_the_frame_without_it() {
+    let owner = keypair(1);
+    let sender = address(&owner);
+    let (mut plain, key) = ring_transfer(&owner, true);
+    plain.transfer_sol(&sender, 10).unwrap();
+    let (mut led_by_padding, _) = ring_transfer(&owner, true);
+    led_by_padding.add_empty_output_utxo().unwrap();
+    led_by_padding.transfer_sol(&sender, 10).unwrap();
+    for rail in [delivered(key.clone()), anonymous(key, AnonymousPlan::new())] {
+        let [expected, reordered] = [&plain, &led_by_padding].map(|transaction| {
+            ShapedSeal {
+                rail: &rail,
+                shape: Shape::IN1_OUT4,
+                sender: &sender,
+            }
+            .encrypt(transaction.clone())
+            .unwrap()
+        });
+        let hashes = |proof: &SppProofInputs| -> Vec<_> {
+            let outputs = proof.output_utxos.iter();
+            outputs.map(|output| output.hash(TREE).unwrap()).collect()
+        };
+        assert_eq!(hashes(&reordered), hashes(&expected));
+        assert_eq!(reordered.external_data.outputs.len(), 1);
+        assert!(!reordered.output_utxos[0].is_dummy());
+        assert!(reordered.output_utxos[1..]
+            .iter()
+            .all(SppProofOutputUtxo::is_compact));
+    }
+}
+
+#[test]
 fn both_rails_preserve_spp_data_record_validation() {
     let owner = keypair(1);
     let recipient = address(&keypair(2));

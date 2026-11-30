@@ -147,11 +147,10 @@ impl<'a, I: AsyncRpc + ?Sized> IndexerReads<'a, I> {
                     .iter_mut()
                     .filter(|row| Query::Tags.matches(tags, row))
                 {
-                    if row.ring_program_id.is_none()
-                        || crate::origin::verify_finalized_event(origin, row)
-                            .await
-                            .map_err(|error| crate::AnonymousError::WalletOrigin(Box::new(error)))?
-                            .is_some()
+                    if crate::origin::verify_finalized_event(origin, row)
+                        .await
+                        .map_err(|error| crate::AnonymousError::WalletOrigin(Box::new(error)))?
+                        .is_some()
                     {
                         matched = true;
                         break;
@@ -215,14 +214,11 @@ impl<'a, I: AsyncRpc + ?Sized> IndexerReads<'a, I> {
         let mut covered: Option<u64> = None;
         let mut filters = from.filters();
         filters.slot.lte = self.through_slot;
-        if let Some(upper) = self
+        if self
             .through_slot
-            .filter(|end| filters.slot.gt >= Some(*end))
+            .is_some_and(|end| filters.slot.gt >= Some(end))
         {
-            return Ok(HistoryRows {
-                rows,
-                next: HistoryPosition::after_slot(upper),
-            });
+            return Ok(HistoryRows { rows, next: from });
         }
         for chunk in queried.chunks(TAGS_PER_REQUEST) {
             let mut token = from.token();
@@ -352,10 +348,19 @@ where
         for group in &mut page.data {
             let mut verified = Vec::new();
             for mut row in std::mem::take(&mut group.events) {
+                // A spend read keeps no sibling of the spending event.
+                if matches!(query, Query::Nullifiers) && !query.matches(&selector, &row) {
+                    continue;
+                }
                 if row.ring_program_id.is_none() || (self.verify)(&mut row)? {
                     verified.push(row);
                 }
             }
+            let ring_hit = verified
+                .iter()
+                .any(|row| row.ring_program_id.is_some() && query.matches(&selector, row));
+            // Only a verified ring match admits an unmatched ring sibling.
+            verified.retain(|row| ring_hit || row.ring_program_id.is_none());
             if verified.iter().any(|row| query.matches(&selector, row)) {
                 group.events = verified;
             }
@@ -434,5 +439,137 @@ where
             }
         }
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use spr_client::{
+        rpc::{Context, Page},
+        OutputContext, OutputSlot, Rpc,
+    };
+
+    use super::*;
+
+    const QUERIED: [u8; 32] = [7; 32];
+    const RING: Address = Address::new_from_array([4; 32]);
+
+    struct Served(Vec<ShieldedTransaction>);
+
+    impl Served {
+        fn page(&self) -> GetShieldedTransactionsByTagsResponse {
+            Page {
+                context: Context {
+                    block_time: 0,
+                    slot: 3,
+                },
+                output_tree_id: None,
+                data: vec![TransactionEvents {
+                    slot: 3,
+                    signature: Signature::from([1; 64]),
+                    events: self.0.clone(),
+                }],
+                pagination_token: None,
+            }
+        }
+    }
+
+    impl Rpc for Served {
+        fn get_shielded_transactions_by_tags(
+            &self,
+            _tags: Vec<[u8; 32]>,
+            _token: Option<PaginationToken>,
+            _limit: Option<u32>,
+            _filters: HistoryFilters,
+            _config: Option<IndexerRpcConfig>,
+        ) -> Result<GetShieldedTransactionsByTagsResponse, ClientError> {
+            Ok(self.page())
+        }
+
+        fn get_shielded_transactions_by_nullifiers(
+            &self,
+            _nullifiers: Vec<[u8; 32]>,
+            _token: Option<PaginationToken>,
+            _limit: Option<u32>,
+            _filters: HistoryFilters,
+            _config: Option<IndexerRpcConfig>,
+        ) -> Result<GetShieldedTransactionsByTagsResponse, ClientError> {
+            Ok(self.page())
+        }
+    }
+
+    /// One event of the served transaction, its tag and its nullifier the same bytes.
+    fn event(event_index: u16, ring: Option<Address>, selector: [u8; 32]) -> ShieldedTransaction {
+        ShieldedTransaction {
+            slot: 3,
+            tx_signature: Signature::from([1; 64]),
+            event_index: Some(event_index),
+            tx_viewing_pk: None,
+            salt: None,
+            output_slots: vec![OutputSlot {
+                view_tag: selector,
+                output_context: OutputContext {
+                    hash: [event_index as u8; 32],
+                    tree_id: 0,
+                    leaf_index: u64::from(event_index),
+                },
+                payload: Vec::new(),
+            }],
+            messages: Vec::new(),
+            nullifiers: vec![selector],
+            proofless: false,
+            ring_config: None,
+            ring_program_id: ring,
+        }
+    }
+
+    fn kept(rows: Vec<ShieldedTransaction>, query: Query) -> Vec<Option<u16>> {
+        let index = WalletIndex {
+            indexer: &Served(rows),
+            slot: 3,
+            verify: |_: &mut ShieldedTransaction| Ok(true),
+        };
+        let page = match query {
+            Query::Tags => index.get_shielded_transactions_by_tags(
+                vec![QUERIED],
+                None,
+                None,
+                HistoryFilters::default(),
+                None,
+            ),
+            Query::Nullifiers => index.get_shielded_transactions_by_nullifiers(
+                vec![QUERIED],
+                None,
+                None,
+                HistoryFilters::default(),
+                None,
+            ),
+        };
+        page.unwrap().data[0]
+            .events
+            .iter()
+            .map(|row| row.event_index)
+            .collect()
+    }
+
+    #[test]
+    fn only_a_verified_ring_match_admits_an_unqueried_ring_sibling() {
+        let sibling = event(0, Some(RING), [9; 32]);
+        let decoy = event(1, None, QUERIED);
+        assert_eq!(
+            kept(vec![sibling.clone(), decoy], Query::Tags),
+            [Some(1)],
+            "a default-ring match licenses no ring sibling"
+        );
+        let hit = event(1, Some(RING), QUERIED);
+        assert_eq!(
+            kept(vec![sibling.clone(), hit.clone()], Query::Tags),
+            [Some(0), Some(1)]
+        );
+        assert_eq!(
+            kept(vec![sibling, hit], Query::Nullifiers),
+            [Some(1)],
+            "a spend read keeps no sibling"
+        );
     }
 }

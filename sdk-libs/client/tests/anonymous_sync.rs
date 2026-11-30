@@ -45,8 +45,8 @@ use spr_transaction::{
 use zolana_ring_client::{
     auditor_view_tag, note_state, verify_ring_owned, AnonymousError, AnonymousScan,
     AnonymousStream, AnonymousSync, AnonymousWallet, AuditError, AuditStreamSeal, NoteState,
-    PendingClaim, RingConfidentialScan, RingNoteCodec, SenderAuditFrame, SenderAuditFrames,
-    SentCheck, ViewingHistory, TAG_WINDOW,
+    PendingClaim, RingConfidentialScan, RingNoteCodec, RingWalletSources, SenderAuditFrame,
+    SenderAuditFrames, SentCheck, ViewingHistory, TAG_WINDOW,
 };
 use zolana_ring_keys::encode_ring_body_output;
 use zolana_ring_keys::AuditEvidence;
@@ -93,6 +93,41 @@ struct Indexer {
     /// The ring page at the index fails.
     failing_page: Mutex<Option<usize>>,
     ring_pages: AtomicUsize,
+    /// Rows the indexer serves and no finalized block holds.
+    off_chain: Mutex<HashSet<Signature>>,
+    /// The tip without one.
+    finalized: Mutex<Option<u64>>,
+}
+
+impl zolana_ring_client::FinalizedTransactionOrigin for Indexer {
+    async fn finalized_slot(&self) -> Result<u64, AuditError> {
+        Ok(self
+            .finalized
+            .lock()
+            .unwrap()
+            .unwrap_or(self.context().slot))
+    }
+
+    async fn finalized_event(
+        &self,
+        location: zolana_ring_client::RingEventLocation,
+    ) -> Result<zolana_ring_client::RingOrigin, AuditError> {
+        if self.off_chain.lock().unwrap().contains(&location.signature) {
+            return Err(AuditError::ConfirmedEventMismatch);
+        }
+        let rows = self.transactions.lock().unwrap().clone();
+        wallet_origin::WalletChain::new(rows)
+            .finalized_event(location)
+            .await
+    }
+}
+
+/// The indexer's rows as the finalized chain, less the rows marked off chain.
+fn chain(indexer: &Indexer) -> RingWalletSources<'_, Indexer, Indexer> {
+    RingWalletSources {
+        indexer,
+        origin: indexer,
+    }
 }
 
 impl Indexer {
@@ -675,7 +710,7 @@ async fn scan_from<K: ShieldedKeys + RingKeys>(
 ) -> AnonymousScan {
     AnonymousSync::new(keys, &assets())
         .with_sender_audit(&TestFrames)
-        .fetch(indexer, history)
+        .fetch(&chain(indexer), history)
         .await
         .unwrap()
 }
@@ -687,7 +722,14 @@ async fn restore<K: ShieldedKeys + RingKeys>(
 ) -> AnonymousScan {
     AnonymousSync::new(keys, &assets())
         .with_sender_audit(&TestFrames)
-        .full_scan(&RecoveryHistory(indexer), history, RING)
+        .full_scan(
+            &RingWalletSources {
+                indexer: &RecoveryHistory(indexer),
+                origin: indexer,
+            },
+            history,
+            RING,
+        )
         .await
         .unwrap()
 }
@@ -718,7 +760,7 @@ async fn tag_sync(indexer: &Indexer, keys: &ShieldedKeypair, wallet: &mut Anonym
     let origin = wallet_origin::WalletChain::new(indexer.transactions.lock().unwrap().clone());
     let commit = RingConfidentialScan::new(keys, &assets())
         .sync(
-            &zolana_ring_client::RingWalletSources {
+            &RingWalletSources {
                 indexer,
                 origin: &origin,
             },
@@ -816,7 +858,7 @@ async fn change_under_no_tag_is_found_from_the_row_of_its_own_transaction() {
     let origin = wallet_origin::WalletChain::new(indexer.transactions.lock().unwrap().clone());
     let commit = RingConfidentialScan::new(&bob.keys, &assets())
         .sync(
-            &zolana_ring_client::RingWalletSources {
+            &RingWalletSources {
                 indexer: &indexer,
                 origin: &origin,
             },
@@ -919,7 +961,7 @@ async fn a_rotated_wallet_finds_notes_under_both_keys_through_a_restart_and_a_re
     let history = ViewingHistory::new(old_address.viewing_pubkey, 0).with_ring(RING, None);
     let mut wallet = AnonymousWallet::new(history);
     let scan = AnonymousSync::new(&keys, &assets())
-        .fetch(&indexer, wallet.history())
+        .fetch(&chain(&indexer), wallet.history())
         .await
         .unwrap();
     assert_eq!(found(&scan), [output(&to_old, 1)]);
@@ -950,7 +992,7 @@ async fn a_rotated_wallet_finds_notes_under_both_keys_through_a_restart_and_a_re
         .unwrap();
     let mut restarted = AnonymousWallet::from_json(&stored).unwrap();
     let scan = AnonymousSync::new(&restarted_keys, &assets())
-        .fetch(&indexer, restarted.history())
+        .fetch(&chain(&indexer), restarted.history())
         .await
         .unwrap();
     restarted.absorb(scan).unwrap();
@@ -969,7 +1011,7 @@ async fn a_rotated_wallet_finds_notes_under_both_keys_through_a_restart_and_a_re
     assert_eq!(held, expected);
 
     let recovered = AnonymousSync::new(&restarted_keys, &assets())
-        .full_scan(&indexer, restarted.history(), RING)
+        .full_scan(&chain(&indexer), restarted.history(), RING)
         .await
         .unwrap();
     let mut notes = found(&recovered);
@@ -995,7 +1037,7 @@ async fn a_ring_watched_after_rotation_reads_payments_to_the_retired_key() {
         .with_ring(RING, None);
     let payment = alice.pay(&indexer, &[pay(&old_address, 30)]);
     let scan = AnonymousSync::new(&keys, &assets())
-        .fetch(&indexer, &history)
+        .fetch(&chain(&indexer), &history)
         .await
         .unwrap();
     assert_eq!(found(&scan), [output(&payment, 1)]);
@@ -1022,7 +1064,7 @@ async fn an_imported_key_finds_the_notes_below_the_wallets_position() {
     let alone = RotatingRingKeys::new(&identity).unwrap();
     let synced = AnonymousSync::new(&alone, &assets())
         .fetch(
-            &indexer,
+            &chain(&indexer),
             &ViewingHistory::new(current, 5).with_ring(RING, None),
         )
         .await
@@ -1046,14 +1088,14 @@ async fn an_imported_key_finds_the_notes_below_the_wallets_position() {
         .with_retired(vec![imported_key.clone()])
         .unwrap();
     let scan = AnonymousSync::new(&keys, &assets())
-        .fetch(&indexer, &imported)
+        .fetch(&chain(&indexer), &imported)
         .await
         .unwrap();
     assert_eq!(found(&scan), [output(&old_note, 1)]);
     assert_eq!(
         indexer.take_ring_pages(),
-        3,
-        "the target probe and one query per position"
+        1,
+        "the current key's position is the target and reads nothing"
     );
     let retired = scan.history().entry(&imported_key.pubkey()).unwrap();
     assert_eq!(retired.ring_positions()[&RING], Some(old_note.slot));
@@ -1077,7 +1119,7 @@ async fn a_restart_inside_a_split_slot_skips_nothing_and_repeats_nothing() {
     *indexer.failing_page.lock().unwrap() = Some(1);
     let wallet = AnonymousWallet::new(fresh(&bob));
     let failed = AnonymousSync::new(&bob.keys, &assets())
-        .fetch(&indexer, wallet.history())
+        .fetch(&chain(&indexer), wallet.history())
         .await;
     assert!(failed.is_err(), "a failed page ends the read");
 
@@ -1087,8 +1129,8 @@ async fn a_restart_inside_a_split_slot_skips_nothing_and_repeats_nothing() {
     let scan = bob.scan_from(&indexer, restarted.history()).await;
     assert_eq!(
         indexer.take_ring_pages(),
-        4,
-        "the target probe and a token on every page ahead of more"
+        3,
+        "a token on every page ahead of more"
     );
     assert_eq!(scan.utxos.len(), split.len());
     for paid in &split {
@@ -1219,7 +1261,7 @@ async fn a_page_too_large_halves_the_limit_and_loses_no_row() {
     assert_eq!(found(&scan), paid.each_ref().map(|paid| output(paid, 1)));
     let asked = indexer.limits_asked.lock().unwrap().clone();
     assert_eq!(asked[..2], [1000, 500]);
-    assert_eq!(asked.iter().filter(|limit| **limit == 1).count(), 3);
+    assert_eq!(asked.iter().filter(|limit| **limit == 1).count(), 2);
     assert_eq!(after_slot(scan.history()), Some(paid[1].slot));
 }
 
@@ -1231,7 +1273,7 @@ async fn a_page_too_large_at_limit_one_fails_the_read_and_moves_nothing() {
     alice.pay(&indexer, &[pay(&bob.address(), 10)]);
     *indexer.response_limit.lock().unwrap() = Some(0);
     let refused = AnonymousSync::new(&bob.keys, &assets())
-        .fetch(&indexer, &fresh(&bob))
+        .fetch(&chain(&indexer), &fresh(&bob))
         .await;
     assert!(matches!(
         refused,
@@ -1248,7 +1290,7 @@ async fn a_repeated_row_of_one_transaction_refuses_the_page() {
     let paid = alice.pay(&indexer, &[pay(&bob.address(), 10)]);
     indexer.publish(paid);
     let refused = AnonymousSync::new(&bob.keys, &assets())
-        .fetch(&indexer, &fresh(&bob))
+        .fetch(&chain(&indexer), &fresh(&bob))
         .await;
     assert!(matches!(refused, Err(AnonymousError::InvalidHistoryPage)));
 }
@@ -1264,7 +1306,7 @@ async fn a_relayed_proof_under_another_transaction_key_keeps_its_change_and_list
     let own = alice.pay(&indexer, &[pay(&bob.address(), 20)]);
     let scan = AnonymousSync::new(&alice.keys, &assets())
         .with_sender_audit(&TestFrames)
-        .fetch(&indexer, &fresh(&alice))
+        .fetch(&chain(&indexer), &fresh(&alice))
         .await
         .unwrap();
     assert_eq!(found(&scan), [output(&relayed, 0), output(&own, 0)]);
@@ -1425,7 +1467,7 @@ async fn the_change_lists_every_payment_and_a_held_address_verifies_its_row() {
     let scan = AnonymousSync::new(&alice.keys, &assets())
         .with_sender_audit(&TestFrames)
         .with_recipient_addresses(&held)
-        .fetch(&indexer, &fresh(&alice))
+        .fetch(&chain(&indexer), &fresh(&alice))
         .await
         .unwrap();
     let rows: Vec<_> = scan
@@ -1719,11 +1761,11 @@ async fn a_holder_failure_in_recovery_fails_the_read_and_the_retry_finds_the_not
     let holder = FlakyHolder::new(2, HolderCall::DeliverySecrets);
     let history = fresh(&bob);
     assert!(AnonymousSync::new(&holder, &assets())
-        .full_scan(&indexer, &history, RING)
+        .full_scan(&chain(&indexer), &history, RING)
         .await
         .is_err());
     let scan = AnonymousSync::new(&holder, &assets())
-        .full_scan(&indexer, &history, RING)
+        .full_scan(&chain(&indexer), &history, RING)
         .await
         .unwrap();
     assert_eq!(found(&scan), [output(&paid, 1)]);
@@ -1737,7 +1779,7 @@ async fn recovery_opens_a_merge_whose_inputs_the_wallet_never_saw() {
     let first = [0x11; 32];
     let merged_hash = publish_merge(&indexer, &bob, vec![first], 100);
     let scan = AnonymousSync::new(&bob.keys, &assets())
-        .full_scan(&indexer, &fresh(&bob), RING)
+        .full_scan(&chain(&indexer), &fresh(&bob), RING)
         .await
         .unwrap();
     assert_eq!(found(&scan), [merged_hash]);
@@ -1765,15 +1807,14 @@ async fn an_every_site_recovery_opens_each_page_before_the_next_read() {
     let holder = FlakyHolder::new(2, HolderCall::MergeOutputKey);
     indexer.take_ring_pages();
     assert!(AnonymousSync::new(&holder, &assets())
-        .full_scan(&indexer, &fresh(&bob), RING)
+        .full_scan(&chain(&indexer), &fresh(&bob), RING)
         .await
         .is_err());
-    assert_eq!(indexer.take_ring_pages(), 2);
+    assert_eq!(indexer.take_ring_pages(), 1);
     let queries = indexer.ring_queries.lock().unwrap();
-    assert_eq!(queries.len(), 2);
-    assert_eq!(queries[0].filters.slot.lte, None);
-    assert_eq!(queries[1].filters.slot.lte, Some(indexer.context().slot));
-    assert!(queries.iter().all(|query| query.pagination_token.is_none()));
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].filters.slot.lte, Some(indexer.context().slot));
+    assert_eq!(queries[0].pagination_token, None);
 }
 
 /// Ring rows also spend notes of other owners, the stored wallet keeps only the spends of its own notes.
@@ -1795,7 +1836,7 @@ async fn the_stored_wallet_keeps_only_its_own_nullifiers() {
     publish_merge(&indexer, &bob, vec![note.nullifier], 30);
     alice.pay(&indexer, &[pay(&carol.address(), 10)]);
     let scan = AnonymousSync::new(&bob.keys, &assets())
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     wallet.absorb(scan).unwrap();
@@ -1833,7 +1874,7 @@ async fn a_stored_note_spent_elsewhere_is_spent_after_a_wallet_sync() {
     other_device.funding = vec![note.clone()];
     other_device.pay(&indexer, &[pay(&carol.address(), 30)]);
     let scan = AnonymousSync::new(&bob.keys, &assets())
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     wallet.absorb(scan).unwrap();
@@ -1912,7 +1953,7 @@ async fn a_merge_of_the_wallets_notes_is_found_by_recovery_and_marks_them_spent(
     let first = nullifiers[0];
     let merged_hash = publish_merge(&indexer, &bob, nullifiers, 100);
     let next = AnonymousSync::new(&bob.keys, &assets())
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     assert_eq!(
@@ -2032,7 +2073,7 @@ async fn a_held_key_with_no_history_entry_refuses_the_scan() {
     let history = ViewingHistory::new(identity.viewing_pubkey(), 0).with_ring(RING, None);
     assert!(matches!(
         AnonymousSync::new(&keys, &assets())
-            .fetch(&indexer, &history)
+            .fetch(&chain(&indexer), &history)
             .await,
         Err(AnonymousError::HeldKeyNotInHistory)
     ));
@@ -2219,7 +2260,7 @@ async fn an_extended_recipient_body_rebuilds_its_commitment_with_its_data() {
         ring_program_id: Some(RING),
     });
     let scan = AnonymousSync::new(&bob.keys, &assets())
-        .full_scan(&indexer, &fresh(&bob), RING)
+        .full_scan(&chain(&indexer), &fresh(&bob), RING)
         .await
         .unwrap();
     assert_eq!(found(&scan), [hash]);
@@ -2360,7 +2401,7 @@ async fn a_full_scan_finds_a_confidential_note_under_a_wrong_tag() {
         hash = slot.output_context.hash;
     });
     let recovered = RingConfidentialScan::new(&bob.keys, &assets())
-        .full_scan(&indexer, RING)
+        .full_scan(&chain(&indexer), RING)
         .await
         .unwrap();
     assert_eq!(recovered.owned.owned.utxos.len(), 1);
@@ -2384,7 +2425,7 @@ async fn a_bad_body_opens_nothing_and_a_foreign_slot_stays_a_miss_under_auditor_
         foreign = slot.output_context.hash;
     });
     let scan = RingConfidentialScan::new(&bob.keys, &assets())
-        .full_scan(&indexer, RING)
+        .full_scan(&chain(&indexer), RING)
         .await
         .unwrap();
     assert!(scan.owned.owned.utxos.is_empty());
@@ -2406,7 +2447,7 @@ async fn bounded_recovery_resumes_after_restart_at_its_fixed_target() {
         .with_page_budget(1)
         .unwrap()
         .with_full_scan(RING)
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     let target = initial.target_slot().unwrap();
@@ -2423,7 +2464,7 @@ async fn bounded_recovery_resumes_after_restart_at_its_fixed_target() {
             .with_page_budget(1)
             .unwrap()
             .with_full_scan(RING)
-            .fetch_wallet(&indexer, &wallet)
+            .fetch_wallet(&chain(&indexer), &wallet)
             .await
             .unwrap();
         assert_eq!(step.target_slot(), Some(target));
@@ -2461,7 +2502,7 @@ async fn a_resumed_recovery_refuses_another_owner_key_set_ring_mode_or_starting_
     let mut wallet = AnonymousWallet::new(history);
     let paused = step(&first_key)
         .with_full_scan(RING)
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     assert_eq!(paused.status(), zolana_ring_client::RecoveryStatus::Paused);
@@ -2476,7 +2517,7 @@ async fn a_resumed_recovery_refuses_another_owner_key_set_ring_mode_or_starting_
         assert!(matches!(
             step(&first_key)
                 .with_full_scan(RING)
-                .fetch_wallet(&indexer, &edited)
+                .fetch_wallet(&chain(&indexer), &edited)
                 .await,
             Err(AnonymousError::RecoveryScopeChanged)
         ));
@@ -2488,13 +2529,13 @@ async fn a_resumed_recovery_refuses_another_owner_key_set_ring_mode_or_starting_
         step(&first_key).with_full_scan(RING).with_full_rescan(),
     ] {
         assert!(matches!(
-            resumed.fetch_wallet(&indexer, &wallet).await,
+            resumed.fetch_wallet(&chain(&indexer), &wallet).await,
             Err(AnonymousError::RecoveryScopeChanged)
         ));
     }
     assert!(step(&first_key)
         .with_full_scan(RING)
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .is_ok());
 }
@@ -2532,7 +2573,7 @@ async fn every_site_recovery_opens_no_foreign_or_changed_merge() {
         .hash = field(8, 8);
     let opened = publish_merge(&indexer, &bob, vec![field(2, 2)], 100);
     let scan = AnonymousSync::new(&bob.keys, &assets())
-        .full_scan(&indexer, &fresh(&bob), RING)
+        .full_scan(&chain(&indexer), &fresh(&bob), RING)
         .await
         .unwrap();
     assert_eq!(found(&scan), [opened]);
@@ -2573,7 +2614,7 @@ async fn a_persisted_pending_note_keeps_a_later_spend_after_registration() {
     indexer.publish(payment);
     let mut wallet = AnonymousWallet::new(fresh(&bob));
     let initial = AnonymousSync::new(&bob.keys, &assets())
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     wallet.absorb(initial).unwrap();
@@ -2593,7 +2634,7 @@ async fn a_persisted_pending_note_keeps_a_later_spend_after_registration() {
         ring_program_id: Some(RING),
     });
     let updated = AnonymousSync::new(&bob.keys, &assets())
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     wallet.absorb(updated).unwrap();
@@ -2632,7 +2673,7 @@ async fn same_slot_spends_before_creation_survive_page_boundaries() {
     let mut recovered = AnonymousWallet::new(fresh(&bob));
     let scan = AnonymousSync::new(&bob.keys, &assets())
         .with_full_scan(RING)
-        .fetch_wallet(&indexer, &recovered)
+        .fetch_wallet(&chain(&indexer), &recovered)
         .await
         .unwrap();
     recovered.absorb(scan).unwrap();
@@ -2684,7 +2725,7 @@ async fn keyed_unknown_mint_merge_promotes_without_history_replay() {
     let mut wallet = AnonymousWallet::new(fresh(&bob));
     let scan = AnonymousSync::new(&bob.keys, &assets())
         .with_full_scan(RING)
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     assert_eq!(scan.pending_notes().len(), 1);
@@ -2705,13 +2746,13 @@ async fn canonical_scan_refuses_a_stale_wallet_revision() {
     indexer.publish(unknown_mint_payment(&bob, unknown, field(4, 3)));
     let mut wallet = AnonymousWallet::new(fresh(&bob));
     let initial = AnonymousSync::new(&bob.keys, &assets())
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     wallet.absorb(initial).unwrap();
     assert_eq!(wallet.pending_notes().len(), 1);
     let scan = AnonymousSync::new(&bob.keys, &assets())
-        .fetch_wallet(&indexer, &wallet)
+        .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
     let before = wallet.to_json();
@@ -2750,7 +2791,7 @@ async fn recovery_diagnostics_keep_a_bounded_sample_across_restarts() {
             .with_page_budget(2)
             .unwrap()
             .with_full_scan(RING)
-            .fetch_wallet(&indexer, &wallet)
+            .fetch_wallet(&chain(&indexer), &wallet)
             .await
             .unwrap();
         count = scan.auditor_recovery.unopened_count;
@@ -2769,4 +2810,141 @@ async fn recovery_diagnostics_keep_a_bounded_sample_across_restarts() {
         zolana_ring_client::RecoveryStatus::Complete
     );
     assert!(count >= 80);
+}
+
+/// Names `nullifier` as spent at the slot after the tip, no chain holds it.
+fn forged_spend(indexer: &Indexer, nullifier: [u8; 32]) -> ShieldedTransaction {
+    let leaf = indexer.leaves(1);
+    ShieldedTransaction {
+        slot: leaf + 1,
+        tx_signature: Signature::from(signature(leaf)),
+        event_index: Some(0),
+        tx_viewing_pk: None,
+        salt: None,
+        output_slots: Vec::new(),
+        messages: Vec::new(),
+        nullifiers: vec![nullifier],
+        proofless: false,
+        ring_config: None,
+        ring_program_id: Some(RING),
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_spend_row_off_the_finalized_chain_spends_no_note() {
+    let indexer = Indexer::default();
+    let mut alice = Wallet::new(1);
+    let bob = Wallet::new(2);
+    alice.pay(&indexer, &[pay(&bob.address(), 30)]);
+    let mut wallet = AnonymousWallet::new(fresh(&bob));
+    wallet
+        .absorb(bob.scan_from(&indexer, wallet.history()).await)
+        .unwrap();
+    let note = wallet.notes()[0].clone();
+    let forged = forged_spend(&indexer, note.nullifier);
+    indexer
+        .off_chain
+        .lock()
+        .unwrap()
+        .insert(forged.tx_signature);
+    indexer.publish(forged);
+    let scan = AnonymousSync::new(&bob.keys, &assets())
+        .fetch_wallet(&chain(&indexer), &wallet)
+        .await
+        .unwrap();
+    wallet.absorb(scan).unwrap();
+    assert_eq!(wallet.note_state(&note), NoteState::Spendable);
+}
+
+#[tokio::test]
+async fn a_recovery_payment_off_the_finalized_chain_adds_no_note() {
+    let indexer = Indexer::default();
+    let mut alice = Wallet::new(1);
+    let bob = Wallet::new(2);
+    let unlanded = alice.seal(&indexer, &[pay(&bob.address(), 30)]);
+    indexer
+        .off_chain
+        .lock()
+        .unwrap()
+        .insert(unlanded.tx_signature);
+    indexer.publish(unlanded);
+    let mut wallet = AnonymousWallet::new(fresh(&bob));
+    let scan = AnonymousSync::new(&bob.keys, &assets())
+        .fetch_wallet(&chain(&indexer), &wallet)
+        .await
+        .unwrap();
+    wallet.absorb(scan).unwrap();
+    assert!(wallet.notes().is_empty());
+}
+
+#[tokio::test]
+async fn an_indexer_context_slot_moves_no_ring_position_past_the_finalized_slot() {
+    let indexer = Indexer::default();
+    let mut alice = Wallet::new(1);
+    let bob = Wallet::new(2);
+    let paid = alice.pay(&indexer, &[pay(&bob.address(), 30)]);
+    *indexer.finalized.lock().unwrap() = Some(paid.slot);
+    *indexer.tip.lock().unwrap() = u64::MAX - 1;
+    let mut wallet = AnonymousWallet::new(fresh(&bob));
+    let scan = AnonymousSync::new(&bob.keys, &assets())
+        .fetch_wallet(&chain(&indexer), &wallet)
+        .await
+        .unwrap();
+    wallet.absorb(scan).unwrap();
+    assert_eq!(after_slot(wallet.history()), Some(paid.slot));
+}
+
+#[tokio::test]
+async fn a_paused_recovery_refuses_a_finalized_slot_below_its_target() {
+    let indexer = Indexer::default();
+    let mut alice = Wallet::new(1);
+    let bob = Wallet::new(2);
+    for _ in 0..3 {
+        alice.pay(&indexer, &[pay(&bob.address(), 5)]);
+    }
+    *indexer.page_cap.lock().unwrap() = Some(1);
+    let mut wallet = AnonymousWallet::new(fresh(&bob));
+    let paused = AnonymousSync::new(&bob.keys, &assets())
+        .with_page_budget(1)
+        .unwrap()
+        .fetch_wallet(&chain(&indexer), &wallet)
+        .await
+        .unwrap();
+    let target = paused.target_slot().unwrap();
+    wallet.absorb(paused).unwrap();
+    *indexer.finalized.lock().unwrap() = Some(target - 1);
+    let resumed = AnonymousSync::new(&bob.keys, &assets())
+        .fetch_wallet(&chain(&indexer), &wallet)
+        .await;
+    assert!(matches!(
+        resumed,
+        Err(AnonymousError::FinalityBehind { required, finalized })
+            if required == target && finalized == target - 1
+    ));
+}
+
+#[tokio::test]
+async fn a_finalized_slot_below_a_ring_position_reads_nothing_and_keeps_the_position() {
+    let indexer = Indexer::default();
+    let mut alice = Wallet::new(1);
+    let bob = Wallet::new(2);
+    alice.pay(&indexer, &[pay(&bob.address(), 5)]);
+    let paid = alice.pay(&indexer, &[pay(&bob.address(), 6)]);
+    let mut wallet = AnonymousWallet::new(fresh(&bob));
+    wallet
+        .absorb(bob.scan_from(&indexer, wallet.history()).await)
+        .unwrap();
+    assert_eq!(after_slot(wallet.history()), Some(paid.slot));
+    *indexer.finalized.lock().unwrap() = Some(paid.slot - 1);
+    indexer.take_ring_pages();
+    indexer.nullifier_queries.lock().unwrap().clear();
+    let before = wallet.clone();
+    let scan = AnonymousSync::new(&bob.keys, &assets())
+        .fetch_wallet(&chain(&indexer), &wallet)
+        .await
+        .unwrap();
+    wallet.absorb(scan).unwrap();
+    assert_eq!(wallet, before);
+    assert_eq!(indexer.take_ring_pages(), 0);
+    assert!(indexer.nullifier_queries.lock().unwrap().is_empty());
 }

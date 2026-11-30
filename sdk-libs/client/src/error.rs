@@ -255,6 +255,8 @@ pub enum AnonymousError {
     RecoveryScopeChanged,
     #[error("wallet recovery is incomplete")]
     SyncIncomplete,
+    #[error("finalized slot {finalized} is behind the required slot {required}")]
+    FinalityBehind { required: u64, finalized: u64 },
 
     #[error(transparent)]
     Client(#[from] ClientError),
@@ -296,6 +298,12 @@ pub enum AnonymousError {
     WalletOrigin(#[source] Box<AuditError>),
     #[error("the sender's auditor stream is unavailable")]
     SenderAudit(#[source] Box<AuditError>),
+}
+
+impl From<BlockingInsideRuntime> for AnonymousError {
+    fn from(error: BlockingInsideRuntime) -> Self {
+        Self::Client(error.into())
+    }
 }
 
 #[cfg(test)]
