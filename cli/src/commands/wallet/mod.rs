@@ -13,7 +13,8 @@ use spr_client::{BlockingIndexer, BlockingRpc, IndexerRpcConfig};
 use spr_keypair::X25519Pubkey;
 use spr_transaction::SpendableDecryptionResult;
 use zolana_ring_client::{
-    AnonymousError, AnonymousWallet, RecoveryStatus, RingWalletNotes, RingWalletSync,
+    AnonymousError, AnonymousWallet, AuditError, FinalizedTransactionOrigin, RecoveryStatus,
+    RingEventLocation, RingOrigin, RingWalletNotes, RingWalletSources, RingWalletSync,
     RingWalletSynced, TransferTags, ViewingHistory,
 };
 use zolana_ring_keys::RotatingRingKeys;
@@ -55,6 +56,11 @@ struct ScanAt<'a> {
 #[must_use]
 struct StoreLock {
     _file: fs::File,
+}
+
+struct PinnedOrigin<'a, O: ?Sized> {
+    origin: &'a O,
+    slot: u64,
 }
 
 impl StoreLocation<'_> {
@@ -175,14 +181,18 @@ impl ScanAt<'_> {
     fn fetch<R: BlockingRpc, I: BlockingIndexer>(
         self,
         zolana: &Zolana<R, I>,
-        origin: &impl zolana_ring_client::FinalizedTransactionOrigin,
+        origin: &impl FinalizedTransactionOrigin,
     ) -> Result<RingWalletNotes> {
-        let sources = zolana_ring_client::RingWalletSources {
-            indexer: zolana.as_async().indexer(),
-            origin,
-        };
-        // The sync reads finalized slots alone, the indexer must hold the newest of them.
+        // One finalized slot read pins both the finality bound and the indexer floor.
         let finalized = zolana.block_on(async { anyhow::Ok(origin.finalized_slot().await?) })?;
+        let pinned = PinnedOrigin {
+            origin,
+            slot: finalized,
+        };
+        let sources = RingWalletSources {
+            indexer: zolana.as_async().indexer(),
+            origin: &pinned,
+        };
         let scanned = self
             .sync
             .with_indexer_config(IndexerRpcConfig::at_slot(finalized))
@@ -198,6 +208,16 @@ impl ScanAt<'_> {
             RingWalletSynced::Notes(notes) => Ok(notes),
             RingWalletSynced::Paused => Err(AnonymousError::SyncIncomplete.into()),
         }
+    }
+}
+
+impl<O: FinalizedTransactionOrigin + ?Sized> FinalizedTransactionOrigin for PinnedOrigin<'_, O> {
+    async fn finalized_slot(&self) -> Result<u64, AuditError> {
+        Ok(self.slot)
+    }
+
+    async fn finalized_event(&self, location: RingEventLocation) -> Result<RingOrigin, AuditError> {
+        self.origin.finalized_event(location).await
     }
 }
 

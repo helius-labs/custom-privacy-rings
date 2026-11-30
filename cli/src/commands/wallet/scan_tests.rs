@@ -372,6 +372,61 @@ fn a_scan_asks_the_indexer_for_the_finalized_slot_and_no_later_one() {
 }
 
 #[test]
+fn a_scan_reads_the_finalized_slot_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zolana_ring_client::{
+        AuditError, FinalizedTransactionOrigin, RingEventLocation, RingOrigin,
+    };
+
+    struct DriftingOrigin {
+        inner: wallet_origin::WalletChain,
+        calls: AtomicUsize,
+    }
+
+    impl FinalizedTransactionOrigin for DriftingOrigin {
+        async fn finalized_slot(&self) -> Result<u64, AuditError> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(5u64.saturating_sub(call as u64))
+        }
+
+        async fn finalized_event(
+            &self,
+            location: RingEventLocation,
+        ) -> Result<RingOrigin, AuditError> {
+            self.inner.finalized_event(location).await
+        }
+    }
+
+    let wallet = Member::new(1, "single-finalized-slot");
+    let mut ledger = Ledger::default();
+    let paid = wallet.payment_from_2(&mut ledger, Mint::SOL);
+    let zolana = ledger.client();
+    let origin = DriftingOrigin {
+        inner: wallet_origin::WalletChain::new(zolana.indexer().transactions.clone()),
+        calls: AtomicUsize::new(0),
+    };
+    let assets = RingAssets::new([]).unwrap();
+    let keys = zolana_ring_keys::RotatingRingKeys::new(&wallet.keys).unwrap();
+    let notes = ScanAt {
+        sync: RingWalletSync::new(&keys, &assets)
+            .with_chain_assets(&|| Ok(RingAssets::new(zolana.indexer().mints.clone())?)),
+        store: &wallet.store,
+        watch: None,
+    }
+    .fetch(&zolana, &origin)
+    .unwrap();
+    assert_eq!(origin.calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        notes
+            .spendable
+            .utxos()
+            .map(|note| note.utxo_hash)
+            .collect::<Vec<_>>(),
+        [paid]
+    );
+}
+
+#[test]
 fn a_wallet_finds_a_payment_under_its_bootstrap_tag_and_resumes_past_it() {
     let wallet = Member::new(1, "bootstrap-scan");
     let mut ledger = Ledger::default();
