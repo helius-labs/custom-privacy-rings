@@ -470,10 +470,9 @@ export class Scan {
     };
   }
 
-  /** A row of no ring passes as the core sync takes it. */
   #backs(row: IndexedShieldedTransaction): Promise<boolean> {
     const ring = row.ringProgramId;
-    if (ring === undefined) return Promise.resolve(true);
+    if (ring === undefined) return Promise.resolve(false);
     const known = this.#backed.get(row);
     if (known !== undefined) return known;
     const backed = this.#chain

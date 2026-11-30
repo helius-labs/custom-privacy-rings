@@ -459,6 +459,7 @@ export class RpcTransactionOrigin implements TransactionOrigin {
     return {
       slot,
       verify: async (transaction, ring, context) => {
+        if (transaction.slot > slot) return undefined;
         // 1. A signature the finalized block of its slot does not list backs no row.
         let confirmed: unknown;
         try {

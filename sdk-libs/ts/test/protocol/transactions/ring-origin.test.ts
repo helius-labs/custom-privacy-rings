@@ -1081,6 +1081,19 @@ describe("RpcTransactionOrigin", () => {
     }
   });
 
+  it("ignores a row above the finalized slot without reading the transaction", async () => {
+    const { indexed } = transferFixture();
+    const getTransaction = vi.fn();
+    const { verify } = await RpcTransactionOrigin.finalizedHistory(
+      solanaRpcReads({
+        getSlot: () => ({ send: async () => indexed.slot - 1n }),
+        getTransaction,
+      }),
+    );
+    await expect(verify(indexed, RING)).resolves.toBeUndefined();
+    expect(getTransaction).not.toHaveBeenCalled();
+  });
+
   it("queries block signatures only after an explicit null transaction", async () => {
     const { indexed, confirmed } = transferFixture();
     for (const transaction of [confirmed, undefined, new Error("unavailable")]) {

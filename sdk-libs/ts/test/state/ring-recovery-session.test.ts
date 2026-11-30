@@ -157,6 +157,62 @@ describe("durable recovery", () => {
     ]);
   });
 
+  it("ignores a spend row without a ring program id", async () => {
+    const source = new RecoverySource();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    const paid = await alice.pay(source.indexer, [{ to: bob.address, amount: 10n }], { slot: 10n });
+    const sync = AnonymousSync.create(bob.keys, ASSETS);
+    const held = await complete(sync, source, wallet(bob));
+    const [note] = held.notes();
+    if (note === undefined) throw new Error("no note");
+    const { ringProgramId: _, ...base } = paid;
+    const ringlessSpend: IndexedShieldedTransaction = {
+      ...base,
+      slot: 30n,
+      txSignature: signature(998n),
+      outputSlots: [],
+      messages: [],
+      nullifiers: [note.nullifier],
+    };
+    source.indexer.publish(ringlessSpend);
+    for (const full of [false, true]) {
+      const scanned = await complete(sync, source, held, full);
+      expect(scanned.notes().map(({ utxo, spent }) => [utxo.amount, spent])).toEqual([
+        [10n, false],
+      ]);
+    }
+    const fetched = await sync.withHeldNotes(held.notes()).fetch(source.client(), held.history());
+    expect(fetched.spentNullifiers).toEqual([]);
+    const fullScan = await sync.fullScan(source.client(), bob.fresh(), RING);
+    expect(fullScan.spentNullifiers).toEqual([]);
+    expect(fullScan.utxos.map((utxo) => utxo.utxo.amount)).toEqual([10n]);
+  });
+
+  it("refuses a page whose inner event disagrees with its outer transaction header", async () => {
+    const source = new RecoverySource();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    const late = await alice.pay(source.indexer, [{ to: bob.address, amount: 20n }], { slot: 90n });
+    source.finalizedSlot = 50n;
+    const base = source.client();
+    const smuggled: AnonymousSyncClient = {
+      ...base,
+      getShieldedTransactionsByTags: async () => ({
+        context: { slot: 50n, blockTime: 0n },
+        data: [{ slot: 5n, signature: late.txSignature, events: [late] }],
+        paginationToken: null,
+      }),
+    };
+    const sync = AnonymousSync.create(bob.keys, ASSETS);
+    await expect(sync.fetch(smuggled, bob.fresh())).rejects.toMatchObject({
+      code: "RING_HISTORY_PAGE_INVALID",
+    });
+    await expect(sync.fetchWallet(smuggled, wallet(bob))).rejects.toMatchObject({
+      code: "RING_HISTORY_PAGE_INVALID",
+    });
+  });
+
   it("moves no position past the finalized slot and refuses a slot the chain has not finalized", async () => {
     const source = new RecoverySource();
     const alice = new ScanWallet(1);
