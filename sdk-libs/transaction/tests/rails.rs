@@ -1037,6 +1037,90 @@ fn compact_padding_omits_a_suffix_and_keeps_every_index() {
 }
 
 #[test]
+fn both_rails_refuse_a_published_note_after_compact_padding() {
+    let owner = keypair(1);
+    let recipient = address(&keypair(2));
+    let (mut tx, key) = ring_transfer(&owner, true);
+    tx.add_empty_output_utxo().unwrap();
+    tx.transfer_sol(&recipient, 10).unwrap();
+    for rail in [
+        delivered(key.clone()),
+        anonymous(
+            key,
+            AnonymousPlan::new().with_payment(recipient.viewing_pubkey),
+        ),
+    ] {
+        let result = ShapedSeal {
+            rail: &rail,
+            shape: Shape::IN1_OUT4,
+            sender: &address(&owner),
+        }
+        .encrypt(tx.clone());
+        assert!(matches!(
+            result,
+            Err(E::Transaction(
+                TransactionError::OutputAfterCompactPadding { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn both_rails_preserve_spp_data_record_validation() {
+    let owner = keypair(1);
+    let recipient = address(&keypair(2));
+    let (mut tx, key) = ring_transfer(&owner, false);
+    let records = vec![spr_transaction::DataRecord::UtxoData(vec![1]); 2];
+    let output = SppProofOutputUtxo {
+        ring_program_id: Some(RING),
+        data_hash: Some(DATA_HASH),
+        data: Data::new(records),
+        ..SppProofOutputUtxo::new(Mint::SOL, 3, recipient).unwrap()
+    };
+    tx.add_output_utxo(output).unwrap();
+    for rail in [
+        delivered(key.clone()),
+        anonymous(
+            key,
+            AnonymousPlan::new().with_payment(recipient.viewing_pubkey),
+        ),
+    ] {
+        assert!(matches!(
+            rail.encrypt(tx.clone(), &address(&owner)),
+            Err(E::Transaction(TransactionError::DuplicateDataRecord))
+        ));
+    }
+}
+
+#[test]
+fn moving_change_keeps_dummy_tags_at_their_sealing_positions() {
+    let owner = keypair(1);
+    let (mut tx, tx_key) = ring_transfer(&owner, false);
+    tx.transfer_sol(&address(&keypair(2)), 3).unwrap();
+    tx.add_empty_output_utxo().unwrap();
+    let rail = delivered(tx_key);
+    let proof = ShapedSeal {
+        rail: &rail,
+        shape: Shape::IN1_OUT4,
+        sender: &address(&owner),
+    }
+    .encrypt(tx)
+    .unwrap();
+
+    assert_eq!(proof.output_utxos[0].amount, 7);
+    for slot in [2, 3] {
+        assert!(proof.output_utxos[slot].is_dummy());
+        let recipient = rail.recipient_key(&proof.output_utxos[slot], slot).unwrap();
+        let expected = zolana_ring_keys::bootstrap_slot_tag(recipient.u());
+        assert_eq!(proof.external_data.resolved_owner_tags[slot], expected);
+        assert_eq!(
+            proof.external_data.outputs[slot].owner_tag,
+            OwnerTag::Inline(expected)
+        );
+    }
+}
+
+#[test]
 fn a_delivered_rail_omits_compact_padding_from_the_frame() {
     let sender = keypair(1);
     let recipient = address(&keypair(2));

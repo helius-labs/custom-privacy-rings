@@ -1997,7 +1997,7 @@ mod tests {
 
     #[tokio::test]
     async fn co_sign_transaction_refuses_unserved_ring() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let relay = Relay::new(
             RelayParts {
                 store,
@@ -2090,7 +2090,7 @@ mod tests {
             }
         }
 
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let fee_payer = Arc::new(solana_keypair::Keypair::new_from_array([7; 32]));
         let chain = Arc::new(ConfirmingChain {
             block_height: std::sync::atomic::AtomicU64::new(50),

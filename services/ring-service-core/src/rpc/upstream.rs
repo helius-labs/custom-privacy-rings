@@ -9,7 +9,10 @@ use solana_account::Account;
 use solana_address::Address;
 use solana_commitment_config::CommitmentConfig;
 use solana_loader_v3_interface::get_program_data_address;
-use solana_rpc_client::nonblocking::rpc_client::RpcClient as NonblockingRpcClient;
+use solana_rpc_client::{
+    http_sender::HttpSender, nonblocking::rpc_client::RpcClient as NonblockingRpcClient,
+    rpc_client::RpcClientConfig,
+};
 use solana_signature::Signature;
 use spr_api::SprApi;
 use spr_client::{
@@ -318,6 +321,12 @@ pub struct Upstreams<'a> {
     pub timeout: Duration,
 }
 
+pub struct UpstreamClients<'a> {
+    rpc_url: &'a str,
+    rpc_http: reqwest::Client,
+    indexer: AsyncSprIndexer,
+}
+
 pub struct ChainSource {
     history: FinalizedHistory,
     indexer: AsyncSprIndexer,
@@ -393,32 +402,53 @@ impl AsyncRingIndexer for HistorySource<'_> {
     }
 }
 
-pub fn timed_rpc(rpc_url: &str, timeout: Duration) -> AsyncSolanaRpc {
-    AsyncSolanaRpc::with_client(NonblockingRpcClient::new_with_timeout_and_commitment(
-        rpc_url.to_owned(),
-        timeout,
-        CommitmentConfig::confirmed(),
-    ))
+impl<'a> Upstreams<'a> {
+    pub fn connect(self) -> Result<UpstreamClients<'a>, ClientError> {
+        let http = || reqwest::Client::builder().timeout(self.timeout);
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .build()
+                .map_err(|error| ClientError::Rpc(format!("cannot build http client ({error})")))
+        };
+        Ok(UpstreamClients {
+            rpc_url: self.rpc_url,
+            rpc_http: build(
+                http()
+                    .default_headers(HttpSender::default_headers())
+                    .pool_idle_timeout(self.timeout),
+            )?,
+            indexer: AsyncSprIndexer::with_api(SprApi::with_client(
+                self.indexer_url,
+                build(http())?,
+            )),
+        })
+    }
 }
 
-pub fn timed_indexer(indexer_url: &str, timeout: Duration) -> Result<AsyncSprIndexer, ClientError> {
-    let http = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|error| ClientError::Rpc(format!("cannot build http client ({error})")))?;
-    Ok(AsyncSprIndexer::with_api(SprApi::with_client(
-        indexer_url,
-        http,
-    )))
+impl UpstreamClients<'_> {
+    pub fn rpc(&self) -> AsyncSolanaRpc {
+        AsyncSolanaRpc::with_client(NonblockingRpcClient::new_sender(
+            HttpSender::new_with_client(self.rpc_url, self.rpc_http.clone()),
+            RpcClientConfig::with_commitment(CommitmentConfig::confirmed()),
+        ))
+    }
+
+    pub fn indexer(&self) -> AsyncSprIndexer {
+        self.indexer.clone()
+    }
+
+    pub fn source(&self) -> ChainSource {
+        ChainSource {
+            history: FinalizedHistory::default(),
+            indexer: self.indexer(),
+            rpc: self.rpc(),
+        }
+    }
 }
 
 impl ChainSource {
     pub fn connect(upstreams: Upstreams<'_>) -> Result<Self, ClientError> {
-        Ok(Self {
-            history: FinalizedHistory::default(),
-            indexer: timed_indexer(upstreams.indexer_url, upstreams.timeout)?,
-            rpc: timed_rpc(upstreams.rpc_url, upstreams.timeout),
-        })
+        Ok(upstreams.connect()?.source())
     }
 
     fn history(&self) -> HistorySource<'_> {
@@ -864,6 +894,40 @@ mod tests {
         config.auditor_pubkey = key;
         config.bump = bump;
         account(ring, &*config)
+    }
+
+    #[tokio::test]
+    async fn reads_and_submissions_share_the_rpc_connection_at_the_requested_commitment() {
+        use crate::landing::{ChainSubmit, SolanaChain};
+        use jsonrpsee::{core::server::ConnectionId, server::ServerBuilder, RpcModule};
+
+        let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let mut methods = RpcModule::new(());
+        for (method, commitment) in [
+            ("getSlot", CommitmentConfig::confirmed()),
+            ("getBlockHeight", CommitmentConfig::finalized()),
+        ] {
+            methods
+                .register_method(method, move |params, _, extensions| {
+                    let [config] = params.parse::<[CommitmentConfig; 1]>().unwrap();
+                    assert_eq!(config, commitment);
+                    extensions.get::<ConnectionId>().unwrap().0 as u64
+                })
+                .unwrap();
+        }
+        let _server = server.start(methods);
+        let clients = Upstreams {
+            indexer_url: "http://127.0.0.1:1",
+            rpc_url: &url,
+            timeout: Duration::from_secs(2),
+        }
+        .connect()
+        .unwrap();
+        let connection = clients.source().slot().await.unwrap();
+        assert_eq!(clients.rpc().get_slot().await.unwrap(), connection);
+        let submit = SolanaChain::from(clients.rpc());
+        assert_eq!(submit.block_height().await.unwrap(), connection);
     }
 
     #[test]

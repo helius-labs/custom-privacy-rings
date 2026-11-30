@@ -3,6 +3,7 @@ package ring
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/helius-labs/zolana-custom-rings/prover/circuits"
 	"github.com/helius-labs/zolana-custom-rings/prover/circuits/policy"
 	"github.com/helius-labs/zolana-custom-rings/prover/circuits/registry"
+	"github.com/helius-labs/zolana-custom-rings/prover/circuits/shared"
 	"github.com/helius-labs/zolana-custom-rings/prover/circuits/transfer"
 	"github.com/helius-labs/zolana/prover/server/prover/common"
 	"github.com/helius-labs/zolana/prover/server/prover/provingkeys"
@@ -29,14 +31,14 @@ func init() {
 func (k Key) extension() common.ExtensionCircuit {
 	switch k.Family {
 	case Transfer:
-		return bind(k, transfer.NewTransferCircuit, k.transferShape(), k.Pools.validate)
+		return bind(k, transfer.NewTransferCircuit, k.transferShape(), (*TransferParams).checkPools)
 	case ApplyRecords:
 		if k.Private {
-			return bind[PrivateApplyRecordsParams](k, registry.NewPrivateApplyRecordsCircuit, k.Inputs, nil)
+			return bind(k, registry.NewPrivateApplyRecordsCircuit, k.Inputs, (*PrivateApplyRecordsParams).checkSlots)
 		}
-		return bind[ApplyRecordsParams](k, registry.NewApplyRecordsCircuit, k.Inputs, nil)
+		return bind(k, registry.NewApplyRecordsCircuit, k.Inputs, (*ApplyRecordsParams).checkWrites)
 	case ApplyEnrollments:
-		return bind[ApplyEnrollmentsParams](k, registry.NewApplyEnrollmentsCircuit, k.Inputs, nil)
+		return bind(k, registry.NewApplyEnrollmentsCircuit, k.Inputs, (*ApplyEnrollmentsParams).checkWrites)
 	case RegisterKey:
 		return bind[RegisterKeyParams](k, unsized[registry.RegisterKeyCircuit], struct{}{}, nil)
 	case Merge:
@@ -45,7 +47,7 @@ func (k Key) extension() common.ExtensionCircuit {
 	panic(fmt.Sprintf("ring: no circuit for ring family %d", k.Family))
 }
 
-func bind[P headed, S any, C frontend.Circuit](k Key, constructor func(S) (C, error), shape S, check func(*P) error) common.ExtensionCircuit {
+func bind[P headed, S any, C frontend.Circuit](k Key, constructor func(S) (C, error), shape S, check func(*P, Key) error) common.ExtensionCircuit {
 	build := func() (frontend.Circuit, error) { return constructor(shape) }
 	return common.ExtensionCircuit{
 		Type:    k.Circuit,
@@ -58,7 +60,7 @@ func bind[P headed, S any, C frontend.Circuit](k Key, constructor func(S) (C, er
 			}
 			return circuit
 		},
-		Request: func() common.ExtensionRequest { return &request[P]{circuit: k.Circuit, build: build, check: check} },
+		Request: func() common.ExtensionRequest { return &request[P]{key: k, build: build, check: check} },
 	}
 }
 
@@ -68,23 +70,65 @@ func unsized[C any](struct{}) (*C, error) {
 
 // request decodes strictly on the server's encoding/json path.
 type request[P headed] struct {
-	circuit common.CircuitType
-	build   func() (frontend.Circuit, error)
-	check   func(*P) error
-	params  P
+	key    Key
+	build  func() (frontend.Circuit, error)
+	check  func(*P, Key) error
+	params *P
 }
 
 func (r *request[P]) UnmarshalJSON(data []byte) error {
-	if err := Unmarshal(data, &r.params); err != nil {
+	r.params = nil
+	var params P
+	if err := Unmarshal(data, &params); err != nil {
 		return err
 	}
-	if got := r.params.head().CircuitType; got != r.circuit {
-		return fmt.Errorf("custom-ring: a %s request on the %s key", got, r.circuit)
+	if got := params.head().CircuitType; got != r.key.Circuit {
+		return fmt.Errorf("custom-ring: a %s request on the %s key", got, r.key.Circuit)
+	}
+	if r.check != nil {
+		if err := r.check(&params, r.key); err != nil {
+			return err
+		}
+	}
+	r.params = &params
+	return nil
+}
+
+func (p *ApplyParams[W]) checkWrites(key Key) error {
+	if err := shared.ValidateLength(string(key.Circuit), "write", len(p.Writes), key.Inputs); err != nil {
+		return err
+	}
+	if p.Count == 0 || int(p.Count) > key.Inputs {
+		return fmt.Errorf("write count must be between 1 and %d", key.Inputs)
+	}
+	for i, write := range p.Writes[:p.Count] {
+		if write == nil {
+			return fmt.Errorf("missing active write at slot %d", i)
+		}
 	}
 	return nil
 }
 
-func (pools PoolCapacity) validate(params *TransferParams) error {
+func (p *PrivateApplyRecordsParams) checkSlots(key Key) error {
+	if err := p.checkWrites(key); err != nil {
+		return err
+	}
+	if err := shared.ValidateLength(string(key.Circuit), "private owner", len(p.Owners), key.Inputs); err != nil {
+		return err
+	}
+	if p.PrivateWrites == 0 || p.PrivateWrites>>p.Count != 0 {
+		return errors.New("private writes must select active slots")
+	}
+	for i, owner := range p.Owners {
+		if p.PrivateWrites&(1<<i) != 0 && owner == nil {
+			return fmt.Errorf("missing private owner at slot %d", i)
+		}
+	}
+	return nil
+}
+
+func (params *TransferParams) checkPools(key Key) error {
+	pools := key.Pools
 	if err := params.PolicyParams.validateIndices(pools.RecordPoolShape, pools.Tracking); err != nil {
 		return err
 	}
@@ -191,14 +235,12 @@ func poolIndex(name string, index uint32, size int) error {
 
 // Assignment fails for a request that leaves a circuit value unset or sizes a slice off the key's shape.
 func (r *request[P]) Assignment() (frontend.Circuit, error) {
-	if r.check != nil {
-		if err := r.check(&r.params); err != nil {
-			return nil, err
-		}
+	if r.params == nil {
+		return nil, errors.New("missing proof request")
 	}
 	assignment, err := r.build()
 	if err != nil {
 		return nil, err
 	}
-	return assignment, assign(assignment, &r.params)
+	return assignment, assign(assignment, r.params)
 }

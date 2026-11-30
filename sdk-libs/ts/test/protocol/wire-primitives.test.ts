@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { wirePrimitives } from "../../src/protocol/wire-primitives.js";
+import { decodeRelayFunderTerms } from "../../src/rpc/relay-message/terms-codec.js";
+import { schemaWire, wirePrimitives } from "../../src/protocol/wire-primitives.js";
 
 const { u64, count, decimalU64, hash, text } = wirePrimitives((path, fault) => {
   throw new Error(`${path} ${fault}`);
@@ -31,6 +32,36 @@ describe("wire primitives", () => {
       undefined,
     ])
       expect(() => u64(refused, "value")).toThrow("value integer");
+  });
+
+  it("reads a signed leg's amount only from an unsigned JSON integer literal", () => {
+    const key = "1".repeat(32);
+    const wire = JSON.stringify({
+      ring: key,
+      feePayer: key,
+      signer: key,
+      externalDataHash: key,
+      slots: [],
+      legs: [{ direction: "deposit", mint: null, amount: "value", accounts: [] }],
+      setup: [],
+    });
+    const parse = (amount: string) => decodeRelayFunderTerms(wire.replace('"value"', amount));
+    expect(parse("18446744073709551615").legs[0]?.amount).toBe(2n ** 64n - 1n);
+    for (const refused of ['"18446744073709551615"', '"0"', "18446744073709551616", "-1", "1e0"])
+      expect(() => parse(refused)).toThrow(
+        expect.objectContaining({ code: "RING_RELAY_MESSAGE_INVALID" }),
+      );
+  });
+
+  it("distinguishes a malformed indexer hash from a hash of the wrong size", () => {
+    for (const [value, code] of [
+      ["0", "INDEXER_SCHEMA_INVALID_HASH"],
+      ["1".repeat(45), "INDEXER_SCHEMA_HASH_WRONG_SIZE"],
+    ]) {
+      expect(() => schemaWire.hash(value, "root")).toThrow(
+        expect.objectContaining({ code, details: expect.objectContaining({ path: "root" }) }),
+      );
+    }
   });
 
   it("bounds a count and takes a stored u64 as decimal text alone", () => {

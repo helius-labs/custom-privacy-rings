@@ -6,7 +6,7 @@ pub fn signature_fees(signatures: usize) -> u64 {
         .saturating_mul(LAMPORTS_PER_SIGNATURE)
 }
 
-use std::{str::FromStr, time::Duration};
+use std::str::FromStr;
 
 use async_trait::async_trait;
 use solana_address::Address;
@@ -29,7 +29,7 @@ use solana_transaction_status_client_types::{
 use spr_client::{AsyncRpc, AsyncSolanaRpc, ClientError, RpcSendTransactionConfig};
 use zolana_ring_client::SignatureHistory;
 
-use crate::{error::ServiceError, upstream::timed_rpc};
+use crate::error::ServiceError;
 
 #[async_trait]
 pub trait ChainSubmit: Send + Sync {
@@ -182,17 +182,9 @@ impl Attempt {
     }
 }
 
-impl SolanaChain {
-    pub fn new(rpc_url: &str) -> Self {
-        Self {
-            rpc: AsyncSolanaRpc::new(rpc_url),
-        }
-    }
-
-    pub fn with_timeout(rpc_url: &str, timeout: Duration) -> Self {
-        Self {
-            rpc: timed_rpc(rpc_url, timeout),
-        }
+impl From<AsyncSolanaRpc> for SolanaChain {
+    fn from(rpc: AsyncSolanaRpc) -> Self {
+        Self { rpc }
     }
 }
 

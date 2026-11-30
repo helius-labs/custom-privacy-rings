@@ -41,6 +41,7 @@ import {
 import { RingDomain, domainField } from "../../crypto/derivation/ring-domain.js";
 import { RingError } from "../error.js";
 import { ListId, PRIVATE_LIST_BITS, recordBit } from "./policy.js";
+export { checkedViewingU } from "../../crypto/keys/x25519.js";
 import type { ApplyRecordsStatement } from "../proof/statement.js";
 import { applyKeyWidth } from "../proof/proving-keys.js";
 
@@ -52,7 +53,6 @@ export const MEMBER_REGISTRY_EMPTY_ROOT = hexToBytes(
 ) as Bytes32;
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
-const CURVE25519_FIELD = 2n ** 255n - 19n;
 
 /** Leaf 0, every member sorts strictly between it and `FIELD_MAX`. */
 export const SENTINEL_RECORD: MemberRecord = Object.freeze({
@@ -79,16 +79,6 @@ export function memberRecordHash(record: MemberRecord): Bytes32 {
     u64Field(record.mintPolicy.withdrawalThreshold, "withdrawal threshold"),
     ...assetLimitsFields(record.mintPolicy.limits),
   ]);
-}
-
-/** Little endian below `2^255 - 19` and nonzero, the Storage program refuses anything else at enrollment. */
-export function checkedViewingU(viewingU: Bytes32): Bytes32 {
-  const value = bytesToBigInt(
-    Uint8Array.from(checkedBytes<Bytes32>(viewingU, 32, "viewing key")).reverse(),
-  );
-  if (value === 0n || value >= CURVE25519_FIELD)
-    throw new RingError("RING_NONCANONICAL_VIEWING_KEY");
-  return viewingU;
 }
 
 /** The pool of a key whose queries are all inactive, its canopy admits the zero record and binds no root, Rust `RecordPool::unopened`. */

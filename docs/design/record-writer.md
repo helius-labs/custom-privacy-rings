@@ -2,6 +2,8 @@
 
 Ring RPC writes a ring's policy records when it holds the storage authority key. It turns signed record updates into storage updates, and its checks gate only the writes it sends. Tracking enrollment takes no part in these writes, apart from the tracking row a private owner write proves. [Spec](../spec.md)
 
+For a new ring, pin the writer's public key with `--storage-authority` or `RING_STORAGE_AUTHORITY`. A loopback localnet can use its custody manifest. Service discovery requires `--trust-ring-rpc`.
+
 ## A record update
 
 - One hash covers the cluster, the ring, the registry, every entry, an expiry slot and the awaited lists. That hash is the update id.

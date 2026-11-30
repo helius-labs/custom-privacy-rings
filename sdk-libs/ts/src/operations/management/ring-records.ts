@@ -14,10 +14,14 @@ import type {
   TransactionConfirmer,
 } from "@heliuslabs/spr/client";
 import type { Address, RequestContext } from "@heliuslabs/spr/interface";
-import { runKitRpc } from "@heliuslabs/spr/internal";
+import { initializePoseidon } from "@heliuslabs/spr";
+import { equalBytes, runKitRpc } from "@heliuslabs/spr/internal";
 
+import { GRACE_SLOTS } from "../../protocol/codec/ring-codecs.js";
+import { ringIdField } from "../../crypto/derivation/ring-stream.js";
+import { findStorageRegistry } from "../../protocol/membership/config.js";
 import { RingError } from "../../protocol/error.js";
-import { ringRecordsAddress } from "../../protocol/pda/index.js";
+import { ringRecordsAddress, trackingRegistryPda } from "../../protocol/pda/index.js";
 import type { RingRpc } from "../../rpc/ring-rpc/client.js";
 import { signCreateRecordsRegistryRequest } from "../../rpc/ring-rpc/policy-authority.js";
 import type { RingReadTarget } from "../../rpc/ring-rpc/signed-request.js";
@@ -30,26 +34,35 @@ export type RingRecordsClient = BlockhashProvider &
   Pick<TransactionConfirmer, "confirmTransaction"> &
   Pick<ChainReader, "getAccount">;
 
-/** Rust `ring init`'s records step, the ring authority pays and Ring RPC's storage authority creates. */
 export async function createRingRecords(
   input: Readonly<{
     client: RingRecordsClient;
-    ringRpc: Pick<RingRpc, "health" | "createRecordsRegistry">;
+    ringRpc: Pick<RingRpc, "createRecordsRegistry">;
+    storageAuthority: Address;
     target: RingReadTarget;
     authority: TransactionPartialSigner & MessagePartialSigner;
   }>,
   context?: RequestContext,
 ): Promise<Address> {
-  const { client, ringRpc, target, authority } = input;
-  // 1. The storage authority comes from the service the caller pinned, an existing registry needs no call.
-  const { storageAuthorityPublicKey: storageAuthority } = await ringRpc.health(context);
-  if (storageAuthority === undefined)
-    throw new RingError("RING_RPC", {
-      details: { method: "health", reason: "no storage authority" },
-    });
-  const registry = await ringRecordsAddress(target.ringProgramId, storageAuthority);
-  if ((await client.getAccount(registry, context)) !== undefined) return registry;
-  // 2. The service signs only the creation it rebuilds, `createRecordsRegistry` verifies its signature.
+  const { client, ringRpc, target, authority, storageAuthority } = input;
+  await initializePoseidon();
+  const [registry, [tracking]] = await Promise.all([
+    ringRecordsAddress(target.ringProgramId, storageAuthority),
+    trackingRegistryPda(target.ringProgramId),
+  ]);
+  const exists = async () => {
+    const state = await findStorageRegistry(client, registry, context);
+    if (state === undefined) return false;
+    if (
+      state.authority !== storageAuthority ||
+      state.graceSlots !== GRACE_SLOTS ||
+      state.trackingRegistry !== tracking ||
+      !equalBytes(state.ringId, ringIdField(target.ringProgramId))
+    )
+      throw new RingError("RING_MEMBER_REGISTRY_INVALID", { details: { registry } });
+    return true;
+  };
+  if (await exists()) return registry;
   const transaction = await recordsCreationTransaction({
     ringProgramId: target.ringProgramId,
     payer: authority.address,
@@ -64,8 +77,11 @@ export async function createRingRecords(
     ),
     context,
   );
-  if (created.signature === undefined) return registry;
-  // 3. The payer signs last and sends.
+  if (created.signature === undefined) {
+    if (!(await exists()))
+      throw new RingError("RING_MEMBER_REGISTRY_MISSING", { details: { registry } });
+    return registry;
+  }
   const signed = await signTransactionWithSigners(
     [authority],
     {

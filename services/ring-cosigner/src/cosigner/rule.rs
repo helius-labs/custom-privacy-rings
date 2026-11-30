@@ -1,33 +1,19 @@
 use async_trait::async_trait;
-use solana_address::Address;
-use solana_message::VersionedMessage;
 
-use super::scope::ApprovedCall;
 use ring_service_core::landing::FinalizedTip;
 
 use crate::{
-    cosign::{CoSignFlows, CoSignRefusal, CoSignSettlement, FrameSource, Sender, Ticket},
+    cosign::{CoSignFlows, CoSignRefusal, CoSignSettlement, Sender, Ticket},
     error::RingCosignerError,
+    transfer_debits::FrameSource,
 };
 
-#[derive(Clone, Copy)]
 pub struct Operation<'a> {
-    pub(crate) ring: Address,
-    pub(crate) message: &'a VersionedMessage,
-    pub(crate) approved_transfer: Option<&'a ApprovedCall>,
+    pub(crate) frame: FrameSource<'a>,
     pub(crate) flows: &'a CoSignFlows,
     pub(crate) sender: Sender,
     /// Of `message`, the key of every reservation.
     pub(crate) ticket: Ticket,
-}
-
-impl<'a> Operation<'a> {
-    pub(crate) const fn frame_source(&self) -> FrameSource<'a> {
-        FrameSource {
-            message: self.message,
-            approved_transfer: self.approved_transfer,
-        }
-    }
 }
 
 #[must_use]

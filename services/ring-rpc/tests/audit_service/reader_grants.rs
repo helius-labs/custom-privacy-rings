@@ -38,7 +38,7 @@ async fn ring_read(
 }
 
 async fn database_hub(fixture: &Fixture, source: StaticSource) -> Arc<Hub<StaticSource>> {
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     Arc::new(
         Hub::builder(source, identity(GENESIS))
             .with_origins(origins())
@@ -848,7 +848,7 @@ async fn set_reader_grant_for_unserved_ring_writes_no_grant_or_nonce() {
     use sea_orm::{ConnectionTrait, Statement};
 
     let fixture = Fixture::new();
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let hub = Arc::new(
         Hub::builder(fixture.source(), identity(GENESIS))
             .with_origins(origins())

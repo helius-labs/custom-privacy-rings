@@ -2,11 +2,15 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { address as checkedRing, type Address } from "@solana/kit";
 import type { RequestContext } from "@heliuslabs/spr";
-import { addressBytes, U64_MAX } from "@heliuslabs/spr/internal";
+import { addressBytes, U64_MAX, wireDecoder } from "@heliuslabs/spr/internal";
 import { X25519PublicKey, type ViewTag } from "@heliuslabs/spr/keypair";
 
 import { RingError } from "../protocol/error.js";
-import { parseExactJson } from "../protocol/wire-primitives.js";
+import {
+  invalidObjectField,
+  isUnsignedBigint,
+  parseExactJson,
+} from "../protocol/wire-primitives.js";
 import { exactlyOne } from "./batch.js";
 import type { RingKeys, ViewTagRequest, ViewTagStream } from "./ring-keys.js";
 
@@ -20,7 +24,10 @@ export class StreamCounter {
   /** Past the highest index a sync found. */
   readonly scanned: bigint;
 
-  private constructor(next: bigint, scanned: bigint) {
+  readonly readEnd: bigint;
+
+  private constructor(next: bigint, scanned: bigint, readEnd: bigint = 0n) {
+    this.readEnd = readEnd;
     this.next = next;
     this.scanned = scanned;
     Object.freeze(this);
@@ -29,9 +36,14 @@ export class StreamCounter {
   static readonly EMPTY: StreamCounter = new StreamCounter(0n, 0n);
 
   /** Refuses a watermark past `next`. */
-  static restore(stored: Readonly<{ next: bigint; scanned: bigint }>): StreamCounter {
+  static restore(
+    stored: Readonly<{ next: bigint; scanned: bigint; readEnd?: bigint }>,
+  ): StreamCounter {
     if (stored.scanned > stored.next) throw invalid("a scan watermark passes its next index");
-    return new StreamCounter(stored.next, stored.scanned);
+    const counter = new StreamCounter(stored.next, stored.scanned, stored.readEnd);
+    if (counter.readEnd > counter._listed().end)
+      throw invalid("tag coverage exceeds the listed range");
+    return counter;
   }
 
   /** @internal Every index taken and `TAG_WINDOW` past them, `zolana/docs/spec.md` First Time Sync Wallet. */
@@ -41,25 +53,28 @@ export class StreamCounter {
 
   /** @internal The indices an earlier sync read through its key's tag position. */
   _readBefore(): ViewTagRequest["indices"] {
-    const end = this.scanned === 0n ? 0n : min(this.scanned + TAG_WINDOW, U64_MAX);
-    return Object.freeze({ start: 0n, end });
+    return Object.freeze({ start: 0n, end: this.readEnd });
+  }
+
+  _readThrough(): StreamCounter {
+    return new StreamCounter(this.next, this.scanned, this._listed().end);
   }
 
   /** @internal Past the index a request or a send takes, `next` before the call. */
   _minted(): StreamCounter {
     if (this.next === U64_MAX) throw new RingError("RING_COUNTER_OVERFLOW");
-    return new StreamCounter(this.next + 1n, this.scanned);
+    return new StreamCounter(this.next + 1n, this.scanned, this.readEnd);
   }
 
   /** @internal */
   _found(index: bigint): StreamCounter {
     const scanned = max(this.scanned, past(index));
-    return new StreamCounter(max(this.next, scanned), scanned);
+    return new StreamCounter(max(this.next, scanned), scanned, this.readEnd);
   }
 
   /** @internal `next` never falls. */
   _atLeast(next: bigint): StreamCounter {
-    return new StreamCounter(max(this.next, next), this.scanned);
+    return new StreamCounter(max(this.next, next), this.scanned, this.readEnd);
   }
 }
 
@@ -184,14 +199,21 @@ export class ViewingKeyEntry {
 
   /** @internal */
   _withTagPosition(afterSlot: bigint): ViewingKeyEntry {
-    return new ViewingKeyEntry({ ...this.#fields(), tagPosition: afterSlot });
+    return new ViewingKeyEntry({
+      ...this.#fields(),
+      tagPosition: afterSlot,
+      tx: this.tx._readThrough(),
+      request: this.request._readThrough(),
+    });
   }
 
   /** @internal A lower `next` would issue a tag again. */
   _progressMatches(stored: ViewingKeyEntry): boolean {
     const counters = COUNTERS.every(
       (stream) =>
-        this[stream].next >= stored[stream].next && this[stream].scanned === stored[stream].scanned,
+        this[stream].next >= stored[stream].next &&
+        this[stream].scanned === stored[stream].scanned &&
+        this[stream].readEnd === stored[stream].readEnd,
     );
     const keptEvery = stored
       .ringPositions()
@@ -239,6 +261,7 @@ export type RingRead = RingPosition & Readonly<{ keys: readonly X25519PublicKey[
 
 /** A tag for one output, `history` advanced past it. */
 export interface AdvancedTag<T> {
+  readonly expected: ViewingHistory;
   readonly tag: T;
   readonly history: ViewingHistory;
 }
@@ -396,24 +419,24 @@ export class ViewingHistory {
 
   /** The sender tag of one transfer under the current key, a transfer built before `history` is stored can repeat it. */
   async select(keys: RingKeys, context?: RequestContext): Promise<AdvancedTag<TransferTags>> {
-    const { history, tag } = this._takeSender();
-    return Object.freeze({ tag: await tag(keys, context), history });
+    const reserved = this._takeSender();
+    return Object.freeze({ ...reserved, tag: await reserved.tag(keys, context) });
   }
 
   /** The tag of the current key's next payment request. */
   async requestTag(keys: RingKeys, context?: RequestContext): Promise<AdvancedTag<ViewTag>> {
-    const { history, tag } = this._takeRequest();
-    return Object.freeze({ tag: await tag(keys, context), history });
+    const reserved = this._takeRequest();
+    return Object.freeze({ ...reserved, tag: await reserved.tag(keys, context) });
   }
 
   /** @internal */
   _takeSender(): AdvancedTag<PendingTag<TransferTags>> {
     const { viewingPublicKey } = this.current();
-    const { history, tag } = this.#take("sender");
+    const reserved = this.#take("sender");
     return {
-      history,
+      ...reserved,
       tag: async (keys, context) =>
-        new TransferTags({ viewingPublicKey, sender: await tag(keys, context) }),
+        new TransferTags({ viewingPublicKey, sender: await reserved.tag(keys, context) }),
     };
   }
 
@@ -430,7 +453,7 @@ export class ViewingHistory {
   /** Its positions and counters decide what a sync skips, store it as key material. */
   toJson(): string {
     const counter = (value: StreamCounter): string =>
-      `{"next":${value.next},"scanned":${value.scanned}}`;
+      `{"next":${value.next},"scanned":${value.scanned}${value.readEnd === 0n ? "" : `,"readEnd":${value.readEnd}`}}`;
     const entries = this.entries.map((entry) => {
       const positions = [...entry.ringPositions()]
         .sort((left, right) => byAddressBytes(left.ring, right.ring))
@@ -474,6 +497,7 @@ export class ViewingHistory {
     const { viewingPublicKey } = current;
     const { index, entry } = current._minted(stream);
     return {
+      expected: this,
       history: this.#withCurrent(entry),
       tag: (keys, context) => derivedTag(keys, { viewingPublicKey, stream, index }, context),
     };
@@ -533,7 +557,9 @@ function storedEntry(value: unknown): ViewingKeyEntry {
     "tagPosition",
   ]);
   return ViewingKeyEntry.restore({
-    viewingPublicKey: pubkey(stored["viewingPubkey"], "viewingPubkey"),
+    viewingPublicKey: storedViewingKey(stored["viewingPubkey"], () =>
+      invalid("viewingPubkey holds a key that is not a tagged X25519 key"),
+    ),
     createdAt: integer(stored["createdAt"], "createdAt"),
     tx: storedCounter(stored["tx"], "tx"),
     request: storedCounter(stored["request"], "request"),
@@ -563,10 +589,15 @@ function storedRing(value: unknown): Address {
 
 function storedCounter(value: unknown, name: string): StreamCounter {
   const stored = record(value, name);
-  known(stored, name, ["next", "scanned"]);
+  known(
+    stored,
+    name,
+    Object.hasOwn(stored, "readEnd") ? ["next", "scanned", "readEnd"] : ["next", "scanned"],
+  );
   return StreamCounter.restore({
     next: u64(stored["next"], name),
     scanned: u64(stored["scanned"], name),
+    readEnd: stored["readEnd"] == null ? 0n : u64(stored["readEnd"], name),
   });
 }
 
@@ -582,21 +613,12 @@ export function parseExact(text: string): unknown {
   }
 }
 
-function record(value: unknown, name: string): Readonly<Record<string, unknown>> {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    throw invalid(`${name} is not an object`);
-  return value as Readonly<Record<string, unknown>>;
-}
-
-function list(value: unknown, name: string): readonly unknown[] {
-  if (!Array.isArray(value)) throw invalid(`${name} is not a list`);
-  return value;
-}
+const { record } = wireDecoder((name) => invalid(`${name} is not an object`));
+const { list } = wireDecoder((name) => invalid(`${name} is not a list`));
 
 function known(value: Readonly<Record<string, unknown>>, name: string, keys: readonly string[]) {
-  const missing = keys.some((key) => !(key in value));
-  const unknown = Object.keys(value).some((key) => !keys.includes(key));
-  if (missing || unknown) throw invalid(`${name} names other fields`);
+  if (invalidObjectField(value, new Set(keys), keys) !== undefined)
+    throw invalid(`${name} names other fields`);
 }
 
 function integer(value: unknown, name: string): bigint {
@@ -606,7 +628,7 @@ function integer(value: unknown, name: string): bigint {
 
 function u64(value: unknown, name: string): bigint {
   const parsed = integer(value, name);
-  if (parsed < 0n || parsed > U64_MAX) throw invalid(`${name} is outside u64`);
+  if (!isUnsignedBigint(parsed)) throw invalid(`${name} is outside u64`);
   return parsed;
 }
 
@@ -617,13 +639,12 @@ function checkedI64(value: bigint, name: string): bigint {
 }
 
 /** An error names the field alone. */
-function pubkey(value: unknown, name: string): X25519PublicKey {
-  if (typeof value !== "string" || !/^[0-9a-fA-F]{66}$/.test(value))
-    throw invalid(`${name} holds a key that is not a tagged X25519 key`);
+export function storedViewingKey(value: unknown, refuse: () => Error): X25519PublicKey {
+  if (typeof value !== "string" || !/^[0-9a-fA-F]{66}$/.test(value)) throw refuse();
   try {
     return X25519PublicKey.fromBytes(hexToBytes(value));
   } catch {
-    throw invalid(`${name} holds a key that is not a tagged X25519 key`);
+    throw refuse();
   }
 }
 

@@ -475,7 +475,7 @@ async fn a_restart_over_a_store_resumes_at_the_durable_position_with_its_notes()
         (Some(vec![1]), paged(Vec::new(), None, Some(1))),
     ]);
     let probe = source.clone();
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let before = stored_hub(&fixture, source.clone(), store.clone())
         .await
         .service(None)
@@ -578,7 +578,7 @@ async fn assert_the_retry_loads_the_tables(
 async fn a_failed_table_read_loads_on_the_retry_and_keeps_the_checkpoint() {
     let fixture = Fixture::new();
     let source = durable_history(&fixture);
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let restarted = restart_after_the_terminal_page(&fixture, &source, &store).await;
     let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
     let db = store.connection();
@@ -597,7 +597,7 @@ async fn a_failed_table_read_loads_on_the_retry_and_keeps_the_checkpoint() {
 async fn a_cancelled_table_read_loads_on_the_retry_and_keeps_the_checkpoint() {
     let fixture = Fixture::new();
     let source = durable_history(&fixture);
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let restarted = restart_after_the_terminal_page(&fixture, &source, &store).await;
     // The pool's one connection is the gate, the table read cannot pass it while held.
     let held = store.connection().begin().await.expect("hold");

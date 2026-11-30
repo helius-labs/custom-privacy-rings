@@ -25,6 +25,7 @@ import { STREAM_FIRST_COUNTER } from "../../protocol/codec/ring-disclosure-layou
 
 import { RingError } from "../../protocol/error.js";
 import { fetchRingPolicy } from "../../protocol/membership/config.js";
+import { listTagOf } from "../../crypto/keys/list-salt.js";
 import { memberOfTag } from "../../protocol/membership/policy.js";
 import { verifyTrackingOpening, type TrackingRecord } from "../../protocol/membership/tracking.js";
 import type { TrackingSeal } from "../../protocol/indexer/tracking-codec.js";
@@ -91,14 +92,14 @@ export function fetchRingSealedKey(
   );
 }
 
-/** The auditor's opening of a sealed key, the opened key must be the one the row binds. */
 export function openRingSealedKey(entry: RingSealedKeyEntry, auditor: X25519Keypair): NullifierKey {
-  const key = openNullifierKey(entry.sealed, auditor);
-  if (!equalBytes(key.publicKey(), entry.sealed.nullifierPk)) {
+  return withOpenedKey(entry.sealed, auditor, (secret, salt) => {
+    checkedSalt(salt, entry.record);
+    const key = NullifierKey.fromSecret(secret);
+    if (equalBytes(key.publicKey(), entry.record.nullifierPk)) return key;
     key.destroy();
     throw new RingError("RING_KEY_ENVELOPE_INVALID");
-  }
-  return key;
+  });
 }
 
 /** `(ephemeral, auditor)` fixes the keystream, the ephemeral scalar is never taken from a caller. */
@@ -148,36 +149,39 @@ export function sealNullifierKeyWith(
 
 /** The pad alone does not authenticate the key against its tracking row. */
 export function openNullifierKey(sealed: SealedNullifierKey, auditor: X25519Keypair): NullifierKey {
-  const plaintext = openedPlaintext(sealed, auditor);
-  try {
-    return NullifierKey.fromSecret(plaintext.slice(1, 32) as Bytes31);
-  } finally {
-    plaintext.fill(0);
-  }
+  return withOpenedKey(sealed, auditor, (secret) => NullifierKey.fromSecret(secret));
 }
 
-export function openListSalt(sealed: SealedNullifierKey, auditor: X25519Keypair): Bytes32 {
-  const plaintext = openedPlaintext(sealed, auditor);
-  try {
-    return plaintext.slice(32) as Bytes32;
-  } finally {
-    plaintext.fill(0);
-  }
+export function openListSalt(entry: RingSealedKeyEntry, auditor: X25519Keypair): Bytes32 {
+  return withOpenedKey(
+    entry.sealed,
+    auditor,
+    (_, salt) => checkedSalt(salt, entry.record).slice() as Bytes32,
+  );
 }
 
-function openedPlaintext(sealed: SealedNullifierKey, auditor: X25519Keypair): Uint8Array {
+function checkedSalt(salt: Bytes32, record: TrackingRecord): Bytes32 {
+  if (!equalBytes(listTagOf(salt), record.listTag))
+    throw new RingError("RING_KEY_ENVELOPE_INVALID");
+  return salt;
+}
+
+function withOpenedKey<T>(
+  sealed: SealedNullifierKey,
+  auditor: X25519Keypair,
+  read: (secret: Bytes31, salt: Bytes32) => T,
+): T {
   let dh: Bytes32 | undefined;
   let shared: Bytes32 | undefined;
+  let plaintext: Uint8Array | undefined;
   try {
     dh = auditor.ecdh(sealed.ephemeralPublicKey);
     shared = auditSharedSecret(dh, sealed.ephemeralPublicKey, auditor.publicKey());
-    const plaintext = symmetricAuditApply(shared, KEY_STREAM, sealed.ciphertext);
-    if (plaintext[0] !== 0 || plaintext[32] !== 0) {
-      plaintext.fill(0);
-      throw new RingError("RING_KEY_ENVELOPE_INVALID");
-    }
-    return plaintext;
+    plaintext = symmetricAuditApply(shared, KEY_STREAM, sealed.ciphertext);
+    if (plaintext[0] !== 0 || plaintext[32] !== 0) throw new RingError("RING_KEY_ENVELOPE_INVALID");
+    return read(plaintext.subarray(1, 32) as Bytes31, plaintext.subarray(32) as Bytes32);
   } finally {
+    plaintext?.fill(0);
     dh?.fill(0);
     shared?.fill(0);
   }

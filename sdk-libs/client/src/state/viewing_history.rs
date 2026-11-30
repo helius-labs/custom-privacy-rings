@@ -19,6 +19,7 @@ pub struct StreamCounter {
     next: u64,
     /// Past the highest index a sync found.
     scanned: u64,
+    read_end: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -47,12 +48,26 @@ pub struct ViewingHistory {
     entries: Vec<ViewingKeyEntry>,
 }
 
-/// `history` is advanced past `tag`.
 #[must_use]
-#[derive(Clone, Debug)]
+pub struct HistoryUpdate {
+    pub(crate) expected: ViewingHistory,
+    pub(crate) updated: ViewingHistory,
+}
+
+#[must_use = "commit the reservation before using the tag"]
 pub struct AdvancedTag<T> {
-    pub tag: T,
-    pub history: ViewingHistory,
+    pub(crate) tag: T,
+    pub(crate) update: HistoryUpdate,
+}
+
+impl<T> AdvancedTag<T> {
+    pub fn tag(&self) -> &T {
+        &self.tag
+    }
+
+    pub fn history(&self) -> &ViewingHistory {
+        &self.update.updated
+    }
 }
 
 impl StreamCounter {
@@ -63,10 +78,7 @@ impl StreamCounter {
 
     /// The indices an earlier sync read through its key's tag position.
     pub(crate) fn read_before(&self) -> Range<u64> {
-        match self.scanned {
-            0 => 0..0,
-            scanned => 0..scanned.saturating_add(TAG_WINDOW),
-        }
+        0..self.read_end
     }
 
     fn mint(&mut self) -> Result<u64, AnonymousError> {
@@ -153,6 +165,8 @@ impl ViewingKeyEntry {
     /// Only a terminal page's `context.slot` reaches here.
     pub(crate) fn set_tag_position(&mut self, after_slot: u64) {
         self.tag_position = Some(after_slot);
+        self.tx.read_end = self.tx.listed().end;
+        self.request.read_end = self.request.listed().end;
     }
 
     /// A stale history lowers no counter, its next selection would take a published index again.
@@ -161,6 +175,8 @@ impl ViewingKeyEntry {
             && self.request.next >= stored.request.next
             && self.tx.scanned == stored.tx.scanned
             && self.request.scanned == stored.request.scanned
+            && self.tx.read_end == stored.tx.read_end
+            && self.request.read_end == stored.request.read_end
             && self.tag_position == stored.tag_position
             && stored
                 .ring_positions
@@ -243,6 +259,13 @@ impl ViewingHistory {
         }
     }
 
+    pub fn advance_to(&self, updated: ViewingHistory) -> HistoryUpdate {
+        HistoryUpdate {
+            expected: self.clone(),
+            updated,
+        }
+    }
+
     pub fn entries(&self) -> &[ViewingKeyEntry] {
         &self.entries
     }
@@ -262,8 +285,6 @@ impl ViewingHistory {
         &mut self.entries
     }
 
-    /// The sender tag of one transfer under the current key. A caller stores the returned
-    /// history before it builds the transfer, two transfers under one index would publish one tag.
     pub fn select<K: RingKeys + ?Sized>(
         &self,
         keys: &K,
@@ -271,14 +292,14 @@ impl ViewingHistory {
         let viewing_pubkey = self.current().viewing_pubkey;
         let AdvancedTag {
             tag: sender,
-            history,
+            update,
         } = self.minted(keys, ViewTagStream::Sender)?;
         Ok(AdvancedTag {
             tag: TransferTags {
                 viewing_pubkey,
                 sender,
             },
-            history,
+            update,
         })
     }
 
@@ -310,7 +331,7 @@ impl ViewingHistory {
         }])?)?;
         Ok(AdvancedTag {
             tag: exactly_one(tags)?,
-            history,
+            update: self.advance_to(history),
         })
     }
 
@@ -374,6 +395,8 @@ struct RingPositionJson {
 struct CounterJson {
     next: u64,
     scanned: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_end: Option<u64>,
 }
 
 impl From<StreamCounter> for CounterJson {
@@ -381,6 +404,7 @@ impl From<StreamCounter> for CounterJson {
         Self {
             next: counter.next,
             scanned: counter.scanned,
+            read_end: (counter.read_end != 0).then_some(counter.read_end),
         }
     }
 }
@@ -392,10 +416,15 @@ impl TryFrom<CounterJson> for StreamCounter {
         if stored.scanned > stored.next {
             return Err(invalid("a scan watermark passes its next index"));
         }
-        Ok(Self {
+        let counter = Self {
             next: stored.next,
             scanned: stored.scanned,
-        })
+            read_end: stored.read_end.unwrap_or_default(),
+        };
+        if counter.read_end > counter.listed().end {
+            return Err(invalid("tag coverage exceeds the listed range"));
+        }
+        Ok(counter)
     }
 }
 
@@ -533,13 +562,13 @@ mod tests {
         let wallet = ShieldedKeypair::new_ed25519().unwrap();
         let fresh = ViewingHistory::new(wallet.viewing_pubkey(), 0);
         let first = fresh.select(&wallet).unwrap();
-        let second = first.history.select(&wallet).unwrap();
+        let second = first.history().select(&wallet).unwrap();
         for (index, selected) in [&first, &second].into_iter().enumerate() {
             assert_eq!(
-                selected.tag.sender(),
+                selected.tag().sender(),
                 slot_tag(wallet.get_sender_view_tag(index as u64).unwrap())
             );
-            assert_eq!(selected.history.current().tx_count(), index as u64 + 1);
+            assert_eq!(selected.history().current().tx_count(), index as u64 + 1);
         }
         assert_eq!(
             fresh.current().tx_count(),
@@ -552,10 +581,10 @@ mod tests {
     fn a_stale_history_lowers_no_counter() {
         let wallet = ShieldedKeypair::new_ed25519().unwrap();
         let fresh = ViewingHistory::new(wallet.viewing_pubkey(), 0);
-        let selected = fresh.select(&wallet).unwrap().history;
+        let selected = fresh.select(&wallet).unwrap().update.updated;
         assert!(selected.progress_matches(&fresh));
         assert!(!fresh.progress_matches(&selected));
-        let minted_from_stale = fresh.request_tag(&wallet).unwrap().history;
+        let minted_from_stale = fresh.request_tag(&wallet).unwrap().update.updated;
         assert!(!minted_from_stale.progress_matches(&selected));
     }
 
@@ -568,7 +597,7 @@ mod tests {
         for _ in 0..200 {
             let advanced = history.request_tag(&wallet).unwrap();
             minted.push(advanced.tag);
-            history = advanced.history;
+            history = advanced.update.updated;
         }
         assert_eq!(history.current().request_count(), 200);
         assert_eq!(minted.iter().collect::<BTreeSet<_>>().len(), 200);
@@ -585,7 +614,8 @@ mod tests {
             .with_request_count(u64::MAX - 1)
             .request_tag(&wallet)
             .unwrap()
-            .history;
+            .update
+            .updated;
         assert_eq!(last.current().request_count(), u64::MAX);
         assert!(matches!(
             last.request_tag(&wallet),
@@ -604,25 +634,46 @@ mod tests {
         }
         let minted = stated.request_tag(&wallet).unwrap();
         assert_eq!(
-            minted.tag[24..],
+            minted.tag()[24..],
             wallet.get_recipient_request_view_tag(70).unwrap()[24..]
         );
-        assert_eq!(minted.history.current().request_count(), 71);
+        assert_eq!(minted.history().current().request_count(), 71);
     }
 
     #[test]
-    fn a_stream_lists_a_window_past_its_counter_and_reads_before_only_past_a_found_index() {
+    fn a_stream_resumes_only_the_range_covered_by_its_last_completed_read() {
         let history = ViewingHistory::new(ViewingKey::new().pubkey(), 0).with_request_count(5);
         let mut entry = history.current().clone();
         assert_eq!(entry.request.listed(), 0..69);
         assert!(entry.request.read_before().is_empty());
         entry.found(ViewTagStream::Request, 2);
         assert_eq!(entry.request.listed(), 0..69);
-        assert_eq!(entry.request.read_before(), 0..67);
+        assert!(entry.request.read_before().is_empty());
+        entry.set_tag_position(7);
+        assert_eq!(entry.tx.read_before(), 0..64);
+        assert_eq!(entry.request.read_before(), 0..69);
         entry.found(ViewTagStream::Request, 9);
         assert_eq!(entry.request.listed(), 0..74);
+        assert_eq!(entry.request.read_before(), 0..69);
+        entry.set_tag_position(8);
         assert_eq!(entry.request.read_before(), 0..74);
         assert_eq!(entry.tx.listed(), 0..64);
+    }
+
+    #[test]
+    fn a_saved_slot_without_stream_coverage_rescans_once() {
+        let mut history = ViewingHistory::new(ViewingKey::new().pubkey(), 0);
+        history.current_mut().set_tag_position(10);
+        let mut saved = to_stored(&history);
+        let previous = &mut saved["viewingHistory"][0]["request"];
+        previous.as_object_mut().unwrap().remove("readEnd");
+        let mut restored = stored::deserialize(saved).unwrap();
+        assert_eq!(restored.current().tag_position(), Some(10));
+        assert_eq!(restored.current().tx.read_before(), 0..TAG_WINDOW);
+        assert!(restored.current().request.read_before().is_empty());
+        restored.current_mut().set_tag_position(11);
+        let saved = stored::deserialize(to_stored(&restored)).unwrap();
+        assert_eq!(saved.current().request.read_before(), 0..TAG_WINDOW);
     }
 
     #[test]
@@ -639,10 +690,12 @@ mod tests {
         history.entries_mut()[0].tx = StreamCounter {
             next: 5,
             scanned: 3,
+            ..StreamCounter::default()
         };
         history.entries_mut()[0].request = StreamCounter {
             next: 9,
             scanned: 7,
+            ..StreamCounter::default()
         };
         let mut document = to_stored(&history);
         let entry = &document["viewingHistory"][0];

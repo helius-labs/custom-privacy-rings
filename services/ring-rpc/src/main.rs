@@ -12,7 +12,7 @@ use ring_relay::role_pins::RolePins;
 use ring_service_core::database::{ServiceStore, Store, STORE_CONNECTIONS};
 use ring_service_core::keys::KeySource;
 use ring_service_core::origins::OriginPolicy;
-use ring_service_core::upstream::{ChainSource, TransactionSource, Upstreams};
+use ring_service_core::upstream::{TransactionSource, Upstreams};
 use ring_writer::enrollment_applier::EnrollmentApplierParts;
 use ring_writer::record_writer::RECORD_FLUSH_INTERVAL;
 use ring_writer::storage_chain::LiveStorageChain;
@@ -55,8 +55,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         indexer_url: &args.indexer_url,
         rpc_url: &args.rpc_url,
         timeout: args.upstream_timeout(),
-    };
-    let source = ChainSource::connect(upstreams)?;
+    }
+    .connect()?;
+    let source = upstreams.source();
     let genesis_hash = source
         .genesis_hash()
         .await
@@ -73,8 +74,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let chain = args
         .prover_url
         .as_deref()
-        .map(|prover_url| LiveStorageChain::connect(upstreams, prover_url).map(Arc::new))
-        .transpose()?;
+        .map(|prover_url| Arc::new(LiveStorageChain::new(&upstreams, prover_url)));
     if let (KeySource::Local { ring, .. }, Some(chain)) = (&auditor, &chain) {
         RolePins {
             ring: *ring,
@@ -111,15 +111,14 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             .await
             .context("opening the internal store")?,
     };
-    let relay_services = match (fee_payer, store.durable().cloned(), &args.prover_url) {
-        (Some(fee_payer), Some(store), Some(prover_url)) => Some(
+    let relay_services = match (fee_payer, store.durable().cloned(), &chain) {
+        (Some(fee_payer), Some(store), Some(chain)) => Some(
             RelayServicesInit {
                 fee_payer,
                 store,
-                upstreams,
-                prover_url,
+                chain,
             }
-            .build()?,
+            .build(),
         ),
         _ => None,
     };

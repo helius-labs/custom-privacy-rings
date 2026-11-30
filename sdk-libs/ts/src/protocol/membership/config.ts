@@ -2,7 +2,7 @@ import { getProgramDerivedAddress, type Address, type ProgramDerivedAddress } fr
 
 import type { ChainReader } from "@heliuslabs/spr/client";
 import { decodeRingConfig, SHIELDED_POOL_PROGRAM_ID } from "@heliuslabs/spr/interface";
-import { addressBytes } from "@heliuslabs/spr/internal";
+import { addressBytes, SYSTEM_PROGRAM } from "@heliuslabs/spr/internal";
 import type { RequestContext } from "@heliuslabs/spr/interface";
 import {
   ringAuthAddress,
@@ -53,9 +53,20 @@ export async function fetchStorageRegistry(
   registry: Address,
   context?: RequestContext,
 ): Promise<StorageRegistry> {
-  const stored = await client.getAccount(registry, context);
-  if (stored === undefined)
+  const state = await findStorageRegistry(client, registry, context);
+  if (state === undefined)
     throw new RingError("RING_MEMBER_REGISTRY_MISSING", { details: { registry } });
+  return state;
+}
+
+export async function findStorageRegistry(
+  client: AccountReader,
+  registry: Address,
+  context?: RequestContext,
+): Promise<StorageRegistry | undefined> {
+  const stored = await client.getAccount(registry, context);
+  if (stored === undefined || (stored.owner === SYSTEM_PROGRAM && stored.data.length === 0))
+    return undefined;
   if (stored.owner !== STORAGE_PROGRAM_ID)
     throw new RingError("RING_MEMBER_REGISTRY_INVALID", {
       details: { registry, owner: stored.owner },

@@ -194,6 +194,10 @@ impl RingProject {
             .arg("--config")
             .arg(self.dir.join("ring.toml"))
             .args(args)
+            .env(
+                "RING_STORAGE_AUTHORITY",
+                self.ring_rpc.storage_authority.to_string(),
+            )
             .output()
             .with_context(|| format!("run zolana-ring {}", args.join(" ")))
     }

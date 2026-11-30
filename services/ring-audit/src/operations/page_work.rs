@@ -6,7 +6,7 @@
 //! holds. Only commits and reloads fill the cache, a replay never does.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{hash_map::Entry, BTreeSet, HashMap},
     sync::PoisonError,
 };
 
@@ -71,7 +71,7 @@ struct Replay<'a> {
     loaded: &'a Loaded,
     delta: PageDelta,
     /// Read to derive and dropped with the page, never persisted.
-    keys: HashMap<[u8; 32], Option<NullifierKey>>,
+    keys: &'a mut HashMap<[u8; 32], Option<NullifierKey>>,
     opener: &'a KeyOpener<'a>,
     missed: Missed,
 }
@@ -143,12 +143,13 @@ impl<'a> PageWork<'a> {
     /// Replays the steps until no read misses, each round loading what the last one missed.
     pub async fn finish(self) -> Result<PageDelta, RingAuditError> {
         let mut loaded = Loaded::default();
+        let mut keys = HashMap::new();
         for _ in 0..MAX_LOAD_ROUNDS {
             let mut replay = Replay {
                 store: self.store,
                 loaded: &loaded,
                 delta: PageDelta::default(),
-                keys: HashMap::new(),
+                keys: &mut keys,
                 opener: self.opener,
                 missed: Missed::default(),
             };
@@ -175,7 +176,7 @@ impl<'a> PageWork<'a> {
     }
 }
 
-impl Replay<'_> {
+impl<'a> Replay<'a> {
     fn run(&mut self, step: &PageStep) {
         match step {
             PageStep::Open { created_in, utxos } => self.open(*created_in, utxos),
@@ -244,30 +245,32 @@ impl Replay<'_> {
             return;
         };
         if note.ring_note && note.nullifier.is_none() {
-            let blinding = note.utxo.blinding;
-            note.nullifier = match note.utxo.owner.nullifier_pk() {
-                Some(_) => self
-                    .key_of(&note.utxo)
-                    .and_then(|key| key.nullifier(commitment, &blinding).ok()),
+            let zero = NullifierKey::from_secret([0; 31]);
+            let key = match note.utxo.owner.nullifier_pk() {
+                Some(ZERO_NULLIFIER_PUBKEY) => Some(&zero),
+                Some(expected) => self
+                    .enrolled_key(&note.utxo.owner_key)
+                    .filter(|key| key.pubkey().ok() == Some(expected)),
                 None => {
                     // 1. The held enrollment's secret derives the nullifier from the published
                     // commitment and the proven blinding, rebuilt or not. A note under another key
                     // derives one no spend publishes.
-                    let Some(registered) = self.enrolled_key(&note.utxo.owner_key).cloned() else {
+                    let ring = self.store.ring;
+                    let Some(registered) = self.enrolled_key(&note.utxo.owner_key) else {
                         return;
                     };
                     // 2. The key, the data hashes and the spendable status need the commitment to
                     // rebuild, the note keeps its commitment and owner rows either way.
-                    let resolved = registered.pubkey().ok().and_then(|key| {
-                        note.utxo
-                            .resolve(key, self.store.ring, commitment)
-                            .ok()
-                            .flatten()
-                    });
+                    let resolved = registered
+                        .pubkey()
+                        .ok()
+                        .and_then(|key| note.utxo.resolve(key, ring, commitment).ok().flatten());
                     note.utxo = resolved.unwrap_or_else(|| note.utxo.unrebuilt());
-                    registered.nullifier(commitment, &blinding).ok()
+                    Some(registered)
                 }
             };
+            note.nullifier =
+                key.and_then(|key| key.nullifier(commitment, &note.utxo.blinding).ok());
             if note.nullifier.is_some() {
                 self.delta.notes.insert(*commitment, note);
             }
@@ -422,48 +425,31 @@ impl Replay<'_> {
     }
 
     /// Storage holds the owner index, a range not yet loaded records a miss.
-    fn owner_page(&mut self, range: OwnerRange) -> Option<OwnerPage> {
+    fn owner_page(&mut self, range: OwnerRange) -> Option<&'a OwnerPage> {
         if let Some(page) = self.loaded.owners.get(&range) {
-            return Some(page.clone());
+            return Some(page);
         }
         self.missed.owners.insert(range);
         None
     }
 
-    /// The owner's stored enrollment, a cache miss records the member.
-    fn enrollment(&mut self, owner_key: &[u8; 32]) -> Option<HeldEnrollment> {
-        let member = *Member::owner_tag(owner_key).ok()?.as_bytes();
-        if let Some(held) = self.loaded.enrollments.get(&member) {
-            return *held;
-        }
-        let cached = self.store.read_enrollments().by_member(&member);
-        self.answer(cached, |missed| missed.enrollments.insert(member))
-    }
-
-    /// The zero key's secret is public, every other opens from the owner's enrollment.
-    fn key_of(&mut self, utxo: &KnownUtxo) -> Option<&NullifierKey> {
-        let nullifier_pk = utxo.owner.nullifier_pk()?;
-        if nullifier_pk == ZERO_NULLIFIER_PUBKEY {
-            return self
-                .keys
-                .entry(ZERO_NULLIFIER_PUBKEY)
-                .or_insert_with(|| Some(NullifierKey::from_secret([0; 31])))
-                .as_ref();
-        }
-        self.enrolled_key(&utxo.owner_key).filter(|key| {
-            key.pubkey()
-                .is_ok_and(|registered| registered == nullifier_pk)
-        })
-    }
-
-    /// The key the owner's held enrollment seals, opened once per replay.
     fn enrolled_key(&mut self, owner_key: &[u8; 32]) -> Option<&NullifierKey> {
-        if !self.keys.contains_key(owner_key) {
-            let opener = self.opener;
-            let opened = self.enrollment(owner_key).and_then(|held| opener(&held));
-            self.keys.insert(*owner_key, opened);
-        }
-        self.keys.get(owner_key)?.as_ref()
+        let opened = match self.keys.entry(*owner_key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let member = *Member::owner_tag(owner_key).ok()?.as_bytes();
+                let held = if let Some(loaded) = self.loaded.enrollments.get(&member) {
+                    *loaded
+                } else if let Some(held) = self.store.read_enrollments().by_member(&member) {
+                    Some(held)
+                } else {
+                    self.missed.enrollments.insert(member);
+                    return None;
+                };
+                entry.insert(held.as_ref().and_then(self.opener))
+            }
+        };
+        opened.as_ref()
     }
 
     fn apply(&mut self, transition: Transition) {

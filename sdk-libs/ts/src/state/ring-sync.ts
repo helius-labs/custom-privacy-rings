@@ -4,7 +4,13 @@
  * Read `syncRingWallet` first. Each held key's `tagPosition` and stream counters resume the tag read beside the core sync's checkpoints, `AnonymousWallet._absorbSync` stores them with the notes.
  */
 import { syncWallet, type SyncReport, type SyncWalletInput } from "@heliuslabs/spr";
-import type { IndexerReader, IndexerRpcConfig } from "@heliuslabs/spr/client";
+import type {
+  IndexerReader,
+  IndexerRpcConfig,
+  PageOptions,
+  Page,
+  GetShieldedTransactionsByTagsResponse,
+} from "@heliuslabs/spr/client";
 import {
   bytesKey,
   fetchSplAssetRegistrations,
@@ -28,6 +34,7 @@ import {
   type WalletUtxo,
 } from "@heliuslabs/spr/transaction";
 
+import { RpcTransactionOrigin, type FinalizedRingHistory } from "../protocol/transaction/origin.js";
 import { ringBodyOutput } from "../protocol/transaction/output.js";
 import { openReply, type ReplyClaim } from "../protocol/codec/anonymous-delivery.js";
 import { openRecipientBody } from "../crypto/derivation/blinding.js";
@@ -149,12 +156,18 @@ export async function syncRingWallet(
   if (!isRingKeys(keys)) throw new RingError("RING_KEYS_REQUIRED", { details: { reason: "sync" } });
   return wallet._withSyncLock(async () => {
     const revision = wallet._revision;
+    const history = ring.history();
     // 1. The core sync resumes from its checkpoints on a copy, nothing reaches the wallet before step 4.
     const staging = wallet._clone();
-    const reads = new RingReads(input, staging, context);
+    const { client } = input;
+    const chain =
+      client.finalizedHistory?.(context) ??
+      (client.solanaRpc && RpcTransactionOrigin.finalizedHistory(client.solanaRpc, context));
+    if (chain === undefined) throw new RingError("RING_ORIGIN_UNAVAILABLE");
+    const reads = new RingReads(input, staging, await chain, context);
     const report = await syncWallet({ ...input, wallet: staging, client: reads.client }, context);
     // 2. Core opens the rows under each held key's listed tags past its position.
-    const tagged = await reads.tagged(keys, ring.history());
+    const tagged = await reads.tagged(keys, history);
     if (ring.pendingOpenings().some((note) => isPendingNote(staging.registry, note)))
       await reads.refreshRegistry();
     // 3. The core sync read the spends of held notes. A note new to the wallet or promoted and a stored retry still need theirs.
@@ -196,14 +209,17 @@ export async function syncRingWallet(
       unread = next.map((note) => note.nullifier);
     }
     // 4. The core rows, the ring notes, the positions, the claims and the retries land in one commit.
-    const published = new Set(reads.spentNullifiers().map(bytesKey));
+    const spentNullifiers = reads.spentNullifiers();
+    const published = new Set(spentNullifiers.map(bytesKey));
+    reads.checkRingEffects([...staging.utxos(), ...ring.pendingOpenings(), ...fresh], published);
     const initial = new Set(wallet.utxos().map(outputKey));
     const opened = new Set(fresh.map(outputKey));
     let storedUtxos = 0;
+    if (ring.history() !== history) throw new RingError("RING_SCAN_PROGRESS_MOVED");
     ring._absorbSync(
       {
         notes: fresh,
-        spentNullifiers: reads.spentNullifiers(),
+        spentNullifiers,
         ...tagged,
         senderClaims: reads.claims.filter((claim) => opened.has(bytesKey(claim.utxoHash))),
         retried: retries.filter((nullifier) => published.has(bytesKey(nullifier))),
@@ -251,6 +267,7 @@ function withAssetFields(
 }
 
 export type RingSyncClient = SyncWalletInput["client"] &
+  Readonly<{ finalizedHistory?: (context?: RequestContext) => Promise<FinalizedRingHistory> }> &
   Pick<IndexerReader, "getShieldedTransactionsByNullifiers" | "getShieldedTransactionsByTags">;
 
 interface Site {
@@ -372,10 +389,11 @@ interface TagGroup {
 /** Rust `Listing`. */
 class TagListing {
   readonly #streamTags = new Map<string, FoundTag>();
+  readonly #opened = new Set<string>();
+  #matched: FoundTag[] = [];
   readonly #bounds = new Map<string, bigint>();
   #first = true;
 
-  /** An index within the window of a found one was read through its key's position, any other tag was never read. */
   async list(
     keys: RingKeys,
     entries: readonly ViewingKeyEntry[],
@@ -435,7 +453,10 @@ class TagListing {
         (_, offset) => indices.start + BigInt(offset),
       );
       for (const [index, tag] of answered(indexes, tags)) {
-        this.#streamTags.set(bytesKey(tag), { viewingPublicKey, stream, index });
+        const key = this.#key(viewingPublicKey, tag);
+        const found = { viewingPublicKey, stream, index };
+        if (this.#opened.delete(key)) this.#matched.push(found);
+        else this.#streamTags.set(key, found);
         group(position).tags.push(tag);
       }
     }
@@ -444,17 +465,31 @@ class TagListing {
     );
   }
 
-  /** The stream tags `row` publishes on a slot opened under the key each was listed for. */
-  found(
+  observe(
     row: IndexedShieldedTransaction,
     openedUnder: WeakMap<OutputSlot, X25519PublicKey>,
-  ): readonly FoundTag[] {
-    return row.outputSlots.flatMap((slot) => {
-      const listed = this.#streamTags.get(bytesKey(slot.viewTag));
-      return listed !== undefined && openedUnder.get(slot)?.equals(listed.viewingPublicKey) === true
-        ? [listed]
-        : [];
-    });
+  ): void {
+    for (const slot of row.outputSlots) {
+      const viewing = openedUnder.get(slot);
+      if (viewing === undefined) continue;
+      const key = this.#key(viewing, slot.viewTag);
+      const found = this.#streamTags.get(key);
+      if (found === undefined) this.#opened.add(key);
+      else {
+        this.#matched.push(found);
+        this.#streamTags.delete(key);
+      }
+    }
+  }
+
+  takeMatches(): readonly FoundTag[] {
+    const matched = this.#matched;
+    this.#matched = [];
+    return matched;
+  }
+
+  #key(viewing: X25519PublicKey, tag: Bytes32): string {
+    return bytesKey(viewing.toBytes()) + bytesKey(tag);
   }
 }
 
@@ -469,9 +504,16 @@ class RingReads {
   readonly #rpcConfig: IndexerRpcConfig;
   readonly #pageLimit: HalvingPageLimit;
   readonly #spends: IndexedShieldedTransaction[] = [];
+  readonly #finalizedSpends = new Set<string>();
+  readonly #ringOutputs = new Set<string>();
   #refreshed = false;
 
-  constructor(input: RingSyncInput, staging: Wallet, context: RequestContext | undefined) {
+  constructor(
+    input: RingSyncInput,
+    staging: Wallet,
+    chain: FinalizedRingHistory,
+    context: RequestContext | undefined,
+  ) {
     const { client, config } = input;
     this.#staging = staging;
     this.#context = context;
@@ -481,27 +523,124 @@ class RingReads {
     );
     const limit = config?.pageLimit ?? 1_000;
     this.#pageLimit = new HalvingPageLimit(limit);
+    for (const note of [...staging.utxos(), ...input.wallet.pendingOpenings()]) {
+      const ring = note.utxo.ringProgramId;
+      if (ring === undefined) continue;
+      this.#ringOutputs.add(ringLeaf(ring, note.outputContext));
+      if (note.spent) this.#finalizedSpends.add(ringSpend(ring, note.nullifier));
+    }
     this.client = {
       ...defined({
         solanaRpc: client.solanaRpc,
         commitment: client.commitment,
         indexerConfig: client.indexerConfig,
       }),
-      getEncryptedUtxosByTags: (request, rpcConfig, context) =>
-        client.getEncryptedUtxosByTags(request, rpcConfig, context),
-      getShieldedTransactionsByTags: (request, rpcConfig, context) =>
-        client.getShieldedTransactionsByTags(request, rpcConfig, context),
-      // Every spend read, the core sync's and the ring's, marks the notes it names.
-      getShieldedTransactionsByNullifiers: async (request, rpcConfig, context) => {
-        const page = await client.getShieldedTransactionsByNullifiers(
-          { limit, ...request },
-          rpcConfig ?? this.#rpcConfig,
-          context,
+      getEncryptedUtxosByTags: async (request, rpcConfig, context) => {
+        const page = finalizedPage(
+          await client.getEncryptedUtxosByTags(
+            throughSlot(request, chain.slot),
+            rpcConfig,
+            context,
+          ),
+          chain.slot,
         );
-        this.#spends.push(...page.data.flatMap((item) => item.events));
+        const tags = new Set(request.tags.map(bytesKey));
+        for (const item of page.data)
+          if (
+            item.outputs.length === 0 ||
+            item.outputs.some(
+              (output) =>
+                output.txSignature !== item.signature ||
+                output.slot !== item.slot ||
+                !tags.has(bytesKey(output.outputSlot.viewTag)),
+            )
+          )
+            throw new RingError("RING_HISTORY_PAGE_INVALID");
         return page;
       },
+      getShieldedTransactionsByTags: async (request, rpcConfig, context) =>
+        this.#events(
+          await client.getShieldedTransactionsByTags(
+            throughSlot(request, chain.slot),
+            rpcConfig,
+            context,
+          ),
+          chain,
+          request,
+        ),
+      getShieldedTransactionsByNullifiers: async (request, rpcConfig, context) =>
+        this.#events(
+          await client.getShieldedTransactionsByNullifiers(
+            throughSlot({ limit, ...request }, chain.slot),
+            rpcConfig ?? this.#rpcConfig,
+            context,
+          ),
+          chain,
+          request,
+        ),
     };
+  }
+
+  async #events(
+    raw: GetShieldedTransactionsByTagsResponse,
+    chain: FinalizedRingHistory,
+    query: Readonly<{ tags: readonly Bytes32[] } | { nullifiers: readonly Bytes32[] }>,
+  ): Promise<GetShieldedTransactionsByTagsResponse> {
+    const page = finalizedPage(raw, chain.slot);
+    const spend = "nullifiers" in query;
+    const keys = new Set((spend ? query.nullifiers : query.tags).map(bytesKey));
+    const matches = (event: IndexedShieldedTransaction): boolean =>
+      spend
+        ? event.nullifiers.some((nullifier) => keys.has(bytesKey(nullifier)))
+        : [...event.outputSlots, ...event.messages].some(({ viewTag }) =>
+            keys.has(bytesKey(viewTag)),
+          );
+    const data = [];
+    for (const item of page.data) {
+      if (item.events.some((tx) => tx.txSignature !== item.signature || tx.slot !== item.slot))
+        throw new RingError("RING_HISTORY_PAGE_INVALID");
+      const matching = item.events.filter(matches);
+      if (matching.length === 0) throw new RingError("RING_HISTORY_PAGE_INVALID");
+      const checked: IndexedShieldedTransaction[] = [];
+      for (const indexed of spend ? matching : item.events) {
+        const ring = indexed.ringProgramId;
+        const event =
+          ring === undefined ? indexed : await chain.verify(indexed, ring, this.#context);
+        if (event !== undefined) checked.push(event);
+      }
+      const hits = checked.filter(matches);
+      const ringHit = hits.some((event) => event.ringProgramId !== undefined);
+      const events =
+        hits.length === 0
+          ? []
+          : checked.filter((event) => ringHit || event.ringProgramId === undefined);
+      for (const event of events) {
+        const ring = event.ringProgramId;
+        if (ring === undefined) continue;
+        for (const nullifier of event.nullifiers)
+          this.#finalizedSpends.add(ringSpend(ring, nullifier));
+        for (const output of event.outputSlots)
+          this.#ringOutputs.add(ringLeaf(ring, output.outputContext));
+      }
+      if (spend) this.#spends.push(...events);
+      data.push({ ...item, events });
+    }
+    return { ...page, data };
+  }
+
+  checkRingEffects(notes: readonly WalletUtxo[], published: ReadonlySet<string>): void {
+    const cached = this.#staging._state().nullifiers;
+    for (const note of notes) {
+      const ring = note.utxo.ringProgramId;
+      if (ring === undefined) continue;
+      const key = bytesKey(note.nullifier);
+      const spent = note.spent || published.has(key) || cached.has(key);
+      if (
+        !this.#ringOutputs.has(ringLeaf(ring, note.outputContext)) ||
+        (spent && !this.#finalizedSpends.has(ringSpend(ring, note.nullifier)))
+      )
+        throw new RingError("RING_HISTORY_PAGE_INVALID");
+    }
   }
 
   /**
@@ -536,9 +675,17 @@ class RingReads {
             covered = covered === undefined || slot < covered ? slot : covered;
       // 3. A tag proves no ownership, each row opens once here and a row that opens nothing moves
       // no counter.
-      const fresh = read.filter((row) => unseen(seen, eventKey(row)));
+      const fresh = read.filter(
+        (row) => row.ringProgramId !== undefined && unseen(seen, eventKey(row)),
+      );
       await this.open(keys, fresh);
-      for (const found of fresh.flatMap((row) => listing.found(row, this.#openedUnder))) {
+      for (const row of fresh) {
+        const ring = row.ringProgramId;
+        if (ring === undefined || !row.outputSlots.some((slot) => this.#openedUnder.has(slot)))
+          continue;
+        listing.observe(row, this.#openedUnder);
+      }
+      for (const found of listing.takeMatches()) {
         counted = counted._withFound(found.viewingPublicKey, found.stream, found.index);
         foundTags.push(found);
       }
@@ -670,6 +817,27 @@ class RingReads {
       token = next;
     }
   }
+}
+
+function throughSlot<T extends PageOptions>(request: T, slot: bigint): T {
+  return {
+    ...request,
+    filters: { ...request.filters, slot: { ...request.filters?.slot, lte: slot } },
+  };
+}
+
+function finalizedPage<T extends { slot: bigint }>(page: Page<T>, finalized: bigint): Page<T> {
+  const slot = page.context.slot < finalized ? page.context.slot : finalized;
+  if (page.data.some((item) => item.slot > slot)) throw new RingError("RING_HISTORY_PAGE_INVALID");
+  return { ...page, context: { ...page.context, slot } };
+}
+
+function ringSpend(ring: Address, nullifier: Bytes32): string {
+  return ring + "|" + bytesKey(nullifier);
+}
+
+function ringLeaf(ring: Address, output: OutputSlot["outputContext"]): string {
+  return [ring, output.tree, output.treeId, output.leafIndex, bytesKey(output.hash)].join("|");
 }
 
 /** A match carrying a transaction key or salt is a transfer slot, not a deposit. */

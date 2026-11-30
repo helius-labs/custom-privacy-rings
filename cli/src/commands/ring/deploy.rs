@@ -213,7 +213,7 @@ impl Deployment {
     }
 }
 
-fn system_wallet(account: &Account) -> bool {
+pub(crate) fn system_wallet(account: &Account) -> bool {
     account.owner == solana_system_interface::program::ID
         && account.data.is_empty()
         && !account.executable

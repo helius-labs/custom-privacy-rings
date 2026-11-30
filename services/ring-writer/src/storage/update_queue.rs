@@ -872,7 +872,7 @@ mod tests {
 
     #[tokio::test]
     async fn approval_insert_rolls_back_when_pending_scope_changes() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let queue = UpdateQueue::new(store.connection());
         let pending = UpdateFixture::pending(0);
         pending.insert(&queue, &[]).await.expect("pending");
@@ -907,7 +907,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_claim_rolls_back_when_a_selected_member_changes() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let queue = UpdateQueue::new(store.connection());
         let pending = UpdateFixture::pending(0);
         pending.insert(&queue, &[]).await.expect("pending");
@@ -961,7 +961,7 @@ mod tests {
     #[tokio::test]
     async fn expiry_and_batch_claim_keep_one_group_status() {
         for expiry_first in [true, false] {
-            let store = Store::open("sqlite::memory:", 1).await.expect("store");
+            let store = Store::in_memory().await.expect("store");
             let queue = UpdateQueue::new(store.connection());
             let mut pending = UpdateFixture::pending(0);
             pending.request.update.valid_until_slot = 10;
@@ -1211,7 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_backlog_leaves_live_approval_reads_bounded() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let queue = UpdateQueue::new(store.connection());
         let backlog = 3 * EXPIRY_HEADS_PER_STATUS;
         for index in 0..backlog {
@@ -1253,7 +1253,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_ten_thousand_update_queue_plans_each_flush_from_a_bounded_read() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         plans_from_a_bounded_read(&store).await;
     }
 

@@ -3,6 +3,7 @@
 use custom_ring_interface::{
     anonymous_exit::{TokenAccountControl, TokenAccountState},
     key_catalog::{RecordPools, TransferSpend},
+    stream::slot_tag,
     RingMode, RingRail,
 };
 use solana_account::Account;
@@ -16,7 +17,7 @@ use spr_transaction::{
     },
     Mint, WalletUtxo,
 };
-use zolana_ring_keys::{RingAddress, RingPaymentRequest};
+use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest};
 use zolana_ring_transaction::{AnonymousPlan, ClassifiedInput, ReplyMetadata, RingDelivery};
 
 use super::{
@@ -87,7 +88,7 @@ impl AnonymousPayment {
     }
 
     /// A payment to the tags' own key takes the sender tag, `None` reads as the recipient's bootstrap tag.
-    pub(crate) fn tag(&self, tags: Option<&TransferTags>) -> Option<ViewTag> {
+    fn tag(&self, tags: Option<&TransferTags>) -> Option<ViewTag> {
         tags.filter(|tags| tags.viewing_pubkey() == self.to.recipient.viewing_pubkey)
             .map(TransferTags::sender)
             .or(self.request_tag)
@@ -663,17 +664,28 @@ impl TaggedPayments<'_> {
             None => AnonymousPlan::new(),
         };
         // 3. The send call alone attaches a reply, no default path does.
-        Ok(payments.iter().fold(plan, |plan, payment| {
-            let plan = plan.with_payment(payment.to.recipient.viewing_pubkey);
-            let plan = match payment.tag(tags) {
+        let has_deposit = transaction
+            .public_transfers()
+            .iter()
+            .any(|leg| leg.is_deposit);
+        payments.iter().try_fold(plan, |plan, payment| {
+            let recipient = payment.to.recipient.viewing_pubkey;
+            let tag = payment.tag(tags);
+            if has_deposit
+                && tag.is_none_or(|tag| slot_tag(tag) == bootstrap_slot_tag(recipient.u()))
+            {
+                return Err(RingError::DepositBootstrapTag);
+            }
+            let plan = plan.with_payment(recipient);
+            let plan = match tag {
                 Some(tag) => plan.with_tag(tag),
                 None => plan,
             };
-            match &payment.reply {
+            Ok(match &payment.reply {
                 Some(reply) => plan.with_reply(reply.clone()),
                 None => plan,
-            }
-        }))
+            })
+        })
     }
 }
 

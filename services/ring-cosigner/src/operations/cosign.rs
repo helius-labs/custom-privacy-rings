@@ -46,12 +46,6 @@ pub enum Sender {
     Wallet { last_valid_block_height: u64 },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct FrameSource<'a> {
-    pub(crate) message: &'a VersionedMessage,
-    pub(crate) approved_transfer: Option<&'a ApprovedCall>,
-}
-
 /// A caller names no transfer debit, the co-signer reads each from the frame it signs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoSignFlows {
@@ -130,7 +124,7 @@ ring_service_core::listed_refusals! {
         ApprovedCallNotOnce = -32176,
         #[error("the message names no blockhash the cluster holds")]
         StaleBlockhash = -32177,
-        #[error("another transfer of an input holds a reservation until it lands or expires")]
+        #[error("another transfer holds a funding account or note until it lands or expires")]
         InputReserved = -32178,
         #[error("a required signer other than the co-signer has not signed the transaction")]
         MissingSignature = -32179,

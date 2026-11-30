@@ -1,4 +1,4 @@
-use std::{collections::HashMap, future::Future};
+use std::{collections::HashMap, future::Future, sync::Arc};
 
 use async_trait::async_trait;
 use custom_ring_interface::{
@@ -19,10 +19,7 @@ use zolana_ring_member_registry::ApplyProofInputs;
 
 use ring_service_core::{
     landing::{ChainSubmit, SolanaChain},
-    upstream::{
-        timed_indexer, timed_rpc, ChainSource, OpeningFetch, RingConfiguration, TransactionSource,
-        Upstreams,
-    },
+    upstream::{ChainSource, OpeningFetch, RingConfiguration, TransactionSource, UpstreamClients},
     ServiceError,
 };
 
@@ -96,44 +93,34 @@ pub async fn storage_registry(
 
 pub struct LiveStorageChain {
     source: ChainSource,
-    client: RingClient<AsyncSolanaRpc, AsyncSprIndexer>,
-    submit: SolanaChain,
+    client: Arc<RingClient<AsyncSolanaRpc, AsyncSprIndexer>>,
+    submit: Arc<SolanaChain>,
 }
 
 impl LiveStorageChain {
-    /// The prover serves the ring apply proofs.
-    pub fn connect(upstreams: Upstreams<'_>, prover_url: &str) -> Result<Self, WriterError> {
-        Ok(Self {
-            source: ChainSource::connect(upstreams)?,
-            client: live_ring_client(upstreams, prover_url)?,
-            submit: SolanaChain::with_timeout(upstreams.rpc_url, upstreams.timeout),
-        })
+    pub fn new(upstreams: &UpstreamClients<'_>, prover_url: &str) -> Self {
+        let prover = || AsyncProverClient::new(prover_url.to_owned());
+        let zolana = AsyncSprClient::new(upstreams.rpc(), upstreams.indexer(), prover());
+        Self {
+            source: upstreams.source(),
+            client: Arc::new(RingClient::new(zolana, prover())),
+            submit: Arc::new(SolanaChain::from(upstreams.rpc())),
+        }
     }
 
-    pub fn client(&self) -> &RingClient<AsyncSolanaRpc, AsyncSprIndexer> {
+    pub fn client(&self) -> &Arc<RingClient<AsyncSolanaRpc, AsyncSprIndexer>> {
         &self.client
     }
-}
 
-pub fn live_ring_client(
-    upstreams: Upstreams<'_>,
-    prover_url: &str,
-) -> Result<RingClient<AsyncSolanaRpc, AsyncSprIndexer>, WriterError> {
-    let zolana = AsyncSprClient::new(
-        timed_rpc(upstreams.rpc_url, upstreams.timeout),
-        timed_indexer(upstreams.indexer_url, upstreams.timeout)?,
-        AsyncProverClient::new(prover_url.to_owned()),
-    );
-    Ok(RingClient::new(
-        zolana,
-        AsyncProverClient::new(prover_url.to_owned()),
-    ))
+    pub fn submission_chain(&self) -> Arc<dyn ChainSubmit> {
+        self.submit.clone()
+    }
 }
 
 #[async_trait]
 impl StorageChain for LiveStorageChain {
     fn submit(&self) -> &dyn ChainSubmit {
-        &self.submit
+        self.submit.as_ref()
     }
 
     async fn account(&self, address: Address) -> Result<Option<Account>, WriterError> {

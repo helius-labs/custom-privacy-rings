@@ -96,8 +96,7 @@ impl AssetLimitSource for Clocked {
 
     async fn transfer_flows(
         &self,
-        _ring: Address,
-        _frame: FrameSource<'_>,
+        _frame: &FrameSource<'_>,
     ) -> Result<FrameRead, RingCosignerError> {
         self.frame_reads.fetch_add(1, Ordering::Relaxed);
         Ok(FrameRead::Transfer(TransferRead {
@@ -105,7 +104,7 @@ impl AssetLimitSource for Clocked {
             spends_note: true,
             approval_bits: None,
             co_signers: Vec::new(),
-            nullifiers: Vec::new(),
+            inputs: WalletInputs::default(),
         }))
     }
 
@@ -128,6 +127,10 @@ struct Window {
 }
 
 impl Window {
+    async fn in_memory() -> Self {
+        Self::over(Store::in_memory().await.expect("store"), Vec::new())
+    }
+
     async fn open(url: &str) -> Self {
         Self::over(
             Store::open(url, ring_service_core::database::STORE_CONNECTIONS)
@@ -262,7 +265,7 @@ fn request(nonce: u8, flows: Vec<OwnerFlow>) -> CoSignRequest {
 /// A zero window reads no row, the checked transaction alone meets the cap.
 #[tokio::test]
 async fn a_zero_window_counts_the_checked_transaction_alone() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window.limit(AssetLimits {
         sender_window_slots: 0,
         ..SENDER_LIMITS
@@ -275,7 +278,7 @@ async fn a_zero_window_counts_the_checked_transaction_alone() {
 /// A node behind the last decision answers an older slot, the reservation counts at the newer.
 #[tokio::test]
 async fn a_slot_behind_the_watermark_reserves_at_the_watermark() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window.slot.store(START_SLOT + 5, Ordering::Relaxed);
     window.signed(1, vec![flow(7, SOL, CAP - 1)]).await;
     window.slot.store(START_SLOT, Ordering::Relaxed);
@@ -321,12 +324,12 @@ async fn assert_measure_past_u64_reads_past_every_later_cap(window: &Window) {
 
 #[tokio::test]
 async fn a_ring_total_sums_exactly_to_u64_max_and_refuses_one_past() {
-    assert_ring_total_sums_exactly_to_u64_max(&Window::open("sqlite::memory:").await).await;
+    assert_ring_total_sums_exactly_to_u64_max(&Window::in_memory().await).await;
 }
 
 #[tokio::test]
 async fn a_measure_past_u64_reserved_uncapped_reads_past_every_later_cap() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     assert_measure_past_u64_reads_past_every_later_cap(&window).await;
 }
 
@@ -343,7 +346,7 @@ async fn the_summed_halves_read_alike_on_postgres() {
 
 #[tokio::test]
 async fn the_ledger_counts_a_reservation_until_its_window_passes() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window.signed(1, vec![flow(7, SOL, 60)]).await;
     window.slot.store(1_049, Ordering::Relaxed);
     window.refuses(2, vec![flow(7, SOL, 41)]).await;
@@ -354,7 +357,7 @@ async fn the_ledger_counts_a_reservation_until_its_window_passes() {
 
 #[tokio::test]
 async fn windows_stay_apart_per_owner_and_per_asset() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window.signed(1, vec![flow(7, SOL, CAP)]).await;
     window.refuses(2, vec![flow(7, SOL, 1)]).await;
     window.signed(3, vec![flow(8, SOL, CAP)]).await;
@@ -363,7 +366,7 @@ async fn windows_stay_apart_per_owner_and_per_asset() {
 
 #[tokio::test]
 async fn one_over_cap_owner_refuses_the_transfer_and_reserves_no_other_owner() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window
         .refuses(1, vec![flow(7, SOL, 40), flow(8, SOL, CAP + 1)])
         .await;
@@ -373,7 +376,7 @@ async fn one_over_cap_owner_refuses_the_transfer_and_reserves_no_other_owner() {
 
 #[tokio::test]
 async fn a_repeated_message_keeps_its_first_slot_and_figures() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     let first = window.signed(1, vec![flow(7, SOL, 60)]).await;
     window.slot.store(START_SLOT + 10, Ordering::Relaxed);
     assert_eq!(window.signed(1, vec![flow(7, SOL, 60)]).await, first);
@@ -383,7 +386,7 @@ async fn a_repeated_message_keeps_its_first_slot_and_figures() {
 
 #[tokio::test]
 async fn a_frame_read_past_a_repeated_message_never_moves_its_rows() {
-    let store = Store::open("sqlite::memory:", 1).await.expect("store");
+    let store = Store::in_memory().await.expect("store");
     let window = Window::over(store, vec![flow(7, SOL, 60)]);
     let framed = || CoSignRequest {
         ring: RING,
@@ -454,7 +457,7 @@ async fn concurrent_retries_of_one_message_reserve_one_row_set_on_postgres() {
 
 #[tokio::test]
 async fn a_settlement_touches_only_its_own_message() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     let first = window.signed(1, vec![flow(7, SOL, 30)]).await;
     window.signed(2, vec![flow(7, SOL, 40)]).await;
     window
@@ -519,7 +522,7 @@ async fn a_restart_keeps_a_confirmed_reservation_through_a_late_failure() {
 
 #[tokio::test]
 async fn slot_zero_counts_until_the_inclusive_window_expires() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window.slot.store(0, Ordering::Relaxed);
     window.signed(1, vec![flow(7, SOL, CAP)]).await;
     window.slot.store(WINDOW - 1, Ordering::Relaxed);
@@ -530,7 +533,7 @@ async fn slot_zero_counts_until_the_inclusive_window_expires() {
 
 #[tokio::test]
 async fn window_enlargement_recovers_usage_across_an_epoch_boundary() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     let epoch = MAX_LIMIT_WINDOW_SLOTS.next_power_of_two();
     window.limit(AssetLimits::EMPTY);
     window.slot.store(epoch - 1, Ordering::Relaxed);
@@ -581,7 +584,7 @@ async fn released_tickets_remain_tombstoned_after_restart() {
 
 #[tokio::test]
 async fn refunds_preserve_small_contributions_beside_a_clipped_contribution() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window.limit(AssetLimits::EMPTY);
     let deposited = |amount| OwnerFlow {
         owner: member(7),
@@ -631,7 +634,7 @@ async fn refunds_preserve_small_contributions_beside_a_clipped_contribution() {
 
 #[tokio::test]
 async fn a_late_refund_skips_pruned_epochs_and_preserves_current_usage() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window.slot.store(0, Ordering::Relaxed);
     let old = window.signed(1, vec![flow(7, SOL, CAP)]).await;
     window.slot.store(
@@ -661,7 +664,7 @@ async fn a_late_refund_skips_pruned_epochs_and_preserves_current_usage() {
 
 #[tokio::test]
 async fn an_unsupported_window_fails_before_reservation() {
-    let window = Window::open("sqlite::memory:").await;
+    let window = Window::in_memory().await;
     window.limit(AssetLimits {
         sender_window_slots: MAX_LIMIT_WINDOW_SLOTS + 1,
         ..SENDER_LIMITS
@@ -765,7 +768,7 @@ impl WindowOracle<'_> {
 
 #[tokio::test]
 async fn all_window_measures_match_an_immutable_ledger_after_out_of_order_refunds() {
-    let mut window = Window::open("sqlite::memory:").await;
+    let mut window = Window::in_memory().await;
     window.co_signer.rule.approval = CoSignerApproval::new([
         ApproveClass::Transfers,
         ApproveClass::Deposits,
@@ -838,7 +841,7 @@ async fn seeded_window_histories_match_direct_sums_through_refunds() {
     };
     println!("ZOLANA_RANDOM_SEED={seed}");
     let mut random = StdRng::seed_from_u64(seed);
-    let mut window = Window::open("sqlite::memory:").await;
+    let mut window = Window::in_memory().await;
     window.co_signer.rule.approval = CoSignerApproval::new([
         ApproveClass::Transfers,
         ApproveClass::Deposits,
@@ -979,7 +982,7 @@ async fn concurrent_admissions_across_slot_ticks_never_fail_closed_on_postgres()
 
 #[tokio::test]
 async fn an_owners_exits_past_the_exit_cap_refuse_while_an_in_ring_payment_signs() {
-    let window = Window::open("sqlite::memory:").await.exits();
+    let window = Window::in_memory().await.exits();
     window.signed(1, vec![exit(7, 60)]).await;
     window.refuses(2, vec![exit(7, 41)]).await;
     window.signed(3, vec![flow(7, SOL, 41)]).await;

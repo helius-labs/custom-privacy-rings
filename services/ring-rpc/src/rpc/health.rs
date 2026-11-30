@@ -62,7 +62,10 @@ mod tests {
     }
 
     fn chain() -> Arc<LiveStorageChain> {
-        Arc::new(LiveStorageChain::connect(UPSTREAMS, UNREACHABLE).expect("chain"))
+        Arc::new(LiveStorageChain::new(
+            &UPSTREAMS.connect().expect("upstreams"),
+            UNREACHABLE,
+        ))
     }
 
     fn builder() -> HubBuilder<ChainSource> {
@@ -100,22 +103,17 @@ mod tests {
 
     #[tokio::test]
     async fn health_names_each_configured_role_key_and_no_secret() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
+        let chain = chain();
         let relay = RelayServicesInit {
             fee_payer: Arc::new(key(4)),
             store: store.clone(),
-            upstreams: Upstreams {
-                indexer_url: UNREACHABLE,
-                rpc_url: UNREACHABLE,
-                timeout: Duration::from_secs(1),
-            },
-            prover_url: UNREACHABLE,
+            chain: &chain,
         }
-        .build()
-        .expect("relay services");
+        .build();
         let full = builder()
             .with_store(ServiceStore::Durable(store))
-            .with_storage_chain(chain(), Arc::new(key(2)))
+            .with_storage_chain(chain, Arc::new(key(2)))
             .with_co_signer(Arc::new(key(3)))
             .with_reader_grants(ReaderGrantStore::Database)
             .with_grant_rows_key(GrantRowsSecret::from_bytes([6; 32]))

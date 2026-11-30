@@ -248,7 +248,7 @@ pub enum RingError {
     MergeTooWide { width: usize },
     #[error("a ring merge needs an owner under a nonzero nullifier key")]
     MergeOwnerKey,
-    #[error("the pinned SPP client proves no delegate exit until the exit keys are pinned")]
+    #[error("the SPP authority circuit requires shielded outputs to stay on the ring")]
     ExitProofUnavailable,
     #[error("a deposit to an anonymous ring pays a ring address")]
     AnonymousDepositUntagged,

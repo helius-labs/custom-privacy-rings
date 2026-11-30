@@ -203,6 +203,51 @@ pub trait TransactionOrigin: Sync {
     ) -> impl Future<Output = Result<RingOrigin, AuditError>> + Send;
 }
 
+#[derive(Clone, Copy)]
+pub struct RingEventLocation {
+    pub signature: Signature,
+    pub slot: u64,
+    pub event_index: u16,
+    pub ring: Address,
+}
+
+pub trait FinalizedTransactionOrigin: Sync {
+    fn finalized_slot(&self) -> impl Future<Output = Result<u64, AuditError>> + Send;
+
+    fn finalized_event(
+        &self,
+        location: RingEventLocation,
+    ) -> impl Future<Output = Result<RingOrigin, AuditError>> + Send;
+}
+
+pub(crate) async fn verify_finalized_event(
+    source: &(impl FinalizedTransactionOrigin + ?Sized),
+    row: &mut ShieldedTransaction,
+) -> Result<Option<ConfirmedEventKind>, AuditError> {
+    let (Some(ring), Some(index)) = (row.ring_program_id, row.event_index) else {
+        return Ok(None);
+    };
+    let origin = match source
+        .finalized_event(RingEventLocation {
+            signature: row.tx_signature,
+            slot: row.slot,
+            event_index: index,
+            ring,
+        })
+        .await
+    {
+        Ok(origin) => origin,
+        Err(AuditError::InvalidEventIndex(_) | AuditError::ConfirmedEventMismatch) => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    if origin.event.slot != Some(row.slot) || origin.bind_transaction(row, ring).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(origin.event.kind()))
+}
+
 /// The trusted event at `event_index` must come from a pool instruction `ring` called directly.
 pub fn ring_event_origin_in(
     groups: &[InstructionGroup],
@@ -475,20 +520,24 @@ fn ring_withdrawals_of(
 #[cfg(all(test, feature = "solana-rpc"))]
 use rpc::{confirmed_origin, confirmed_origin_for};
 #[cfg(feature = "solana-rpc")]
-pub use rpc::{ConfirmedRingOrigins, ORIGIN_TRANSACTION_CONFIG};
+pub use rpc::{ConfirmedRingOrigins, FinalizedRpcOrigin, ORIGIN_TRANSACTION_CONFIG};
 
 #[cfg(feature = "solana-rpc")]
 mod rpc {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
 
     use solana_address::Address;
     use solana_commitment_config::CommitmentConfig;
-    use solana_rpc_client_api::config::RpcTransactionConfig;
+    use solana_rpc_client::nonblocking::rpc_client::RpcClient;
+    use solana_rpc_client_api::{
+        config::{RpcBlockConfig, RpcTransactionConfig},
+        request::RpcRequest,
+    };
     use solana_signature::Signature;
     use solana_transaction::versioned::TransactionVersion;
     use solana_transaction_status_client_types::{
-        EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction, UiLoadedAddresses,
-        UiMessage, UiTransactionEncoding,
+        EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction, TransactionDetails,
+        UiConfirmedBlock, UiLoadedAddresses, UiMessage, UiTransactionEncoding,
     };
     use spr_client::{AsyncSolanaRpc, Blocking, ConfirmedInstructionGroups, SolanaRpc};
 
@@ -504,6 +553,10 @@ mod rpc {
     impl ConfirmedRingOrigins {
         pub fn read(self) -> Result<BTreeMap<u16, RingOrigin>, AuditError> {
             validate_signature(self.signature, &self.transaction)?;
+            self.read_signed()
+        }
+
+        fn read_signed(self) -> Result<BTreeMap<u16, RingOrigin>, AuditError> {
             require_version_one(&self.transaction)?;
             let signers = signers_of(&self.transaction);
             let slot = self.transaction.slot;
@@ -527,6 +580,11 @@ mod rpc {
         encoding: Some(UiTransactionEncoding::Json),
         commitment: Some(CommitmentConfig::confirmed()),
         max_supported_transaction_version: Some(1),
+    };
+
+    const FINALIZED_TRANSACTION_CONFIG: RpcTransactionConfig = RpcTransactionConfig {
+        commitment: Some(CommitmentConfig::finalized()),
+        ..ORIGIN_TRANSACTION_CONFIG
     };
 
     /// The origin of the event at `event_index` with the transaction's required signers.
@@ -631,6 +689,217 @@ mod rpc {
         AuditError::Unavailable {
             signature,
             message: error.to_string(),
+        }
+    }
+
+    struct CachedOrigins {
+        signature: Signature,
+        ring: Address,
+        events: BTreeMap<u16, RingOrigin>,
+    }
+
+    struct FinalizedBlockSignatures {
+        slot: u64,
+        signatures: HashSet<Signature>,
+    }
+
+    enum OriginClient<'a> {
+        Async(&'a RpcClient),
+        Blocking(&'a Blocking<SolanaRpc>),
+    }
+
+    impl OriginClient<'_> {
+        async fn send<T: serde::de::DeserializeOwned + Send + 'static>(
+            &self,
+            request: RpcRequest,
+            params: serde_json::Value,
+        ) -> solana_rpc_client_api::client_error::Result<T> {
+            match self {
+                Self::Async(client) => client.send(request, params).await,
+                Self::Blocking(rpc) => {
+                    let rpc = (*rpc).clone();
+                    tokio::task::spawn_blocking(move || rpc.inner().client().send(request, params))
+                        .await
+                        .map_err(std::io::Error::other)?
+                }
+            }
+        }
+    }
+
+    pub struct FinalizedRpcOrigin<'a> {
+        client: OriginClient<'a>,
+        cached: tokio::sync::Mutex<Option<CachedOrigins>>,
+        block: tokio::sync::Mutex<Option<FinalizedBlockSignatures>>,
+    }
+
+    impl<'a> FinalizedRpcOrigin<'a> {
+        pub fn new(client: &'a RpcClient) -> Self {
+            Self::with_client(OriginClient::Async(client))
+        }
+
+        pub fn from_blocking(client: &'a Blocking<SolanaRpc>) -> Self {
+            Self::with_client(OriginClient::Blocking(client))
+        }
+
+        fn with_client(client: OriginClient<'a>) -> Self {
+            Self {
+                client,
+                cached: Default::default(),
+                block: Default::default(),
+            }
+        }
+
+        async fn transaction(
+            &self,
+            signature: Signature,
+        ) -> Result<Option<EncodedConfirmedTransactionWithStatusMeta>, AuditError> {
+            self.client
+                .send(
+                    RpcRequest::GetTransaction,
+                    serde_json::json!([signature.to_string(), FINALIZED_TRANSACTION_CONFIG]),
+                )
+                .await
+                .map_err(|error| unavailable(signature, error))
+        }
+
+        async fn missing_transaction(&self, location: super::RingEventLocation) -> AuditError {
+            let signature = location.signature;
+            let block = self.block.lock().await;
+            let missing = |signatures: &HashSet<Signature>| {
+                if signatures.contains(&signature) {
+                    unavailable(signature, "finalized transaction body unavailable")
+                } else {
+                    AuditError::ConfirmedEventMismatch
+                }
+            };
+            if let Some(cached) = block.as_ref().filter(|block| block.slot == location.slot) {
+                return missing(&cached.signatures);
+            }
+            drop(block);
+            let config = RpcBlockConfig {
+                transaction_details: Some(TransactionDetails::Signatures),
+                commitment: Some(CommitmentConfig::finalized()),
+                rewards: Some(false),
+                max_supported_transaction_version: Some(1),
+                ..Default::default()
+            };
+            let block: UiConfirmedBlock = match self
+                .client
+                .send(
+                    RpcRequest::GetBlock,
+                    serde_json::json!([location.slot, config]),
+                )
+                .await
+            {
+                Ok(block) => block,
+                Err(error) => return unavailable(signature, error),
+            };
+            let Some(signatures) = block.signatures else {
+                return unavailable(signature, "finalized block signatures unavailable");
+            };
+            let signatures = match signatures
+                .into_iter()
+                .map(|entry| entry.parse())
+                .collect::<Result<HashSet<Signature>, _>>()
+            {
+                Ok(signatures) => signatures,
+                Err(error) => return unavailable(signature, error),
+            };
+            let result = missing(&signatures);
+            *self.block.lock().await = Some(FinalizedBlockSignatures {
+                slot: location.slot,
+                signatures,
+            });
+            result
+        }
+    }
+
+    impl super::FinalizedTransactionOrigin for FinalizedRpcOrigin<'_> {
+        async fn finalized_slot(&self) -> Result<u64, AuditError> {
+            self.client
+                .send(
+                    RpcRequest::GetSlot,
+                    serde_json::json!([CommitmentConfig::finalized()]),
+                )
+                .await
+                .map_err(|error| {
+                    AuditError::Client(spr_client::ClientError::Rpc(error.to_string()))
+                })
+        }
+
+        async fn finalized_event(
+            &self,
+            location: super::RingEventLocation,
+        ) -> Result<RingOrigin, AuditError> {
+            let super::RingEventLocation {
+                signature,
+                event_index,
+                ring,
+                ..
+            } = location;
+            if let Some(cached) = self
+                .cached
+                .lock()
+                .await
+                .as_ref()
+                .filter(|cached| cached.signature == signature && cached.ring == ring)
+            {
+                return cached
+                    .events
+                    .get(&event_index)
+                    .filter(|origin| origin.event.slot == Some(location.slot))
+                    .cloned()
+                    .ok_or(AuditError::ConfirmedEventMismatch);
+            }
+            let Some(transaction) = self.transaction(signature).await? else {
+                return Err(self.missing_transaction(location).await);
+            };
+            validate_signature(signature, &transaction)?;
+            if transaction.slot != location.slot
+                || transaction
+                    .transaction
+                    .version
+                    .as_ref()
+                    .is_some_and(|version| *version != TransactionVersion::Number(1))
+                || transaction
+                    .transaction
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.err.is_some())
+            {
+                return Err(AuditError::ConfirmedEventMismatch);
+            }
+            let events = ConfirmedRingOrigins {
+                signature,
+                transaction,
+                ring,
+            }
+            .read_signed()?;
+            let event = events
+                .get(&event_index)
+                .cloned()
+                .ok_or(AuditError::ConfirmedEventMismatch)?;
+            *self.cached.lock().await = Some(CachedOrigins {
+                signature,
+                ring,
+                events,
+            });
+            Ok(event)
+        }
+    }
+
+    impl TransactionOrigin for FinalizedRpcOrigin<'_> {
+        async fn origin(
+            &self,
+            signature: Signature,
+            event_index: u16,
+            ring: Address,
+        ) -> Result<RingOrigin, AuditError> {
+            let transaction = self
+                .transaction(signature)
+                .await?
+                .ok_or_else(|| unavailable(signature, "finalized transaction body unavailable"))?;
+            confirmed_origin_for(signature, transaction, event_index, ring)
         }
     }
 

@@ -39,6 +39,7 @@ import {
   type AnonymousScan,
   type AnonymousSyncClient,
 } from "../../src/state/anonymous-sync.js";
+import type { RingSyncClient } from "../../src/state/ring-sync.js";
 import { ViewingHistory } from "../../src/state/viewing-history.js";
 import { transactionItems } from "../../../../zolana/sdk-libs/ts/test/helpers/pages.js";
 import { TREE, TREE_ID, randomAddress, walletKeys } from "./ring-pipeline.js";
@@ -97,9 +98,17 @@ export class ScanIndexer {
     return first;
   }
 
-  client(): AnonymousSyncClient {
+  client(): AnonymousSyncClient & Pick<RingSyncClient, "finalizedHistory"> {
     const context = { slot: CONTEXT_FLOOR, blockTime: 0n };
     return {
+      finalizedHistory: async () => ({
+        slot: context.slot,
+        verify: async (row, ring) => {
+          if (row.ringProgramId !== ring || !this.transactions.includes(row))
+            throw new Error("unconfirmed ring event");
+          return row;
+        },
+      }),
       getShieldedTransactionsByTags: async (request: GetByTagsRequest) => {
         if (request.ringProgramId === undefined) {
           this.transactionTagReads += request.tags.length;
@@ -174,6 +183,7 @@ export interface Pay {
   readonly to: ShieldedAddress;
   readonly amount: bigint;
   readonly reply?: ReplyMetadata;
+  readonly tag?: Bytes32;
 }
 
 export type SealedTransfer = IndexedShieldedTransaction;
@@ -244,11 +254,13 @@ export class ScanWallet {
     // An output to the sender reads as change, the plan holds no payment for it.
     const plan = payments
       .filter((pay) => !pay.to.viewingPublicKey.equals(this.address.viewingPublicKey))
-      .reduce(
-        (planned, pay) =>
-          planned.withPayment({ recipient: pay.to.viewingPublicKey, reply: pay.reply ?? null }),
-        AnonymousPlan.create(),
-      );
+      .reduce((planned, pay) => {
+        const next = planned.withPayment({
+          recipient: pay.to.viewingPublicKey,
+          reply: pay.reply ?? null,
+        });
+        return pay.tag === undefined ? next : next.withTag(pay.tag);
+      }, AnonymousPlan.create());
     const input = this.#funding.shift();
     if (input === undefined) throw new Error("no funding left");
     const transfer = (

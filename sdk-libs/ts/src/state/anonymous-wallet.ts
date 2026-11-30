@@ -1,11 +1,12 @@
 /** One document holds a wallet's scan progress and everything it covers, one write stores both. */
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { bytesKey, U64_MAX } from "@heliuslabs/spr/internal";
+import { bytesKey, U64_MAX, wireDecoder } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
-import { X25519PublicKey, type ViewTag } from "@heliuslabs/spr/keypair";
+import type { X25519PublicKey, ViewTag } from "@heliuslabs/spr/keypair";
 import type { Wallet, WalletUtxo } from "@heliuslabs/spr/transaction";
 
 import { RingError } from "../protocol/error.js";
+import { invalidObjectField } from "../protocol/wire-primitives.js";
 import { unseen } from "./batch.js";
 import { mintBalances, noteState, type MintBalance, type NoteState } from "./exposed-notes.js";
 import { consumeScan, type AnonymousScan, type SenderClaim } from "./anonymous-sync.js";
@@ -21,6 +22,7 @@ import {
 } from "./recovery-session.js";
 import {
   parseExact,
+  storedViewingKey,
   ViewingHistory,
   type AdvancedTag,
   type TransferTags,
@@ -243,11 +245,11 @@ export class AnonymousWallet {
     this.#notes._absorb(commit, base, write);
     this.#revision += 1n;
     this.#claims = this.#withClaims(commit.senderClaims);
+    for (const { viewingPublicKey, stream, index } of commit.foundTags)
+      this.#history = this.#history._withFound(viewingPublicKey, stream, index);
     const { tagPosition } = commit;
     if (tagPosition !== undefined)
       this.#history = this.#history._withTagPosition(tagPosition.keys, tagPosition.afterSlot);
-    for (const { viewingPublicKey, stream, index } of commit.foundTags)
-      this.#history = this.#history._withFound(viewingPublicKey, stream, index);
     // A retry leaves only once the indexer returned its spend row, a lagging indexer keeps it stored.
     const retries = new Map(this.#mergeRetries);
     for (const nullifier of commit.retried) retries.delete(bytesKey(nullifier));
@@ -278,7 +280,11 @@ export class AnonymousWallet {
   }
 
   /** Only raises a tag counter or adds a key, Rust `AnonymousWallet::update_history`. */
-  updateHistory(updated: ViewingHistory): void {
+  updateHistory({
+    expected,
+    updated,
+  }: Readonly<{ expected: ViewingHistory; updated: ViewingHistory }>): void {
+    if (expected !== this.#history) throw new RingError("RING_SCAN_PROGRESS_MOVED");
     // A paused recovery fixes the key scope, and its counters can trail an index already used.
     if (this.#recovery !== null && updated.toJson() !== this.#history.toJson())
       throw new RingError("RING_SCAN_HISTORY_CHANGED");
@@ -289,18 +295,17 @@ export class AnonymousWallet {
 
   /** Concurrent callers never share an index, a holder failure burns it. */
   async takeRequestTag(keys: RingKeys, context?: RequestContext): Promise<ViewTag> {
-    return this.#taken(this.#history._takeRequest())(keys, context);
+    return this.commitTag(this.#history._takeRequest())(keys, context);
   }
 
   /** The sender tag of one transfer, its index taken as `takeRequestTag` takes one. */
   async takeTransferTags(keys: RingKeys, context?: RequestContext): Promise<TransferTags> {
-    return this.#taken(this.#history._takeSender())(keys, context);
+    return this.commitTag(this.#history._takeSender())(keys, context);
   }
 
-  /** The wallet holds the advanced history before the holder is asked. */
-  #taken<Tag>(advanced: AdvancedTag<Tag>): Tag {
-    this.updateHistory(advanced.history);
-    return advanced.tag;
+  commitTag<Tag>({ expected, history, tag }: AdvancedTag<Tag>): Tag {
+    this.updateHistory({ expected, updated: history });
+    return tag;
   }
 
   /** Its notes open the wallet's funds, store it as key material under one atomic replace. */
@@ -323,9 +328,9 @@ export class AnonymousWallet {
   }
 
   static fromJson(text: string): AnonymousWallet {
-    const stored = document(parseExact(text));
+    const stored = record(parseExact(text), "wallet");
     const { history, wallet, pending, claims, mergeRetries } = stored;
-    const known = [
+    const known = new Set([
       "history",
       "wallet",
       "pending",
@@ -334,8 +339,8 @@ export class AnonymousWallet {
       "recovery",
       "revision",
       "recoveryFloor",
-    ];
-    if (Object.keys(stored).some((key) => !known.includes(key)))
+    ]);
+    if (invalidObjectField(stored, known) !== undefined)
       throw invalid("the document names other fields");
     if (!Array.isArray(claims)) throw invalid("claims is not a list");
     if (!Array.isArray(mergeRetries)) throw invalid("mergeRetries is not a list");
@@ -358,18 +363,15 @@ export class AnonymousWallet {
 }
 
 function storedClaim(value: unknown): PendingClaim {
-  const claim = document(value);
-  try {
-    return Object.freeze({
-      utxoHash: field(claim["utxoHash"]),
-      claimedViewingKey: X25519PublicKey.fromBytes(hexToBytes(String(claim["claimedViewingKey"]))),
-      claimedOwnerKey: field(claim["claimedOwnerKey"]),
-      claimedNullifierPk: field(claim["claimedNullifierPk"]),
-    });
-  } catch (cause) {
-    if (cause instanceof RingError) throw cause;
-    throw invalid("a claimed viewing key is not tagged");
-  }
+  const claim = record(value, "claim");
+  return Object.freeze({
+    utxoHash: field(claim["utxoHash"]),
+    claimedViewingKey: storedViewingKey(claim["claimedViewingKey"], () =>
+      invalid("a claimed viewing key is not tagged"),
+    ),
+    claimedOwnerKey: field(claim["claimedOwnerKey"]),
+    claimedNullifierPk: field(claim["claimedNullifierPk"]),
+  });
 }
 
 function field(value: unknown): Bytes32 {
@@ -378,11 +380,7 @@ function field(value: unknown): Bytes32 {
   return hexToBytes(value) as Bytes32;
 }
 
-function document(value: unknown): Readonly<Record<string, unknown>> {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    throw invalid("is not an object");
-  return value as Readonly<Record<string, unknown>>;
-}
+const { record } = wireDecoder(() => invalid("is not an object"));
 
 function invalid(reason: string): RingError {
   return new RingError("RING_WALLET_DOCUMENT", { details: { reason } });

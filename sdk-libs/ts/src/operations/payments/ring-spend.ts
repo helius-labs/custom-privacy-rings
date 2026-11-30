@@ -40,7 +40,8 @@ export function ringSpendTransfer(
     compact?: boolean;
   }>,
 ): ConfidentialTransfer {
-  const { owner, inputs, feePayer } = input;
+  const { owner, feePayer } = input;
+  const inputs = Object.freeze([...input.inputs]);
   // The core builder counts each stand-in's value and carries its nullifier, the frame spends `inputs`.
   const counted = inputs.map((spent) => standIn(spent, owner));
   const transfer =
@@ -48,7 +49,7 @@ export function ringSpendTransfer(
       ? ConfidentialTransfer.compact(owner, counted, feePayer)
       : new ConfidentialTransfer(owner, counted, feePayer);
   const prepare = transfer.prepare.bind(transfer);
-  transfer.prepare = () => Object.freeze({ ...prepare(), inputs: Object.freeze([...inputs]) });
+  transfer.prepare = () => Object.freeze({ ...prepare(), inputs });
   return transfer;
 }
 

@@ -3,7 +3,7 @@ import { addressBytes, encodeBase58, Writer } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, Bytes64 } from "@heliuslabs/spr/interface";
 
 import { checkedCustomRingProof } from "../codec/ring-codecs.js";
-import { checkedViewingU } from "../membership/member-opening.js";
+import { checkedViewingU } from "../../crypto/keys/x25519.js";
 import { memberOfTag } from "../membership/policy.js";
 import {
   trackingEntryHash,

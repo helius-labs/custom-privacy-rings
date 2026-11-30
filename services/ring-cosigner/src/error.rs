@@ -16,6 +16,8 @@ pub enum RingCosignerError {
     Audit(RingAuditError),
     #[error("co-signing needs a service store")]
     CoSignerStoreMissing,
+    #[error("the co-signer requires a relay")]
+    CoSignerRelayMissing,
     #[error(transparent)]
     CoSign(#[from] CoSignError),
 }
@@ -53,7 +55,7 @@ impl From<&RingCosignerError> for ErrorObjectOwned {
             Service(fault) => fault.into(),
             Audit(fault) => fault.into(),
             CoSign(inner) => (*inner).into(),
-            CoSignerStoreMissing => {
+            CoSignerStoreMissing | CoSignerRelayMissing => {
                 error!("{failure}");
                 ErrorObjectOwned::owned(
                     ErrorCode::InternalError.code(),

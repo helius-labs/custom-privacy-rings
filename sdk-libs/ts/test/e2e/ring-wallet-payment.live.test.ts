@@ -8,10 +8,11 @@ import { anonymousRingTransfers, syncRingWallet } from "../../src/ring/index.js"
 import { RingAddress, RingPaymentRequest } from "../../src/crypto/keys/ring-address.js";
 import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
 import { ViewingHistory } from "../../src/state/viewing-history.js";
-import { currentSlot, signSendAndConfirm, type Actor } from "./live-helpers.js";
+import { signSendAndConfirm, type Actor } from "./live-helpers.js";
 import {
   airdrop,
   enroll,
+  finalizedCurrentSlot,
   freshActor,
   readableRing,
   ringHoldings,
@@ -27,7 +28,7 @@ async function syncOn(ring: ReadableRing, actor: Actor, document: AnonymousWalle
     client: ring.client,
     wallet: document,
     keys: ringKeys(actor),
-    config: { requireSlot: await currentSlot(ring.client) },
+    config: { requireSlot: await finalizedCurrentSlot(ring.client) },
   });
 }
 

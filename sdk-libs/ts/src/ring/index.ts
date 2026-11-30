@@ -307,6 +307,7 @@ export type {
   PendingListApproval,
   PendingListApprovalsPage,
   GetListSaltRequest,
+  MintInputOpening,
   PrepareAuthorityTransferRequest,
   RefuseListApprovalRequest,
   PrepareRelayRequest,
@@ -508,6 +509,7 @@ export {
 export type {
   ConfirmedEventKind,
   ConfirmedRingTransaction,
+  FinalizedRingHistory,
   OriginInstruction,
   OriginInstructionGroup,
   RingWithdrawal,

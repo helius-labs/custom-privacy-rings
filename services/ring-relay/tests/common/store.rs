@@ -12,6 +12,6 @@ pub async fn test_store() -> Store {
             Migrator::fresh(store.connection()).await.expect("emptied");
             store
         }
-        Err(_) => Store::open("sqlite::memory:", 1).await.expect("store"),
+        Err(_) => Store::in_memory().await.expect("store"),
     }
 }

@@ -8,7 +8,6 @@ use std::sync::{
 
 use custom_ring_interface::{
     cosign::{ApprovalMask, CoSignOperation},
-    stream::slot_tag,
     CoSignScope, RingMode,
 };
 use solana_address::Address;
@@ -27,7 +26,7 @@ use spr_transaction::{
     instructions::transact::ConfidentialTransaction, Data, Mint, SppProofOutputUtxo, Utxo,
     SOL_ASSET_ID, SOL_MINT,
 };
-use zolana_ring_keys::{bootstrap_slot_tag, RingAddress};
+use zolana_ring_keys::RingAddress;
 use zolana_ring_policy::Member;
 
 use crate::{
@@ -596,14 +595,6 @@ impl PreparedRingDeposit {
         });
         let mut transfer = transfer.spend_public(self.sender.shielded_address()?.solana_address()?);
         for payment in payments {
-            // A deposit publishes its funder, a bootstrap tag beside it would name the recipient.
-            let bootstrap = bootstrap_slot_tag(payment.to.recipient.viewing_pubkey.u());
-            let named = payment
-                .tag(terms.tags.as_ref())
-                .is_none_or(|tag| slot_tag(tag) == bootstrap);
-            if named {
-                return Err(RingError::DepositBootstrapTag);
-            }
             transfer = transfer.with_payment(payment)?;
         }
         if let Some(tags) = &terms.tags {

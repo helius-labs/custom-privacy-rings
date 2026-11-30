@@ -349,7 +349,10 @@ pub struct InitArgs {
     /// Hex tagged X25519 auditor key, created by the ring RPC and written here when absent.
     #[arg(long, default_value = AUDITOR_PUBKEY_FILE)]
     pub auditor_pubkey_file: PathBuf,
-    /// Accept the ring RPC's auditor key without a pinned service key in ring.toml.
+    /// Storage authority that creates the records registry.
+    #[arg(long, env = "RING_STORAGE_AUTHORITY")]
+    pub storage_authority: Option<Address>,
+    /// Accept Ring RPC keys when the auditor service or storage authority has no pin.
     #[arg(long)]
     pub trust_ring_rpc: bool,
 }

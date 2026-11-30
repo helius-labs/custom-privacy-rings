@@ -30,6 +30,9 @@ use super::{
 #[path = "../../../../sdk-libs/client/tests/common/history_page.rs"]
 mod history_page;
 
+#[path = "../../../../sdk-libs/client/tests/common/wallet_origin.rs"]
+mod wallet_origin;
+
 use history_page::EventsPage;
 
 const TREE: u16 = 2;
@@ -271,6 +274,12 @@ impl Member {
 
     /// Registers nothing up front, the chain's assets name the ledger's mints.
     fn scan_notes(&self, zolana: &Zolana<NoRpc, Ledger>) -> RingWalletNotes {
+        self.scan_through(zolana, u64::MAX)
+    }
+
+    fn scan_through(&self, zolana: &Zolana<NoRpc, Ledger>, finalized: u64) -> RingWalletNotes {
+        let mut origin = wallet_origin::WalletChain::new(zolana.indexer().transactions.clone());
+        origin.finalized = finalized;
         let assets = RingAssets::new([]).unwrap();
         let keys = zolana_ring_keys::RotatingRingKeys::new(&self.keys).unwrap();
         ScanAt {
@@ -280,7 +289,7 @@ impl Member {
             store: &self.store,
             watch: None,
         }
-        .fetch(zolana)
+        .fetch(zolana, &origin)
         .unwrap()
     }
 
@@ -316,6 +325,34 @@ fn one_sync_finds_a_ring_payment_and_the_next_drops_it_once_spent() {
     wallet.payment_from_2(&mut ledger, Mint::SOL);
     ledger.spend(found[0].nullifier);
     assert!(ring_notes(ledger).is_empty());
+}
+
+#[test]
+fn the_wallet_resumes_at_the_last_finalized_slot() {
+    let wallet = Member::new(1, "finalized");
+    let mut ledger = Ledger::default();
+    let paid = wallet.payment_from_2(&mut ledger, Mint::SOL);
+    let zolana = ledger.client();
+    assert_eq!(wallet.scan_through(&zolana, 4).spendable.utxos().count(), 0);
+    assert_eq!(
+        wallet
+            .store
+            .load()
+            .unwrap()
+            .history()
+            .current()
+            .tag_position(),
+        Some(4)
+    );
+    let notes = wallet.scan_through(&zolana, 5);
+    assert_eq!(
+        notes
+            .spendable
+            .utxos()
+            .map(|note| note.utxo_hash)
+            .collect::<Vec<_>>(),
+        [paid]
+    );
 }
 
 #[test]

@@ -3,7 +3,6 @@ import type { IndexerReader, KitRpcAccess } from "@heliuslabs/spr/client";
 import {
   addressBytes,
   hashBytes,
-  solanaOwnerIdentity,
   ZERO_32,
   ZERO_NULLIFIER_PK,
   equalBytes,
@@ -19,12 +18,7 @@ import type {
   RequestContext,
   Signature,
 } from "@heliuslabs/spr/interface";
-import {
-  ownerHash,
-  type ViewingKey,
-  type X25519Keypair,
-  type X25519PublicKey,
-} from "@heliuslabs/spr/keypair";
+import { type ViewingKey, type X25519Keypair, type X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { IndexedShieldedTransaction, OutputContext } from "@heliuslabs/spr/transaction";
 import {
   decodeAuditEnvelope,
@@ -67,9 +61,28 @@ import {
 } from "../../protocol/transaction/origin.js";
 import { isAnonymousFrame, type RingRail } from "../../protocol/transaction/transact.js";
 import { RingModeOrigin, RowOrigins, rowEventIndex } from "./row-origins.js";
+import {
+  type AuditedUtxo,
+  type KnownUtxo,
+  auditedUtxo,
+  knownUtxoHash,
+  openedUtxo,
+  resolveKnownUtxo,
+  unrebuiltUtxo,
+} from "./known-utxo.js";
+export {
+  type AuditedUtxo,
+  type KnownUtxo,
+  type UtxoOwner,
+  knownUtxoHash,
+  knownUtxoOwnerHash,
+  openedUtxo,
+  resolveKnownUtxo,
+  unrebuiltUtxo,
+} from "./known-utxo.js";
 import { openRingMerge } from "./audit-merge.js";
 import { ringBlindingSeed, ringOutputBlinding } from "../../crypto/derivation/blinding.js";
-import { dummyUtxoHash, fieldUtxoHash } from "../../protocol/membership/utxo-hash.js";
+import { dummyUtxoHash } from "../../protocol/membership/utxo-hash.js";
 import { outputTreeId } from "../../protocol/membership/trees.js";
 import {
   readRegisteredKeys,
@@ -77,26 +90,6 @@ import {
   type RegisteredKeysClient,
 } from "./owner-keys.js";
 import { defined } from "../../protocol/defined.js";
-
-/**
- * Rust `AuditedUtxo`, a proven record under its published commitment. The ring proof binds every
- * record field, the data hashes among them, to the commitment.
- */
-export interface AuditedUtxo {
-  /** The raw Solana key whose owner identity the commitment binds. */
-  readonly ownerKey: Bytes32;
-  /** Absent on a ring output until its owner's tracking key rebuilds the commitment. */
-  readonly nullifierPk?: Bytes32;
-  /** `hashBytes(mint)`. */
-  readonly asset: Bytes32;
-  /** Absent until the asset registry knows the asset. */
-  readonly mint?: Address;
-  readonly amount: bigint;
-  readonly blinding: Bytes32;
-  /** The record's proven hash, absent with `ringDataHash` on a record that rebuilt no commitment. */
-  readonly dataHash?: Bytes32;
-  readonly ringDataHash?: Bytes32;
-}
 
 /** The owner tag a ring output was published under, Rust `RingOwnerTag`. */
 export type RingOwnerTag =
@@ -186,18 +179,6 @@ export interface AuditedRingTransaction {
   readonly entries: readonly AuditedEntryInput[];
   /** The Ed25519 key that vouched for the transfer, absent off a vouched frame. */
   readonly voucher?: Bytes32;
-}
-
-/** Rust `UtxoOwner`. */
-export type UtxoOwner =
-  | Readonly<{ kind: "keyed"; nullifierPk: Bytes32 }>
-  /** A ring record publishes no nonzero key, `resolveKnownUtxo` keys it under the owner's registered key. */
-  | Readonly<{ kind: "unresolved" }>;
-
-/** A UTXO an earlier audit opened, a later disclosure names it by its hash. */
-export interface KnownUtxo extends Omit<AuditedUtxo, "nullifierPk"> {
-  readonly owner: UtxoOwner;
-  readonly treeId: number;
 }
 
 /** Rust `CreatedUtxo`. */
@@ -493,49 +474,6 @@ export function auditedUtxos(transaction: AuditedRingTransaction): readonly Crea
   );
 }
 
-/** Rust `KnownUtxo::opened`. */
-export function openedUtxo(utxo: AuditedUtxo, treeId: number): KnownUtxo {
-  const { nullifierPk, ...fields } = utxo;
-  return Object.freeze({
-    ...fields,
-    owner:
-      nullifierPk === undefined ? UNRESOLVED_OWNER : Object.freeze({ kind: "keyed", nullifierPk }),
-    treeId,
-  });
-}
-
-/** Rust `KnownUtxo::audited`, the opening without its tree. */
-function auditedUtxo(utxo: KnownUtxo): AuditedUtxo {
-  const { owner, treeId: _treeId, ...fields } = utxo;
-  return Object.freeze({
-    ...fields,
-    ...(owner.kind === "keyed" ? { nullifierPk: owner.nullifierPk } : {}),
-  });
-}
-
-/**
- * Rust `KnownUtxo::resolve`, `undefined` unless the commitment rebuilds under `nullifierPk` and the
- * record's hashes, a note under another key never spends.
- */
-export function resolveKnownUtxo(
-  input: Readonly<{ utxo: KnownUtxo; nullifierPk: Bytes32; ringId: Bytes32; commitment: Bytes32 }>,
-): KnownUtxo | undefined {
-  const { utxo, nullifierPk } = input;
-  if (utxo.owner.kind !== "unresolved") return utxo;
-  const keyed: KnownUtxo = Object.freeze({
-    ...utxo,
-    owner: Object.freeze({ kind: "keyed", nullifierPk }),
-  });
-  const rebuilt = knownUtxoHash(keyed, input.ringId);
-  return rebuilt !== undefined && equalBytes(rebuilt, input.commitment) ? keyed : undefined;
-}
-
-/** Rust `KnownUtxo::unrebuilt`, the proven record a resolution refused, its hashes dropped so no later key rebuilds it. */
-export function unrebuiltUtxo(utxo: KnownUtxo): KnownUtxo {
-  const { dataHash: _dataHash, ringDataHash: _ringDataHash, ...fields } = utxo;
-  return Object.freeze({ ...fields, owner: UNRESOLVED_OWNER });
-}
-
 /** Rust `AuditedTransaction::unresolved_owners`, each owner once. */
 export function unresolvedOwners(transaction: AuditedRingTransaction): readonly Bytes32[] {
   const owners = new Map<string, Bytes32>();
@@ -588,35 +526,6 @@ export function resolveRingOwners(
     outputs: Object.freeze(outputs),
     payloadErrors: Object.freeze(payloadErrors),
   });
-}
-
-/** Rust `KnownUtxo::commitment`, `ringId` zero for a default-ring UTXO, `undefined` without the data hashes. */
-export function knownUtxoHash(utxo: KnownUtxo, ringId: Bytes32): Bytes32 | undefined {
-  const owner = knownUtxoOwnerHash(utxo);
-  if (owner === undefined || utxo.dataHash === undefined || utxo.ringDataHash === undefined)
-    return undefined;
-  return fieldUtxoHash({
-    owner,
-    assetField: utxo.asset,
-    amount: utxo.amount,
-    blinding: utxo.blinding,
-    treeId: utxo.treeId,
-    dataHash: utxo.dataHash,
-    ringDataHash: utxo.ringDataHash,
-    ringId,
-  });
-}
-
-/** `undefined` while the owner's key is unresolved. */
-export function knownUtxoOwnerHash(
-  utxo: Pick<KnownUtxo, "ownerKey" | "owner">,
-): Bytes32 | undefined {
-  switch (utxo.owner.kind) {
-    case "keyed":
-      return ownerHash(solanaOwnerIdentity(utxo.ownerKey), utxo.owner.nullifierPk) as Bytes32;
-    case "unresolved":
-      return undefined;
-  }
 }
 
 /** Mirrors Rust `RingScan::audit`, each tagged event attributed through its confirmed call stack. */
@@ -1013,7 +922,6 @@ function ringInput(utxo: KnownUtxo): InputOpening {
 }
 
 const DUMMY: OutputOpening = Object.freeze({ kind: "dummy" });
-const UNRESOLVED_OWNER: UtxoOwner = Object.freeze({ kind: "unresolved" });
 const UNRESOLVED: InputOpening = Object.freeze({ kind: "unresolved" });
 const EMPTY = new Uint8Array();
 const DISCLOSURE: SlotOpening = Object.freeze({ ok: false, kind: "disclosure" });

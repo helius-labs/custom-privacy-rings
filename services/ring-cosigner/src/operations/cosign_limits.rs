@@ -30,15 +30,15 @@ use ring_writer::record_update::MAX_LIMIT_WINDOW_SLOTS;
 use crate::{
     cosign::{
         AssetFlow, CoSignError, CoSignFlows, CoSignPolicy, CoSignRefusal, CoSignSettlement,
-        CoSignerApproval, FrameSource, OwnerFlow, RefusingCoSigner, Sender, Ticket,
+        CoSignerApproval, OwnerFlow, RefusingCoSigner, Sender, Ticket,
     },
     cosign_usage::{
-        AssetScope, Measure, ReservationState, Reserve, TrackSend, UsageLedger, WalletSend,
-        WindowSum, MAX_USAGE_FLOWS,
+        AssetScope, Measure, ReservationState, Reserve, TrackSend, UsageLedger, WalletInputs,
+        WalletSend, WindowSum, MAX_USAGE_FLOWS,
     },
     cosigner::{CoSignRule, CoSigner, FrameParties, ListRule, PartySource, StoredLists, Verdict},
     error::RingCosignerError,
-    transfer_debits::TransferDebits,
+    transfer_debits::FrameSource,
 };
 
 pub(crate) trait AssetLimitSource: Send + Sync {
@@ -61,8 +61,7 @@ pub(crate) trait AssetLimitSource: Send + Sync {
     /// One flow per owner and asset of the transfer `frame` reads, refused on an unknown input.
     fn transfer_flows(
         &self,
-        ring: Address,
-        frame: FrameSource<'_>,
+        frame: &FrameSource<'_>,
     ) -> impl Future<Output = Result<FrameRead, RingCosignerError>> + Send;
 
     /// Whether a finalized frame of the ring published one of `nullifiers`.
@@ -90,8 +89,7 @@ pub(crate) struct TransferRead {
     pub(crate) approval_bits: Option<u8>,
     /// In run order, each covers the classes the earlier ones left.
     pub(crate) co_signers: Vec<Address>,
-    /// As SPP publishes them, one landed frame spends each for good.
-    pub(crate) nullifiers: Vec<[u8; 32]>,
+    pub(crate) inputs: WalletInputs,
 }
 
 /// Reads each asset record under the newest root of the ring's records registry.
@@ -280,14 +278,11 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         &self,
         request: &crate::cosigner::Operation<'_>,
     ) -> Result<Verdict, RingCosignerError> {
+        let ring = request.frame.ring;
         // 1. The frame names every transfer outflow, an owner and asset appears once.
-        let (flows, operation, run, nullifiers) = match request.flows {
+        let (flows, operation, run, inputs) = match request.flows {
             CoSignFlows::Frame => {
-                match self
-                    .limits
-                    .transfer_flows(request.ring, request.frame_source())
-                    .await?
-                {
+                match self.limits.transfer_flows(&request.frame).await? {
                     // A delegate transfer demands no class, no limit reads it and nothing reserves.
                     FrameRead::Delegate => return Ok(Verdict::Admitted),
                     FrameRead::Transfer(read) => (
@@ -297,13 +292,16 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
                             approval_bits: read.approval_bits,
                         },
                         read.co_signers,
-                        read.nullifiers,
+                        read.inputs,
                     ),
                 }
             }
-            CoSignFlows::Published(flows) => {
-                (flows.clone(), Operation::Published, Vec::new(), Vec::new())
-            }
+            CoSignFlows::Published(flows) => (
+                flows.clone(),
+                Operation::Published,
+                Vec::new(),
+                WalletInputs::default(),
+            ),
         };
         if flows.len() > MAX_USAGE_FLOWS {
             return Err(CoSignError::MessageScope.into());
@@ -322,7 +320,7 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let policies = self.limits.asset_policies(request.ring, &assets).await?;
+        let policies = self.limits.asset_policies(ring, &assets).await?;
         if policies.len() != assets.len() {
             return Err(CoSignError::LimitsUnavailable.into());
         }
@@ -350,9 +348,9 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         let signer = self.signer;
         let mut share = operation
             .demand(&flows, mask)
-            .intersection(self.limits.co_signer_scope(request.ring, signer).await?);
+            .intersection(self.limits.co_signer_scope(ring, signer).await?);
         for earlier in run.iter().take_while(|approver| **approver != signer) {
-            share = share.without(self.limits.co_signer_scope(request.ring, *earlier).await?);
+            share = share.without(self.limits.co_signer_scope(ring, *earlier).await?);
         }
         if !operation.frame_holds(mask)
             || share.is_empty()
@@ -366,7 +364,7 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         let transaction = self.store.connection().begin().await?;
         let ledger = UsageLedger { conn: &transaction };
         let scope = AssetScope {
-            ring: &request.ring,
+            ring: &ring,
             assets: &assets,
         };
         // 5. The admission rows serialize every decision over one of the assets.
@@ -387,9 +385,10 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
             Sender::Wallet { .. } | Sender::Relay => None,
         };
         if let Some(expiry) = expiry.as_mut() {
-            let spent: BTreeSet<_> = nullifiers.iter().copied().collect();
-            for earlier in ledger.input_holders(&request.ring, &nullifiers).await? {
+            let spent: BTreeSet<_> = inputs.nullifiers.iter().copied().collect();
+            for earlier in ledger.input_holders(&ring, &inputs.nullifiers).await? {
                 let same_transfer = ledger.send_nullifiers(&earlier.ticket).await? == spent
+                    && ledger.funding_accounts(&earlier.ticket).await? == inputs.funding_accounts
                     && ledger.holds(&earlier.ticket, &flows).await?;
                 if !same_transfer {
                     return Err(CoSignError::InputReserved.into());
@@ -404,7 +403,7 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         // 7. A slot read behind a committed reservation counts at that reservation's slot.
         let slot = slot.max(ledger.watermark(scope).await?);
         let held = TotalsRead {
-            ring: &request.ring,
+            ring: &ring,
             slot,
             flows: &flows,
             checks: &checks,
@@ -425,7 +424,7 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         ledger
             .reserve(Reserve {
                 ticket: &ticket,
-                ring: &request.ring,
+                ring: &ring,
                 slot,
                 flows: &flows,
             })
@@ -434,9 +433,9 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
             ledger
                 .track(TrackSend {
                     ticket: &ticket,
-                    ring: &request.ring,
+                    ring: &ring,
                     last_valid_block_height,
-                    nullifiers: &nullifiers,
+                    inputs: &inputs,
                 })
                 .await?;
         }
@@ -562,16 +561,9 @@ impl<S: TransactionSource + 'static> AssetLimitSource for RecordLimits<S> {
 
     async fn transfer_flows(
         &self,
-        ring: Address,
-        frame: FrameSource<'_>,
+        frame: &FrameSource<'_>,
     ) -> Result<FrameRead, RingCosignerError> {
-        TransferDebits {
-            shared: &self.0,
-            ring,
-            source: frame,
-        }
-        .flows()
-        .await
+        frame.flows(&self.0).await
     }
 
     async fn spend_read(
@@ -584,18 +576,8 @@ impl<S: TransactionSource + 'static> AssetLimitSource for RecordLimits<S> {
 }
 
 impl<S: TransactionSource + 'static> PartySource for RecordLimits<S> {
-    async fn parties(
-        &self,
-        ring: Address,
-        frame: FrameSource<'_>,
-    ) -> Result<FrameParties, RingCosignerError> {
-        TransferDebits {
-            shared: &self.0,
-            ring,
-            source: frame,
-        }
-        .parties()
-        .await
+    async fn parties(&self, frame: &FrameSource<'_>) -> Result<FrameParties, RingCosignerError> {
+        frame.parties(&self.0).await
     }
 }
 
@@ -1020,8 +1002,7 @@ mod tests {
 
         async fn transfer_flows(
             &self,
-            _ring: Address,
-            _frame: FrameSource<'_>,
+            _frame: &FrameSource<'_>,
         ) -> Result<FrameRead, RingCosignerError> {
             self.flows.clone().map_err(Into::into)
         }
@@ -1074,10 +1055,9 @@ mod tests {
 
         async fn transfer_flows(
             &self,
-            ring: Address,
-            frame: FrameSource<'_>,
+            frame: &FrameSource<'_>,
         ) -> Result<FrameRead, RingCosignerError> {
-            self.limits.transfer_flows(ring, frame).await
+            self.limits.transfer_flows(frame).await
         }
 
         async fn spend_read(
@@ -1161,7 +1141,7 @@ mod tests {
             spends_note: true,
             approval_bits: None,
             co_signers: Vec::new(),
-            nullifiers: Vec::new(),
+            inputs: WalletInputs::default(),
         })
     }
 
@@ -1180,7 +1160,7 @@ mod tests {
         read: FrameRead,
         approval: CoSignerApproval,
     ) -> CoSignDecision {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         approving(
             store,
             FixedLimits {
@@ -1273,7 +1253,7 @@ mod tests {
                 spends_note: true,
                 approval_bits: None,
                 co_signers: Vec::new(),
-                nullifiers: Vec::new(),
+                inputs: WalletInputs::default(),
             })
         };
         let over = MintPolicy {
@@ -1314,7 +1294,7 @@ mod tests {
                 spends_note: false,
                 approval_bits: None,
                 co_signers: Vec::new(),
-                nullifiers: Vec::new(),
+                inputs: WalletInputs::default(),
             })
         };
         let outflow = CoSignerApproval::new([ApproveClass::Outflow]);
@@ -1363,11 +1343,11 @@ mod tests {
                 spends_note: false,
                 approval_bits: None,
                 co_signers,
-                nullifiers: Vec::new(),
+                inputs: WalletInputs::default(),
             })
         };
         let decide = |co_signers| async {
-            let store = Store::open("sqlite::memory:", 1).await.expect("store");
+            let store = Store::in_memory().await.expect("store");
             approving(
                 store,
                 FixedLimits {
@@ -1397,7 +1377,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_delegate_frame_reads_no_limit_and_reserves_nothing() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let reader = store.clone();
         let co_signer = approving(
             store,
@@ -1425,7 +1405,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_transfer_frees_its_usage() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let co_signer = signer_over(store, within_limits());
         let first = request(1, 60);
         assert!(matches!(
@@ -1451,7 +1431,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_transfer_of_an_unrecorded_asset_is_refused() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let co_signer = signer_over(
             store,
             FixedLimits {
@@ -1469,7 +1449,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_transfer_reserves_what_its_frame_names_and_never_a_caller_total() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let co_signer = signer_over(
             store,
             FixedLimits {
@@ -1493,7 +1473,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_input_refuses_until_the_wallet_retries_after_ingestion() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let co_signer = signer_over(
             store,
             FixedLimits {
@@ -1533,7 +1513,7 @@ mod tests {
 
     #[tokio::test]
     async fn policy_reads_precede_admission_time() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let co_signer = timed_approver(&store, 1_102);
         assert!(matches!(
             co_signer.decide(&request(1, 60)).await.expect("decision"),
@@ -1557,7 +1537,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_repeated_message_keeps_its_rows_and_settles_each_at_once() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let reader = store.clone();
         let co_signer = signer_over(store, within_limits());
         let mixed = || CoSignRequest {
@@ -1586,7 +1566,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_confirmed_message_keeps_every_row_through_a_late_failure() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let reader = store.clone();
         let co_signer = signer_over(store, within_limits());
         let request = CoSignRequest {
@@ -1614,7 +1594,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_owner_and_asset_named_twice_is_refused() {
-        let store = Store::open("sqlite::memory:", 1).await.expect("store");
+        let store = Store::in_memory().await.expect("store");
         let co_signer = signer_over(store, within_limits());
         assert!(matches!(
             co_signer

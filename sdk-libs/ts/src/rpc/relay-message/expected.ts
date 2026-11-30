@@ -21,13 +21,14 @@ import {
 } from "../../protocol/pda/index.js";
 import type {
   AuthorityWithdrawal,
+  MintInputOpening,
   PrepareAuthorityTransferRequest,
   RelayQuote,
 } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
 import { ringRailOf, type RingRail } from "../../protocol/transaction/transact.js";
 import type { RingPolicy } from "../../protocol/codec/ring-codecs.js";
-import { RecordKind } from "../../protocol/codec/audit-stream.js";
+import { refuseDelegateExits } from "../../protocol/ring-rpc/ring-rpc-codec.js";
 import { defined } from "../../protocol/defined.js";
 
 /** Rust `MessageMismatch`, the variant names the shared vectors carry. */
@@ -137,9 +138,14 @@ export class SourceSpends {
   }
 
   /** @internal */
-  debit(source: SpendSource, mint: Address, amount: bigint): void {
+  credit(source: SpendSource, mint: Address, amount: bigint): void {
     const spend = spendKey(source, mint);
-    this.#left.set(spend, (this.#left.get(spend) ?? 0n) - amount);
+    this.#left.set(spend, (this.#left.get(spend) ?? 0n) + amount);
+  }
+
+  /** @internal */
+  debit(source: SpendSource, mint: Address, amount: bigint): void {
+    this.credit(source, mint, -amount);
   }
 
   /** @internal A source's change in a mint is at most what the frame spends of it there. */
@@ -165,7 +171,6 @@ export interface ExpectedOwner {
 }
 
 export interface ExpectedPayment {
-  readonly kind: typeof RecordKind.ring | typeof RecordKind.exit;
   readonly owner: ExpectedOwner;
   readonly mint: Address;
   readonly amount: bigint;
@@ -194,6 +199,8 @@ export interface ExpectedDelegate {
   readonly withdrawals: readonly PublicLeg[];
   /** Every note of each requested source, undefined for a mint's permanent delegate. */
   readonly allowed: AllowedNullifiers | undefined;
+  readonly mint?: Address;
+  readonly inputOpenings?: readonly MintInputOpening[];
   readonly outputTreeId: number;
 }
 
@@ -202,6 +209,7 @@ export interface RelayTransferTerms {
   readonly ring: Address;
   readonly feePayer: Address;
   readonly signer: Address;
+  readonly externalDataHash: Bytes32;
   /** One per published slot in slot order, each rebuilds its slot's commitment. */
   readonly slots: readonly SlotOpening[];
   /** The signer's notes the transfer spends. */
@@ -217,6 +225,7 @@ export interface RelayFunderTerms {
   readonly ring: Address;
   readonly feePayer: Address;
   readonly signer: Address;
+  readonly externalDataHash: Bytes32;
   /** One per published slot in slot order. */
   readonly slots: readonly SlotCommitment[];
   /** Every leg of the frame in frame order. */
@@ -366,7 +375,6 @@ export type RequestedAuthorityTransfer = DelegateRequester & {
   readonly outputTreeId: number;
 };
 
-/** Undefined for a mint's permanent delegate, no source opens to it. */
 export function openedSources({
   request,
   config,
@@ -374,12 +382,13 @@ export function openedSources({
   mint,
 }: RequestedAuthorityTransfer): AllowedNullifiers | undefined {
   const { transfer } = request;
+  refuseDelegateExits(transfer);
   const refused = (reason: "missing" | "unauthorized" | "ringDelegateAsMintRequester") =>
     new RingError("RING_DELEGATE_INVALID", { details: { reason } });
   if (allowed === undefined) {
     // The program binds no mint when the ring's own delegate signs.
     if (config.delegate === request.delegate) throw refused("ringDelegateAsMintRequester");
-    const legs = [...transfer.payments, ...transfer.exits, ...transfer.withdrawals];
+    const legs = [...transfer.payments, ...transfer.withdrawals];
     if (legs.length === 0 || legs.some((leg) => leg.mint !== mint)) throw refused("unauthorized");
     return undefined;
   }
@@ -410,27 +419,19 @@ export async function expectedDelegate(
     txViewingKey: request.txViewingKey,
     sources: Object.freeze(transfer.sources.map(expectedOwner)),
     payments: Object.freeze(
-      [
-        ...transfer.payments.map((payment) => ({ kind: RecordKind.ring, payment })),
-        ...transfer.exits.map((payment) => ({ kind: RecordKind.exit, payment })),
-      ].map(({ kind, payment }) => {
+      transfer.payments.map((payment) => {
         const owner = expectedOwner(payment.recipient);
         return Object.freeze({
-          kind,
           owner,
           mint: payment.mint,
           amount: payment.amount,
-          tag:
-            kind === RecordKind.exit
-              ? owner.ownerKey
-              : payment.tag === undefined
-                ? bootstrapSlotTag(owner.viewingU)
-                : slotTag(payment.tag),
+          tag: payment.tag === undefined ? bootstrapSlotTag(owner.viewingU) : slotTag(payment.tag),
         });
       }),
     ),
     withdrawals: Object.freeze(await Promise.all(transfer.withdrawals.map(expectedWithdrawal))),
     allowed,
+    ...defined({ mint: requested.mint }),
     outputTreeId,
   });
 }
