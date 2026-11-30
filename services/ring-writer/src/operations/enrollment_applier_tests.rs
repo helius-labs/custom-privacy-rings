@@ -554,6 +554,32 @@ async fn the_budget_pays_batch_fees_and_a_spent_one_refuses_the_next_write() {
 }
 
 #[tokio::test]
+async fn a_batch_past_the_budget_shrinks_to_the_prefix_it_pays_for() {
+    let chain = StubChain::new();
+    chain.enrolled([3, 4]);
+    let applier = budgeted(&chain, signature_fees(2)).await;
+    applier.submit(rotation(3)).await.expect("held");
+    applier.submit(rotation(4)).await.expect("held");
+
+    applier.flush().await;
+    assert_eq!(chain.proved(), [(REGISTRY, 1)]);
+    assert_eq!(chain.sent.lock().unwrap().len(), 1);
+
+    chain.landed(ChainOutcome::Confirmed { slot: SLOT });
+    for _ in 0..MAX_ENROLLMENT_ATTEMPTS {
+        applier.flush().await;
+    }
+    assert_eq!(chain.proofs.load(Ordering::Relaxed), 1);
+    let state = applier.ring_state(RING);
+    let state = state.lock().await;
+    let [unpaid] = state.queued.iter().collect::<Vec<_>>()[..] else {
+        panic!("the write past the budget stays held");
+    };
+    assert_eq!(unpaid.request, rotation(4));
+    assert_eq!(unpaid.attempts, 0);
+}
+
+#[tokio::test]
 async fn a_full_ring_refuses_and_a_resubmission_is_held_once() {
     let chain = StubChain::new();
     let applier = applier(&chain).await;
@@ -640,11 +666,12 @@ async fn a_root_moved_during_the_proof_sends_nothing() {
         chain.tracking(|registry| registry.roots[0].revision = Revision::from(1))
     }));
     chain.enrolled([3]);
-    let applier = applier(&chain).await;
+    let applier = budgeted(&chain, signature_fees(2)).await;
     applier.submit(rotation(3)).await.expect("held");
 
     applier.flush().await;
     assert!(chain.sent.lock().unwrap().is_empty());
+    assert_eq!(applier.budget.spent().total, 0);
 
     applier.flush().await;
     assert_eq!(chain.sent.lock().unwrap().len(), 1);

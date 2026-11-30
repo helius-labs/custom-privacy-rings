@@ -385,9 +385,9 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
             Sender::Wallet { .. } | Sender::Relay => None,
         };
         if let Some(expiry) = expiry.as_mut() {
-            let spent: BTreeSet<_> = inputs.nullifiers.iter().copied().collect();
-            for earlier in ledger.input_holders(&ring, &inputs.nullifiers).await? {
-                let same_transfer = ledger.send_nullifiers(&earlier.ticket).await? == spent
+            for earlier in ledger.input_holders(&ring, &inputs).await? {
+                let same_transfer = ledger.send_nullifiers(&earlier.ticket).await?
+                    == inputs.nullifiers
                     && ledger.funding_accounts(&earlier.ticket).await? == inputs.funding_accounts
                     && ledger.holds(&earlier.ticket, &flows).await?;
                 if !same_transfer {

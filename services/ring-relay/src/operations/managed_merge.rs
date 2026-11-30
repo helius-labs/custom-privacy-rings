@@ -405,6 +405,7 @@ pub(crate) mod tests {
     pub(crate) struct EscrowRingSource {
         config: RingConfiguration,
         registry_offline: AtomicBool,
+        registry_stalled: AtomicBool,
         pub(crate) mint_delegate: Mutex<Option<Address>>,
         /// Zero until a test commits one.
         pub(crate) ring_list_tag: Mutex<[u8; 32]>,
@@ -545,6 +546,9 @@ pub(crate) mod tests {
         async fn ring_assets(&self) -> Result<RingAssets, ClientError> {
             if self.registry_offline.load(Ordering::Relaxed) {
                 return Err(ClientError::Rpc("registry offline".into()));
+            }
+            if self.registry_stalled.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
             }
             Ok(assets())
         }
@@ -759,6 +763,7 @@ pub(crate) mod tests {
             let auditor = X25519Keypair::from_bytes(&[0x5a; 32]);
             let source = EscrowRingSource {
                 registry_offline: AtomicBool::default(),
+                registry_stalled: AtomicBool::default(),
                 config: RingConfiguration {
                     auditor_pubkey: auditor.pubkey(),
                     mode: RingMode::Confidential,
@@ -1221,6 +1226,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_abandoned_registry_read_keeps_a_cached_mint_registered() {
+        let fixture = Fixture::new().await;
+        let shared = &fixture.shared;
+        let unknown = Address::new_from_array([0x27; 32]);
+        assert!(shared.is_registered_mint(&MINT).await.expect("first read"));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3_600)).await;
+        shared
+            .source
+            .registry_stalled
+            .store(true, Ordering::Relaxed);
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(1),
+            shared.is_registered_mint(&unknown),
+        );
+        assert!(abandoned.await.is_err());
+        shared
+            .source
+            .registry_stalled
+            .store(false, Ordering::Relaxed);
+
+        assert!(shared.is_registered_mint(&MINT).await.expect("cached mint"));
+        assert!(shared.is_registered_mint(&unknown).await.is_err());
+    }
+
+    #[tokio::test]
     async fn enabling_a_merge_requires_a_registered_mint() {
         unknown_mint_admission(Store::in_memory().await.expect("store")).await;
     }
@@ -1263,6 +1294,7 @@ pub(crate) mod tests {
         let foreign_auditor = X25519Keypair::new();
         let source = EscrowRingSource {
             registry_offline: AtomicBool::default(),
+            registry_stalled: AtomicBool::default(),
             config: RingConfiguration {
                 auditor_pubkey: foreign_auditor.pubkey(),
                 mode: RingMode::Confidential,

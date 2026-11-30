@@ -289,10 +289,14 @@ impl<S: TransactionSource> Shared<S> {
     }
 
     pub async fn is_registered_mint(&self, mint: &Address) -> Result<bool, RingAuditError> {
-        match self
-            .with_fresh_assets(|assets| assets.registry().asset_id(mint))
-            .await?
-        {
+        let asset_id = |assets: &RingAssets| assets.registry().asset_id(mint);
+        // SPP never closes a registration, a cached mint needs no read.
+        let cached = asset_id(&self.assets.lock().await.registry);
+        let found = match cached {
+            Ok(id) => Ok(id),
+            Err(_) => self.with_fresh_assets(asset_id).await?,
+        };
+        match found {
             Ok(_) => Ok(true),
             Err(spr_transaction::TransactionError::UnknownMint(_)) => Ok(false),
             Err(error) => Err(error.into()),

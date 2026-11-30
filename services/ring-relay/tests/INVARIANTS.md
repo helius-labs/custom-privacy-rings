@@ -142,6 +142,8 @@ A test marked "(no store)" opens no database.
 | INV-RELAY-SETTINGS-02 | rollback / H | A request whose timestamp is at most the signed time of the stored row refuses with `StaleMergeSettings` (-32171) and leaves the row unchanged. | `src/storage/merge_settings.rs` `MergeSettingsBook::save` | [ ] Missing. |
 | INV-RELAY-SETTINGS-03 | post / H | After a zero target the owner gets no managed merge on that ring and mint until a request signed later sets a nonzero target. | `src/storage/merge_settings.rs` `MergeSettingsBook::next_page`, `MergeSettingsBook::rings` | [x] `merge_settings_pages_resume_on_postgres` and `merge_settings_pages_resume_on_sqlite`. |
 | INV-RELAY-SETTINGS-04 | pre / H | A repeat of an accepted `setMergeSettings` request refuses with `Replay`. | `src/operations/managed_merge.rs` `set_merge_settings` | [x] `services/ring-relay/src/operations/managed_merge.rs::a_repeated_merge_settings_request_reads_replay` (SQLite). |
+| INV-RELAY-SETTINGS-05 | post / H | A page read with the cursor past the last active row of a ring wraps to the first active row in the same transaction. | `src/storage/merge_settings.rs` `MergeSettingsBook::next_page` | [x] `merge_settings_pages_resume_on_postgres` (PostgreSQL) and `merge_settings_pages_resume_on_sqlite`. |
+| INV-RELAY-SETTINGS-06 | state / H | A mint the cached registry holds stays registered through a failed or abandoned registry read. | `services/ring-audit/src/operations/shared.rs` `Shared::is_registered_mint` | [x] `services/ring-relay/src/operations/managed_merge.rs::an_abandoned_registry_read_keeps_a_cached_mint_registered` (SQLite). |
 
 ## Custody
 

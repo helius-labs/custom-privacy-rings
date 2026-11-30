@@ -88,6 +88,7 @@ The lists are the centralized form of the ring's proven lists. The ring proves n
 - Ring RPC learns the end from the finalized ring history. A published nullifier of the frame confirms the reservation. Once the block height passed the recorded height and the history covers a later finalized slot without those nullifiers, the reservation is released.
 - One transfer holds one reservation. A second message with the same nullifiers and amounts takes it over, and another transfer of one of those nullifiers is refused until the reservation ends.
 - A frame of public legs alone spends no note, so each proof of one holds a reservation until its blockhash expires.
+- A wallet deposit reserves its funder and source account, and its message holds no instruction outside the ring frame. A program can still fund a new funder ahead of its own CPI, so the reservation bounds accounts, not funds.
 
 ### Limits of the lists
 

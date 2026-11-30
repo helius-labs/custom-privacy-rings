@@ -88,7 +88,7 @@ pub(crate) struct WalletSend {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WalletInputs {
-    pub nullifiers: Vec<[u8; 32]>,
+    pub nullifiers: BTreeSet<[u8; 32]>,
     pub funding_accounts: BTreeSet<Address>,
 }
 
@@ -234,19 +234,27 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
         Ok(held == moved)
     }
 
-    /// The live reservations holding one of `nullifiers`.
+    /// The live reservations holding a nullifier or a funding account of `inputs`.
     pub(crate) async fn input_holders(
         &self,
         ring: &Address,
-        nullifiers: &[[u8; 32]],
+        inputs: &WalletInputs,
     ) -> Result<Vec<WalletSend>, DbErr> {
+        let WalletInputs {
+            nullifiers,
+            funding_accounts,
+        } = inputs;
         let sql = format!(
             "SELECT {SEND_COLUMNS} FROM cosign_wallet_sends WHERE ticket IN \
-             (SELECT ticket FROM cosign_wallet_inputs WHERE ring=$1 AND nullifier IN ({}))",
-            placeholders(2, nullifiers.len())
+             (SELECT ticket FROM cosign_wallet_inputs WHERE ring=$1 AND nullifier IN ({})) \
+             OR ticket IN (SELECT ticket FROM cosign_wallet_funding_accounts \
+             WHERE ring=$1 AND account IN ({}))",
+            placeholders(2, nullifiers.len()),
+            placeholders(2 + nullifiers.len(), funding_accounts.len())
         );
         let mut values = vec![address_value(ring)];
         values.extend(nullifiers.iter().map(|nullifier| sql::bytes(nullifier)));
+        values.extend(funding_accounts.iter().map(address_value));
         sql::Query::new(sql, values)
             .all(self.conn)
             .await?
@@ -404,28 +412,35 @@ impl UsageLedger<'_, DatabaseTransaction> {
         )
         .execute(self.conn)
         .await?;
-        for account in &send.inputs.funding_accounts {
+        let WalletInputs {
+            nullifiers,
+            funding_accounts,
+        } = send.inputs;
+        // One key order in every transaction, a row another transfer holds refuses and never deadlocks.
+        let claims = funding_accounts
+            .iter()
+            .map(|account| {
+                (
+                    "cosign_wallet_funding_accounts(ring,account,ticket)",
+                    address_value(account),
+                )
+            })
+            .chain(nullifiers.iter().map(|nullifier| {
+                (
+                    "cosign_wallet_inputs(ring,nullifier,ticket)",
+                    sql::bytes(nullifier),
+                )
+            }));
+        for (columns, key) in claims {
             let claimed = sql::Query::new(
-                "INSERT INTO cosign_wallet_funding_accounts(ring,account,ticket) VALUES($1,$2,$3) ON CONFLICT(ring,account) DO NOTHING",
-                vec![address_value(send.ring), address_value(account), ticket_value(send.ticket)],
+                format!("INSERT INTO {columns} VALUES($1,$2,$3) ON CONFLICT DO NOTHING"),
+                vec![address_value(send.ring), key, ticket_value(send.ticket)],
             )
             .execute(self.conn)
             .await?;
             if claimed == 0 {
                 return Err(CoSignError::InputReserved.into());
             }
-        }
-        for nullifier in &send.inputs.nullifiers {
-            sql::Query::new(
-                "INSERT INTO cosign_wallet_inputs(ring,nullifier,ticket) VALUES($1,$2,$3)",
-                vec![
-                    address_value(send.ring),
-                    sql::bytes(nullifier),
-                    ticket_value(send.ticket),
-                ],
-            )
-            .execute(self.conn)
-            .await?;
         }
         Ok(())
     }

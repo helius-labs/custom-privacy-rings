@@ -65,6 +65,20 @@ impl GrantRowKey {
         ])
     }
 
+    /// The stored scope selects a queried tag and never authenticates a row.
+    fn open_queried(
+        &self,
+        queried: [[u8; 32]; 2],
+        stored: &[u8; 32],
+        sealed: &[u8],
+    ) -> Result<GrantRow, RingAuditError> {
+        let scope = queried
+            .iter()
+            .find(|tag| *tag == stored)
+            .ok_or(RingAuditError::InvalidGrantRow)?;
+        self.open(scope, sealed)
+    }
+
     fn open(&self, scope: &[u8; 32], sealed: &[u8]) -> Result<GrantRow, RingAuditError> {
         let bytes = self
             .cipher
@@ -139,9 +153,13 @@ impl GrantRows {
         .await?;
         let mut granted = false;
         for row in rows {
-            let scope = sql::read_bytes(&row, "scope")?;
+            let stored = sql::read_bytes(&row, "scope")?;
             let sealed: Vec<u8> = row.try_get("", "sealed")?;
-            granted |= self.key.open(&scope, &sealed)?.action == ReaderGrantAction::Grant;
+            granted |= self
+                .key
+                .open_queried([scope, ring], &stored, &sealed)?
+                .action
+                == ReaderGrantAction::Grant;
         }
         Ok(granted)
     }
@@ -432,6 +450,30 @@ mod tests {
                 .expect("clear");
         }
         concurrent_grants(&url).await;
+    }
+
+    #[test]
+    fn a_row_the_database_returns_under_an_unqueried_scope_is_refused() {
+        let key = key();
+        let other = GrantQuery {
+            ring: Address::new_from_array([4; 32]),
+            ..query()
+        };
+        let [queried, foreign] = [query(), other].map(|query| key.scope(query).expect("scope"));
+        let sealed = key
+            .cipher
+            .seal(&foreign, &grant(7).encode())
+            .expect("other ring grant");
+
+        assert!(matches!(
+            key.open_queried([queried, queried], &foreign, &sealed),
+            Err(RingAuditError::InvalidGrantRow)
+        ));
+        assert_eq!(
+            key.open_queried([queried, foreign], &foreign, &sealed)
+                .expect("queried scope"),
+            grant(7)
+        );
     }
 
     #[test]

@@ -143,6 +143,12 @@ struct InFlight {
     writes: Vec<HeldWrite>,
 }
 
+/// The fee returns to the budget unless the batch is sent.
+struct ReservedBatch<'a> {
+    writes: Vec<HeldWrite>,
+    fee: EnrollmentFee<'a>,
+}
+
 struct SignedBatch {
     transaction: VersionedTransaction,
     attempt: Attempt,
@@ -473,7 +479,7 @@ impl EnrollmentApplier {
     }
 }
 
-impl RingPass<'_> {
+impl<'a> RingPass<'a> {
     async fn run(mut self) -> Result<WriterRole, WriterError> {
         // 1. One batch at a time, a second proof from the same root could not land.
         if let Some(in_flight) = self.state.in_flight.as_ref() {
@@ -507,7 +513,12 @@ impl RingPass<'_> {
         if writes.is_empty() {
             return Ok(WriterRole::Held);
         }
-        let requests: Vec<_> = writes.iter().map(|held| held.request.clone()).collect();
+        let batch = self.reserved(writes)?;
+        let requests: Vec<_> = batch
+            .writes
+            .iter()
+            .map(|held| held.request.clone())
+            .collect();
         // 3. Proving takes long, a batch landed meanwhile moves the root and leaves the proof unsent.
         let proven = self
             .chain
@@ -521,37 +532,48 @@ impl RingPass<'_> {
         let proven = match proven {
             Ok(proven) => proven,
             Err(error) => {
-                self.requeue(writes);
+                self.requeue(batch.writes);
                 return Err(error);
             }
         };
         let current = match ring_tracking(self.chain, self.ring.program_id()).await {
             Ok(current) => current,
             Err(error) => {
-                self.restore(writes);
+                self.restore(batch.writes);
                 return Err(error);
             }
         };
         if current.is_none_or(|current| current.account.newest().revision != proven.revision) {
-            self.requeue(writes);
+            self.requeue(batch.writes);
             return Ok(WriterRole::Held);
         }
-        self.send(proven, writes).await?;
+        self.send(proven, batch).await?;
         Ok(WriterRole::Held)
+    }
+
+    /// The longest prefix the budget pays for, the writes past it stay queued with no attempt.
+    fn reserved(&mut self, mut writes: Vec<HeldWrite>) -> Result<ReservedBatch<'a>, WriterError> {
+        let budget = self.budget;
+        let ring = self.ring.program_id();
+        let paid = (1..=writes.len()).rev().find_map(|count| {
+            let fee = budget.reserve(ring, EnrollmentBudget::batch_fee(count))?;
+            Some((count, fee))
+        });
+        let Some((count, fee)) = paid else {
+            self.restore(writes);
+            return Err(EnrollmentRefusal::Budget.into());
+        };
+        let unpaid = writes.split_off(count);
+        self.restore(unpaid);
+        Ok(ReservedBatch { writes, fee })
     }
 
     async fn send(
         mut self,
         proven: ProvenEnrollBatch,
-        writes: Vec<HeldWrite>,
+        batch: ReservedBatch<'_>,
     ) -> Result<(), WriterError> {
-        let Some(fee) = self.budget.reserve(
-            self.ring.program_id(),
-            EnrollmentBudget::batch_fee(writes.len()),
-        ) else {
-            self.requeue(writes);
-            return Err(EnrollmentRefusal::Budget.into());
-        };
+        let ReservedBatch { writes, fee } = batch;
         let SignedBatch {
             transaction,
             attempt,

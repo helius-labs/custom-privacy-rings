@@ -508,6 +508,7 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
     disclose(step).await
 }
 
+#[must_use]
 struct MintSourceRecords<'a> {
     request: &'a PrepareAuthorityTransferRequest,
     mint: Address,

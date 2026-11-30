@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use sea_orm::{
     sea_query::{Expr, Query},
@@ -188,7 +188,12 @@ pub fn is_memory_url(url: &str) -> bool {
     };
     let location = location.strip_prefix("//").unwrap_or(location);
     let file = location.split_once('?').map_or(location, |(file, _)| file);
+    // sqlx percent-decodes the name it hands to SQLite.
+    let decodes_to_memory = url
+        .parse::<SqliteConnectOptions>()
+        .is_ok_and(|options| options.get_filename() == Path::new(":memory:"));
     matches!(file, "" | ":memory:" | "file::memory:")
+        || decodes_to_memory
         || reqwest::Url::parse(url).is_ok_and(|url| {
             url.query_pairs()
                 .any(|(key, value)| key == "mode" && value == "memory")
@@ -274,6 +279,9 @@ mod tests {
             "sqlite://",
         ] {
             assert!(Store::open(url, 1).await.is_err(), "{url}");
+        }
+        for url in ["sqlite://%3Amemory%3A", "sqlite::mem%6Fry:?mode=rwc"] {
+            assert!(is_memory_url(url), "{url}");
         }
         let directory = fixture::StoreDirectory::new("mode=memory");
         assert!(!is_memory_url(&directory.url()));

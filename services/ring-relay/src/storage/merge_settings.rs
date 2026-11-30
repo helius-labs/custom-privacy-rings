@@ -82,19 +82,28 @@ impl<'a> MergeSettingsBook<'a> {
             "INSERT INTO merge_scan(ring, after_owner, after_mint) VALUES($1,$2,$2) ON CONFLICT(ring) DO UPDATE SET ring=excluded.ring",
             vec![sql::bytes(ring.as_ref()), sql::bytes(&[])],
         ).execute(&tx).await?;
-        let select = "SELECT owner, mint, target_note_count, min_average_amount FROM merge_settings
-            WHERE ring=$1 AND target_note_count > 0
-            AND (owner, mint) > (SELECT after_owner, after_mint FROM merge_scan WHERE ring=$1)
-            ORDER BY owner, mint LIMIT $2";
-        let rows = sql::Query::new(
-            select,
-            vec![
-                sql::bytes(ring.as_ref()),
-                sql::count(SETTINGS_PER_PASS + 1)?,
-            ],
+        let read = |after_cursor: &str| {
+            let select = format!(
+                "SELECT owner, mint, target_note_count, min_average_amount FROM merge_settings
+                WHERE ring=$1 AND target_note_count > 0 {after_cursor}
+                ORDER BY owner, mint LIMIT $2"
+            );
+            let limit = sql::count(SETTINGS_PER_PASS + 1);
+            let tx = &tx;
+            async move {
+                sql::Query::new(select, vec![sql::bytes(ring.as_ref()), limit?])
+                    .all(tx)
+                    .await
+            }
+        };
+        let mut rows = read(
+            "AND (owner, mint) > (SELECT after_owner, after_mint FROM merge_scan WHERE ring=$1)",
         )
-        .all(&tx)
         .await?;
+        // A cursor past the last active row wraps in the pass that finds it.
+        if rows.is_empty() {
+            rows = read("").await?;
+        }
         let page = rows
             .iter()
             .take(SETTINGS_PER_PASS)
@@ -209,6 +218,24 @@ mod tests {
         .expect("disable");
         assert_eq!(
             book.next_page(RING).await.expect("retry"),
+            active[1..=SETTINGS_PER_PASS]
+        );
+        for item in &active[SETTINGS_PER_PASS + 1..] {
+            let disabled = MergeSettings {
+                target_note_count: 0,
+                ..item.settings
+            };
+            book.save(SignedMergeSettings {
+                ring: RING,
+                owner: item.owner,
+                settings: &disabled,
+                signed_at: 2,
+            })
+            .await
+            .expect("disable the rows after the cursor");
+        }
+        assert_eq!(
+            book.next_page(RING).await.expect("wrap"),
             active[1..=SETTINGS_PER_PASS]
         );
     }

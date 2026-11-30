@@ -17,6 +17,7 @@ pub struct KmsArgs {
 #[error("missing AWS region")]
 pub struct MissingRegion;
 
+#[must_use]
 pub struct KmsNetwork<'a> {
     pub bind: IpAddr,
     pub rpc_url: &'a str,

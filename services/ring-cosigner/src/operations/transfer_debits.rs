@@ -35,7 +35,7 @@ use ring_audit::{
 };
 
 use crate::{
-    cosign::{AssetFlow, CoSignError, CoSignRequest, OwnerFlow},
+    cosign::{AssetFlow, CoSignError, CoSignRequest, OwnerFlow, Sender},
     cosign_limits::{FrameRead, TransferRead},
     cosign_usage::WalletInputs,
     cosigner::{ApprovedCall, FrameParties, Parties},
@@ -46,6 +46,7 @@ pub(crate) struct FrameSource<'a> {
     pub(crate) ring: Address,
     message: &'a VersionedMessage,
     approved_transfer: Option<&'a ApprovedCall>,
+    sender: Sender,
     opening: OnceCell<Option<OpenedFrame>>,
 }
 
@@ -55,6 +56,7 @@ impl<'a> From<&'a CoSignRequest> for FrameSource<'a> {
             ring: request.ring,
             message: &request.message,
             approved_transfer: request.approved_transfer.as_ref(),
+            sender: request.sender,
             opening: OnceCell::new(),
         }
     }
@@ -68,6 +70,8 @@ struct RingFrame<'m> {
     accounts: Vec<Address>,
     /// Empty where the message's own instruction is the transfer.
     approvers: Vec<Approver>,
+    /// A wallet message with an instruction outside the frame, one able to fund a deposit leg.
+    funded_outside: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -307,7 +311,7 @@ impl OpenedFrame {
         Ok(TransferRead {
             co_signers: self.co_signers.clone(),
             inputs: WalletInputs {
-                nullifiers: self.audited.nullifiers.clone(),
+                nullifiers: self.audited.nullifiers.iter().copied().collect(),
                 funding_accounts: self.settlements.funding_accounts.clone(),
             },
             ..read
@@ -359,6 +363,10 @@ impl<'m> RingFrame<'m> {
     /// The signature covers the whole message, debits derive from all of it or it refuses.
     fn of(source: &FrameSource<'m>) -> Result<Self, RingCosignerError> {
         let ring = source.ring;
+        let beside = |frame_instructions: usize| {
+            matches!(source.sender, Sender::Wallet { .. })
+                && source.message.instructions().len() != frame_instructions
+        };
         match Carried::decode(source.message, ring)? {
             Carried::Instruction(transfer) => {
                 let (tag, data) = transfer.data.split_first().ok_or_else(scope)?;
@@ -373,6 +381,7 @@ impl<'m> RingFrame<'m> {
                     data,
                     accounts: transfer.accounts,
                     approvers: Vec::new(),
+                    funded_outside: beside(1),
                 })
             }
             Carried::Approved {
@@ -389,6 +398,7 @@ impl<'m> RingFrame<'m> {
                     tag: *tag,
                     data,
                     accounts: call.accounts().to_vec(),
+                    funded_outside: beside(approvers.len() + 1),
                     approvers,
                 })
             }
@@ -446,6 +456,8 @@ impl<'m> RingFrame<'m> {
         let mut accounts = PublicAccounts::default();
         for leg in layout.legs(transfers) {
             match leg.funder {
+                // The reserved accounts hold a leg's funds before the message runs.
+                Some(_) if self.funded_outside => return Err(scope()),
                 Some(index) => {
                     let signer = self.accounts.get(index).ok_or_else(unavailable)?;
                     let [_, source] = leg.asset_and_user(&self.accounts).ok_or_else(unavailable)?;
@@ -812,6 +824,9 @@ mod tests {
             ring: RING,
             message,
             approved_transfer: None,
+            sender: Sender::Wallet {
+                last_valid_block_height: 0,
+            },
             opening: OnceCell::new(),
         }
     }
@@ -1040,6 +1055,7 @@ mod tests {
                 data: &self.data[1..],
                 accounts,
                 approvers: Vec::new(),
+                funded_outside: false,
             }
         }
 
@@ -1159,6 +1175,56 @@ mod tests {
         // The vector's record is no PDA of its signer.
         let foreign = case.frame(case.accounts.clone());
         assert!(foreign.co_signers(RING, &layout).is_err());
+    }
+
+    #[test]
+    fn a_wallet_deposit_beside_another_instruction_refuses() {
+        let case = LayoutCase::named("deposit and withdrawal legs");
+        let parsed = case.parsed();
+        let transfer = Instruction {
+            program_id: RING,
+            accounts: case
+                .accounts
+                .iter()
+                .map(|account| AccountMeta::new(*account, false))
+                .collect(),
+            data: case.data.clone(),
+        };
+        let funder = case.windows["legs"][0]["funder"].as_u64().expect("funder") as usize;
+        let funding = Instruction {
+            program_id: OTHER_PROGRAM,
+            accounts: vec![
+                AccountMeta::new(PAYER, true),
+                AccountMeta::new(case.accounts[funder], false),
+            ],
+            data: vec![2],
+        };
+        let settled = |sender, instructions: &[Instruction]| {
+            let message = message(instructions);
+            let source = FrameSource {
+                sender,
+                ..direct(&message)
+            };
+            let frame = RingFrame::of(&source)?;
+            let layout = frame.layout(RING, &case.policy, parsed.data())?;
+            frame
+                .settlements(&layout, &parsed.data().interface_transfers)
+                .map(|accounts| accounts.funding_accounts)
+        };
+        let wallet = Sender::Wallet {
+            last_valid_block_height: 0,
+        };
+        assert!(settled(wallet, std::slice::from_ref(&transfer)).is_ok());
+        for instructions in [
+            [funding.clone(), transfer.clone()],
+            [transfer.clone(), funding],
+        ] {
+            assert!(matches!(
+                settled(wallet, &instructions),
+                Err(RingCosignerError::CoSign(CoSignError::MessageScope))
+            ));
+            assert!(settled(Sender::Relay, &instructions).is_ok());
+        }
     }
 
     #[test]
