@@ -1,5 +1,11 @@
 import { ASSET_LIMIT_KEYS, type MintPolicy } from "../membership/mint-policy.js";
-import { indexerCodec, indexerScalars, type MethodDescriptor } from "@heliuslabs/spr/internal";
+import {
+  indexerCodec,
+  indexerScalars,
+  type indexerTypes,
+  type MethodDescriptor,
+} from "@heliuslabs/spr/internal";
+import type { Bytes32 } from "@heliuslabs/spr/interface";
 
 import {
   QUAD_CAPACITY,
@@ -11,6 +17,7 @@ import {
   type RingMemberOpening,
   type RingServedRecord,
 } from "../membership/member-registry.js";
+import { TRANSFER_SHAPES } from "../proof/ring-transfer-shapes.js";
 import { schemaWire, toU64 } from "../wire-primitives.js";
 import type {
   RingRecordWriteView,
@@ -25,8 +32,12 @@ import type {
   StorageRoot,
 } from "./indexer-types.js";
 
-/** `spr_indexer_api::MAX_RING_MEMBER_PAGE_LIMIT`: members one ring page or opening batch names. */
-export const MAX_RING_MEMBER_BATCH = 100;
+/** Widest transfer shape record pool, matching the indexer batch ceiling. */
+export const MAX_RING_MEMBER_BATCH = Math.max(
+  ...TRANSFER_SHAPES.map((shape) =>
+    Math.max(shape.pools.own, shape.pools.curator, shape.pools.tracking),
+  ),
+);
 
 const { array, context, object, toWireInteger, wireInteger } = indexerCodec;
 const { checkedAddress, checkedHash, hash, schemaFailure } = indexerScalars;
@@ -35,7 +46,7 @@ type WireObject = Record<string, unknown>;
 
 const { u64, hash: field } = schemaWire;
 
-function boolean(value: unknown, path: string): boolean {
+export function decodeBoolean(value: unknown, path: string): boolean {
   if (typeof value !== "boolean") {
     return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", path, "a boolean", value);
   }
@@ -48,15 +59,8 @@ export const getStorageMemberOpeningsMethod: MethodDescriptor<
   StorageMemberOpenings
 > = {
   name: "getStorageMemberOpenings",
-  encodeRequest: openingsRequest,
-  decodeResponse: (value) => {
-    const row = object(value, "$", ["context", "root", "openings"]);
-    return Object.freeze({
-      context: context(row["context"], "context"),
-      root: registryRoot(row["root"], "root"),
-      openings: Object.freeze(array(row["openings"], "openings", memberOpening)),
-    });
-  },
+  encodeRequest: encodeOpeningsRequest,
+  decodeResponse: (value) => decodeOpeningsResponse(value, QUAD_CAPACITY, memberOpening),
 };
 
 /** Rust `GetStorageMemberRecordsRequest` and `GetStorageMemberRecordsResponse`. */
@@ -95,7 +99,7 @@ export const getStorageRecordPoolMethod: MethodDescriptor<
 > = {
   name: "getStorageRecordPool",
   encodeRequest: (value) => {
-    const wire = openingsRequest(value);
+    const wire = encodeOpeningsRequest(value);
     const openings = toWireInteger(
       BigInt(value.openings),
       "openings",
@@ -111,28 +115,15 @@ export const getStorageRecordPoolMethod: MethodDescriptor<
       );
     return { ...wire, openings };
   },
-  decodeResponse: (value) => {
-    const row = object(value, "$", ["context", "root", "records", "canopy", "subjects"]);
-    const canopy = array(row["canopy"], "canopy", field);
-    const levels = canopyLevels(canopy.length, QUAD_HEIGHT);
-    if (canopy.length !== QUAD_ARITY ** levels)
-      return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", "canopy", "a power of 4", row["canopy"]);
-    const records = servedRecords(row["records"], QUAD_HEIGHT - levels);
-    return Object.freeze({
-      context: context(row["context"], "context"),
-      root: registryRoot(row["root"], "root"),
-      records,
-      canopy: Object.freeze(canopy),
-      subjects: Object.freeze(
-        array(row["subjects"], "subjects", (index, path) =>
-          Number(wireInteger(index, path, 0n, BigInt(MAX_RING_MEMBER_BATCH - 1))),
-        ),
-      ),
-    });
-  },
+  decodeResponse: (value) =>
+    decodeRecordPoolResponse(value, {
+      capacity: QUAD_CAPACITY,
+      height: QUAD_HEIGHT,
+      decodeEntry: (entry, path, levels) => servedMemberRecord(entry, path, levels),
+    }),
 };
 
-function openingsRequest(value: StorageOpeningsRequest): WireObject {
+export function encodeOpeningsRequest(value: StorageOpeningsRequest): WireObject {
   const members: unknown = value.members;
   if (!Array.isArray(members) || members.length < 1 || members.length > MAX_RING_MEMBER_BATCH)
     return schemaFailure(
@@ -148,6 +139,61 @@ function openingsRequest(value: StorageOpeningsRequest): WireObject {
   };
 }
 
+export function decodeOpeningsResponse<T>(
+  value: unknown,
+  capacity: bigint,
+  decodeOpening: (entry: unknown, path: string) => T,
+): Readonly<{ context: indexerTypes.IndexerContext; root: StorageRoot; openings: readonly T[] }> {
+  const row = object(value, "$", ["context", "root", "openings"]);
+  return Object.freeze({
+    context: context(row["context"], "context"),
+    root: registryRoot(row["root"], "root", capacity),
+    openings: Object.freeze(array(row["openings"], "openings", decodeOpening)),
+  });
+}
+
+export function decodeRecordPoolResponse<T>(
+  value: unknown,
+  config: Readonly<{
+    capacity: bigint;
+    height: number;
+    decodeEntry: (entry: unknown, path: string, pathLevels: number) => T;
+  }>,
+): Readonly<{
+  context: indexerTypes.IndexerContext;
+  root: StorageRoot;
+  records: readonly T[];
+  canopy: readonly Bytes32[];
+  subjects: readonly number[];
+}> {
+  const row = object(value, "$", ["context", "root", "records", "canopy", "subjects"]);
+  const canopy = array(row["canopy"], "canopy", field);
+  const levels = canopyLevels(canopy.length, config.height);
+  if (canopy.length !== QUAD_ARITY ** levels)
+    return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", "canopy", "a power of 4", row["canopy"]);
+  const records = array(row["records"], "records", (entry, path) =>
+    config.decodeEntry(entry, path, config.height - levels),
+  );
+  if (records.length > MAX_RING_MEMBER_BATCH)
+    return schemaFailure(
+      "INDEXER_SCHEMA_INVALID_TYPE",
+      "records",
+      `at most ${String(MAX_RING_MEMBER_BATCH)}`,
+      row["records"],
+    );
+  return Object.freeze({
+    context: context(row["context"], "context"),
+    root: registryRoot(row["root"], "root", config.capacity),
+    records: Object.freeze(records),
+    canopy: Object.freeze(canopy),
+    subjects: Object.freeze(
+      array(row["subjects"], "subjects", (index, path) =>
+        Number(wireInteger(index, path, 0n, BigInt(MAX_RING_MEMBER_BATCH - 1))),
+      ),
+    ),
+  });
+}
+
 function memberRecord(value: unknown, path: string): MemberRecord {
   const record = object(value, path, ["member", "next", "lists", "mintPolicy"]);
   return Object.freeze({
@@ -159,7 +205,12 @@ function memberRecord(value: unknown, path: string): MemberRecord {
 }
 
 /** `index` then `levels` levels of 3 siblings, leaf level first. */
-function recordPath(value: unknown, path: string, levels = QUAD_HEIGHT): QuadPath {
+export function decodeQuadPath(
+  value: unknown,
+  path: string,
+  capacity: bigint,
+  levels: number,
+): QuadPath {
   const row = object(value, path, ["index", "siblings"]);
   const siblings = array(row["siblings"], `${path}.siblings`, (level, levelPath) => {
     const hashes = array(level, levelPath, field);
@@ -175,9 +226,13 @@ function recordPath(value: unknown, path: string, levels = QUAD_HEIGHT): QuadPat
       row["siblings"],
     );
   return Object.freeze({
-    index: Number(wireInteger(row["index"], `${path}.index`, 0n, QUAD_CAPACITY - 1n)),
+    index: Number(wireInteger(row["index"], `${path}.index`, 0n, capacity - 1n)),
     siblings: Object.freeze(siblings),
   });
+}
+
+function recordPath(value: unknown, path: string, levels = QUAD_HEIGHT): QuadPath {
+  return decodeQuadPath(value, path, QUAD_CAPACITY, levels);
 }
 
 export function registryRoot(value: unknown, path: string, capacity = QUAD_CAPACITY): StorageRoot {
@@ -191,7 +246,7 @@ export function registryRoot(value: unknown, path: string, capacity = QUAD_CAPAC
 
 function memberOpening(value: unknown, path: string): RingMemberOpening {
   const row = object(value, path, ["present", "record", "path"]);
-  const present = boolean(row["present"], `${path}.present`);
+  const present = decodeBoolean(row["present"], `${path}.present`);
   const record = memberRecord(row["record"], `${path}.record`);
   const proofPath = recordPath(row["path"], `${path}.path`);
   return Object.freeze(
@@ -201,14 +256,16 @@ function memberOpening(value: unknown, path: string): RingMemberOpening {
   );
 }
 
-function servedRecords(value: unknown, levels: number): readonly RingServedRecord[] {
-  const records = array(value, "records", (entry, path) => {
-    const item = object(entry, path, ["record", "path"]);
-    return Object.freeze({
-      record: memberRecord(item["record"], `${path}.record`),
-      path: recordPath(item["path"], `${path}.path`, levels),
-    });
+function servedMemberRecord(entry: unknown, path: string, levels: number): RingServedRecord {
+  const item = object(entry, path, ["record", "path"]);
+  return Object.freeze({
+    record: memberRecord(item["record"], `${path}.record`),
+    path: recordPath(item["path"], `${path}.path`, levels),
   });
+}
+
+function servedRecords(value: unknown, levels: number): readonly RingServedRecord[] {
+  const records = array(value, "records", (entry, path) => servedMemberRecord(entry, path, levels));
   if (records.length > MAX_RING_MEMBER_BATCH)
     return schemaFailure(
       "INDEXER_SCHEMA_INVALID_TYPE",
@@ -301,7 +358,7 @@ function recordWrite(entry: unknown, path: string): RingRecordWriteView {
     mask: u64(item["mask"], `${path}.mask`),
     value: u64(item["value"], `${path}.value`),
     mintPolicy: item["mintPolicy"] == null ? null : decodeMintPolicy(item["mintPolicy"]),
-    exists: boolean(item["exists"], `${path}.exists`),
+    exists: decodeBoolean(item["exists"], `${path}.exists`),
     oldNext: checkedHash(item["oldNext"], `${path}.oldNext`),
     oldLists: u64(item["oldLists"], `${path}.oldLists`),
     oldMintPolicy: decodeMintPolicy(item["oldMintPolicy"]),

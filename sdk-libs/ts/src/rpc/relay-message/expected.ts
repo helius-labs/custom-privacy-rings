@@ -563,9 +563,6 @@ export async function expectedCoSigner(
   });
 }
 
-/** The owner and mint of a dummy slot opening. */
-export const ZERO_ADDRESS = encodeBase58(new Uint8Array(32)) as Address;
-
 export function mismatch(reason: RelayMessageMismatch): RingError {
   return new RingError("RING_RELAY_MESSAGE_INVALID", { details: { mismatch: reason } });
 }

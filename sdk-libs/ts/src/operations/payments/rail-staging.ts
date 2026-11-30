@@ -3,7 +3,7 @@ import { getBase64Decoder } from "@solana/kit";
 
 import { equalBytes, ownerSignerAddresses, addressBytes } from "@heliuslabs/spr/internal";
 import type { PreparedOwnerSignature, WalletKeys } from "@heliuslabs/spr/client";
-import { InstructionTag } from "@heliuslabs/spr/interface";
+import { InstructionTag, type Shape } from "@heliuslabs/spr/interface";
 import type {
   Address,
   Bytes16,
@@ -15,8 +15,19 @@ import { associatedTokenAddress, signerAddress } from "@heliuslabs/spr/internal"
 import type { NullifierKey, ShieldedAddress, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { ExpectedSealed, TokenAccountCreate } from "../../rpc/relay-message.js";
 import { randomBlinding, ShieldedPublicKey, ViewingKey } from "@heliuslabs/spr/keypair";
-import type { AssetRegistry, ProofInputUtxo, WalletUtxo } from "@heliuslabs/spr/transaction";
-import { SppProofInputs, type PreparedTransfer } from "@heliuslabs/spr/transaction";
+import type {
+  AssetRegistry,
+  ProofInputUtxo,
+  ProofOutputUtxo,
+  WalletUtxo,
+} from "@heliuslabs/spr/transaction";
+import {
+  canonicalShape,
+  ConfidentialTransfer,
+  SOL_MINT,
+  SppProofInputs,
+  type PreparedTransfer,
+} from "@heliuslabs/spr/transaction";
 import {
   encodeRelayProofInputs,
   relayLegs,
@@ -66,12 +77,11 @@ import {
   ProgramPlan,
   type ProgramCommitment,
 } from "../workflow/program-commitment.js";
-import type { SealRow } from "../workflow/transfer-plan.js";
+import type { CircuitWidth } from "../workflow/transfer-plan.js";
 import { isSmallOrder } from "../../crypto/keys/x25519.js";
 import type { TransferTags } from "../../state/viewing-history.js";
 import { RingOutputRail, type RingDelivery } from "./output-rail.js";
 import { AnonymousPlan } from "../../protocol/transaction/anonymous-plan.js";
-import { current, type TransferLine } from "./transfer-line.js";
 import type {
   AnonymousTransferClient,
   CustomRingTransferInput,
@@ -82,12 +92,42 @@ import type {
   RingRelayInput,
   RingTransferApproval,
 } from "./transfer-rails.js";
-import { checkCoOwnerKeys, checkZeroKeyInputs, ringSpendAuthority } from "./ring-spend.js";
+import {
+  checkCoOwnerKeys,
+  checkZeroKeyInputs,
+  ringSpendAuthority,
+  ringSpendTransfer,
+} from "./ring-spend.js";
 import { type CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import { defined } from "../../protocol/defined.js";
 const base64 = getBase64Decoder();
 
-export type Owned = TransferLine<CustomRingTransferInput>;
+export type TransferStep =
+  | Readonly<{
+      kind: "send";
+      recipient: ShieldedAddress;
+      asset: Address;
+      amount: bigint;
+      afterBaseOutputs?: number;
+    }>
+  | Readonly<{ kind: "payment"; payment: AnonymousPayment; afterBaseOutputs?: number }>;
+
+export function baseOutputCount(transfer: ConfidentialTransfer): number | undefined {
+  try {
+    const prepared = transfer.prepare();
+    return prepared.outputs.length - prepared.senderOutputCount;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface TransferSteps {
+  readonly outputTreeId?: number;
+  readonly shape?: Shape;
+  readonly outputs: readonly TransferStep[];
+}
+
+export type Owned = CustomRingTransferInput & Readonly<{ steps: TransferSteps }>;
 
 async function preparedOwnerSignature(
   signer: AnonymousSpendSigner,
@@ -233,7 +273,7 @@ export async function stageTransfer(
   checkRingMode(rail, { anonymous, salt, ringProgramId });
   const inProofOwner =
     rail.kind === "confidential" ? inProofOwnerKey(rail.inProofOwner, sender) : undefined;
-  const prepared = current(owner).transfer.prepare();
+  const prepared = prepareOwnerTransfer(owner, withdrawal);
   checkWithdrawalAccounts(prepared, withdrawal);
   checkDepositAccounts(prepared, owner.deposits);
   const hidden =
@@ -593,7 +633,7 @@ type RelayDelivery<Relayed> = Readonly<{
 type RelayFrame<Relayed> = Readonly<{
   quote: RelayQuote;
   nullifierKey: NullifierKey;
-  sealRow?: SealRow;
+  sealRow?: CircuitWidth;
   /** Refusals over the seal, ahead of its wire inputs. */
   deliver(sealed: SealedTransfer, stage: StagedRail): Promise<RelayDelivery<Relayed>>;
   kind: "spend" | "deposit";
@@ -1003,4 +1043,110 @@ function leafIndexOf(input: ProofInputUtxo, notes: readonly WalletUtxo[]): bigin
 
 function ringSalted(ringSalt: Bytes32 | undefined): Readonly<{ ringSalt?: Bytes32 }> {
   return ringSalt === undefined ? {} : { ringSalt };
+}
+
+function prepareBaseTransfer(
+  transfer: ConfidentialTransfer,
+  ringProgramId: Address,
+): PreparedTransfer {
+  const original = transfer.prepare();
+  const previousRing = (original as Readonly<{ ringProgramId?: Address }>).ringProgramId;
+  if (previousRing === ringProgramId) return original;
+  transfer.withRingProgramId(ringProgramId);
+  try {
+    return transfer.prepare();
+  } finally {
+    (
+      transfer as unknown as { withRingProgramId(id: Address | undefined): unknown }
+    ).withRingProgramId(previousRing);
+  }
+}
+
+function prepareOwnerTransfer(
+  owner: Owned,
+  withdrawal: TransactWithdrawal | undefined,
+): PreparedTransfer {
+  const { transfer, ringProgramId, steps } = owner;
+  const base = prepareBaseTransfer(transfer, ringProgramId);
+  if (steps.outputs.length === 0 && steps.outputTreeId === undefined && steps.shape === undefined)
+    return base;
+  const outputTreeId = steps.outputTreeId ?? base.outputTreeId;
+  const isDeposit = base.inputs[0]?.isDummy() === true;
+  const clone = isDeposit
+    ? ConfidentialTransfer.newDeposit(base.owner, outputTreeId, base.payer)
+    : ringSpendTransfer({
+        owner: base.owner,
+        inputs: base.inputs,
+        feePayer: base.payer,
+        compact: base.compactPadding === true,
+      }).withOutputTreeId(outputTreeId);
+  clone.withRingProgramId(ringProgramId);
+  for (const leg of base.interfaceTransfers) {
+    const asset = leg.kind === "sol" ? SOL_MINT : leg.mint;
+    if (leg.isDeposit) {
+      clone.deposit(
+        asset,
+        leg.amount,
+        leg.kind === "sol"
+          ? { kind: "sol", funder: leg.userSolAccount }
+          : {
+              kind: "spl",
+              sourceTokenAccount: leg.tokenAccount,
+              splInterfaceBump: leg.splInterfaceBump,
+            },
+      );
+    } else if (leg.kind === "sol") {
+      clone.withdraw(asset, leg.amount, { kind: "sol", recipient: leg.userSolAccount });
+    } else {
+      if (withdrawal?.kind !== "spl") throw new RingError("RING_SETTLEMENT_ACCOUNTS_INVALID");
+      clone.withdraw(asset, leg.amount, {
+        kind: "spl",
+        recipientTokenAccount: leg.tokenAccount,
+        splTokenInterface: withdrawal.splTokenInterface,
+        splInterfaceBump: leg.splInterfaceBump,
+      });
+    }
+  }
+  const baseOutputs = base.outputs.slice(base.senderOutputCount);
+  const appendBase = (existing: ProofOutputUtxo): void => {
+    const recipient = existing.ownerAddress;
+    if (recipient === undefined) return;
+    if (existing.ringProgramId === undefined)
+      clone.sendDefaultRing(recipient, existing.asset, existing.amount);
+    else clone.sendToRing(recipient, existing.asset, existing.amount, existing.ringProgramId);
+  };
+  let baseIndex = 0;
+  for (const added of steps.outputs) {
+    const before = added.afterBaseOutputs ?? baseOutputs.length;
+    while (baseIndex < before && baseIndex < baseOutputs.length) {
+      const existing = baseOutputs[baseIndex];
+      baseIndex += 1;
+      if (existing !== undefined) appendBase(existing);
+    }
+    if (added.kind === "send") clone.send(added.recipient, added.asset, added.amount);
+    else
+      clone.sendToRing(
+        added.payment.to.recipient,
+        added.payment.asset,
+        added.payment.amount,
+        added.payment.to.ringProgramId,
+      );
+  }
+  while (baseIndex < baseOutputs.length) {
+    const existing = baseOutputs[baseIndex];
+    baseIndex += 1;
+    if (existing !== undefined) appendBase(existing);
+  }
+  if (steps.shape !== undefined) {
+    clone.withShape(steps.shape);
+    return clone.prepare();
+  }
+  const prepared = clone.prepare();
+  const canonical = canonicalShape(base.inputs.length, base.outputs.length);
+  const baseForced =
+    base.shape.inputs !== canonical.inputs || base.shape.outputs !== canonical.outputs;
+  if (!baseForced || (steps.outputs.length > 0 && prepared.outputs.length > base.shape.outputs))
+    return prepared;
+  clone.withShape(base.shape);
+  return clone.prepare();
 }

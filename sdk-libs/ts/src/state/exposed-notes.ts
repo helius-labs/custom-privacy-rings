@@ -1,7 +1,7 @@
 /** Zero-key notes stay readable and recorded, no automatic path spends one. */
 import type { Address } from "@solana/kit";
 
-import { equalBytes } from "@heliuslabs/spr/internal";
+import { equalBytes, poseidon, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import type { Bytes31, Bytes32 } from "@heliuslabs/spr/interface";
 import { NullifierKey } from "@heliuslabs/spr/keypair";
 import type { WalletUtxo } from "@heliuslabs/spr/transaction";
@@ -14,11 +14,39 @@ export interface MintBalance {
   readonly exposedIfSpent: bigint;
 }
 
-const ZERO_NULLIFIER_KEY = NullifierKey.fromSecret(new Uint8Array(31) as Bytes31);
+export function zeroNullifierKey(): NullifierKey {
+  return NullifierKey.fromSecret(new Uint8Array(31) as Bytes31);
+}
+
+const SHARED_ZERO_NULLIFIER_KEY = zeroNullifierKey();
+
+export function isZeroNullifierPk(nullifierPk: Bytes32): boolean {
+  return equalBytes(nullifierPk, ZERO_NULLIFIER_PK);
+}
 
 /** Needs no holder, anyone who knows the opening computes it. */
 export function zeroKeyNullifier(utxoHash: Bytes32, blinding: Bytes32): Bytes32 {
-  return ZERO_NULLIFIER_KEY.nullifier(utxoHash, blinding);
+  return SHARED_ZERO_NULLIFIER_KEY.nullifier(utxoHash, blinding);
+}
+
+export function resolveUtxoNullifier(
+  input: Readonly<{ nullifierPk: Bytes32; utxoHash: Bytes32; blinding: Bytes32 }>,
+  enrolled: NullifierKey,
+): Bytes32;
+export function resolveUtxoNullifier(
+  input: Readonly<{ nullifierPk: Bytes32; utxoHash: Bytes32; blinding: Bytes32 }>,
+  enrolled: (nullifierPk: Bytes32) => Bytes32 | undefined,
+): Bytes32 | undefined;
+export function resolveUtxoNullifier(
+  input: Readonly<{ nullifierPk: Bytes32; utxoHash: Bytes32; blinding: Bytes32 }>,
+  enrolled: NullifierKey | ((nullifierPk: Bytes32) => Bytes32 | undefined),
+): Bytes32 | undefined {
+  if (isZeroNullifierPk(input.nullifierPk)) return zeroKeyNullifier(input.utxoHash, input.blinding);
+  if (typeof enrolled === "function") {
+    const secret = enrolled(input.nullifierPk);
+    return secret === undefined ? undefined : poseidon([input.utxoHash, input.blinding, secret]);
+  }
+  return enrolled.nullifier(input.utxoHash, input.blinding);
 }
 
 export function isZeroKeyNote(

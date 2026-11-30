@@ -2,6 +2,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { describe, expect, it, vi } from "vitest";
 import { initializePoseidon } from "@heliuslabs/spr";
 import {
+  ClientError,
   DEFAULT_INDEXER_POLL_CONFIG,
   type GetByTagsRequest,
   type GetByNullifiersRequest,
@@ -113,7 +114,7 @@ async function complete(
     const scan = full
       ? await sync.fullScanWallet(source.client(), held, RING)
       : await sync.fetchWallet(source.client(), held);
-    await held.absorb(scan);
+    await held.applyScan(scan);
     held = AnonymousWallet.fromJson(held.toJson());
     if (scan.status === "Complete") return held;
   }
@@ -270,14 +271,14 @@ describe("durable recovery", () => {
       const scan = await read();
       expect(scan).toMatchObject({ status: "Complete", targetSlot: null, utxos: [] });
       expect(scan.history).toBe(held.history());
-      await held.absorb(scan);
+      await held.applyScan(scan);
     }
     expect(queries()).toBe(before);
     expect(held.toJson()).toBe(stored);
     // At the stored position no slot lies above it, the ring read sends no request.
     source.finalizedSlot = 100n;
     const ringQueries = source.ringQueries.length;
-    await held.absorb(await sync.fetch(source.client(), held.history()));
+    await held.applyScan(await sync.fetch(source.client(), held.history()));
     expect(source.ringQueries).toHaveLength(ringQueries);
     for (const query of [...source.ringQueries, ...source.spendQueries, ...source.tagQueries]) {
       const slot = query.filters?.slot;
@@ -299,7 +300,7 @@ describe("durable recovery", () => {
     const held = wallet(bob);
     const paused = await sync.fetchWallet(source.client(), held);
     expect(paused).toMatchObject({ status: "Paused", targetSlot: 100n });
-    await held.absorb(paused);
+    await held.applyScan(paused);
     const stored = held.toJson();
     const before = source.ringQueries.length;
     source.finalizedSlot = 99n;
@@ -325,7 +326,7 @@ describe("durable recovery", () => {
     const first = await sync.fetchWallet(source.client(), held);
     expect(first.status).toBe("Paused");
     expect(first.targetSlot).toBe(100n);
-    await held.absorb(first);
+    await held.applyScan(first);
     source.contextSlot = 200n;
     await alice.pay(source.indexer, [{ to: bob.address, amount: 40n }], { slot: 150n });
     const restored = await complete(sync, source, AnonymousWallet.fromJson(held.toJson()));
@@ -350,7 +351,7 @@ describe("durable recovery", () => {
     const sync = AnonymousSync.create(bob.keys, ASSETS).withScanLimits({ maxPages: 1 });
     const scan = await sync.fetchWallet(source.client(), held);
     await held.takeRequestTag(bob.keys);
-    await expect(held.absorb(scan)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
+    await expect(held.applyScan(scan)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
     expect(held.recoveryCoverage().status).toBe("Complete");
     expect(held.history().current().request.next).toBe(1n);
   });
@@ -366,7 +367,7 @@ describe("durable recovery", () => {
       maxPages: 1,
     });
     const held = wallet(bob);
-    await held.absorb(await sync.fetchWallet(source.client(), held));
+    await held.applyScan(await sync.fetchWallet(source.client(), held));
     expect(held.recoveryCoverage().status).toBe("Paused");
     const document = held.toJson();
     await expect(held.takeRequestTag(bob.keys)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
@@ -389,8 +390,8 @@ describe("durable recovery", () => {
     const held = wallet(bob);
     const sync = AnonymousSync.create(bob.keys, ASSETS).withScanLimits({ maxPages: 1 });
     const scan = await sync.fetchWallet(source.client(), held);
-    await expect(wallet(bob).absorb(scan)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
-    await held.absorb(scan);
+    await expect(wallet(bob).applyScan(scan)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
+    await held.applyScan(scan);
     const document = held.toJson();
     await expect(sync.withFullRescan().fetchWallet(source.client(), held)).rejects.toThrow(
       "RING_SCAN_HISTORY_CHANGED",
@@ -412,7 +413,7 @@ describe("durable recovery", () => {
     });
     const held = wallet(bob);
     for (let attempt = 0; held.notes().length === 0 && attempt < 10; attempt++)
-      await held.absorb(await sync.fetchWallet(source.client(), held));
+      await held.applyScan(await sync.fetchWallet(source.client(), held));
     expect(held.notes()).toHaveLength(1);
     const select = (stored: AnonymousWallet) =>
       selectRingInputs({
@@ -486,7 +487,7 @@ describe("durable recovery", () => {
       const scan = await sync.fullScanWallet(source.client(), held, RING);
       count = scan.auditorRecovery.unopenedCount;
       expect(scan.auditorRecovery.unopened.length).toBeLessThanOrEqual(RECOVERY_DIAGNOSTIC_SAMPLES);
-      await held.absorb(scan);
+      await held.applyScan(scan);
       const session = held._recoveryState().session;
       expect(session?.queue ?? []).toEqual([]);
       expect(session?.checked ?? []).toEqual([]);
@@ -543,7 +544,7 @@ describe("durable recovery", () => {
     const held = wallet(bob);
     const scan = await sync.fetchWallet(source.client(), held);
     expect(scan.status).toBe("Complete");
-    await held.absorb(scan);
+    await held.applyScan(scan);
     const restored = AnonymousWallet.fromJson(held.toJson());
     expect(restored._recoveryMinimumSlot()).toBe(200n);
     expect(JSON.parse(restored.toJson()).recoveryFloor).toBe("200");
@@ -594,7 +595,7 @@ describe("durable recovery", () => {
       maxPages: 1,
     });
     const held = wallet(bob);
-    await held.absorb(await sync.fetchWallet(source.client(), held));
+    await held.applyScan(await sync.fetchWallet(source.client(), held));
     const base = JSON.parse(held.toJson()) as {
       recovery: Record<string, unknown> & {
         tasks: Record<string, unknown>[];
@@ -637,5 +638,78 @@ describe("durable recovery", () => {
     expect(() => AnonymousWallet.fromJson(JSON.stringify(withExtraActive))).toThrow(
       "RING_WALLET_DOCUMENT",
     );
+  });
+
+  it("enforces maxPages across response-too-large halving retries on discovery and spend pages", async () => {
+    const tooLarge = (method: string) =>
+      new ClientError("CLIENT_INDEXER_RESPONSE_TOO_LARGE", { details: { method } });
+
+    const discoverySource = new RecoverySource();
+    const bob = new ScanWallet(2);
+    const discoveryBase = discoverySource.client();
+    const discoveryClient: AnonymousSyncClient = {
+      ...discoveryBase,
+      getShieldedTransactionsByTags: async (request) => {
+        discoverySource.ringQueries.push(request);
+        throw tooLarge("getShieldedTransactionsByTags");
+      },
+    };
+    const heldDiscovery = wallet(bob);
+    const first = await AnonymousSync.create(bob.keys, ASSETS)
+      .withScanLimits({ pageSize: 16, maxPages: 3 })
+      .fetchWallet(discoveryClient, heldDiscovery);
+    expect(first).toMatchObject({ status: "Paused", pauseReason: "pageBudget" });
+    expect(discoverySource.tagQueries).toHaveLength(1);
+    expect(discoverySource.ringQueries.map((query) => query.limit)).toEqual([16, 8]);
+    await heldDiscovery.applyScan(first);
+    const reloaded = AnonymousWallet.fromJson(heldDiscovery.toJson());
+    expect(reloaded._recoveryState().session?.tasks[0]?.limit).toBe(4);
+
+    const second = await AnonymousSync.create(bob.keys, ASSETS)
+      .withScanLimits({ pageSize: 16, maxPages: 2 })
+      .fetchWallet(discoveryClient, reloaded);
+    expect(second).toMatchObject({ status: "Paused", pauseReason: "pageBudget" });
+    expect(discoverySource.ringQueries.map((query) => query.limit)).toEqual([16, 8, 4, 2]);
+    await reloaded.applyScan(second);
+    expect(reloaded._recoveryState().session?.tasks[0]?.limit).toBe(1);
+
+    await expect(
+      AnonymousSync.create(bob.keys, ASSETS)
+        .withScanLimits({ pageSize: 16, maxPages: 2 })
+        .fetchWallet(discoveryClient, reloaded),
+    ).rejects.toMatchObject({ code: "CLIENT_INDEXER_RESPONSE_TOO_LARGE" });
+    expect(discoverySource.ringQueries.map((query) => query.limit)).toEqual([16, 8, 4, 2, 1]);
+
+    const spendSource = new RecoverySource();
+    const alice = new ScanWallet(1);
+    await alice.pay(spendSource.indexer, [{ to: bob.address, amount: 7n }], { slot: 10n });
+    const spendBase = spendSource.client();
+    const spendClient: AnonymousSyncClient = {
+      ...spendBase,
+      getShieldedTransactionsByNullifiers: async (request) => {
+        spendSource.spendQueries.push(request);
+        throw tooLarge("getShieldedTransactionsByNullifiers");
+      },
+    };
+    const spendSync = AnonymousSync.create(bob.keys, ASSETS).withScanLimits({
+      pageSize: 8,
+      maxPages: 2,
+    });
+    const heldSpend = wallet(bob);
+    const afterDiscovery = await spendSync.fetchWallet(spendClient, heldSpend);
+    expect(afterDiscovery).toMatchObject({ status: "Paused", pauseReason: "pageBudget" });
+    expect(spendSource.spendQueries).toEqual([]);
+    await heldSpend.applyScan(afterDiscovery);
+
+    const spendPaused = await spendSync.fetchWallet(spendClient, heldSpend);
+    expect(spendPaused).toMatchObject({ status: "Paused", pauseReason: "pageBudget" });
+    expect(spendSource.spendQueries.map((query) => query.limit)).toEqual([8, 4]);
+    await heldSpend.applyScan(spendPaused);
+    expect(heldSpend._recoveryState().session?.active?.limit).toBe(2);
+
+    await expect(spendSync.fetchWallet(spendClient, heldSpend)).rejects.toMatchObject({
+      code: "CLIENT_INDEXER_RESPONSE_TOO_LARGE",
+    });
+    expect(spendSource.spendQueries.map((query) => query.limit)).toEqual([8, 4, 2, 1]);
   });
 });

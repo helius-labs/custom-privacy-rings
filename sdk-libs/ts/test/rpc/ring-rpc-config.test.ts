@@ -108,3 +108,43 @@ describe("RingRpc gateway URL", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+describe("RingRpc timeouts and role views", () => {
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "rejects invalid timeoutMs and proveTimeoutMs (%s)",
+    (bad) => {
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      expect(() => new RingRpc("https://ring.example", { fetch, timeoutMs: bad })).toThrow(
+        expect.objectContaining({ code, details: { field: "timeoutMs" } }),
+      );
+      expect(() => new RingRpc("https://ring.example", { fetch, proveTimeoutMs: bad })).toThrow(
+        expect.objectContaining({ code, details: { field: "proveTimeoutMs" } }),
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("exposes frozen cached role-scoped sub-views", () => {
+    const rpc = new RingRpc("https://ring.example", {
+      fetch: vi.fn<typeof globalThis.fetch>(),
+      timeoutMs: 10_000,
+      proveTimeoutMs: 180_000,
+    });
+    for (const view of [
+      rpc.wallet,
+      rpc.relayer,
+      rpc.cosigner,
+      rpc.auditor,
+      rpc.delegate,
+      rpc.admin,
+    ]) {
+      expect(Object.isFrozen(view)).toBe(true);
+    }
+    expect(rpc.wallet).toBe(rpc.wallet);
+    expect(rpc.relayer).toBe(rpc.relayer);
+    expect(rpc.cosigner).toBe(rpc.cosigner);
+    expect(rpc.auditor).toBe(rpc.auditor);
+    expect(rpc.delegate).toBe(rpc.delegate);
+    expect(rpc.admin).toBe(rpc.admin);
+  });
+});

@@ -7,12 +7,8 @@ import {
   solanaOwnerIdentity,
 } from "@heliuslabs/spr/internal";
 import {
-  encodeRingTransactInstructionData,
-  type RingCircuitId,
-  type RingTransactInstructionData,
-} from "../proof/circuit.js";
-import {
   InterfaceError,
+  encodeTransactInstructionData,
   externalDataHash,
   InstructionTag,
   MAX_CACHE_WRITES,
@@ -27,6 +23,7 @@ import type {
   Bytes64,
   Bytes128,
   CacheAccess,
+  CircuitId,
   InterfaceTransfer,
   MessageData,
   TransactInstructionData,
@@ -407,7 +404,7 @@ export const RingTransactData = Object.freeze({
   },
 
   /** The SPP selector of the data's shape and rail. */
-  circuit(data: RingTransactData): RingCircuitId {
+  circuit(data: RingTransactData): CircuitId {
     return circuitId(data);
   },
 
@@ -449,7 +446,7 @@ export const RingTransactData = Object.freeze({
   },
 
   /** The SPP data the program forwards, `b` decompressed for SPP's verifier. */
-  expand(data: RingTransactData, config: RingTransactConfig): RingTransactInstructionData {
+  expand(data: RingTransactData, config: RingTransactConfig): TransactInstructionData {
     let b: Bytes128;
     try {
       b = decompressG2(data.sppProof.slice(32, 96) as Bytes64);
@@ -467,7 +464,7 @@ export const RingTransactData = Object.freeze({
   },
 
   sppInstructionData(data: RingTransactData, config: RingTransactConfig): Uint8Array {
-    const expanded = encodeRingTransactInstructionData(RingTransactData.expand(data, config));
+    const expanded = encodeTransactInstructionData(RingTransactData.expand(data, config));
     const out = new Uint8Array(1 + expanded.length);
     out[0] = railSppTag(data.rail);
     out.set(expanded, 1);
@@ -476,7 +473,7 @@ export const RingTransactData = Object.freeze({
 
   /** The tag and expansion's length, Rust `spp_instruction_data_under`, every proof field is fixed width. */
   sppDataLength(data: RingTransactData, config: RingTransactConfig): number {
-    return 1 + encodeRingTransactInstructionData(transactIxData(data, config, ZERO_PROOF)).length;
+    return 1 + encodeTransactInstructionData(transactIxData(data, config, ZERO_PROOF)).length;
   },
 
   /** The external data hash the SPP proof binds, computable before either proof exists. */
@@ -1128,7 +1125,7 @@ function checkFrameFlags(flags: FrameFlags, rail: RingRail): void {
     throw invalid("FlagNotAllowed");
 }
 
-function circuitId(data: RingTransactData): RingCircuitId {
+function circuitId(data: RingTransactData): CircuitId {
   const { anonymous, inProofOwner, extensions } = data;
   const shape = { inputs: data.nIn, outputs: data.nOut, publicAssetSlots: N_PUBLIC_SLOTS };
   const cache = extensions.cache;
@@ -1137,7 +1134,7 @@ function circuitId(data: RingTransactData): RingCircuitId {
       bsb22Commitment: Object.freeze({ commitment, commitmentPok }),
       ...defined({ defaultOwnerTag }),
     });
-  const anonymousCircuit = (data_: ReturnType<typeof proofData>): RingCircuitId =>
+  const anonymousCircuit = (data_: ReturnType<typeof proofData>): CircuitId =>
     Object.freeze(
       cache === undefined
         ? { kind: "anonymousRingEddsa" as const, ...shape, proofData: data_ }
@@ -1173,7 +1170,7 @@ function transactIxData(
   data: RingTransactData,
   config: RingTransactConfig,
   proof: TransactInstructionData["proof"],
-): RingTransactInstructionData {
+): TransactInstructionData {
   const auditor = config.auditorPubkey;
   if (!(auditor instanceof Uint8Array) || auditor.length !== 33)
     throw invalid("InvalidAuditorPubkey");

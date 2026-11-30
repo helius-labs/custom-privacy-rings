@@ -30,8 +30,7 @@ import {
 } from "../../../src/operations/payments/anonymous.js";
 import { ringSpendTransfer } from "../../../src/operations/payments/ring-spend.js";
 import {
-  CustomRingTransfer,
-  type AnonymousTransfer,
+  RingTransfer,
   type PreparedRingRelay,
 } from "../../../src/operations/payments/transfer-rails.js";
 import { publishedOutputs } from "../../../src/operations/payments/output-rail.js";
@@ -181,18 +180,21 @@ function railOf(
   fixture: Fixture,
   signing: SigningKey,
   notes: readonly ProofInputUtxo[],
-): AnonymousTransfer {
+): RingTransfer<"anonymous"> {
   const sender = ShieldedKeypair.fromKeypair(signing);
-  return CustomRingTransfer.new({
-    ringProgramId: fixture.ringProgramId,
-    keys: walletKeys(sender),
-    transfer: ringSpendTransfer({
-      owner: sender.shieldedAddress(),
-      inputs: notes,
-      feePayer: fixture.authority,
-    }),
-    assets,
-  }).withAnonymousSigner(signingKeySpendSigner(signing));
+  return RingTransfer.anonymous(
+    {
+      ringProgramId: fixture.ringProgramId,
+      keys: walletKeys(sender),
+      transfer: ringSpendTransfer({
+        owner: sender.shieldedAddress(),
+        inputs: notes,
+        feePayer: fixture.authority,
+      }),
+      assets,
+    },
+    signingKeySpendSigner(signing),
+  );
 }
 
 /** A data payment asks its recipient, the hidden sender stays out of the terms. */
@@ -438,7 +440,7 @@ describe("relay transfer terms", () => {
         inputs: notes,
         feePayer: fixture.authority,
       });
-      const confidential = CustomRingTransfer.new({
+      const confidential = RingTransfer.confidential({
         ringProgramId: fixture.ringProgramId,
         keys: walletKeys(sender),
         transfer,
@@ -495,7 +497,7 @@ describe("relay transfer terms", () => {
         });
         const deposit = { kind: "sol", funder } as const;
         transfer.deposit(SOL_MINT, 3n, deposit);
-        const ring = CustomRingTransfer.new({
+        const ring = RingTransfer.confidential({
           ringProgramId: fixture.ringProgramId,
           keys: walletKeys(sender),
           transfer,

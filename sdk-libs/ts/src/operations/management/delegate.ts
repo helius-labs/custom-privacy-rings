@@ -36,13 +36,13 @@ import {
 
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import {
-  DelegateTransfer,
+  RingTransfer,
   type DelegateOutput,
   type DelegateTransferClient,
   type DelegateWithdrawal,
   type RingTransferApproval,
 } from "../payments/transfer-rails.js";
-import { standIn } from "../payments/ring-spend.js";
+import { placeholderInput } from "../payments/ring-spend.js";
 import { type CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import {
   ringIntentMismatch,
@@ -324,7 +324,7 @@ async function buildDelegateTransaction(
       throw ringIntentMismatch("retryIntent");
     retry.intent = planned;
     spender = delegateProofs(source, owner);
-    const transfer = DelegateTransfer.new({
+    const transfer = RingTransfer.delegate({
       ringProgramId: move.ringProgramId,
       delegate: intent.delegate,
       payer: move.feePayer,
@@ -356,7 +356,7 @@ async function buildDelegateTransaction(
           checkPreparedTransfer(
             {
               ...prepared,
-              inputs: prepared.inputs.map((spent) => standIn(spent, owner)),
+              inputs: prepared.inputs.map((spent) => placeholderInput(spent, owner)),
             },
             intent,
             ringIntentMismatch,

@@ -57,7 +57,7 @@ export interface RingSealedKeyEntry {
 }
 
 /** The key `member` enrolled, refused unless its applied row binds the served seal. */
-export function fetchRingSealedKey(
+export function fetchEncryptedNullifierKey(
   input: Readonly<{ client: RingSealedKeyClient; ringProgramId: Address; member: Bytes32 }>,
   context?: RequestContext,
 ): Promise<RingSealedKeyEntry> {
@@ -92,8 +92,11 @@ export function fetchRingSealedKey(
   );
 }
 
-export function openRingSealedKey(entry: RingSealedKeyEntry, auditor: X25519Keypair): NullifierKey {
-  return withOpenedKey(entry.sealed, auditor, (secret, salt) => {
+export function decryptNullifierKey(
+  entry: RingSealedKeyEntry,
+  auditor: X25519Keypair,
+): NullifierKey {
+  return withDecryptedKey(entry.sealed, auditor, (secret, salt) => {
     checkedSalt(salt, entry.record);
     const key = NullifierKey.fromSecret(secret);
     if (equalBytes(key.publicKey(), entry.record.nullifierPk)) return key;
@@ -103,21 +106,21 @@ export function openRingSealedKey(entry: RingSealedKeyEntry, auditor: X25519Keyp
 }
 
 /** `(ephemeral, auditor)` fixes the keystream, the ephemeral scalar is never taken from a caller. */
-export function sealNullifierKey(
+export function encryptNullifierKey(
   nullifierKey: NullifierKey,
   listSalt: Bytes32,
   auditorPublicKey: X25519PublicKey,
 ): NullifierKeyEnvelope {
   const ephemeral = X25519Keypair.generate();
   try {
-    return sealNullifierKeyWith(ephemeral, nullifierKey, listSalt, auditorPublicKey);
+    return encryptNullifierKeyWith(ephemeral, nullifierKey, listSalt, auditorPublicKey);
   } finally {
     ephemeral.destroy();
   }
 }
 
 /** @internal Bytes 0 and 32 of the plaintext are the pads the circuit pins. */
-export function sealNullifierKeyWith(
+export function encryptNullifierKeyWith(
   ephemeral: X25519Keypair,
   nullifierKey: NullifierKey,
   listSalt: Bytes32,
@@ -147,8 +150,8 @@ export function sealNullifierKeyWith(
   }
 }
 
-export function openListSalt(entry: RingSealedKeyEntry, auditor: X25519Keypair): Bytes32 {
-  return withOpenedKey(
+export function decryptListSalt(entry: RingSealedKeyEntry, auditor: X25519Keypair): Bytes32 {
+  return withDecryptedKey(
     entry.sealed,
     auditor,
     (_, salt) => checkedSalt(salt, entry.record).slice() as Bytes32,
@@ -161,7 +164,7 @@ function checkedSalt(salt: Bytes32, record: TrackingRecord): Bytes32 {
   return salt;
 }
 
-function withOpenedKey<T>(
+function withDecryptedKey<T>(
   sealed: SealedNullifierKey,
   auditor: X25519Keypair,
   read: (secret: Bytes31, salt: Bytes32) => T,

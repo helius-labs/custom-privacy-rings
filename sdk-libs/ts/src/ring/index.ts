@@ -132,10 +132,10 @@ export { readMemberRecords } from "../rpc/registered-record.js";
 export type { RingRecordReadClient } from "../rpc/registered-record.js";
 export { NF_KEY_ENC_INFO } from "../crypto/audit/audit.js";
 export {
-  fetchRingSealedKey,
-  openListSalt,
-  openRingSealedKey,
-  sealNullifierKey,
+  decryptListSalt,
+  decryptNullifierKey,
+  encryptNullifierKey,
+  fetchEncryptedNullifierKey,
 } from "../operations/management/register-key.js";
 export type {
   NullifierKeyEnvelope,
@@ -154,6 +154,7 @@ export type {
   PreparedRingDepositRelay,
   ProvenRingDeposit,
   RingDepositClient,
+  RingDepositEntry,
   RingDepositParams,
   RingDepositRecipient,
   RingDepositRelayParams,
@@ -164,11 +165,11 @@ export {
   signingKeySpendSigner,
 } from "../operations/payments/anonymous.js";
 export {
+  RingViewingKeyEntry,
   StreamCounter,
   TAG_WINDOW,
   TransferTags,
   ViewingHistory,
-  ViewingKeyEntry,
 } from "../state/viewing-history.js";
 export type { AdvancedTag, RingPosition } from "../state/viewing-history.js";
 export { AnonymousWallet } from "../state/anonymous-wallet.js";
@@ -221,12 +222,7 @@ export type {
   NoteData,
   OwnerExposure,
 } from "../operations/payments/anonymous.js";
-export {
-  AnonymousTransfer,
-  CustomRingTransfer,
-  DelegateTransfer,
-  PublicOwnerTransfer,
-} from "../operations/payments/transfer-rails.js";
+export { RingTransfer } from "../operations/payments/transfer-rails.js";
 export type {
   AnonymousTransferClient,
   CustomRingTransferClient,
@@ -239,8 +235,10 @@ export type {
   PublicOwnerTransferClient,
   ReadCache,
   RingRelayInput,
+  RingTransferClients,
+  RingTransferMode,
 } from "../operations/payments/transfer-rails.js";
-export type { SealRow } from "../operations/workflow/transfer-plan.js";
+export type { CircuitWidth } from "../operations/workflow/transfer-plan.js";
 export {
   OwnerApproval,
   PendingRelaySignature,
@@ -430,8 +428,8 @@ export {
   auditRingTransaction,
   auditedUtxos,
   auditorMessage,
+  decryptRingTransfer,
   knownUtxoHash,
-  openRingTransfer,
   openedUtxo,
   resolveKnownUtxo,
   resolveRingOwners,
@@ -448,8 +446,8 @@ export type {
   AuditedUtxo,
   CreatedRingUtxo,
   InputOpening,
-  KnownNote,
   KnownUtxo,
+  KnownUtxoEntry,
   KnownUtxoIndexOptions,
   KnownUtxos,
   NullifierSecrets,
@@ -468,7 +466,7 @@ export type { OwnerNullifierKey, RegisteredKeysClient } from "../operations/audi
 export {
   auditRingMerges,
   classifyMergeNullifier,
-  openRingMerge,
+  decryptRingMerge,
 } from "../operations/audit/audit-merge.js";
 export type {
   MergeNullifierClass,
@@ -479,12 +477,12 @@ export type {
 } from "../operations/audit/audit-merge.js";
 export {
   decodeRingMergeRequest,
+  decryptMergeRecord,
   encodeRingMergeRequest,
+  encryptMergeRecord,
   forwardedMergeData,
   mergePublicInputElements,
   mergePublicInputHash,
-  openMergeRecord,
-  sealMergeRecord,
   sppMergeBody,
 } from "../crypto/audit/merge-disclosure.js";
 export type {
@@ -576,14 +574,19 @@ export type {
   DecryptedRingTransactionsPage,
   DecryptedRingWithdrawal,
   RingActivation,
+  RingAdminRpc,
   RingAuditedUtxo,
   RingAuditedUtxosPage,
   RingAuditorKey,
+  RingAuditorRpc,
+  RingCoSignerRpc,
+  RingDelegateRpc,
   RingKeyMode,
   RingPagedRead,
   RingReaderGrantMode,
   RingReadSigner,
   RingReadTarget,
+  RingRelayerRpc,
   RingRpcHealth,
   RingRpcOptions,
   RingState,
@@ -595,8 +598,9 @@ export type {
   RingWalletActivity,
   RingWalletActivityPage,
   RingWalletBalance,
-  RingWalletNote,
-  RingWalletNoteStatus,
+  RingWalletRpc,
+  RingWalletUtxo,
+  RingWalletUtxoStatus,
   RingWalletStatusPage,
   RingWalletStatusQuery,
   RingWalletEnrollment,
@@ -707,7 +711,7 @@ export {
 } from "../operations/workflow/address-ceiling.js";
 export type { RingListSalt } from "../protocol/membership/policy.js";
 export type { RingPublicSpend } from "../operations/payments/transfer.js";
-export type { RingMergeSealer } from "../crypto/audit/merge-disclosure.js";
+export type { RingMergeEncryptor } from "../crypto/audit/merge-disclosure.js";
 export {
   isZeroKeyNote,
   mintBalances,
@@ -723,7 +727,7 @@ export {
   type RingRecipientClient,
   type TrackingRoot,
 } from "../rpc/tracking-resolver.js";
-export { sealViewingKey } from "../protocol/indexer/tracking-codec.js";
+export { verifyViewingKeyHash } from "../protocol/indexer/tracking-codec.js";
 export type {
   ServedTrackingOpening,
   TrackingOpenings,

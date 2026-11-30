@@ -20,6 +20,7 @@ import {
   meta,
   signerAddress,
   solanaOwnerIdentity,
+  SYSTEM_PROGRAM,
   treeAddress,
   ZERO_32,
   type SettlementTransfer,
@@ -37,14 +38,13 @@ import type {
   Address,
   Bytes32,
   RequestContext,
+  TransactInstructionData,
   TransactWithdrawal,
 } from "@heliuslabs/spr/interface";
-import type { RingTransactInstructionData } from "../../protocol/proof/circuit.js";
 import type { ProvenAnonymousRingTransact } from "../../rpc/ports.js";
 import type { ShieldedAddress } from "@heliuslabs/spr/keypair";
 import {
   withdrawalLeg,
-  ZERO_ADDRESS,
   type PublicLeg,
   type RelayFunderTerms,
   type RelayTransferTerms,
@@ -116,7 +116,7 @@ import {
 } from "../payments/output-rail.js";
 import {
   ringTransferStatement,
-  signerBinding,
+  signerCommitment,
   transferStatementHash,
 } from "../../protocol/proof/statement.js";
 import {
@@ -147,9 +147,9 @@ import {
   NO_RECORD_POOLS,
   planTransfer,
   planTransferAt,
+  type CircuitWidth,
   type PlanFrame,
   type PlannedTransfer,
-  type SealRow,
 } from "./transfer-plan.js";
 import { defined } from "../../protocol/defined.js";
 import type { RelayLegAccounts } from "../../protocol/ring-rpc/relay-proof-inputs.js";
@@ -473,9 +473,9 @@ function sealedSlots(sealed: SealedTransfer): readonly Readonly<{
           ...(owner === undefined || output.isDummy()
             ? {
                 slot,
-                owner: ZERO_ADDRESS,
+                owner: SYSTEM_PROGRAM,
                 nullifierPk: ZERO_32,
-                mint: ZERO_ADDRESS,
+                mint: SYSTEM_PROGRAM,
                 amount: 0n,
                 blinding: output.blinding,
                 treeId: proofInputs.outputTreeId,
@@ -637,7 +637,7 @@ export function sealRelayedTransfer(
     staged: Omit<StagedTransfer, "spend"> &
       Readonly<{ spend: Pick<RailSpend, "rail" | "inProofOwner" | "publicOwners"> }>;
     /** The row a Ring RPC reseal refusal names, the owner then signs the new seal. */
-    sealRow?: SealRow;
+    sealRow?: CircuitWidth;
   }>,
 ): SealedTransfer {
   const frame = stagedPlanFrame(input);
@@ -817,7 +817,7 @@ async function assembleStagedTransfer<T>(
         auditorPubkey: auditor.toBytes(),
         sender: statementSender,
         partyIdentities,
-        signers: signerBinding(signers, circuit.class),
+        signers: signerCommitment(signers, circuit.class),
         roots: policyRoots(policy),
         publicAssets: slots.assets,
         publicAmounts: publicAmountFields(slots),
@@ -1151,7 +1151,7 @@ function previewData(
 function provenData(
   input: Readonly<{
     preview: RingTransactData;
-    spp: RingTransactInstructionData;
+    spp: TransactInstructionData;
     privateTxHash: Bytes32;
     publishedInputs: number;
     proof: Uint8Array;

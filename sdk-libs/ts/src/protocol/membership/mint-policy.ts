@@ -1,4 +1,4 @@
-import { bigIntBytes, bytesToBigInt, equalBytes } from "@heliuslabs/spr/internal";
+import { bigIntBytes, bytesToBigInt, equalBytes, U64_MAX } from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 import { RingError } from "../error.js";
 
@@ -56,14 +56,12 @@ export const EMPTY_MINT_POLICY: MintPolicy = Object.freeze({
   limits: EMPTY_ASSET_LIMITS,
 });
 
-const U64_MAX = 0xffff_ffff_ffff_ffffn;
-
 /** Three u64 amounts packed in the same order as Rust `MintPolicy::field`. */
 export function mintPolicyField(policy: MintPolicy): Bytes32 {
   if (
     typeof policy.withdrawalThreshold !== "bigint" ||
     policy.withdrawalThreshold < 0n ||
-    policy.withdrawalThreshold > 0xffff_ffff_ffff_ffffn
+    policy.withdrawalThreshold > U64_MAX
   )
     throw new RingError("RING_MEMBER_REGISTRY_INVALID");
   return packed([policy.threshold, policy.cap, policy.cosignAbove]);

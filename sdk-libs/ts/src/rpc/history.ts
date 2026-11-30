@@ -13,7 +13,7 @@ import { PAGE_LIMIT } from "@heliuslabs/spr/internal";
 import type { RequestContext } from "@heliuslabs/spr/interface";
 import type { IndexedShieldedTransaction } from "@heliuslabs/spr/transaction";
 
-import { rowEventIndex, type RowOrigins } from "../operations/audit/row-origins.js";
+import { rowEventIndex, type EventOrigins } from "../operations/audit/row-origins.js";
 import { RingError } from "../protocol/error.js";
 import type { ConfirmedRingTransaction } from "../protocol/transaction/origin.js";
 
@@ -26,7 +26,8 @@ export interface ScanLimits {
 export const TAGS_PER_REQUEST = Number(PAGE_LIMIT);
 
 const DEFAULT_PAGE_SIZE = 1000;
-const DEFAULT_MAX_PAGES = 32;
+/** Matches Rust `RING_HISTORY_MAX_PAGES`. */
+export const DEFAULT_MAX_PAGES = 4096;
 
 /** The query a cursor belongs to beside its ring. */
 export type HistoryStream = "tags" | "ring";
@@ -181,7 +182,7 @@ export interface RingHistoryReach {
 
 /** A bad row lands in `rows`, a resumed `cursor` takes the same `afterSlot`. */
 export function readRingHistory(
-  input: RingPagesInput & Readonly<{ rows: RowOrigins }>,
+  input: RingPagesInput & Readonly<{ rows: EventOrigins }>,
   visit: (confirmed: ConfirmedRingTransaction, eventIndex: number) => void,
   context: RequestContext | undefined,
 ): Promise<RingHistoryReach> {

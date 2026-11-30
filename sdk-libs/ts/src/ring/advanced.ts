@@ -93,11 +93,11 @@ export type {
 } from "../protocol/codec/audit-stream.js";
 export {
   canonicalViewingKey,
+  decryptOutputSlot,
+  decryptRingDisclosure,
+  encryptOutputSlot,
+  encryptRingDisclosure,
   openExitRecord,
-  openOutputSlot,
-  openRingDisclosure,
-  sealOutputSlot,
-  sealRingDisclosure,
 } from "../crypto/audit/ring-disclosure.js";
 export type {
   OpenedOutput,
@@ -143,7 +143,7 @@ export {
   openRecipientNote,
   ringBlindingSeed,
   ringOutputBlinding,
-  type OpenedRingNote,
+  type DecryptedRingUtxo,
   type RingNoteOwner,
   type RingOutputReader,
 } from "../crypto/derivation/blinding.js";
@@ -165,11 +165,10 @@ export {
   taggedX25519,
 } from "../protocol/transaction/transact.js";
 export {
-  encodeRingTransactInstructionData,
-  type AnonymousRingEddsaCircuit,
-  type RingCircuitId,
-  type RingTransactInstructionData,
-} from "../protocol/proof/circuit.js";
+  encodeTransactInstructionData,
+  type CircuitId,
+  type TransactInstructionData,
+} from "@heliuslabs/spr/interface";
 export type {
   AnonymousProofData,
   AppMessage,
@@ -192,7 +191,7 @@ export {
   registerKeyStatementElements,
   registerKeyStatementHash,
   ringTransferStatement,
-  signerBinding,
+  signerCommitment,
   transferStatementElements,
   transferStatementHash,
 } from "../protocol/proof/statement.js";
@@ -201,7 +200,7 @@ export type {
   PrivateWrites,
   AuditHead,
   RegisterKeyStatement,
-  SignerBinding,
+  SignerCommitment,
   StatementOutput,
   TransferBinding,
   TransferFamily,
@@ -286,7 +285,11 @@ export type {
   SubmitEnrollmentRequest,
 } from "../protocol/ring-rpc/ring-rpc-types.js";
 export { RingMergeSettingsRequest, mergeSettingsAttestation } from "../rpc/ring-rpc.js";
-export { completeRingMerge, nullifierKeyMergeSealer } from "../crypto/audit/merge-disclosure.js";
+export {
+  completeRingMerge,
+  nullifierKeyMergeSealer,
+  type RingMergeEncryptor,
+} from "../crypto/audit/merge-disclosure.js";
 export { seededMergeOutputBlinding } from "../crypto/derivation/merge-seed.js";
 export {
   decodeStorageApplyProofInputs,

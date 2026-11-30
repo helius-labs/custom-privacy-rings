@@ -20,7 +20,14 @@ import { packBytesBe } from "../../crypto/derivation/hasher.js";
 import { domainField, RingDomain } from "../../crypto/derivation/ring-domain.js";
 import { RingError } from "../error.js";
 import type { StorageRegistryRoot } from "../codec/ring-codecs.js";
-import { coveredPaths, foldQuadPath, type PoolSubject, type QuadPath } from "./member-registry.js";
+import {
+  fillRecordPool,
+  verifyIndexedOpening,
+  verifyIndexedPool,
+  type IndexedOpening,
+  type PoolSubject,
+  type QuadPath,
+} from "./member-registry.js";
 import { checkMember, FIELD_MAX } from "./member-opening.js";
 
 export const TRACKING_GRACE_SLOTS = 750n;
@@ -78,9 +85,7 @@ export interface TrackingRecord extends TrackingFields {
 }
 
 /** A member under one root, its row or the low row bracketing its absence. */
-export type TrackingOpening =
-  | Readonly<{ kind: "present"; record: TrackingRecord; path: QuadPath }>
-  | Readonly<{ kind: "absent"; low: TrackingRecord; path: QuadPath }>;
+export type TrackingOpening = IndexedOpening<TrackingRecord>;
 
 export const TRACKING_SENTINEL: TrackingRecord = Object.freeze({
   member: ZERO_32,
@@ -205,21 +210,15 @@ export function verifyTrackingOpening(
   root: Bytes32,
   member: Bytes32,
 ): TrackingRecord | undefined {
-  checkMember(member);
-  const leaf = opening.kind === "present" ? opening.record : opening.low;
-  const held =
-    opening.kind === "present"
-      ? equalBytes(leaf.member, member)
-      : fieldBelow(leaf.member, member) && fieldBelow(member, leaf.next);
-  if (!held) throw invalid("NotBracketed");
-  if (
-    !equalBytes(
-      foldQuadPath(opening.path, trackingRecordHash(leaf), refuse, TRACKING_QUAD_HEIGHT),
-      root,
-    )
-  )
-    throw invalid("RootMismatch");
-  return opening.kind === "present" ? opening.record : undefined;
+  return verifyIndexedOpening({
+    opening,
+    root,
+    member,
+    height: TRACKING_QUAD_HEIGHT,
+    hashRecord: trackingRecordHash,
+    checkMember,
+    refuse,
+  });
 }
 
 /** A leaf the indexer served, its path cut at the canopy. */
@@ -261,75 +260,24 @@ export function verifyTrackingPool(
   }>,
 ): VerifiedTrackingPool {
   const { pool, root, members, openings } = input;
-  if (
-    pool.records.length < 1 ||
-    pool.records.length > openings ||
-    pool.subjects.length !== members.length ||
-    members.length > openings
-  )
-    throw invalid("PoolShape");
-  const fullPaths = coveredPaths(
-    {
-      paths: pool.records.map(({ path }) => path),
-      canopy: pool.canopy,
-      openings,
-      root,
-      height: TRACKING_QUAD_HEIGHT,
-    },
+  const verified = verifyIndexedPool({
+    pool,
+    root,
+    members,
+    openings,
+    height: TRACKING_QUAD_HEIGHT,
+    hashRecord: trackingRecordHash,
+    checkMember,
     refuse,
-  );
-  pool.records.forEach(({ record }, at) => {
-    if (
-      !equalBytes(
-        foldQuadPath(
-          fullPaths[at] as QuadPath,
-          trackingRecordHash(record),
-          refuse,
-          TRACKING_QUAD_HEIGHT,
-        ),
-        root,
-      )
-    )
-      throw invalid("RootMismatch");
+    maxMembers: openings,
   });
-  const rows = members.map((member, subject) => {
-    const at = pool.subjects[subject];
-    const served = at === undefined ? undefined : pool.records[at];
-    const path = at === undefined ? undefined : fullPaths[at];
-    if (served === undefined || path === undefined) throw invalid("SubjectIndex");
-    checkMember(member);
-    if (equalBytes(served.record.member, member)) return served.record;
-    if (!fieldBelow(served.record.member, member) || !fieldBelow(member, served.record.next))
-      throw invalid("NotBracketed");
-    return undefined;
-  });
-  const records = cyclic(pool.records, openings);
   return Object.freeze({
-    records: Object.freeze(records.map(({ record }) => record)),
-    canopy: Object.freeze([...pool.canopy]),
-    paths: Object.freeze(records.map(({ path }) => path)),
-    subjects: Object.freeze(
-      cyclic(
-        members.map((member, index) =>
-          Object.freeze({ member, recordIndex: pool.subjects[index] ?? 0 }),
-        ),
-        openings,
-      ),
+    ...fillRecordPool(pool, members, openings),
+    rows: Object.freeze(
+      verified.map(({ served, present }) => (present ? served.record : undefined)),
     ),
-    rows: Object.freeze(rows),
-    seqs: Object.freeze(
-      members.map((member, subject) => {
-        const served = pool.records[pool.subjects[subject] ?? -1];
-        return served !== undefined && equalBytes(served.record.member, member)
-          ? served.seq
-          : undefined;
-      }),
-    ),
+    seqs: Object.freeze(verified.map(({ served, present }) => (present ? served.seq : undefined))),
   });
-}
-
-function cyclic<T>(values: readonly T[], length: number): readonly T[] {
-  return Array.from({ length }, (_, index) => values[index % values.length] as T);
 }
 
 function trackingFields(fields: TrackingFields): readonly Bytes32[] {
@@ -340,14 +288,6 @@ function trackingFields(fields: TrackingFields): readonly Bytes32[] {
     checkedBytes<Bytes32>(fields.listTag, 32, "list tag"),
     checkedBytes<Bytes32>(fields.viewingHash, 32, "viewing hash"),
   ];
-}
-
-function fieldBelow(left: Bytes32, right: Bytes32): boolean {
-  for (let at = 0; at < 32; at += 1) {
-    const difference = (left[at] ?? 0) - (right[at] ?? 0);
-    if (difference !== 0) return difference < 0;
-  }
-  return false;
 }
 
 function account(data: Uint8Array, discriminator: number, size: number): Reader {

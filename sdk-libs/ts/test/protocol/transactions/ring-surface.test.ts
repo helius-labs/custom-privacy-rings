@@ -49,14 +49,14 @@ describe("relayer-free wallet surface", () => {
       "createRingMergeSubmission",
       "buildRingDelegateTransferTransaction",
       "createRingDelegateSubmission",
-      "CustomRingTransfer",
-      "AnonymousTransfer",
-      "DelegateTransfer",
+      "RingTransfer",
       "RingTransactionSubmission",
       "createKitRingSubmissionTransport",
       "reconcileRingSubmissions",
     ] as const satisfies readonly (keyof typeof entry)[];
     for (const name of direct) expect(typeof entry[name], name).toBe("function");
+    for (const factory of ["confidential", "anonymous", "publicOwner", "delegate"] as const)
+      expect(typeof entry.RingTransfer[factory], factory).toBe("function");
   });
 
   it("leaves no caller tag surface on a transfer", () => {
@@ -71,7 +71,7 @@ describe("relayer-free wallet surface", () => {
 
   it("opens a sealed nullifier key only against its tracking record", () => {
     expect(entry).not.toHaveProperty("openNullifierKey");
-    expect(typeof entry.openRingSealedKey).toBe("function");
+    expect(typeof entry.decryptNullifierKey).toBe("function");
   });
 });
 
@@ -161,9 +161,7 @@ describe("public package surface", () => {
       "ringPolicyAddress",
       "initializeRingInstruction",
       "ringTransactInstruction",
-      "CustomRingTransfer",
-      "AnonymousTransfer",
-      "DelegateTransfer",
+      "RingTransfer",
       "updateRingPolicyInstruction",
       "updateRingAuthorityInstruction",
       "buildRingUpdatePolicyTransaction",
@@ -179,8 +177,8 @@ describe("public package surface", () => {
     expect(client.createCustomRingClient).toBe(root.createCustomRingClient);
     expect(client.ringInputOpening).toBeTypeOf("function");
     expect(keypair.RingAddress).toBeTypeOf("function");
-    expect(advanced.sealRingDisclosure).toBeTypeOf("function");
-    expect(advanced.sealOutputSlot).toBeTypeOf("function");
+    expect(advanced.encryptRingDisclosure).toBeTypeOf("function");
+    expect(advanced.encryptOutputSlot).toBeTypeOf("function");
     expect(advanced.publicMember).toBeTypeOf("function");
     expect(root.publicListKey).toBeTypeOf("function");
     expect(root.delegateNoteKey).toBeTypeOf("function");

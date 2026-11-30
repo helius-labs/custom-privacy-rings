@@ -15,8 +15,7 @@ import {
 } from "../../protocol/proof/transfer-shapes.js";
 import { transferKeyCircuit } from "../../proof/transfer-proof.js";
 
-/** One of the two rows a transfer's counts select between, the frame header's wide flag, Rust `SealRow`. */
-export type SealRow = "narrow" | "wide";
+export type CircuitWidth = "narrow" | "wide";
 
 export const NO_RECORD_POOLS: PolicyPoolCapacity = Object.freeze({
   own: 0,
@@ -45,7 +44,7 @@ export function planTransfer(frame: PlanFrame, pools: PolicyPoolCapacity): Plann
 }
 
 /** The key of `row` whatever the reads, the row a reseal names. */
-export function planTransferAt(frame: PlanFrame, row: SealRow): PlannedTransfer {
+export function planTransferAt(frame: PlanFrame, row: CircuitWidth): PlannedTransfer {
   return keyedPlan(frame, { ...frame.subjects, wide: row === "wide" });
 }
 

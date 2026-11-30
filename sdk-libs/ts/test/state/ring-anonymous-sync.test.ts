@@ -343,12 +343,12 @@ describe("anonymous sync", () => {
       new Wallet({ identity: bob.address, registry: ASSETS }),
       bob.fresh(),
     );
-    await wallet.absorb(held);
-    await wallet.absorb(next);
-    await expect(wallet.absorb(next)).rejects.toThrow("RING_SCAN_CONSUMED");
-    await expect(wallet.absorb({ ...next })).rejects.toThrow("RING_SCAN_CONSUMED");
+    await wallet.applyScan(held);
+    await wallet.applyScan(next);
+    await expect(wallet.applyScan(next)).rejects.toThrow("RING_SCAN_CONSUMED");
+    await expect(wallet.applyScan({ ...next })).rejects.toThrow("RING_SCAN_CONSUMED");
     const repeated = await bob.sync(indexer, wallet.history(), wallet.notes());
-    await wallet.absorb(repeated);
+    await wallet.applyScan(repeated);
     expect(wallet.notes().map((utxo) => [bytesToHex(utxo.outputContext.hash), utxo.spent])).toEqual(
       [
         ...held.utxos.map((utxo) => [bytesToHex(utxo.outputContext.hash), true]),
@@ -430,7 +430,7 @@ describe("anonymous sync", () => {
       new Wallet({ identity: bob.address, registry: ASSETS }),
       bob.fresh(),
     );
-    await wallet.absorb(scan);
+    await wallet.applyScan(scan);
     expect(Object.isFrozen(scan)).toBe(true);
     expect(wallet.pendingClaims().map((pending) => hex2(pending.claimedViewingKey))).toEqual([
       hex2(alice.viewingKey),

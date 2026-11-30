@@ -1,4 +1,5 @@
 import {
+  U64_MAX,
   hashBytes,
   hashChain4,
   checkedBytes,
@@ -70,7 +71,7 @@ export type TransferFamily =
       delegate: boolean;
     }>;
 
-export interface SignerBinding {
+export interface SignerCommitment {
   readonly count: number;
   readonly chain: Bytes32;
 }
@@ -102,7 +103,7 @@ export interface TransferStatement {
   /** The asset of the mint whose permanent delegate signs, absent on every other frame. */
   readonly delegateAsset?: Bytes32;
   /** Default on the in-proof and authority rails and on an empty run. */
-  readonly signers: SignerBinding;
+  readonly signers: SignerCommitment;
   readonly roots: TransferRoots;
   /** SPP's public asset fields, zero past the used slots. */
   readonly publicAssets: readonly Bytes32[];
@@ -243,7 +244,7 @@ export interface TransferBinding {
   /** Zero off the anonymous frame. */
   readonly partyIdentities: readonly Bytes32[];
   /** Default on the in-proof and authority rails. */
-  readonly signers: SignerBinding;
+  readonly signers: SignerCommitment;
   readonly roots: TransferRoots;
   readonly publicAssets: readonly Bytes32[];
   readonly publicAmounts: readonly Bytes32[];
@@ -301,7 +302,7 @@ export function ringTransferStatement(
 }
 
 /** SPP's owner signer run by owner identity deduplicated by first occurrence, wider than `slots` refused, Rust `SignerSet::new`. */
-export function signerBinding(identities: readonly Bytes32[], slots: number): SignerBinding {
+export function signerCommitment(identities: readonly Bytes32[], slots: number): SignerCommitment {
   const unique = identities.filter(
     (identity, index) =>
       identities.findIndex((seen) => bytesKey(seen) === bytesKey(identity)) === index,
@@ -386,7 +387,6 @@ export function registerKeyStatementHash(statement: RegisterKeyStatement): Bytes
 
 const ZERO_FIELD = new Uint8Array(32) as Bytes32;
 const U16_MAX = 0xffffn;
-const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 /** `[CRTX, n0, ring_id, txpk0, txpk1, aud0, aud1, envelope_digest, salt, layout]`. */
 function auditHeadElements(head: AuditHead): readonly Bytes32[] {

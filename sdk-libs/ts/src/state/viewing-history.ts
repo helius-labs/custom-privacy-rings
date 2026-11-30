@@ -93,7 +93,7 @@ export class TransferTags {
   }
 }
 
-export class ViewingKeyEntry {
+export class RingViewingKeyEntry {
   readonly viewingPublicKey: X25519PublicKey;
   readonly createdAt: bigint;
   readonly tx: StreamCounter;
@@ -113,8 +113,8 @@ export class ViewingKeyEntry {
     Object.freeze(this);
   }
 
-  static create(viewingPublicKey: X25519PublicKey, createdAt: bigint): ViewingKeyEntry {
-    return new ViewingKeyEntry({
+  static create(viewingPublicKey: X25519PublicKey, createdAt: bigint): RingViewingKeyEntry {
+    return new RingViewingKeyEntry({
       viewingPublicKey,
       createdAt: checkedI64(createdAt, "createdAt"),
       tx: StreamCounter.EMPTY,
@@ -151,11 +151,11 @@ export class ViewingKeyEntry {
       ringPositions: readonly RingPosition[];
       tagPosition: bigint | null;
     }>,
-  ): ViewingKeyEntry {
+  ): RingViewingKeyEntry {
     const ringPositions = new Map(fields.ringPositions.map((row) => [row.ring, row.afterSlot]));
     if (ringPositions.size !== fields.ringPositions.length)
       throw invalid("ringPositions repeats a ring");
-    return new ViewingKeyEntry({
+    return new RingViewingKeyEntry({
       viewingPublicKey: fields.viewingPublicKey,
       createdAt: checkedI64(fields.createdAt, "createdAt"),
       tx: fields.tx,
@@ -174,33 +174,33 @@ export class ViewingKeyEntry {
   }
 
   /** @internal A tag found at `index` moves its stream's counter past it. */
-  _found(stream: ViewTagStream, index: bigint): ViewingKeyEntry {
+  _found(stream: ViewTagStream, index: bigint): RingViewingKeyEntry {
     return this.#counted(stream, (counter) => counter._found(index));
   }
 
   /** @internal The index `stream` takes and the entry past it. */
-  _minted(stream: ViewTagStream): Readonly<{ index: bigint; entry: ViewingKeyEntry }> {
+  _minted(stream: ViewTagStream): Readonly<{ index: bigint; entry: RingViewingKeyEntry }> {
     const index = this[counterOf(stream)].next;
     return { index, entry: this.#counted(stream, (counter) => counter._minted()) };
   }
 
   /** @internal */
-  _requestsAtLeast(count: bigint): ViewingKeyEntry {
+  _requestsAtLeast(count: bigint): RingViewingKeyEntry {
     return this.#counted("request", (counter) => counter._atLeast(count));
   }
 
   /** @internal */
-  _withRingPosition(ring: Address, afterSlot: bigint | null): ViewingKeyEntry {
-    return new ViewingKeyEntry({
+  _withRingPosition(ring: Address, afterSlot: bigint | null): RingViewingKeyEntry {
+    return new RingViewingKeyEntry({
       ...this.#fields(),
       ringPositions: new Map([...this.#ringPositions, [ring, afterSlot]]),
     });
   }
 
   /** @internal A read behind the stored position covers less, the entry stays as stored. */
-  _withTagPosition(afterSlot: bigint): ViewingKeyEntry {
+  _withTagPosition(afterSlot: bigint): RingViewingKeyEntry {
     if (this.tagPosition !== null && afterSlot < this.tagPosition) return this;
-    return new ViewingKeyEntry({
+    return new RingViewingKeyEntry({
       ...this.#fields(),
       tagPosition: afterSlot,
       tx: this.tx._readThrough(),
@@ -209,7 +209,7 @@ export class ViewingKeyEntry {
   }
 
   /** @internal A lower `next` would issue a tag again. */
-  _progressMatches(stored: ViewingKeyEntry): boolean {
+  _progressMatches(stored: RingViewingKeyEntry): boolean {
     const counters = COUNTERS.every(
       (stream) =>
         this[stream].next >= stored[stream].next &&
@@ -226,8 +226,8 @@ export class ViewingKeyEntry {
   }
 
   /** @internal `read` is the same key after a scan, a ring added since keeps its unread position. */
-  _withScanProgress(read: ViewingKeyEntry): ViewingKeyEntry {
-    return new ViewingKeyEntry({
+  _withScanProgress(read: RingViewingKeyEntry): RingViewingKeyEntry {
+    return new RingViewingKeyEntry({
       ...this.#fields(),
       tx: read.tx._atLeast(this.tx.next),
       request: read.request._atLeast(this.request.next),
@@ -238,9 +238,9 @@ export class ViewingKeyEntry {
   #counted(
     stream: ViewTagStream,
     moved: (counter: StreamCounter) => StreamCounter,
-  ): ViewingKeyEntry {
+  ): RingViewingKeyEntry {
     const counter = counterOf(stream);
-    return new ViewingKeyEntry({ ...this.#fields(), [counter]: moved(this[counter]) });
+    return new RingViewingKeyEntry({ ...this.#fields(), [counter]: moved(this[counter]) });
   }
 
   #fields(): EntryFields {
@@ -272,16 +272,16 @@ export type PendingTag<T> = (keys: RingKeys, context?: RequestContext) => Promis
 
 /** Every retained viewing key, oldest first, the last one current. */
 export class ViewingHistory {
-  readonly entries: readonly ViewingKeyEntry[];
+  readonly entries: readonly RingViewingKeyEntry[];
 
-  private constructor(entries: readonly ViewingKeyEntry[]) {
+  private constructor(entries: readonly RingViewingKeyEntry[]) {
     this.entries = Object.freeze([...entries]);
     Object.freeze(this);
   }
 
   /** A wallet whose one viewing key never paid or was paid. */
   static create(viewingPublicKey: X25519PublicKey, createdAt: bigint): ViewingHistory {
-    return new ViewingHistory([ViewingKeyEntry.create(viewingPublicKey, createdAt)]);
+    return new ViewingHistory([RingViewingKeyEntry.create(viewingPublicKey, createdAt)]);
   }
 
   /** The rotated key becomes current, its next sync reads every ring of the wallet from its start. */
@@ -306,18 +306,18 @@ export class ViewingHistory {
     );
   }
 
-  current(): ViewingKeyEntry {
+  current(): RingViewingKeyEntry {
     const current = this.entries.at(-1);
     // Every constructor and `fromJson` holds at least one entry.
     if (current === undefined) throw invalid("holds no viewing key");
     return current;
   }
 
-  entry(viewingPublicKey: X25519PublicKey): ViewingKeyEntry | undefined {
+  entry(viewingPublicKey: X25519PublicKey): RingViewingKeyEntry | undefined {
     return this.entries.find((entry) => entry.viewingPublicKey.equals(viewingPublicKey));
   }
 
-  withEntry(index: number, entry: ViewingKeyEntry): ViewingHistory {
+  withEntry(index: number, entry: RingViewingKeyEntry): ViewingHistory {
     if (this.entries[index] === undefined) throw invalid("names no viewing key at the index");
     return new ViewingHistory(this.entries.map((held, at) => (at === index ? entry : held)));
   }
@@ -477,7 +477,7 @@ export class ViewingHistory {
   static _fromValue(value: unknown): ViewingHistory {
     const stored = record(value, "history");
     known(stored, "history", ["viewingHistory"]);
-    const entries: ViewingKeyEntry[] = [];
+    const entries: RingViewingKeyEntry[] = [];
     for (const value of list(stored["viewingHistory"], "viewingHistory")) {
       const entry = storedEntry(value);
       const last = entries.at(-1);
@@ -504,15 +504,15 @@ export class ViewingHistory {
     };
   }
 
-  #withCurrent(entry: ViewingKeyEntry): ViewingHistory {
+  #withCurrent(entry: RingViewingKeyEntry): ViewingHistory {
     return this.withEntry(this.entries.length - 1, entry);
   }
 
   /** Every ring the wallet reads is unread under an added key. */
-  #unreadEntry(viewingPublicKey: X25519PublicKey, createdAt: bigint): ViewingKeyEntry {
+  #unreadEntry(viewingPublicKey: X25519PublicKey, createdAt: bigint): RingViewingKeyEntry {
     return this.rings().reduce(
       (entry, ring) => entry._withRingPosition(ring, null),
-      ViewingKeyEntry.create(viewingPublicKey, createdAt),
+      RingViewingKeyEntry.create(viewingPublicKey, createdAt),
     );
   }
 }
@@ -547,7 +547,7 @@ async function derivedTag(
 const I64_MIN = -(1n << 63n);
 const I64_MAX = (1n << 63n) - 1n;
 
-function storedEntry(value: unknown): ViewingKeyEntry {
+function storedEntry(value: unknown): RingViewingKeyEntry {
   const stored = record(value, "entry");
   known(stored, "entry", [
     "viewingPubkey",
@@ -557,7 +557,7 @@ function storedEntry(value: unknown): ViewingKeyEntry {
     "ringPositions",
     "tagPosition",
   ]);
-  return ViewingKeyEntry.restore({
+  return RingViewingKeyEntry.restore({
     viewingPublicKey: storedViewingKey(stored["viewingPubkey"], () =>
       invalid("viewingPubkey holds a key that is not a tagged X25519 key"),
     ),

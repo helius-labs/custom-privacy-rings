@@ -94,7 +94,7 @@ async function syncRing(ring: AnonymousRing, actor: Member): Promise<void> {
     })
     .withHeldNotes(actor.wallet.utxos())
     .fetch(ring.client, actor.document.history());
-  await actor.document.absorb(scan);
+  await actor.document.applyScan(scan);
 }
 
 /** A member whose own deposit funds its hidden identity on the ring. */

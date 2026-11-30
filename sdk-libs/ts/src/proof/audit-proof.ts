@@ -36,7 +36,7 @@ import {
 } from "../protocol/codec/ring-disclosure-layout.js";
 import { compareField } from "../protocol/membership/owner-debits.js";
 import { RingError } from "../protocol/error.js";
-import { sealRingDisclosure, type RingDisclosure } from "../crypto/audit/ring-disclosure.js";
+import { encryptRingDisclosure, type RingDisclosure } from "../crypto/audit/ring-disclosure.js";
 
 import type { PublishedSlot, RingOutputRail } from "../operations/payments/output-rail.js";
 import { defined } from "../protocol/defined.js";
@@ -75,7 +75,7 @@ export function sealAudit(
   const { layout } = input;
   const txViewingSecret = input.rail.txViewingKey.secretBytes();
   try {
-    const sealed = sealRingDisclosure({
+    const sealed = encryptRingDisclosure({
       layout,
       auditorPublicKey: input.auditor,
       salt: input.rail.salt,

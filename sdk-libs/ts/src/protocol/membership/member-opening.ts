@@ -12,6 +12,7 @@ import {
   BN254_SCALAR_ORDER,
   checkedBytes,
   ZERO_32,
+  U64_MAX,
   bigIntBytes,
   bytesToBigInt,
   copy,
@@ -23,10 +24,12 @@ import {
   QUAD_ARITY,
   QUAD_CAPACITY,
   QUAD_HEIGHT,
+  brackets,
   canopyLevels,
   chainLink,
-  coveredPaths,
   foldQuadPath,
+  verifyIndexedOpening,
+  verifyIndexedPool,
   type ApplyProofInputs,
   type MemberRecord,
   type QuadPath,
@@ -51,8 +54,6 @@ export const FIELD_MAX = bigIntBytes(BN254_SCALAR_ORDER - 1n) as Bytes32;
 export const MEMBER_REGISTRY_EMPTY_ROOT = hexToBytes(
   "17202a46b2fa553cc388a3acc58cec7fcf588e5349816f74bf85fa81a3943de2",
 ) as Bytes32;
-
-const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 /** Leaf 0, every member sorts strictly between it and `FIELD_MAX`. */
 export const SENTINEL_RECORD: MemberRecord = Object.freeze({
@@ -121,13 +122,15 @@ export function verifyRecordOpening(
   root: Bytes32,
   member: Bytes32,
 ): MemberRecord | undefined {
-  checkMember(member);
-  const leaf = opening.kind === "present" ? opening.record : opening.low;
-  if (opening.kind === "present" ? !equalBytes(leaf.member, member) : !brackets(leaf, member))
-    invalid("NotBracketed");
-  if (!equalBytes(quadPathRoot(opening.path, memberRecordHash(leaf)), root))
-    invalid("RootMismatch");
-  return opening.kind === "present" ? opening.record : undefined;
+  return verifyIndexedOpening({
+    opening,
+    root,
+    member,
+    height: QUAD_HEIGHT,
+    hashRecord: memberRecordHash,
+    checkMember,
+    refuse: invalid,
+  });
 }
 
 /** A member's record, or the low record bracketing its absence, read under one root, Rust `MemberOpeningRead`. */
@@ -143,6 +146,28 @@ export class MemberOpeningRead {
   static verify(opening: RingMemberOpening, root: Bytes32, member: Bytes32): MemberOpeningRead {
     verifyRecordOpening(opening, root, member);
     return new MemberOpeningRead(opening);
+  }
+
+  static verifyPool(
+    pool: Readonly<{
+      records: readonly RingServedRecord[];
+      canopy: readonly Bytes32[];
+      subjects: readonly number[];
+    }>,
+    root: Bytes32,
+    members: readonly Bytes32[],
+    openings: number,
+  ): readonly MemberOpeningRead[] {
+    return verifyIndexedPool({
+      pool,
+      root,
+      members,
+      openings,
+      height: QUAD_HEIGHT,
+      hashRecord: memberRecordHash,
+      checkMember,
+      refuse: invalid,
+    }).map(({ opening }) => new MemberOpeningRead(opening));
   }
 
   /** `undefined` for an absent member. */
@@ -166,36 +191,7 @@ export function verifyRecordPool(
   members: readonly Bytes32[],
   openings: number,
 ): readonly MemberOpeningRead[] {
-  if (
-    pool.records.length < 1 ||
-    pool.records.length > openings ||
-    pool.subjects.length !== members.length
-  )
-    invalid("PoolShape");
-  const paths = coveredPaths(
-    {
-      paths: pool.records.map(({ path }) => path),
-      canopy: pool.canopy,
-      openings,
-      root,
-      height: QUAD_HEIGHT,
-    },
-    invalid,
-  );
-  pool.records.forEach(({ record }, at) => {
-    if (!equalBytes(quadPathRoot(paths[at] as QuadPath, memberRecordHash(record)), root))
-      invalid("RootMismatch");
-  });
-  return members.map((member, subject) => {
-    const at = pool.subjects[subject];
-    const served = at === undefined ? undefined : pool.records[at];
-    const path = at === undefined ? undefined : paths[at];
-    if (served === undefined || path === undefined) invalid("SubjectIndex");
-    const opening: RingMemberOpening = equalBytes(served.record.member, member)
-      ? { kind: "present", record: served.record, path }
-      : { kind: "absent", low: served.record, path };
-    return MemberOpeningRead.verify(opening, root, member);
-  });
+  return MemberOpeningRead.verifyPool(pool, root, members, openings);
 }
 
 export function recordWriteHash(entry: RecordWrite): Bytes32 {
@@ -349,11 +345,6 @@ function checkEntry(entry: RecordWrite): void {
   checkMember(entry.member);
   checkedU64(entry.mask, "mask");
   if ((checkedU64(entry.value, "value") & ~entry.mask) !== 0n) invalid("ValueOutsideMask");
-}
-
-function brackets(record: MemberRecord, member: Bytes32): boolean {
-  const value = bytesToBigInt(member);
-  return bytesToBigInt(record.member) < value && value < bytesToBigInt(record.next);
 }
 
 function checkedIndex(index: number): void {

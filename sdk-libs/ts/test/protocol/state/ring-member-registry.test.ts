@@ -19,11 +19,11 @@ import { ringPolicyPda } from "../../../src/protocol/pda/index.js";
 import { MEMBER_REGISTRY_EMPTY_ROOT } from "../../../src/protocol/membership/member-opening.js";
 import { memberOfTag } from "../../../src/protocol/membership/policy.js";
 import {
-  fetchRingSealedKey,
-  openRingSealedKey,
-  openListSalt,
-  sealNullifierKey,
-  sealNullifierKeyWith,
+  decryptListSalt,
+  decryptNullifierKey,
+  encryptNullifierKey,
+  encryptNullifierKeyWith,
+  fetchEncryptedNullifierKey,
   type RingSealedKeyEntry,
   type SealedNullifierKey,
 } from "../../../src/operations/management/register-key.js";
@@ -162,7 +162,7 @@ async function ring(who: ReturnType<typeof enrolled>, seal: TrackingSeal | null 
 /** An owner whose applied tracking row binds its sealed key. */
 function enrolled(seed: number) {
   const who = actor(seed);
-  const envelope = sealNullifierKey(who.keypair.nullifierKey(), LIST_SALT, AUDITOR.publicKey());
+  const envelope = encryptNullifierKey(who.keypair.nullifierKey(), LIST_SALT, AUDITOR.publicKey());
   envelope.ephemeralSecret.fill(0);
   const viewingU = who.shielded.viewingPublicKey.u();
   const seal: TrackingSeal = {
@@ -187,15 +187,20 @@ describe("nullifier key envelope", () => {
   it("matches the Rust vector and opens only for the auditor", () => {
     const ephemeral = X25519Keypair.fromBytes(EPHEMERAL_SK);
     const nullifierKey = NullifierKey.fromSecret(NULLIFIER_SECRET as Bytes31);
-    const envelope = sealNullifierKeyWith(ephemeral, nullifierKey, LIST_SALT, AUDITOR.publicKey());
+    const envelope = encryptNullifierKeyWith(
+      ephemeral,
+      nullifierKey,
+      LIST_SALT,
+      AUDITOR.publicKey(),
+    );
     expect(envelope.nullifierPublicKey).toEqual(NULLIFIER_PK);
     expect(envelope.sealed.ephemeralPublicKey.toBytes()).toEqual(EPH_PK);
     expect(envelope.sealed.ciphertext).toEqual(CIPHERTEXT);
     const record = { nullifierPk: NULLIFIER_PK, listTag: listTagOf(LIST_SALT) };
     const opened = (sealed: SealedNullifierKey) =>
-      openRingSealedKey({ sealed, record } as RingSealedKeyEntry, AUDITOR).secretBytes();
+      decryptNullifierKey({ sealed, record } as RingSealedKeyEntry, AUDITOR).secretBytes();
     expect(opened(envelope.sealed)).toEqual(NULLIFIER_SECRET);
-    const fresh = sealNullifierKey(nullifierKey, LIST_SALT, AUDITOR.publicKey());
+    const fresh = encryptNullifierKey(nullifierKey, LIST_SALT, AUDITOR.publicKey());
     expect(fresh.sealed.ciphertext).not.toEqual(CIPHERTEXT);
     expect(opened(fresh.sealed)).toEqual(NULLIFIER_SECRET);
   });
@@ -210,9 +215,13 @@ describe("enrolled keys", () => {
   it("opens an enrolled owner's key for the auditor only", async () => {
     const who = enrolled(11);
     const { client, root } = await ring(who);
-    const entry = await fetchRingSealedKey({ client, ringProgramId: RING, member: who.member });
+    const entry = await fetchEncryptedNullifierKey({
+      client,
+      ringProgramId: RING,
+      member: who.member,
+    });
     expect(entry.root).toEqual(root);
-    expect(openListSalt(entry, AUDITOR)).toEqual(LIST_SALT);
+    expect(decryptListSalt(entry, AUDITOR)).toEqual(LIST_SALT);
     expect(entry.record).toEqual(who.row);
     expect(entry.sealed.ciphertext).toEqual(who.seal.ciphertext);
     expect(entry.sealed.nullifierPk).toEqual(who.row.nullifierPk);
@@ -220,10 +229,10 @@ describe("enrolled keys", () => {
       { registry: TRACKING, members: [who.member], expectedRoot: root },
       expect.anything(),
     );
-    expect(openRingSealedKey(entry, AUDITOR).secretBytes()).toEqual(
+    expect(decryptNullifierKey(entry, AUDITOR).secretBytes()).toEqual(
       who.keypair.nullifierKey().secretBytes(),
     );
-    expect(() => openRingSealedKey(entry, X25519Keypair.generate())).toThrow(
+    expect(() => decryptNullifierKey(entry, X25519Keypair.generate())).toThrow(
       expect.objectContaining({ code: "RING_KEY_ENVELOPE_INVALID" }),
     );
   });
@@ -233,14 +242,14 @@ describe("enrolled keys", () => {
     const other = enrolled(13);
     const read = async (row: TrackingRecord) => {
       const { client } = await ring({ ...who, row });
-      return fetchRingSealedKey({ client, ringProgramId: RING, member: who.member });
+      return fetchEncryptedNullifierKey({ client, ringProgramId: RING, member: who.member });
     };
     const wrongTag = await read({ ...who.row, listTag: listTagOf(new Uint8Array(32) as Bytes32) });
     const wrongKey = await read({ ...who.row, nullifierPk: other.row.nullifierPk });
     const invalid = expect.objectContaining({ code: "RING_KEY_ENVELOPE_INVALID" });
-    expect(() => openListSalt(wrongTag, AUDITOR)).toThrow(invalid);
-    expect(() => openRingSealedKey(wrongTag, AUDITOR)).toThrow(invalid);
-    expect(() => openRingSealedKey(wrongKey, AUDITOR)).toThrow(invalid);
+    expect(() => decryptListSalt(wrongTag, AUDITOR)).toThrow(invalid);
+    expect(() => decryptNullifierKey(wrongTag, AUDITOR)).toThrow(invalid);
+    expect(() => decryptNullifierKey(wrongKey, AUDITOR)).toThrow(invalid);
   });
 
   it("refuses a seal the row does not bind, another owner's seal and an owner with no seal", async () => {
@@ -254,7 +263,7 @@ describe("enrolled keys", () => {
     ]) {
       const { client } = await ring(who, seal);
       await expect(
-        fetchRingSealedKey({ client, ringProgramId: RING, member: who.member }),
+        fetchEncryptedNullifierKey({ client, ringProgramId: RING, member: who.member }),
       ).rejects.toMatchObject({ code: "RING_KEY_NOT_REGISTERED" });
     }
   });
@@ -262,7 +271,7 @@ describe("enrolled keys", () => {
   it("refuses an unenrolled owner proven absent under the root", async () => {
     const { client } = await ring(enrolled(15));
     await expect(
-      fetchRingSealedKey({ client, ringProgramId: RING, member: actor(13).member }),
+      fetchEncryptedNullifierKey({ client, ringProgramId: RING, member: actor(13).member }),
     ).rejects.toMatchObject({ code: "RING_KEY_NOT_REGISTERED" });
   });
 
@@ -280,7 +289,7 @@ describe("enrolled keys", () => {
       },
     };
     await expect(
-      fetchRingSealedKey({ client: tampered, ringProgramId: RING, member: who.member }),
+      fetchEncryptedNullifierKey({ client: tampered, ringProgramId: RING, member: who.member }),
     ).rejects.toMatchObject({ code: "RING_TRACKING_INVALID", details: { reason: "RootMismatch" } });
   });
 });

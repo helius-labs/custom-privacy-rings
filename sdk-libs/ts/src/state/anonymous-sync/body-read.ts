@@ -1,18 +1,12 @@
 import { bytesKey, equalBytes, isZero } from "@heliuslabs/spr/internal";
 import type { Address, Bytes16, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey, ShieldedAddress, ViewingKey } from "@heliuslabs/spr/keypair";
-import type {
-  AssetRegistry,
-  IndexedShieldedTransaction,
-  OutputSlot,
-  ShieldedKeys,
-  Utxo,
-} from "@heliuslabs/spr/transaction";
+import type { IndexedShieldedTransaction, ShieldedKeys } from "@heliuslabs/spr/transaction";
 import { txKeySlotSecret } from "../../crypto/derivation/ring-stream.js";
 import { isSmallOrder, x25519FromU } from "../../crypto/keys/x25519.js";
 import type { ReplyClaim } from "../../protocol/codec/anonymous-delivery.js";
 import { parseAuditorMessage } from "../../crypto/audit/audit.js";
-import { openOutputSlot, openSealedDisclosure } from "../../crypto/audit/ring-disclosure.js";
+import { decryptOutputSlot, openSealedDisclosure } from "../../crypto/audit/ring-disclosure.js";
 import { RecordKind, type OutputRecord } from "../../protocol/codec/audit-stream.js";
 import {
   auditorMessageLen,
@@ -21,32 +15,30 @@ import {
 } from "../../protocol/codec/ring-disclosure-layout.js";
 import { TRANSFER_SHAPES } from "../../protocol/proof/transfer-shapes.js";
 import { ringBodyOutput } from "../../protocol/transaction/output.js";
-import { openRecipientBody } from "../../crypto/derivation/blinding.js";
 import { answered, decoded } from "../batch.js";
 import { registeredMint } from "../../operations/workflow/recover.js";
-import { claimOf, ringDeliveryContext, type RingDeliveryContext } from "../ring-sync.js";
+import {
+  batchRingDeliverySecrets,
+  decryptRingOutputSlot,
+  decryptSlotBody,
+  extractOutputSlots,
+  ringDeliveryContext,
+  withZeroizedSecrets,
+  type OutputSlot,
+  type RebuiltRingOutput,
+  type RingDeliveryContext,
+} from "../shared-output-decrypt.js";
 import type { RingKeys } from "../ring-keys.js";
 import type { AnonymousStream, SentPayment, BodyReads } from "./scan-result.js";
 
 /** A ring body a held key may open, Rust `Body`. */
-export interface Body {
+export interface Body extends OutputSlot {
   readonly tx: IndexedShieldedTransaction;
-  readonly position: number;
-  readonly ciphertext: Uint8Array;
-  readonly reply: Uint8Array;
-  readonly context: RingDeliveryContext;
   readonly found: AnonymousStream;
 }
 
-type Rebuilt = Readonly<{
-  utxo: Utxo;
-  nullifierPublicKey: Bytes32;
-  dataHash?: Bytes32;
-  ringDataHash?: Bytes32;
-}>;
-
 /** A body the reader's own keys rebuilt. */
-interface RebuiltNote extends Rebuilt {
+interface RebuiltNote extends RebuiltRingOutput {
   readonly body: Body;
   readonly claim: ReplyClaim | undefined;
   readonly pending: boolean;
@@ -67,18 +59,16 @@ export class BodyRead {
 
   /** Only a rebuilt commitment counts, the cipher authenticates nothing. */
   recipientBody(body: Body, secret: Bytes32): void {
-    const slot = body.tx.outputSlots[body.position];
-    if (slot === undefined) return;
-    const rebuilt = rebuild(this.#reads.assets, this.#owner, slot, body.context.ring, {
+    const opened = decryptRingOutputSlot(
+      { owner: this.#owner, assets: this.#reads.assets, output: body },
       secret,
-      ciphertext: body.ciphertext,
-    });
-    if (rebuilt === undefined) return;
+    );
+    if (opened === undefined) return;
     // A mint the registry lacks holds the note back, the scan still moves past it.
-    const mint = rebuilt.utxo.asset;
+    const mint = opened.note.utxo.asset;
     const pending = registeredMint(this.#reads.assets, mint) === undefined;
     if (pending) this.unknownMints.push(mint);
-    this.notes.push({ ...rebuilt, body, claim: claimOf(body.reply, secret), pending });
+    this.notes.push({ ...opened.note, body, claim: opened.claim, pending });
   }
 
   /** Rust `Scan::list_sent`, an unverified payment is listed only under the one candidate layout or one naming a held key. */
@@ -136,16 +126,19 @@ export class BodyRead {
     try {
       // The amount sits in the record's head, the same bytes under every form.
       for (const form of recipientBodyForms(parts.body.length)) {
-        record = decoded(() => openOutputSlot(secret, parts.body, form))?.record;
+        record = decoded(() => decryptOutputSlot(secret, parts.body, form))?.record;
         if (record !== undefined) break;
       }
       // A dummy's key is in the stream too, its proven record names no note.
       if (record?.kind !== RecordKind.ring) return undefined;
-      const body = { secret, ciphertext: parts.body };
       verified = this.#reads.recipients.find(
         (address) =>
           address.viewingPublicKey.equals(recipient) &&
-          rebuild(this.#reads.assets, address, slot, context.ring, body) !== undefined,
+          decryptSlotBody(
+            { owner: address, ring: context.ring, slot, assets: this.#reads.assets },
+            secret,
+            parts.body,
+          ) !== undefined,
       );
     } finally {
       secret.fill(0);
@@ -173,38 +166,24 @@ export async function bodySecrets(
   bodies: readonly Body[],
   context: RequestContext | undefined,
 ): Promise<readonly (readonly [Body, Bytes32])[]> {
-  if (bodies.length === 0) return [];
-  return answered(
-    bodies,
-    await keys.ringDeliverySecrets(
-      bodies.map((body) => ({
-        viewingPublicKey,
-        txViewingPublicKey: body.context.txViewingPublicKey,
-        salt: body.context.salt,
-        outputIndex: body.position,
-        firstNullifier: body.context.firstNullifier,
-      })),
-      context,
-    ),
-  );
+  const delivered = await batchRingDeliverySecrets(keys, [viewingPublicKey], bodies, context);
+  return delivered.map(([{ item }, secret]) => [item, secret] as const);
 }
 
 /** Wipes every secret it reads. */
-export async function readBodies(
+export function readBodies(
   reads: BodyReads,
   opened: readonly (readonly [Body, Bytes32])[],
   visit: (open: () => BodyRead) => Promise<void>,
 ): Promise<void> {
-  try {
-    for (const [body, secret] of opened)
+  return withZeroizedSecrets(opened, async (pairs) => {
+    for (const [body, secret] of pairs)
       await visit(() => {
         const read = new BodyRead(reads);
         read.recipientBody(body, secret);
         return read;
       });
-  } finally {
-    for (const [, secret] of opened) secret.fill(0);
-  }
+  });
 }
 
 /** The transaction key of each row the entry's key sent, the caller destroys each. */
@@ -232,25 +211,6 @@ export async function ownTransactionKeys(
     txViewingKey.destroy();
     return [];
   });
-}
-
-/** Tries the registered key then the zero key, a third key misses. */
-function rebuild(
-  assets: AssetRegistry,
-  owner: ShieldedAddress,
-  slot: OutputSlot,
-  ring: Address,
-  sealed: Readonly<{ secret: Bytes32; ciphertext: Uint8Array }>,
-): Rebuilt | undefined {
-  const { hash, treeId } = slot.outputContext;
-  if (treeId === undefined) return undefined;
-  return decoded(() =>
-    openRecipientBody(
-      { owner, ring, treeId, commitment: hash, assets },
-      sealed.secret,
-      sealed.ciphertext,
-    ),
-  );
 }
 
 /**
@@ -332,14 +292,7 @@ function listedRecipients(
 
 /** Every ring body of `tx`, none selected by its tag, Rust `Body::every`. */
 export function ringBodies(tx: IndexedShieldedTransaction): readonly Body[] {
-  const context = ringDeliveryContext(tx);
-  if (context === undefined) return [];
-  return tx.outputSlots.flatMap((slot, position) => {
-    const parts = ringBodyOutput(slot.payload);
-    return parts === undefined
-      ? []
-      : [{ tx, position, ciphertext: parts.body, reply: parts.reply, context, found: FULL_SCAN }];
-  });
+  return extractOutputSlots(tx).map((output) => ({ ...output, tx, found: FULL_SCAN }));
 }
 
 const FULL_SCAN: AnonymousStream = Object.freeze({ kind: "fullScan" });

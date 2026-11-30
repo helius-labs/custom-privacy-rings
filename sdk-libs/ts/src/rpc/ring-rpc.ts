@@ -1,4 +1,12 @@
 export * from "./ring-rpc/client.js";
+export type {
+  RingAdminRpc,
+  RingAuditorRpc,
+  RingCoSignerRpc,
+  RingDelegateRpc,
+  RingRelayerRpc,
+  RingWalletRpc,
+} from "./ports.js";
 export {
   type RingReadSigner,
   type WebAuthnSignature,
@@ -54,8 +62,8 @@ export {
   delegateSnapshotReleaseAttestation,
   spendCoverageAttestation,
   type RingWalletView,
-  type RingWalletNoteStatus,
-  type RingWalletNote,
+  type RingWalletUtxoStatus,
+  type RingWalletUtxo,
   type RingWalletBalance,
   type RingWalletEnrollment,
   type RingWalletStatusQuery,

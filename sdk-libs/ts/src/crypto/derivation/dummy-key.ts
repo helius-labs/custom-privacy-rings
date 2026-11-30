@@ -3,6 +3,7 @@
  * A relay holding the transaction viewing secret rederives every dummy key, no wire carries them. The
  * circuit checks no derivation, the auditor reads each key from the stream.
  */
+import { clampViewingSecret } from "@heliuslabs/spr/internal";
 import { X25519Keypair, type Bytes32, type X25519PublicKey } from "@heliuslabs/spr/keypair";
 
 import { u32Field } from "../error.js";
@@ -15,14 +16,13 @@ export function dummyRecipientKey(txViewingSecret: Bytes32, slot: number): X2551
     ...packBytesBe(txViewingSecret),
     u32Field(slot, "slot"),
   ]);
-  // RFC 7748 clamping of the scalar bytes the multiplication reads.
-  secret[0] = (secret[0] ?? 0) & 248;
-  secret[31] = ((secret[31] ?? 0) & 127) | 64;
-  const keypair = X25519Keypair.fromBytes(secret);
+  const clamped = clampViewingSecret(secret);
+  secret.fill(0);
+  const keypair = X25519Keypair.fromBytes(clamped);
   try {
     return keypair.publicKey();
   } finally {
     keypair.destroy();
-    secret.fill(0);
+    clamped.fill(0);
   }
 }

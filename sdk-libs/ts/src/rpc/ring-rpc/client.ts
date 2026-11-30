@@ -180,10 +180,19 @@ import {
   decodeSkipped,
 } from "./audit-decoders.js";
 import { defined } from "../../protocol/defined.js";
+import type {
+  RingAdminRpc,
+  RingAuditorRpc,
+  RingCoSignerRpc,
+  RingDelegateRpc,
+  RingRelayerRpc,
+  RingWalletRpc,
+} from "../ports.js";
 
 const RING_RPC_TIMEOUT_MS = 30_000;
+const RING_RPC_PROVE_TIMEOUT_MS = 120_000;
 const RING_RPC_MAX_REQUEST_BYTES = 1024 * 1024;
-const RING_RPC_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const RING_RPC_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 export interface RingRpcOptions {
   readonly fetch?: typeof globalThis.fetch;
@@ -191,6 +200,8 @@ export interface RingRpcOptions {
   readonly allowInsecureHttp?: boolean;
   /** Gateway API key. Supply it here or in the URL's `api-key` query parameter, never both. */
   readonly apiKey?: string;
+  readonly timeoutMs?: number;
+  readonly proveTimeoutMs?: number;
 }
 
 /**
@@ -198,10 +209,26 @@ export interface RingRpcOptions {
  * each call appends its method name. API keys are omitted from {@link RingRpc.url}.
  * Signed reader and authority requests still require their own authorization.
  */
-export class RingRpc {
+export class RingRpc
+  implements
+    RingWalletRpc,
+    RingRelayerRpc,
+    RingCoSignerRpc,
+    RingAuditorRpc,
+    RingDelegateRpc,
+    RingAdminRpc
+{
   readonly #url: URL;
   readonly #apiKey?: string;
   readonly #fetch: typeof globalThis.fetch;
+  readonly #timeoutMs: number;
+  readonly #proveTimeoutMs: number;
+  #wallet?: RingWalletRpc;
+  #relayer?: RingRelayerRpc;
+  #cosigner?: RingCoSignerRpc;
+  #auditor?: RingAuditorRpc;
+  #delegate?: RingDelegateRpc;
+  #admin?: RingAdminRpc;
 
   constructor(url: string | URL, options?: RingRpcOptions) {
     try {
@@ -217,6 +244,10 @@ export class RingRpc {
       this.#url = keyed.endpoint;
       if (keyed.apiKey !== undefined) this.#apiKey = keyed.apiKey;
       this.#fetch = checkedFetch(options?.fetch);
+      this.#timeoutMs = checkedTimeoutMs(options?.timeoutMs, "timeoutMs") ?? RING_RPC_TIMEOUT_MS;
+      this.#proveTimeoutMs =
+        checkedTimeoutMs(options?.proveTimeoutMs, "proveTimeoutMs") ??
+        Math.max(this.#timeoutMs, RING_RPC_PROVE_TIMEOUT_MS);
     } catch (error) {
       if (!(error instanceof TransportFailure)) throw error;
       throw new RingError("RING_RPC_CONFIG", { details: { ...error.facts } });
@@ -225,6 +256,73 @@ export class RingRpc {
 
   get url(): string {
     return this.#url.href;
+  }
+
+  get wallet(): RingWalletRpc {
+    return (this.#wallet ??= Object.freeze<RingWalletRpc>({
+      getWalletActivity: (input, context) => this.getWalletActivity(input, context),
+      readSignedWalletActivity: (read, context) => this.readSignedWalletActivity(read, context),
+      getWalletStatus: (input, context) => this.getWalletStatus(input, context),
+      releaseWalletSnapshot: (input, context) => this.releaseWalletSnapshot(input, context),
+      walletStatusPages: (input, context) => this.walletStatusPages(input, context),
+      setReaderGrant: (request, context) => this.setReaderGrant(request, context),
+      setMergeSettings: (request, context) => this.setMergeSettings(request, context),
+      submitEnrollment: (request, context) => this.submitEnrollment(request, context),
+    }));
+  }
+
+  get relayer(): RingRelayerRpc {
+    return (this.#relayer ??= Object.freeze<RingRelayerRpc>({
+      getRelayQuote: (request, context) => this.getRelayQuote(request, context),
+      prepareRelay: (request, context) => this.prepareRelay(request, context),
+      submitRelay: (request, context) => this.submitRelay(request, context),
+      getRelayStatus: (relayId, context) => this.getRelayStatus(relayId, context),
+    }));
+  }
+
+  get cosigner(): RingCoSignerRpc {
+    return (this.#cosigner ??= Object.freeze<RingCoSignerRpc>({
+      coSignTransaction: (request, context) => this.coSignTransaction(request, context),
+      editCoSignList: (request, context) => this.editCoSignList(request, context),
+      getCoSignLists: (request, context) => this.getCoSignLists(request, context),
+    }));
+  }
+
+  get auditor(): RingAuditorRpc {
+    return (this.#auditor ??= Object.freeze<RingAuditorRpc>({
+      getDecryptedTransactions: (input, context) => this.getDecryptedTransactions(input, context),
+      readSigned: (read, context) => this.readSigned(read, context),
+      getAuditedUtxos: (input, context) => this.getAuditedUtxos(input, context),
+      readSignedUtxos: (read, context) => this.readSignedUtxos(read, context),
+      getAuditedMerges: (input, context) => this.getAuditedMerges(input, context),
+      readSignedMerges: (read, context) => this.readSignedMerges(read, context),
+      getSpendCoverage: (input, context) => this.getSpendCoverage(input, context),
+      getListSalt: (request, context) => this.getListSalt(request, context),
+    }));
+  }
+
+  get delegate(): RingDelegateRpc {
+    return (this.#delegate ??= Object.freeze<RingDelegateRpc>({
+      getDelegateNotes: (input, context) => this.getDelegateNotes(input, context),
+      releaseDelegateSnapshot: (input, context) => this.releaseDelegateSnapshot(input, context),
+      delegateNotesPages: (input, context) => this.delegateNotesPages(input, context),
+      prepareAuthorityTransfer: (request, context) =>
+        this.prepareAuthorityTransfer(request, context),
+    }));
+  }
+
+  get admin(): RingAdminRpc {
+    return (this.#admin ??= Object.freeze<RingAdminRpc>({
+      createAuditorKey: (input, context) => this.createAuditorKey(input, context),
+      createAuditorKeySigned: (request, servicePublicKey, context) =>
+        this.createAuditorKeySigned(request, servicePublicKey, context),
+      createRecordsRegistry: (request, context) => this.createRecordsRegistry(request, context),
+      registerEnrollmentRing: (request, context) => this.registerEnrollmentRing(request, context),
+      submitRecordUpdate: (request, context) => this.submitRecordUpdate(request, context),
+      getRecordUpdateStatus: (updateId, context) => this.getRecordUpdateStatus(updateId, context),
+      getPendingListApprovals: (request, context) => this.getPendingListApprovals(request, context),
+      refuseListApproval: (request, context) => this.refuseListApproval(request, context),
+    }));
   }
 
   async health(context?: RequestContext): Promise<RingRpcHealth> {
@@ -546,7 +644,12 @@ export class RingRpc {
     input: RingWalletStatusQuery,
     context?: RequestContext,
   ): Promise<RingWalletStatusPage> {
-    const wire = await this.#walletSnapshotCall({ input, method: "getWalletStatus", context });
+    const wire = await this.#snapshotCall({
+      kind: "wallet",
+      input,
+      method: "getWalletStatus",
+      context,
+    });
     return decodeWalletStatus(record(wire, "result"));
   }
 
@@ -554,7 +657,8 @@ export class RingRpc {
     input: RingWalletStatusQuery & Readonly<{ cursor: Uint8Array }>,
     context?: RequestContext,
   ): Promise<void> {
-    const released = await this.#walletSnapshotCall({
+    const released = await this.#snapshotCall({
+      kind: "wallet",
       input,
       method: "releaseWalletSnapshot",
       context,
@@ -579,7 +683,12 @@ export class RingRpc {
     context?: RequestContext,
   ): Promise<RingDelegateNotesPage> {
     const wire = record(
-      await this.#delegateSnapshotCall({ input, method: "getDelegateNotes", context }),
+      await this.#snapshotCall({
+        kind: "delegate",
+        input,
+        method: "getDelegateNotes",
+        context,
+      }),
       "result",
     );
     const nullifierSecret =
@@ -597,7 +706,8 @@ export class RingRpc {
     input: RingDelegateNotesQuery & Readonly<{ cursor: Uint8Array }>,
     context?: RequestContext,
   ): Promise<void> {
-    const released = await this.#delegateSnapshotCall({
+    const released = await this.#snapshotCall({
+      kind: "delegate",
       input,
       method: "releaseDelegateSnapshot",
       context,
@@ -852,7 +962,12 @@ export class RingRpc {
 
   async prepareRelay(request: PrepareRelayRequest, context?: RequestContext): Promise<RelayStep> {
     return decodeRelayStep(
-      await this.#call(RingRpcMethod.prepareRelay, encodePrepareRelayRequest(request), context),
+      await this.#call(
+        RingRpcMethod.prepareRelay,
+        encodePrepareRelayRequest(request),
+        context,
+        this.#proveTimeoutMs,
+      ),
     );
   }
 
@@ -890,6 +1005,7 @@ export class RingRpc {
         RingRpcMethod.prepareAuthorityTransfer,
         encodePrepareAuthorityTransferRequest(request),
         context,
+        this.#proveTimeoutMs,
       ),
     );
   }
@@ -948,86 +1064,66 @@ export class RingRpc {
   }
 
   // `params` is the request object, not a positional list.
-  async #walletSnapshotCall({
-    input,
-    method,
-    context,
-  }: Readonly<{
-    input: RingWalletStatusQuery;
-    method: "getWalletStatus" | "releaseWalletSnapshot";
-    context: RequestContext | undefined;
-  }>): Promise<unknown> {
+  async #snapshotCall(
+    call:
+      | Readonly<{
+          kind: "wallet";
+          input: RingWalletStatusQuery;
+          method: "getWalletStatus" | "releaseWalletSnapshot";
+          context: RequestContext | undefined;
+        }>
+      | Readonly<{
+          kind: "delegate";
+          input: RingDelegateNotesQuery;
+          method: "getDelegateNotes" | "releaseDelegateSnapshot";
+          context: RequestContext | undefined;
+        }>,
+  ): Promise<unknown> {
+    const { input, method, context } = call;
     const target = checkedReadTarget(input.target);
-    addressBytes(input.wallet, "wallet");
-    const cursor = input.cursor === undefined ? undefined : checkedSnapshotCursor(input.cursor);
-    const timestamp = timestampOrNow(input.timestamp);
-    const nonce = freshNonce();
-    const attestation = {
-      target,
-      wallet: input.wallet,
-      timestamp,
-      nonce,
-      ...defined({ cursor }),
-    };
-    let message: Uint8Array;
-    if (method === "getWalletStatus") {
-      message = walletStatusAttestation(attestation);
-    } else {
-      if (cursor === undefined) throw invalidRequest("cursor");
-      message = walletSnapshotReleaseAttestation({ ...attestation, cursor });
-    }
-    const signature = await input.signer.sign(message);
-    return this.#call(
-      method,
-      signedReadParams({
-        ringProgramId: target.ringProgramId,
-        wallet: input.wallet,
-        reader: input.signer.reader,
-        timestamp,
-        nonce,
-        signature,
-        ...defined({ cursor }),
-      }),
-      context,
+    addressBytes(
+      call.kind === "wallet" ? call.input.wallet : call.input.owner,
+      call.kind === "wallet" ? "wallet" : "owner",
     );
-  }
-
-  async #delegateSnapshotCall({
-    input,
-    method,
-    context,
-  }: Readonly<{
-    input: RingDelegateNotesQuery;
-    method: "getDelegateNotes" | "releaseDelegateSnapshot";
-    context: RequestContext | undefined;
-  }>): Promise<unknown> {
-    const target = checkedReadTarget(input.target);
-    addressBytes(input.owner, "owner");
     const cursor = input.cursor === undefined ? undefined : checkedSnapshotCursor(input.cursor);
     const timestamp = timestampOrNow(input.timestamp);
     const nonce = freshNonce();
-    const attestation = {
-      target,
-      delegate: input.delegate.address,
-      owner: input.owner,
-      timestamp,
-      nonce,
-      ...defined({ cursor }),
-    };
-    let message: Uint8Array;
-    if (method === "getDelegateNotes") {
-      message = delegateNotesAttestation(attestation);
-    } else {
-      if (cursor === undefined) throw invalidRequest("cursor");
-      message = delegateSnapshotReleaseAttestation({ ...attestation, cursor });
+    const release = method === "releaseWalletSnapshot" || method === "releaseDelegateSnapshot";
+    if (release && cursor === undefined) throw invalidRequest("cursor");
+    const stamp = { target, timestamp, nonce, ...defined({ cursor }) };
+    if (call.kind === "wallet") {
+      const base = { ...stamp, wallet: call.input.wallet };
+      const message =
+        release && cursor !== undefined
+          ? walletSnapshotReleaseAttestation({ ...base, cursor })
+          : walletStatusAttestation(base);
+      const signature = await call.input.signer.sign(message);
+      return this.#call(
+        method,
+        signedReadParams({
+          ringProgramId: target.ringProgramId,
+          wallet: call.input.wallet,
+          reader: call.input.signer.reader,
+          timestamp,
+          nonce,
+          signature,
+          ...defined({ cursor }),
+        }),
+        context,
+      );
     }
-    const signature = await signMessage(input.delegate, message);
+    const base = { ...stamp, delegate: call.input.delegate.address, owner: call.input.owner };
+    const message =
+      release && cursor !== undefined
+        ? delegateSnapshotReleaseAttestation({ ...base, cursor })
+        : delegateNotesAttestation(base);
+    const signature = await signMessage(call.input.delegate, message);
     return this.#call(
       method,
       {
         ring: target.ringProgramId,
-        delegate: input.delegate.address,
-        owner: input.owner,
+        delegate: call.input.delegate.address,
+        owner: call.input.owner,
         timestamp: Number(timestamp),
         nonce: base64Decoder.decode(nonce),
         signature: base58Decoder.decode(signature),
@@ -1041,8 +1137,10 @@ export class RingRpc {
     method: string,
     params: Readonly<Record<string, unknown>> | undefined,
     context: RequestContext | undefined,
+    defaultTimeoutMs: number = this.#timeoutMs,
   ): Promise<unknown> {
     try {
+      const timeoutMs = context?.timeoutMs ?? defaultTimeoutMs;
       return await postJsonRpc(
         {
           fetch: this.#fetch,
@@ -1053,7 +1151,7 @@ export class RingRpc {
           maxRequestBytes: RING_RPC_MAX_REQUEST_BYTES,
           maxResponseBytes: RING_RPC_MAX_RESPONSE_BYTES,
         },
-        { timeoutMs: RING_RPC_TIMEOUT_MS, ...context },
+        { ...context, timeoutMs },
       );
     } catch (error) {
       if (!(error instanceof TransportFailure)) throw error;
@@ -1082,5 +1180,13 @@ export class RingRpc {
     }
   }
 }
+
+function checkedTimeoutMs(value: number | undefined, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw new TransportFailure("config", "request timeout is invalid", { field });
+  return value;
+}
+
 const LIST_SALT_FIELDS = new Set(["listSalt", "ringSalt"]);
 const NO_FIELDS = new Set<string>();

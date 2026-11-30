@@ -10,9 +10,9 @@ import { Data } from "@heliuslabs/spr/transaction";
 
 import {
   ABSENT_PAYLOAD,
+  decryptOutputSlot,
+  encryptOutputSlot,
   openExitRecord,
-  openOutputSlot,
-  sealOutputSlot,
 } from "../../../src/crypto/audit/ring-disclosure.js";
 import {
   OUTPUT_RECORD_ENC_INFO,
@@ -238,14 +238,14 @@ describe("output record codec", () => {
 
 describe("output slot body", () => {
   it("publishes a ring record without its key and an exit with it", () => {
-    const sealed = sealOutputSlot(SECRET, { record: RECORD, form: CLEAR });
+    const sealed = encryptOutputSlot(SECRET, { record: RECORD, form: CLEAR });
     expect(sealed).toHaveLength(RING_RECORD_LEN);
-    expect(openOutputSlot(SECRET, sealed, CLEAR)).toEqual({
+    expect(decryptOutputSlot(SECRET, sealed, CLEAR)).toEqual({
       record: RECORD,
       payload: ABSENT_PAYLOAD,
     });
-    expect(() => openOutputSlot(OTHER_SECRET, sealed, CLEAR)).toThrow();
-    const exit = sealOutputSlot(SECRET, { record: EXIT, form: CLEAR });
+    expect(() => decryptOutputSlot(OTHER_SECRET, sealed, CLEAR)).toThrow();
+    const exit = encryptOutputSlot(SECRET, { record: EXIT, form: CLEAR });
     expect(exit).toHaveLength(EXIT_RECORD_LEN);
     expect(openExitRecord(SECRET, exit, CLEAR)).toEqual(EXIT);
   });
@@ -255,10 +255,10 @@ describe("output slot body", () => {
     for (const form of FORMS.filter(({ data }) => data)) {
       const record = hashed(RECORD, form);
       const recordLength = publishedRecordLen(form, RecordKind.ring);
-      const sealed = sealOutputSlot(SECRET, { record, form, payload, payloadLength: 9 });
+      const sealed = encryptOutputSlot(SECRET, { record, form, payload, payloadLength: 9 });
       expect(sealed).toHaveLength(recordLength + 9);
-      expect(sealed.subarray(0, recordLength)).toEqual(sealOutputSlot(SECRET, { record, form }));
-      expect(openOutputSlot(SECRET, sealed, form)).toEqual({
+      expect(sealed.subarray(0, recordLength)).toEqual(encryptOutputSlot(SECRET, { record, form }));
+      expect(decryptOutputSlot(SECRET, sealed, form)).toEqual({
         record,
         payload: { kind: "opened", payload },
       });
@@ -269,7 +269,7 @@ describe("output slot body", () => {
   it("opens an exit record at the one length its form publishes", () => {
     const form = { data: true, ringData: true };
     const record = hashed(EXIT, form);
-    const sealed = sealOutputSlot(SECRET, { record, form });
+    const sealed = encryptOutputSlot(SECRET, { record, form });
     expect(sealed).toHaveLength(EXIT_RECORD_LEN + 32);
     expect(openExitRecord(SECRET, sealed, form)).toEqual(record);
     expect(() => openExitRecord(SECRET, sealed, CLEAR)).toThrow();
@@ -289,24 +289,28 @@ describe("output slot body", () => {
   });
 
   it("refuses a body shorter than a record, an exit in a ring body and a ring record as an exit, and keeps a record past a malformed payload", () => {
-    const sealed = sealOutputSlot(SECRET, { record: RECORD, form: CLEAR });
-    expect(() => openOutputSlot(SECRET, sealed.subarray(1), CLEAR)).toThrow();
+    const sealed = encryptOutputSlot(SECRET, { record: RECORD, form: CLEAR });
+    expect(() => decryptOutputSlot(SECRET, sealed.subarray(1), CLEAR)).toThrow();
     // A payload byte past a record reads a length it cannot hold, the record stands without it.
-    expect(openOutputSlot(SECRET, Uint8Array.of(...sealed, 0), CLEAR)).toEqual({
+    expect(decryptOutputSlot(SECRET, Uint8Array.of(...sealed, 0), CLEAR)).toEqual({
       record: RECORD,
       payload: { kind: "malformed" },
     });
     expect(
-      openOutputSlot(SECRET, sealOutputSlot(SECRET, { record: DUMMY_RECORD, form: CLEAR }), CLEAR),
+      decryptOutputSlot(
+        SECRET,
+        encryptOutputSlot(SECRET, { record: DUMMY_RECORD, form: CLEAR }),
+        CLEAR,
+      ),
     ).toEqual({ record: DUMMY_RECORD, payload: ABSENT_PAYLOAD });
-    const exit = sealOutputSlot(SECRET, { record: EXIT, form: CLEAR });
-    expect(() => openOutputSlot(SECRET, exit, CLEAR)).toThrow();
+    const exit = encryptOutputSlot(SECRET, { record: EXIT, form: CLEAR });
+    expect(() => decryptOutputSlot(SECRET, exit, CLEAR)).toThrow();
     expect(() => openExitRecord(SECRET, exit.subarray(0, RING_RECORD_LEN), CLEAR)).toThrow();
     const form = { data: true, ringData: false };
     expect(() =>
       openExitRecord(
         SECRET,
-        sealOutputSlot(SECRET, {
+        encryptOutputSlot(SECRET, {
           record: RECORD,
           form,
           payload: EMPTY_PAYLOAD,
@@ -319,7 +323,7 @@ describe("output slot body", () => {
 
   it("refuses an amount past u64 at sealing", () => {
     expect(() =>
-      sealOutputSlot(SECRET, { record: { ...RECORD, amount: 1n << 64n }, form: CLEAR }),
+      encryptOutputSlot(SECRET, { record: { ...RECORD, amount: 1n << 64n }, form: CLEAR }),
     ).toThrow();
   });
 });
@@ -438,7 +442,7 @@ describe("delivery streams", () => {
     );
     expect(new Set(streams).size).toBe(2);
     expect(
-      Buffer.from(sealOutputSlot(SECRET, { record: DUMMY_RECORD, form: CLEAR })).toString("hex"),
+      Buffer.from(encryptOutputSlot(SECRET, { record: DUMMY_RECORD, form: CLEAR })).toString("hex"),
     ).toBe(streams[0]);
   });
 });

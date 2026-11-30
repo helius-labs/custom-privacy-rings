@@ -14,10 +14,10 @@ import {
   ringSpendTransfer,
 } from "../../../src/operations/payments/ring-spend.js";
 import {
-  CustomRingTransfer,
+  RingTransfer,
   type PublicOwnerTransferClient,
 } from "../../../src/operations/payments/transfer-rails.js";
-import { PublicOwnerTransfer } from "../../../src/index.js";
+import { RingTransfer as ExportedRingTransfer } from "../../../src/index.js";
 import { RingTransactData } from "../../../src/protocol/transaction/transact.js";
 import { ringFrame } from "../../helpers/ring-frame.js";
 
@@ -39,9 +39,9 @@ function note(owner: ShieldedKeypair, nullifierPublicKey: Bytes32): ProofInputUt
   });
 }
 
-function rail(owner: ShieldedKeypair): CustomRingTransfer {
+function rail(owner: ShieldedKeypair): RingTransfer<"confidential"> {
   const sender = owner.shieldedAddress();
-  return CustomRingTransfer.new({
+  return RingTransfer.confidential({
     ringProgramId: RING,
     keys: { address: () => sender } as unknown as WalletKeys,
     transfer: ringSpendTransfer({
@@ -62,7 +62,9 @@ describe("public owner rail", () => {
 
   it("hands a wallet the rail the package entry exports", () => {
     const owner = ShieldedKeypair.generate();
-    expect(rail(owner).spendPublic(walletOf(owner))).toBeInstanceOf(PublicOwnerTransfer);
+    const publicRail = rail(owner).spendPublic(walletOf(owner));
+    expect(publicRail).toBeInstanceOf(ExportedRingTransfer);
+    expect(publicRail.mode).toBe("publicOwners");
   });
 
   it("refuses a named wallet other than the sender", async () => {

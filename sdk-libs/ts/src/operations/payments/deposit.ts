@@ -14,7 +14,6 @@ import { initializePoseidon } from "@heliuslabs/spr";
 import type { ProofDataSourceContext, ProofService } from "@heliuslabs/spr/client";
 import { LocalKeys } from "@heliuslabs/spr/client";
 import {
-  checkIntentApproval,
   isZero,
   resolveDepositSettlement,
   resolveShieldedRecipient,
@@ -25,25 +24,15 @@ import {
 } from "@heliuslabs/spr/internal";
 import { decodeSplAssetRegistry, SHIELDED_POOL_PROGRAM_ID } from "@heliuslabs/spr/interface";
 import type { Address, Bytes32, RequestContext, Transaction } from "@heliuslabs/spr/interface";
-import {
-  NullifierKey,
-  ShieldedAddress,
-  SigningKey,
-  ViewingKey,
-  type Bytes31,
-} from "@heliuslabs/spr/keypair";
+import { ShieldedAddress, SigningKey, ViewingKey } from "@heliuslabs/spr/keypair";
 import {
   AssetRegistry,
   ConfidentialTransfer,
   Data,
   SOL_MINT,
   Utxo,
-  approveUnattended,
-  intentHash,
-  type ApprovalHandler,
   type DepositSource,
   type ProofOutputUtxo,
-  type TransactionIntent,
 } from "@heliuslabs/spr/transaction";
 
 import { RingAddress, type RingPaymentRequest } from "../../crypto/keys/ring-address.js";
@@ -51,9 +40,17 @@ import { RingError, wrapRingError } from "../../protocol/error.js";
 import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import { resolveRingOutputTree } from "../../protocol/membership/trees.js";
 import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
+import {
+  approveRingUnattended,
+  checkRingIntentApproval,
+  ringIntentHash,
+  type RingApprovalHandler,
+  type RingTransactionIntent,
+} from "../../protocol/transaction/intent.js";
 import { depositRequestDigest } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import type { RelayIntent, RelayQuote } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import type { RingListSalt } from "../../protocol/membership/policy.js";
+import { saltsByOwner } from "../../proof/policy-proof.js";
 import { PreparedRelay } from "../../rpc/relay.js";
 import { mismatch } from "../../rpc/relay-message.js";
 import {
@@ -61,6 +58,7 @@ import {
   signMessage,
   type RingServiceTarget,
 } from "../../rpc/ring-rpc.js";
+import { zeroNullifierKey } from "../../state/exposed-notes.js";
 import type { RingKeys } from "../../state/ring-keys.js";
 import type { TransferTags } from "../../state/viewing-history.js";
 import { ringComputeUnitLimit } from "../management/admin.js";
@@ -76,13 +74,9 @@ import {
   RingTransactionSubmission,
   type RingSubmissionAttempt,
 } from "../workflow/submission.js";
-import {
-  CustomRingTransfer,
-  type CustomRingTransferInput,
-  type PublicOwnerTransfer,
-} from "./transfer-rails.js";
+import { RingTransfer, type CustomRingTransferInput } from "./transfer-rails.js";
 import { checkHiddenParties, depositPaymentTag, payeeOf, type PaymentPayee } from "./anonymous.js";
-import { assetLabel, type RingTransferClient } from "./transfer.js";
+import { assetLabel, MAX_RING_TRANSFER_PAYMENTS, type RingTransferClient } from "./transfer.js";
 import { defined } from "../../protocol/defined.js";
 
 const base58 = getBase58Decoder();
@@ -105,6 +99,11 @@ export type RingDepositClient = RingTransferClient &
   ProofDataSourceContext &
   Readonly<{ proofService: ProofService }>;
 
+export interface RingDepositEntry {
+  readonly recipient: RingDepositRecipient;
+  readonly amount: bigint;
+}
+
 export interface RingDepositParams {
   readonly client: RingDepositClient;
   readonly ringProgramId: Address;
@@ -113,9 +112,10 @@ export interface RingDepositParams {
   readonly depositor?: SignerAccount;
   /** The output tree, the client's when absent. */
   readonly tree?: Address;
-  readonly recipient: RingDepositRecipient;
+  readonly recipient?: RingDepositRecipient | undefined;
   readonly asset?: Address;
-  readonly amount: bigint;
+  readonly amount?: bigint | undefined;
+  readonly recipients?: readonly RingDepositEntry[] | undefined;
   readonly splTokenAccount?: Address;
   readonly splTokenProgram?: Address | null;
   /** Signs when a record covers deposits, the record must be its own. */
@@ -135,7 +135,7 @@ export interface RingDepositRelayParams extends Omit<
   /** The Ring RPC the depositor's request text names, its service key pinned by the caller. */
   readonly ringRpc: RingServiceTarget;
   readonly quote: RelayQuote;
-  readonly approve?: ApprovalHandler;
+  readonly approve?: RingApprovalHandler;
 }
 
 export interface PreparedRingDepositRelay {
@@ -147,23 +147,35 @@ export interface ProvenRingDeposit extends RingBoundState {
   readonly instruction: Instruction;
   /** The note the deposit creates, as SPP appends it. */
   readonly utxo: Utxo;
+  readonly utxos: readonly Utxo[];
 }
 
-type DepositRail = CustomRingTransfer | PublicOwnerTransfer;
+type DepositRail = RingTransfer<"confidential"> | RingTransfer<"publicOwners">;
+
+type DepositState =
+  | Readonly<{ kind: "prepared"; sender: DepositSender }>
+  | Readonly<{ kind: "consumed" }>;
+
+const CONSUMED: DepositState = Object.freeze({ kind: "consumed" });
+
+type ResolvedAllocation = Readonly<{
+  recipient: ShieldedAddress;
+  amount: bigint;
+}>;
 
 /** One attempt's frame, its sender drawn fresh. */
 export class PreparedRingDeposit {
   readonly #ringProgramId: Address;
-  readonly #recipient: ShieldedAddress;
+  readonly #allocations: readonly ResolvedAllocation[];
   readonly #asset: Address;
   readonly #amount: bigint;
   readonly #rail: DepositRail;
-  #sender: DepositSender | undefined;
+  #state: DepositState;
 
   private constructor(
     fields: Readonly<{
       ringProgramId: Address;
-      recipient: ShieldedAddress;
+      allocations: readonly ResolvedAllocation[];
       asset: Address;
       amount: bigint;
       rail: DepositRail;
@@ -171,11 +183,11 @@ export class PreparedRingDeposit {
     }>,
   ) {
     this.#ringProgramId = fields.ringProgramId;
-    this.#recipient = fields.recipient;
+    this.#allocations = Object.freeze([...fields.allocations]);
     this.#asset = fields.asset;
     this.#amount = fields.amount;
     this.#rail = fields.rail;
-    this.#sender = fields.sender;
+    this.#state = { kind: "prepared", sender: fields.sender };
   }
 
   /** Builds the frame against the ring's mode, nothing is proven. */
@@ -219,12 +231,16 @@ export class PreparedRingDeposit {
       );
       sender = prepared.#takeSender();
       const intent = prepared.intent();
-      const approval = await (params.approve ?? approveUnattended)({
+      const summary =
+        prepared.#allocations.length === 1
+          ? `ring deposit of ${String(prepared.#amount)} ${assetLabel(prepared.#asset)} into ring ${params.ringProgramId}`
+          : `ring deposit of ${String(prepared.#amount)} ${assetLabel(prepared.#asset)} into ring ${params.ringProgramId} to ${String(prepared.#allocations.length)} recipients`;
+      const approval = await (params.approve ?? approveRingUnattended)({
         solanaPublicKey: signerAddress(params.depositor),
         intent,
-        summary: `ring deposit of ${String(params.amount)} ${assetLabel(prepared.#asset)} into ring ${params.ringProgramId}`,
+        summary,
       });
-      checkIntentApproval(approval, intent, ringIntentMismatch);
+      checkRingIntentApproval(approval, intent, ringIntentMismatch);
       const frame = await prepared.#rail.depositRelay(
         params.client,
         { quote, nullifierKey: sender.nullifierKey },
@@ -264,11 +280,17 @@ export class PreparedRingDeposit {
   async prove(client: RingDepositClient, context?: RequestContext): Promise<ProvenRingDeposit> {
     try {
       const proven = await this.proveTransfer(client, context);
-      const output = proven.outputs.find((slot) => !slot.isDummy() && !slot.isCompact());
-      if (output === undefined) throw new RingError("RING_BUILD_DEPOSIT");
+      const live = proven.outputs.filter((slot) => !slot.isDummy() && !slot.isCompact());
+      const funded = live.filter((slot) => slot.amount > 0n);
+      const utxos = (funded.length > 0 ? funded : live).map((slot) =>
+        outputUtxo(slot, this.#ringProgramId),
+      );
+      const [first] = utxos;
+      if (first === undefined) throw new RingError("RING_BUILD_DEPOSIT");
       return Object.freeze({
         instruction: await proven.instruction(),
-        utxo: outputUtxo(output, this.#ringProgramId),
+        utxo: first,
+        utxos: Object.freeze(utxos),
         ...boundState(proven),
       });
     } catch (cause) {
@@ -283,25 +305,38 @@ export class PreparedRingDeposit {
   }
 
   destroy(): void {
-    this.#sender?.destroy();
-    this.#sender = undefined;
+    if (this.#state.kind === "prepared") {
+      this.#state.sender.destroy();
+      this.#state = CONSUMED;
+    }
   }
 
   #takeSender(): DepositSender {
-    const sender = this.#sender;
-    if (sender === undefined) throw new RingError("RING_DEPOSIT_FRAME_REUSED");
-    this.#sender = undefined;
+    if (this.#state.kind !== "prepared") throw new RingError("RING_DEPOSIT_FRAME_REUSED");
+    const { sender } = this.#state;
+    this.#state = CONSUMED;
     return sender;
   }
 
   /** @internal */
-  intent(): TransactionIntent {
+  intent(): RingTransactionIntent {
+    const [first] = this.#allocations;
+    if (first === undefined) throw new RingError("RING_BUILD_DEPOSIT");
+    if (this.#allocations.length === 1) {
+      return {
+        kind: "ringDeposit",
+        ringProgramId: this.#ringProgramId,
+        asset: this.#asset,
+        amount: this.#amount,
+        recipient: first.recipient,
+      };
+    }
     return {
-      kind: "ringDeposit",
+      kind: "ringMultiTransfer",
       ringProgramId: this.#ringProgramId,
       asset: this.#asset,
-      amount: this.#amount,
-      recipient: this.#recipient,
+      payments: this.#allocations,
+      defaultFunding: 0n,
     };
   }
 
@@ -311,6 +346,7 @@ export class PreparedRingDeposit {
     context: RequestContext | undefined,
   ): Promise<PreparedRingDeposit> {
     await initializePoseidon();
+    const { entries, totalAmount } = depositEntries(params);
     const { client, ringProgramId } = params;
     const asset = params.asset ?? SOL_MINT;
     const funder = signerAddress(params.depositor);
@@ -330,14 +366,24 @@ export class PreparedRingDeposit {
       ),
     ]);
     const anonymous = config.mode === "anonymous";
-    const paid = await depositPayee(params, anonymous, context);
-    if (anonymous)
-      checkHiddenParties(paid.address.signingPublicKey.ed25519(), [
-        params.feePayer,
-        funder,
-        ...(params.coSigners ?? []),
-      ]);
-    // 2. One public leg funds the output, the funder signs the leg's accounts.
+    const resolved = await Promise.all(
+      entries.map(async (entry) => ({
+        entry,
+        paid: await depositPayee(
+          { client, ringProgramId, recipient: entry.recipient },
+          anonymous,
+          context,
+        ),
+      })),
+    );
+    if (anonymous) {
+      const publicParties = [params.feePayer, funder, ...(params.coSigners ?? [])];
+      for (const { paid } of resolved)
+        checkHiddenParties(paid.address.signingPublicKey.ed25519(), publicParties);
+    }
+    const listSalts = resolved.flatMap(({ paid }) => paid.listSalts);
+    saltsByOwner(listSalts);
+    // 2. One public leg funds the outputs, the funder signs the leg's accounts.
     let deposit: TransactDeposit;
     let source: DepositSource;
     if (settlement.kind === "sol") {
@@ -361,34 +407,41 @@ export class PreparedRingDeposit {
     try {
       const address = sender.keys.address();
       const transfer = ConfidentialTransfer.newDeposit(address, outputTree.treeId, params.feePayer);
-      transfer.deposit(asset, params.amount, source);
+      transfer.deposit(asset, totalAmount, source);
       const input: CustomRingTransferInput = {
         ringProgramId,
         keys: sender.keys,
         transfer,
         assets,
         deposits: [deposit],
-        listSalts: paid.listSalts,
+        listSalts,
         ...defined({ coSigners: params.coSigners }),
       };
-      // 3. A confidential ring delivers to the recipient's tag, an anonymous ring pays a plan slot on
+      // 3. A confidential ring delivers to each recipient's tag, an anonymous ring pays plan slots on
       //    the public owner rail, whose empty owner run the payer authorizes.
       let rail: DepositRail;
-      if (paid.payee === undefined) {
-        transfer.send(paid.address, asset, params.amount);
-        rail = CustomRingTransfer.new(input);
+      if (!anonymous) {
+        for (const { entry, paid } of resolved) transfer.send(paid.address, asset, entry.amount);
+        rail = RingTransfer.confidential(input);
       } else {
         const { tags } = params;
-        const payment = { ...paid.payee, asset, amount: params.amount, reply: null };
-        const named = CustomRingTransfer.new(input).spendPublic(address.solanaAddress());
-        rail = (tags === undefined ? named : named.withTags(tags)).withPayment(payment);
-        depositPaymentTag(payment, tags);
+        let named = RingTransfer.publicOwner(input, address.solanaAddress());
+        if (tags !== undefined) named = named.withTags(tags);
+        for (const { entry, paid } of resolved) {
+          if (paid.payee === undefined) throw new RingError("RING_BUILD_DEPOSIT");
+          const payment = { ...paid.payee, asset, amount: entry.amount, reply: null };
+          named = named.withPayment(payment);
+          depositPaymentTag(payment, tags);
+        }
+        rail = named;
       }
       return new PreparedRingDeposit({
         ringProgramId,
-        recipient: paid.address,
+        allocations: resolved.map(({ entry, paid }) =>
+          Object.freeze({ recipient: paid.address, amount: entry.amount }),
+        ),
         asset,
-        amount: params.amount,
+        amount: totalAmount,
         rail,
         sender,
       });
@@ -399,10 +452,35 @@ export class PreparedRingDeposit {
   }
 }
 
+function depositEntries(
+  params: Pick<RingDepositParams, "recipient" | "amount" | "recipients">,
+): Readonly<{ entries: readonly RingDepositEntry[]; totalAmount: bigint }> {
+  if (params.recipients !== undefined) {
+    if (params.recipient !== undefined)
+      throw new RingError("RING_BUILD_DEPOSIT", {
+        details: { reason: "recipient and recipients" },
+      });
+    if (params.recipients.length === 0 || params.recipients.length > MAX_RING_TRANSFER_PAYMENTS)
+      throw new RingError("RING_BUILD_DEPOSIT", { details: { reason: "recipients" } });
+    if (params.recipients.some((entry) => entry.amount <= 0n))
+      throw new RingError("RING_ZERO_AMOUNT");
+    const totalAmount = params.recipients.reduce((sum, entry) => sum + entry.amount, 0n);
+    if (params.amount !== undefined && params.amount !== totalAmount)
+      throw new RingError("RING_BUILD_DEPOSIT", { details: { reason: "amount mismatch" } });
+    return { entries: params.recipients, totalAmount };
+  }
+  if (params.recipient === undefined || params.amount === undefined)
+    throw new RingError("RING_BUILD_DEPOSIT", { details: { reason: "recipient" } });
+  return {
+    entries: [{ recipient: params.recipient, amount: params.amount }],
+    totalAmount: params.amount,
+  };
+}
+
 type DepositSender = ReturnType<typeof depositSender>;
 
 function depositSender(proofs: ProofService) {
-  const nullifierKey = NullifierKey.fromSecret(new Uint8Array(31) as Bytes31);
+  const nullifierKey = zeroNullifierKey();
   const signing = SigningKey.generate();
   let viewing: ViewingKey | undefined;
   try {
@@ -472,7 +550,7 @@ async function depositAttempt(
       feePayer: params.feePayer,
       chain: params.client,
       transaction: {},
-      intentHash: intentHash(prepared.intent()),
+      intentHash: ringIntentHash(prepared.intent()),
     },
     context,
   );
@@ -480,7 +558,11 @@ async function depositAttempt(
 
 /** The paid address, the plan slot on an anonymous ring and the salted reads it needs. */
 async function depositPayee(
-  params: Pick<RingDepositParams, "client" | "ringProgramId" | "recipient">,
+  params: Readonly<{
+    client: RingDepositClient;
+    ringProgramId: Address;
+    recipient: RingDepositRecipient;
+  }>,
   anonymous: boolean,
   context: RequestContext | undefined,
 ): Promise<

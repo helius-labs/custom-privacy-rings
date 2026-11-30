@@ -204,7 +204,7 @@ export class AnonymousWallet {
   }
 
   /** Takes a scan's notes, spends, claims and progress together and consumes it. */
-  async absorb(scan: AnonymousScan): Promise<void> {
+  async applyScan(scan: AnonymousScan): Promise<void> {
     return this.wallet._withSyncLock(async () => {
       const unread = isUnreadScan(scan);
       const recovery = consumeScan(scan, this.#history, this);

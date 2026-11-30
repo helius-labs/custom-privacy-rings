@@ -23,11 +23,11 @@ import type { IndexedShieldedTransaction } from "@heliuslabs/spr/transaction";
 import {
   auditRingMerges,
   classifyMergeNullifier,
-  openRingMerge,
+  decryptRingMerge,
 } from "../../../src/operations/audit/audit-merge.js";
 import { knownUtxoHash, type KnownUtxos } from "../../../src/operations/audit/audit.js";
 import {
-  sealMergeRecord,
+  encryptMergeRecord,
   type SealedMergeRecord,
 } from "../../../src/crypto/audit/merge-disclosure.js";
 import { ringIdField } from "../../../src/crypto/derivation/ring-stream.js";
@@ -163,7 +163,7 @@ describe("the tag 57 reader", () => {
     const firstNullifier = hex(entry.request.firstNullifier) as Bytes32;
     const owner = ViewingKey.generate();
     try {
-      return sealMergeRecord({
+      return encryptMergeRecord({
         merge: {
           record: {
             kind: RecordKind.ring,
@@ -189,7 +189,7 @@ describe("the tag 57 reader", () => {
     sealedFor(mergeVector.cases[0]!, edit, seed);
 
   it.each(mergeVector.cases)("rebuilds the $name output from its record alone", (entry) => {
-    const opened = openRingMerge({
+    const opened = decryptRingMerge({
       confirmed: row(entry),
       eventIndex: 0,
       auditor: vectorAuditor(),
@@ -220,7 +220,7 @@ describe("the tag 57 reader", () => {
   it("identifies the zero key and the enrolled key from each record", () => {
     const enrolled = mergeVector.cases[0]!;
     const keyOf = (confirmed: ReturnType<typeof row>) =>
-      openRingMerge({ confirmed, eventIndex: 0, auditor: vectorAuditor() }).utxo.nullifierPk;
+      decryptRingMerge({ confirmed, eventIndex: 0, auditor: vectorAuditor() }).utxo.nullifierPk;
     const zero = row(enrolled, {
       nullifierPk: ZERO_NULLIFIER_PK as Bytes32,
       sealed: sealedFor(enrolled, { key: carriedRecordKey(ZERO_NULLIFIER_PK as Bytes32) }),
@@ -247,7 +247,7 @@ describe("the tag 57 reader", () => {
       utxo: () => undefined,
       byNullifier: (nullifier) => (equalBytes(nullifier, REAL) ? { commitment, utxo } : undefined),
     };
-    const opened = openRingMerge({
+    const opened = decryptRingMerge({
       confirmed: row(entry),
       eventIndex: 0,
       auditor: vectorAuditor(),
@@ -277,7 +277,7 @@ describe("the tag 57 reader", () => {
   it("refuses a record off the commitment, a blinding off the seed, a dummy kind and a noncanonical key or seed", () => {
     const entry = mergeVector.cases[0]!;
     const open = (confirmed: ReturnType<typeof row>) => () =>
-      openRingMerge({ confirmed, eventIndex: 0, auditor: vectorAuditor() });
+      decryptRingMerge({ confirmed, eventIndex: 0, auditor: vectorAuditor() });
     expect(open(row(entry, { hash: memberOf(1) }))).toThrow(
       expect.objectContaining({ code: "RING_AUDIT_OUTPUT_MISMATCH" }),
     );
@@ -313,7 +313,7 @@ describe("the tag 57 reader", () => {
     const confirmed = row(mergeVector.cases[0]!);
     const { transaction } = confirmed;
     const open = (edited: IndexedShieldedTransaction) => () =>
-      openRingMerge({
+      decryptRingMerge({
         confirmed: { ...confirmed, transaction: edited },
         eventIndex: 0,
         auditor: vectorAuditor(),

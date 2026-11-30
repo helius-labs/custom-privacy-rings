@@ -1,6 +1,7 @@
 import type { MessagePartialSigner } from "@solana/kit";
 import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 import { addressBytes, copyBytes } from "@heliuslabs/spr/internal";
+import { randomBytes } from "../../crypto/random.js";
 import { signMessage, type RingReadSigner } from "../../protocol/ring-rpc/read-signer.js";
 import { checkedReaderKey, readerKeyBytes } from "../../protocol/membership/reader-access.js";
 import { base58Decoder, checkedUnixTimestamp, base64Decoder } from "./wire.js";
@@ -50,9 +51,7 @@ export function messageSignerReader(signer: MessagePartialSigner): RingReadSigne
 
 /** Minted once per request. */
 export function freshNonce(): Bytes32 {
-  const nonce = new Uint8Array(32);
-  globalThis.crypto.getRandomValues(nonce);
-  return nonce as Bytes32;
+  return randomBytes(32) as Bytes32;
 }
 
 export function timestampOrNow(timestamp: bigint | undefined): bigint {
