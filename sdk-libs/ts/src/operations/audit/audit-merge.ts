@@ -18,7 +18,7 @@ import type { Address, Bytes32, RequestContext, Signature } from "@heliuslabs/sp
 import type { X25519Keypair } from "@heliuslabs/spr/keypair";
 import type { OutputContext } from "@heliuslabs/spr/transaction";
 
-import { openMergeRecord } from "../../crypto/audit/merge-disclosure.js";
+import { decryptMergeRecord } from "../../crypto/audit/merge-disclosure.js";
 import { ringIdField } from "../../crypto/derivation/ring-stream.js";
 import { namedNullifierPk, RecordKind } from "../../protocol/codec/audit-stream.js";
 import { RingError } from "../../protocol/error.js";
@@ -31,8 +31,8 @@ import {
 import { readRingHistory, scanLimits } from "../../rpc/history.js";
 import type { SkippedRingTransaction } from "../../rpc/ring-rpc.js";
 import { type AuditedUtxo, knownUtxoHash, openedUtxo } from "./known-utxo.js";
-import type { KnownNote, KnownUtxos } from "./audit.js";
-import { RowOrigins } from "./row-origins.js";
+import type { KnownUtxoEntry, KnownUtxos } from "./audit.js";
+import { EventOrigins } from "./row-origins.js";
 import { defined } from "../../protocol/defined.js";
 
 export type RingMergeAuditReader = KitRpcAccess &
@@ -41,7 +41,7 @@ export type RingMergeAuditReader = KitRpcAccess &
 /** `Observed` of a merge nullifier, padding is known from the seed alone. */
 export type MergeNullifierClass =
   | Readonly<{ kind: "padding" }>
-  | Readonly<{ kind: "resolved"; note: KnownNote }>
+  | Readonly<{ kind: "resolved"; note: KnownUtxoEntry }>
   | Readonly<{ kind: "unresolvedReal" }>;
 
 export interface MergeNullifierRow {
@@ -83,7 +83,7 @@ export async function auditRingMerges(
   context?: RequestContext,
 ): Promise<RingMergeAuditPage> {
   await initializePoseidon();
-  const rows = new RowOrigins(
+  const rows = new EventOrigins(
     input.origin ?? new RpcTransactionOrigin(input.client.solanaRpc),
     input.ringProgramId,
     context,
@@ -108,7 +108,7 @@ export async function auditRingMerges(
         });
       seen.add(event);
       const merge = rows.attempt(transaction, () =>
-        openRingMerge({
+        decryptRingMerge({
           confirmed,
           eventIndex,
           auditor: input.auditor,
@@ -127,7 +127,7 @@ export async function auditRingMerges(
 }
 
 /** Rebuilds the output from the record, its blinding held to `Poseidon(TMOB, seed, n0)`, the seed is wiped once read. */
-export function openRingMerge(
+export function decryptRingMerge(
   input: Readonly<{
     confirmed: Extract<ConfirmedRingTransaction, { kind: "merge" }>;
     eventIndex: number;
@@ -157,7 +157,11 @@ export function openRingMerge(
     throw new RingError("RING_ORIGIN_DECODE", {
       details: { reason: "ring merge output" },
     });
-  const { record, seed } = openMergeRecord(input.auditor, confirmed.sealedRecord, firstNullifier);
+  const { record, seed } = decryptMergeRecord(
+    input.auditor,
+    confirmed.sealedRecord,
+    firstNullifier,
+  );
   try {
     // The proof holds the blinding to the seed, a record off it would rebuild a note no seed spends.
     // The merge record is the full form, it carries the key or names the zero key.

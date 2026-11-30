@@ -26,6 +26,7 @@ import {
   isCanonicalField,
   isZero,
   LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+  SYSTEM_PROGRAM,
   ZERO_32,
   ZERO_NULLIFIER_PK,
 } from "@heliuslabs/spr/internal";
@@ -54,8 +55,8 @@ import { RecordKind, type OutputRecord } from "../../protocol/codec/audit-stream
 import { RECIPIENT_KEY_LEN } from "../../protocol/codec/ring-disclosure-layout.js";
 import {
   canonicalViewingKey,
+  decryptOutputSlot,
   openExitRecord,
-  openOutputSlot,
   openSealedDisclosure,
   type RingDisclosure,
 } from "../../crypto/audit/ring-disclosure.js";
@@ -81,7 +82,6 @@ import {
   type ExpectedCoSigner,
   type ExactApproval,
   type ExpectedFunder,
-  ZERO_ADDRESS,
 } from "./expected.js";
 
 import { mintInputSpends } from "./mint-inputs.js";
@@ -505,7 +505,7 @@ function frameRecords(
           const form = RingTransactData.recordForm(frame);
           return output.body.kind === "exit"
             ? openExitRecord(secret, output.record, form)
-            : openOutputSlot(secret, output.record, form).record;
+            : decryptOutputSlot(secret, output.record, form).record;
         } finally {
           secret.fill(0);
         }
@@ -679,7 +679,7 @@ function checkFunder(
 }
 
 export function openingHash(opening: SlotOpening, ring: Address | undefined): Bytes32 {
-  if (opening.owner === ZERO_ADDRESS) return dummyOpeningHash(opening);
+  if (opening.owner === SYSTEM_PROGRAM) return dummyOpeningHash(opening);
   return new Utxo({
     owner: ShieldedPublicKey.fromEd25519(addressBytes(opening.owner) as Bytes32),
     asset: opening.mint,
@@ -694,7 +694,7 @@ export function openingHash(opening: SlotOpening, ring: Address | undefined): By
 /** SPP pays no zero owner and holds a dummy's other fields to zero. */
 function dummyOpeningHash(opening: SlotOpening): Bytes32 {
   if (
-    opening.mint !== ZERO_ADDRESS ||
+    opening.mint !== SYSTEM_PROGRAM ||
     opening.amount !== 0n ||
     [opening.nullifierPk, opening.dataHash, opening.ringDataHash].some((field) => !isZero(field))
   )

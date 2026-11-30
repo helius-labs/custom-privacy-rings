@@ -12,7 +12,7 @@ import {
   ciphertextDigest,
   envelopeDigest,
   ringTransferStatement,
-  signerBinding,
+  signerCommitment,
   transferStatementElements,
   transferStatementHash,
   type TransferBinding,
@@ -51,7 +51,7 @@ function binding(signers: readonly Bytes32[] = [], slots = 24): TransferBinding 
     auditorPubkey: AUDITOR,
     sender: field(22),
     partyIdentities: Array.from({ length: ANONYMOUS_PARTIES }, () => ZERO),
-    signers: signerBinding(signers, slots),
+    signers: signerCommitment(signers, slots),
     roots: {
       policyHash: field(23),
       ownRoot: field(24),
@@ -649,9 +649,9 @@ describe("the transfer statement", () => {
   });
 
   it("dedups the signer run by first occurrence and refuses one past the slots", () => {
-    expect(signerBinding([field(1), field(1), field(2)], 4).count).toBe(2);
-    expect(signerBinding([], 4).chain).toEqual(ZERO);
-    expect(() => signerBinding([field(1), field(2)], 1)).toThrow(RingError);
+    expect(signerCommitment([field(1), field(1), field(2)], 4).count).toBe(2);
+    expect(signerCommitment([], 4).chain).toEqual(ZERO);
+    expect(() => signerCommitment([field(1), field(2)], 1)).toThrow(RingError);
   });
 });
 

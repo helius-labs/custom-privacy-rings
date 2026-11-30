@@ -6,14 +6,8 @@ import type {
   IndexedProofInputs,
   ProofAuthority,
 } from "@heliuslabs/spr/client";
-import {
-  bigIntBytes,
-  bytesToBigInt,
-  equalBytes,
-  poseidon,
-  ZERO_NULLIFIER_PK,
-} from "@heliuslabs/spr/internal";
-import type { Bytes31, Bytes32 } from "@heliuslabs/spr/interface";
+import { bigIntBytes, bytesToBigInt, equalBytes, poseidon } from "@heliuslabs/spr/internal";
+import type { Bytes32 } from "@heliuslabs/spr/interface";
 import {
   NullifierKey,
   type ShieldedAddress,
@@ -29,6 +23,7 @@ import {
 import { RingError } from "../../protocol/error.js";
 import type { CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import { defined } from "../../protocol/defined.js";
+import { isZeroNullifierPk, zeroNullifierKey } from "../../state/exposed-notes.js";
 
 /** Input 0 seeds every output blinding, the rail refuses a frame whose hidden owner does not lead it. */
 export function ringSpendTransfer(
@@ -42,8 +37,7 @@ export function ringSpendTransfer(
 ): ConfidentialTransfer {
   const { owner, feePayer } = input;
   const inputs = Object.freeze([...input.inputs]);
-  // The core builder counts each stand-in's value and carries its nullifier, the frame spends `inputs`.
-  const counted = inputs.map((spent) => standIn(spent, owner));
+  const counted = inputs.map((spent) => placeholderInput(spent, owner));
   const transfer =
     input.compact === true
       ? ConfidentialTransfer.compact(owner, counted, feePayer)
@@ -64,7 +58,7 @@ export function ringSpendAuthority(
 ): ProofAuthority {
   const { keys, coOwners, proofInputs, sender } = input;
   if (proofInputs.inputUtxos.every((spent) => spent.isDummy() || isOwn(spent, sender))) return keys;
-  const held = [ZERO_NULLIFIER_KEY, ...coOwners.map((coOwner) => coOwner.nullifierKey)];
+  const held = [zeroNullifierKey(), ...coOwners.map((coOwner) => coOwner.nullifierKey)];
   const authority: ProofAuthority = {
     prove: (inputs, context) =>
       keys.prove(
@@ -117,7 +111,7 @@ export function checkCoOwnerKeys(
     (spent) =>
       !spent.isDummy() &&
       !spent.utxo.owner.equals(sender.signingPublicKey) &&
-      !equalBytes(spent.nullifierPublicKey, ZERO_NULLIFIER_PK) &&
+      !isZeroNullifierPk(spent.nullifierPublicKey) &&
       !coOwners.some((coOwner) =>
         equalBytes(coOwner.nullifierKey.publicKey(), spent.nullifierPublicKey),
       ),
@@ -133,7 +127,7 @@ export function checkZeroKeyInputs(
   const index = inputs.findIndex(
     (spent) =>
       !spent.isDummy() &&
-      equalBytes(spent.nullifierPublicKey, ZERO_NULLIFIER_PK) &&
+      isZeroNullifierPk(spent.nullifierPublicKey) &&
       spent.utxo.owner.equals(owner),
   );
   if (index >= 0) throw new RingError("RING_ZERO_KEY_INPUT_UNNAMED", { details: { index } });
@@ -146,8 +140,6 @@ type TransferSlot = Readonly<{
   ownerPublicKeyHash: bigint;
   circuit: Readonly<{ owner: bigint }>;
 }>;
-
-const ZERO_NULLIFIER_KEY = NullifierKey.fromSecret(new Uint8Array(31) as Bytes31);
 
 /** Leaves a slot the listed keys do not open as it came. */
 function completed<T extends TransferSlot>(slot: T, held: readonly NullifierKey[]): T {
@@ -176,7 +168,7 @@ function isOwn(input: ProofInputUtxo, owner: ShieldedAddress): boolean {
 }
 
 /** The core builders and intent check hold every input to one owner, the value stays the note's. */
-export function standIn(input: ProofInputUtxo, owner: ShieldedAddress): ProofInputUtxo {
+export function placeholderInput(input: ProofInputUtxo, owner: ShieldedAddress): ProofInputUtxo {
   if (isOwn(input, owner)) return input;
   const { utxo } = input;
   return new ProofInputUtxo({

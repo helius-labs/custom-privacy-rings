@@ -81,8 +81,8 @@ export interface OpenedOutput {
   readonly payload: PayloadRead;
 }
 
-/** Refuses a disclosure off its layout before sealing. */
-export function sealRingDisclosure(
+/** Refuses a disclosure off its layout before encrypting. */
+export function encryptRingDisclosure(
   input: Readonly<{
     layout: AuditStreamLayout;
     auditorPublicKey: X25519PublicKey;
@@ -125,7 +125,7 @@ export function sealRingDisclosure(
 }
 
 /** Every plaintext under the layout the program verified, each read at its own counter. */
-export function openRingDisclosure(
+export function decryptRingDisclosure(
   auditor: X25519Keypair,
   published: PublishedAudit,
 ): RingDisclosure {
@@ -149,7 +149,7 @@ export function openSealedDisclosure(
 }
 
 /** The record `form` publishes then the payload as one `CRING/rcp` stream under `CRDS_i`, Rust `RecipientBody::seal`. */
-export function sealOutputSlot(
+export function encryptOutputSlot(
   slotSecret: Bytes32,
   output: Readonly<{
     record: OutputRecord;
@@ -172,7 +172,7 @@ export function sealOutputSlot(
 }
 
 /** A non-exit body under the frame's `form`, the bytes past its record are the payload, an exit kind is refused. */
-export function openOutputSlot(
+export function decryptOutputSlot(
   slotSecret: Bytes32,
   body: Uint8Array,
   form: RecordForm,

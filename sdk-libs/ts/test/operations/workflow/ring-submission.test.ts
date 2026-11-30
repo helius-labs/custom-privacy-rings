@@ -188,6 +188,7 @@ describe("ring submission ownership", () => {
       code: "RING_SUBMISSION_UNPROVED",
     });
     expect(f.sign).not.toHaveBeenCalled();
+    expect(submission.chargedOutflows()).toEqual([]);
     expect(submission.prove()).toEqual([]);
     expect((await submission.send(transport)).kind).toBe("confirmed");
     expect(f.send).toHaveBeenCalledTimes(1);

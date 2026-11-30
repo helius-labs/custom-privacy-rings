@@ -1,4 +1,10 @@
-import { Reader, encodeBase58, ZERO_32, equalBytes } from "@heliuslabs/spr/internal";
+import {
+  Reader,
+  SYSTEM_PROGRAM,
+  encodeBase58,
+  ZERO_32,
+  equalBytes,
+} from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, Bytes33 } from "@heliuslabs/spr/interface";
 import { X25519PublicKey } from "@heliuslabs/spr/keypair";
 import { QUAD_CAPACITY, ROOT_HISTORY } from "../membership/member-registry.js";
@@ -367,7 +373,5 @@ function countedRows(
 }
 
 export function isZeroAddress(address: Address): boolean {
-  return address === ZERO_ADDRESS;
+  return address === SYSTEM_PROGRAM;
 }
-
-const ZERO_ADDRESS = encodeBase58(ZERO_32);

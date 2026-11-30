@@ -20,7 +20,6 @@ import {
   meta,
   rightAlign,
   signerAddress,
-  ZERO_NULLIFIER_PK,
   type SignerAccount,
 } from "@heliuslabs/spr/internal";
 import type { Bytes32, Bytes33, Bytes64, RequestContext } from "@heliuslabs/spr/interface";
@@ -30,7 +29,7 @@ import { listTagOf } from "../../crypto/keys/list-salt.js";
 import { checkedCustomRingProof } from "../../protocol/codec/ring-codecs.js";
 import { RingError } from "../../protocol/error.js";
 import {
-  sealViewingKey,
+  verifyViewingKeyHash,
   type ServedTrackingOpening,
   type TrackingSeal,
 } from "../../protocol/indexer/tracking-codec.js";
@@ -44,7 +43,8 @@ import type { SignedEnrollment } from "../../protocol/ring-rpc/enrollment-write.
 import type { RingProver, TrackingReader } from "../../rpc/ports.js";
 import { fetchTrackingRegistry, readTrackingOpenings } from "../../rpc/tracking-resolver.js";
 import { readerKeyBytes, type ReaderKey } from "../../protocol/membership/reader-access.js";
-import { sealNullifierKey } from "./register-key.js";
+import { isZeroNullifierPk } from "../../state/exposed-notes.js";
+import { encryptNullifierKey } from "./register-key.js";
 
 export const OWNER_GRANT_TAG = 8;
 
@@ -120,7 +120,7 @@ export async function enrollmentState(
     root,
     record,
     seal: storedSeal(seal, record),
-    viewingU: sealViewingKey(seal, record),
+    viewingU: verifyViewingKeyHash(seal, record),
     seq: seal.seq,
   });
 }
@@ -132,8 +132,7 @@ export function checkEnrollment(
   }>,
 ): void {
   const { seal, stored } = input;
-  if (equalBytes(seal.nullifierPk, ZERO_NULLIFIER_PK))
-    throw new RingError("RING_ENROLLMENT_ZERO_KEY");
+  if (isZeroNullifierPk(seal.nullifierPk)) throw new RingError("RING_ENROLLMENT_ZERO_KEY");
   // An Enroll names a zero prior viewing hash, the apply refuses it once the leaf exists.
   if (stored !== undefined) throw new RingError("RING_ALREADY_ENROLLED");
 }
@@ -158,7 +157,7 @@ export async function proveEnrollment(
   const secret = nullifierKey.secretBytes();
   const nullifierSecret = rightAlign(secret);
   secret.fill(0);
-  const envelope = sealNullifierKey(nullifierKey, input.listSalt, auditor);
+  const envelope = encryptNullifierKey(nullifierKey, input.listSalt, auditor);
   try {
     const seal: EnrollmentSeal = Object.freeze({
       nullifierPk: envelope.nullifierPublicKey,

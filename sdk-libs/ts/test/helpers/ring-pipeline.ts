@@ -26,10 +26,6 @@ import type {
   RpcAccount,
 } from "@heliuslabs/spr/client";
 import {
-  encodeRingTransactInstructionData,
-  type RingTransactInstructionData,
-} from "../../src/protocol/proof/circuit.js";
-import {
   prepareTransfer,
   SYSTEM_PROGRAM,
   encodeBase58,
@@ -41,11 +37,17 @@ import {
 } from "@heliuslabs/spr/internal";
 import { LocalKeys } from "@heliuslabs/spr/client";
 import {
+  encodeTransactInstructionData,
   SHIELDED_POOL_PROGRAM_ID,
   DEFAULT_TREE_ID,
   TRANSACTION_SIZE_LIMIT,
 } from "@heliuslabs/spr/interface";
-import type { Bytes32, Bytes128, TransactProof } from "@heliuslabs/spr/interface";
+import type {
+  Bytes32,
+  Bytes128,
+  TransactInstructionData,
+  TransactProof,
+} from "@heliuslabs/spr/interface";
 import {
   randomBlinding,
   ViewingKey,
@@ -65,9 +67,9 @@ import {
 import type { RingProofRequest } from "../../src/protocol/proof/ring-proof-requests.js";
 import { ringAuthAddress, ringPolicyAddress, ringPolicyPda } from "../../src/protocol/pda/index.js";
 import {
+  decryptOutputSlot,
+  decryptRingDisclosure,
   openExitRecord,
-  openOutputSlot,
-  openRingDisclosure,
   type RingDisclosure,
 } from "../../src/crypto/audit/ring-disclosure.js";
 import {
@@ -99,7 +101,7 @@ import {
 } from "../../src/protocol/membership/policy.js";
 import {
   ringTransferStatement,
-  signerBinding,
+  signerCommitment,
   transferStatementHash,
 } from "../../src/protocol/proof/statement.js";
 import type { TransferProofRequest } from "../../src/proof/transfer-proof.js";
@@ -206,12 +208,12 @@ export interface SppCall {
   readonly payload: ReturnType<typeof prepareTransfer>["inputs"]["payload"];
   /** Present exactly on SPP's anonymous rail. */
   readonly owner?: PreparedOwnerSignature;
-  readonly data: RingTransactInstructionData;
+  readonly data: TransactInstructionData;
 }
 
 /** A pinned rail's proof never carries the anonymous selector. */
 function pinnedRail(
-  proven: Omit<ProvenRingTransact, "data"> & Readonly<{ data: RingTransactInstructionData }>,
+  proven: Omit<ProvenRingTransact, "data"> & Readonly<{ data: TransactInstructionData }>,
 ): ProvenRingTransact {
   const { circuit } = proven.data;
   if (circuit.kind === "anonymousRingEddsa") throw new Error("ring selector on a pinned rail");
@@ -397,7 +399,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
     proofInputs: SppProofInputs,
     circuit: SppCircuit,
     authority: ProofAuthority,
-  ): Omit<ProvenRingTransact, "data"> & Readonly<{ data: RingTransactInstructionData }> => {
+  ): Omit<ProvenRingTransact, "data"> & Readonly<{ data: TransactInstructionData }> => {
     const prepared = prepareTransfer(
       proofInputs,
       circuit.kind === "ringAnonymous" ? { kind: "ring", ring: circuit.ring } : circuit,
@@ -415,7 +417,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
       })),
     );
     const pinned = complete.withProof(SPP_PROOF);
-    const data: RingTransactInstructionData =
+    const data: TransactInstructionData =
       circuit.kind === "ringAnonymous"
         ? {
             ...pinned,
@@ -600,8 +602,8 @@ export async function expanded(fixture: Fixture, proven: ProvenRingTransfer, rai
   const call = fixture.sppCalls.at(-1);
   if (call === undefined) throw new Error("no SPP proof");
   const config = { auditorPubkey: fixture.auditor.publicKey().toBytes() };
-  expect(bytesToHex(encodeRingTransactInstructionData(RingTransactData.expand(data, config)))).toBe(
-    bytesToHex(encodeRingTransactInstructionData(call.data)),
+  expect(bytesToHex(encodeTransactInstructionData(RingTransactData.expand(data, config)))).toBe(
+    bytesToHex(encodeTransactInstructionData(call.data)),
   );
   expect(
     RingTransactData.externalDataHash(
@@ -737,7 +739,7 @@ export function checkTransferProof(fixture: Fixture, data: RingTransactData): Tr
         auditorPubkey: fixture.auditor.publicKey().toBytes(),
         sender: request.sender,
         partyIdentities: request.partyIdentities,
-        signers: signerBinding(bindingSigners(request), request.inputs.length),
+        signers: signerCommitment(bindingSigners(request), request.inputs.length),
         roots: {
           policyHash: request.policyHash,
           ownRoot: request.ownRoot,
@@ -762,7 +764,7 @@ export function checkDisclosure(
   call: SppCall,
   data: RingTransactData,
 ): RingDisclosure {
-  const disclosure = openRingDisclosure(fixture.auditor, {
+  const disclosure = decryptRingDisclosure(fixture.auditor, {
     layout: RingTransactData.streamLayout(data),
     message: {
       ephemeralPublicKey: x25519FromU(data.txViewingU),
@@ -792,7 +794,7 @@ export function checkDisclosure(
     const record =
       wire.body.kind === "exit"
         ? openExitRecord(secret, wire.record, form)
-        : openOutputSlot(secret, wire.record, form).record;
+        : decryptOutputSlot(secret, wire.record, form).record;
     const output = itemAt(published, index);
     const owner = output.ownerAddress;
     if (owner === undefined || output.isDummy()) {

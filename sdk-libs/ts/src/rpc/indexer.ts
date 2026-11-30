@@ -52,36 +52,19 @@ export class RingIndexer implements RingRecordReader, TrackingReader {
     request: StorageOpeningsRequest,
     context?: RequestContext,
   ): Promise<StorageMemberOpenings> {
-    const method = "getStorageMemberOpenings";
-    try {
-      const response = await this.#api.call(getStorageMemberOpeningsMethod, request, context);
-      if (
-        !equalBytes(response.root.root, request.expectedRoot) ||
-        response.openings.length !== request.members.length
-      )
-        throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", { details: { method, path: "$" } });
-      return response;
-    } catch (cause) {
-      throw ringIndexerError(cause, method);
-    }
+    return this.#openings(
+      getStorageMemberOpeningsMethod,
+      request,
+      (response) => response.root.root,
+      context,
+    );
   }
 
   async getTrackingOpenings(
     request: TrackingOpeningsRequest,
     context?: RequestContext,
   ): Promise<TrackingOpenings> {
-    const method = "getTrackingOpenings";
-    try {
-      const response = await this.#api.call(getTrackingOpeningsMethod, request, context);
-      if (
-        !equalBytes(response.root, request.expectedRoot) ||
-        response.openings.length !== request.members.length
-      )
-        throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", { details: { method, path: "$" } });
-      return response;
-    } catch (cause) {
-      throw ringIndexerError(cause, method);
-    }
+    return this.#openings(getTrackingOpeningsMethod, request, (response) => response.root, context);
   }
 
   async getTrackingRecordPool(
@@ -113,6 +96,30 @@ export class RingIndexer implements RingRecordReader, TrackingReader {
     context?: RequestContext,
   ): Promise<StorageRecordPool> {
     return this.#recordPool(getStorageRecordPoolMethod, request, QUAD_HEIGHT, context);
+  }
+
+  async #openings<
+    R extends StorageOpeningsRequest,
+    T extends Readonly<{ openings: readonly unknown[] }>,
+  >(
+    method: MethodDescriptor<R, T>,
+    request: R,
+    rootOf: (response: T) => Uint8Array,
+    context: RequestContext | undefined,
+  ): Promise<T> {
+    try {
+      const response = await this.#api.call(method, request, context);
+      if (
+        !equalBytes(rootOf(response), request.expectedRoot) ||
+        response.openings.length !== request.members.length
+      )
+        throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+          details: { method: method.name, path: "$" },
+        });
+      return response;
+    } catch (cause) {
+      throw ringIndexerError(cause, method.name);
+    }
   }
 
   async #recordPool<T extends StorageRecordPool | TrackingRecordPool>(

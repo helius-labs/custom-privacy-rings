@@ -33,16 +33,13 @@ import {
 import { BLOCKHASH } from "../../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
 import { RingAddress, RingPaymentRequest } from "../../../src/crypto/keys/ring-address.js";
 import { signingKeySpendSigner } from "../../../src/operations/payments/anonymous.js";
-import { CustomRingTransfer } from "../../../src/operations/payments/transfer-rails.js";
+import { RingTransfer } from "../../../src/operations/payments/transfer-rails.js";
 import {
   anonymousRingTransfers,
   ownerRingTransfers,
 } from "../../../src/operations/payments/transfer.js";
 import { ringTransactInstruction } from "../../../src/operations/workflow/pipeline.js";
-import {
-  transactionHash,
-  type ProgramCommitment,
-} from "../../../src/operations/workflow/program-commitment.js";
+import { transactionHash } from "../../../src/operations/workflow/program-commitment.js";
 import { RING_COSIGN_TRANSFERS } from "../../../src/protocol/codec/ring-codecs.js";
 import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
 import { buildRuleTable, ListId } from "../../../src/protocol/membership/policy.js";
@@ -72,7 +69,7 @@ const assets = new AssetRegistry();
 function ownerRail(fixture: Fixture, owner: ShieldedKeypair, note: ProofInputUtxo) {
   fixture.enroll(owner.shieldedAddress());
   const transfer = new ConfidentialTransfer(owner.shieldedAddress(), [note], fixture.authority);
-  const rail = CustomRingTransfer.new({
+  const rail = RingTransfer.confidential({
     ringProgramId: fixture.ringProgramId,
     keys: walletKeys(owner),
     transfer,
@@ -244,14 +241,15 @@ describe("program transfer", () => {
     });
     const note = noteInput(holder, 10n, fixture.ringProgramId);
     const transfer = () =>
-      CustomRingTransfer.new({
-        ringProgramId: fixture.ringProgramId,
-        keys: pdaKeys(holder),
-        transfer: new ConfidentialTransfer(holder.shieldedAddress(), [note], fixture.authority),
-        assets,
-      })
-        .spendPublic(pda)
-        .withPayment({ to, asset: SOL_MINT, amount: 4n, reply: null });
+      RingTransfer.publicOwner(
+        {
+          ringProgramId: fixture.ringProgramId,
+          keys: pdaKeys(holder),
+          transfer: new ConfidentialTransfer(holder.shieldedAddress(), [note], fixture.authority),
+          assets,
+        },
+        pda,
+      ).withPayment({ to, asset: SOL_MINT, amount: 4n, reply: null });
 
     const plan = await transfer().planForProgram(fixture.client);
     const proven = await transfer().withProgram(plan.commitment()).prove(fixture.client);
@@ -297,7 +295,7 @@ describe("builder lines", () => {
   );
 
   it.each(forms)(
-    "refuses a value another step has passed on a $mode ring, program $program",
+    "keeps earlier builder values and caller transfers independent on a $mode ring, program $program",
     async ({ mode, program }) => {
       const fixture = await ringFixture({ mode });
       const owner = ShieldedKeypair.generate();
@@ -311,50 +309,29 @@ describe("builder lines", () => {
         });
         return { to, asset: SOL_MINT, amount: 2n, reply: null };
       };
-      const superseded = ringError("RING_TRANSFER_SUPERSEDED");
-      const { rail } = ownerRail(fixture, owner, noteInput(owner, 10n, fixture.ringProgramId));
-      const base = rail.spendPublic(owner.shieldedAddress().solanaAddress());
-      const toAlice = base.withPayment(pay(alice));
-      // The base and the rail behind it hold no recipient and read nothing.
-      expect(() => base.withPayment(pay(bob))).toThrow(superseded);
-      const commitment = {
-        salt: new Uint8Array(16) as ProgramCommitment["salt"],
-        privateTxHash: small(1),
-        transactionHash: small(1),
-      };
-      expect(() => base.withProgram(commitment)).toThrow(superseded);
-      await expect(base.planForProgram(fixture.client)).rejects.toThrow(superseded);
-      await expect(base.prove(fixture.client)).rejects.toThrow(superseded);
-      await expect(rail.prove(fixture.client)).rejects.toThrow(superseded);
-      expect(fixture.sppCalls).toHaveLength(0);
-
       const paid = (outputs: readonly ProofOutputUtxo[]) =>
         outputs
           .filter((output) => output.ownerAddress !== undefined)
           .map((output) => bytesToHex(output.ownerAddress?.toBytes() ?? new Uint8Array()))
           .filter((address) => address !== bytesToHex(owner.shieldedAddress().toBytes()));
-      const recipients = [alice, bob].map((keypair) =>
-        bytesToHex(keypair.shieldedAddress().toBytes()),
-      );
+      const { rail } = ownerRail(fixture, owner, noteInput(owner, 10n, fixture.ringProgramId));
+      const base = rail.spendPublic(owner.shieldedAddress().solanaAddress());
+      const toAlice = base.withPayment(pay(alice));
+      const toBob = base.withPayment(pay(bob));
+      const aliceHex = bytesToHex(alice.shieldedAddress().toBytes());
+      const bobHex = bytesToHex(bob.shieldedAddress().toBytes());
+
+      expect(paid((await toAlice.planForProgram(fixture.client)).outputs)).toEqual([aliceHex]);
+      expect(paid((await toBob.planForProgram(fixture.client)).outputs)).toEqual([bobHex]);
+      expect(paid((await base.planForProgram(fixture.client)).outputs)).toEqual([]);
+
       const live = toAlice.withPayment(pay(bob));
-      await expect(toAlice.prove(fixture.client)).rejects.toThrow(superseded);
       const plan = await live.planForProgram(fixture.client);
-      expect(paid(plan.outputs)).toEqual(recipients);
+      expect(paid(plan.outputs)).toEqual([aliceHex, bobHex]);
       const proven = await (program ? live.withProgram(plan.commitment()) : live).prove(
         fixture.client,
       );
-      expect(paid(proven.outputs)).toEqual(recipients);
-
-      // A second line over the same transfer supersedes the first.
-      const again = ownerRail(fixture, owner, noteInput(owner, 10n, fixture.ringProgramId));
-      const first = CustomRingTransfer.new({
-        ringProgramId: fixture.ringProgramId,
-        keys: walletKeys(owner),
-        transfer: again.transfer,
-        assets,
-      });
-      expect(() => again.rail.withExactApproval()).toThrow(superseded);
-      expect(first.withExactApproval()).toBeDefined();
+      expect(paid(proven.outputs)).toEqual([aliceHex, bobHex]);
     },
   );
 });
@@ -372,7 +349,7 @@ describe("builder steps", () => {
   };
   const application = { hash: filled(0x11), bytes: Uint8Array.of(1, 2, 3) };
 
-  it("refuses a second line over a transfer that holds a ring payment", async () => {
+  it("leaves the caller transfer unmodified when a ring builder adds a payment", async () => {
     const fixture = await ringFixture();
     const owner = ShieldedKeypair.generate();
     const { transfer, rail } = ownerRail(
@@ -387,14 +364,16 @@ describe("builder steps", () => {
       reply: null,
       data: { application },
     });
-    expect(() =>
-      CustomRingTransfer.new({
-        ringProgramId: fixture.ringProgramId,
-        keys: walletKeys(owner),
-        transfer,
-        assets,
-      }),
-    ).toThrow(ringError("RING_TRANSFER_SUPERSEDED"));
+    const separate = RingTransfer.confidential({
+      ringProgramId: fixture.ringProgramId,
+      keys: walletKeys(owner),
+      transfer,
+      assets,
+    });
+    const separatePlan = await separate.planForProgram(fixture.client);
+    expect(
+      separatePlan.outputs.filter((output) => output.amount > 0n).map((output) => output.amount),
+    ).toEqual([10n]);
     const plan = await paying.planForProgram(fixture.client);
     expect(
       plan.outputs.map((output) => bytesToHex(output.dataHash ?? new Uint8Array(32))),
@@ -466,7 +445,7 @@ describe("ring transfer adapters", () => {
   };
 
   it.each(["confidential", "anonymous"] as const)(
-    "refuses a transfer a builder line holds and leaves it unchanged on a %s ring",
+    "leaves the caller transfer and held builder unchanged when an adapter proves on a %s ring",
     async (mode) => {
       const fixture = await ringFixture({ mode });
       const signing = SigningKey.generate();
@@ -503,16 +482,17 @@ describe("ring transfer adapters", () => {
               payees: [new RingPaymentRequest({ address: payee })],
               tags: await freshWalletTags(owner),
             });
-      await expect(
-        adapter.proveRingTransfer({
-          transfer,
-          payment: { recipient: bob.shieldedAddress(), asset: SOL_MINT, amount: 2n },
-          keys: walletKeys(owner),
-          feePayer: fixture.authority,
-          owner: signing.publicKey(),
-          authorize: async () => undefined,
+      await adapter.proveRingTransfer({
+        transfer,
+        payment: { recipient: bob.shieldedAddress(), asset: SOL_MINT, amount: 2n },
+        keys: walletKeys(owner),
+        feePayer: fixture.authority,
+        owner: signing.publicKey(),
+        authorize: async (proofInputs) => ({
+          ownerPublicKey: signing.publicKey().ed25519(),
+          ownerSignature: signing.sign(proofInputs.messageHash()),
         }),
-      ).rejects.toThrow(ringError("RING_TRANSFER_SUPERSEDED"));
+      });
       expect(recipients(transfer)).toEqual(before);
       const plan = await held.planForProgram(fixture.client);
       expect(plan.outputs.map((output) => output.amount).filter((amount) => amount > 0n)).toEqual([
@@ -550,10 +530,10 @@ describe("ring transfer adapters", () => {
     await expect(
       ownerRingTransfers({ ...ring, client: down }).proveRingTransfer(request),
     ).rejects.toThrow("prover down");
-    await expect(
-      ownerRingTransfers({ ...ring, client: client(fixture) }).proveRingTransfer(request),
-    ).rejects.toThrow(ringError("RING_TRANSFER_SUPERSEDED"));
-    expect(recipients(transfer).paid).toEqual([[bytesToHex(bob.shieldedAddress().toBytes()), 2n]]);
+    await ownerRingTransfers({ ...ring, client: client(fixture) }).proveRingTransfer(request);
+    expect(recipients(transfer).paid).toEqual([]);
+    const last = fixture.sppCalls.at(-1)?.proofInputs.outputs ?? [];
+    expect(last.filter((output) => output.amount === 2n)).toHaveLength(1);
   });
 });
 
@@ -587,24 +567,25 @@ describe("payment address list salts", () => {
         keypair.shieldedAddress().signingPublicKey.ownerProofInputHash();
       const note = noteInput(owner, 10n, fixture.ringProgramId);
       const transfer = (listSalts: readonly { owner: Bytes32; salt: Bytes32 }[]) =>
-        CustomRingTransfer.new({
-          ringProgramId: fixture.ringProgramId,
-          keys: walletKeys(owner),
-          transfer: new ConfidentialTransfer(owner.shieldedAddress(), [note], fixture.authority),
-          assets,
-          listSalts: [{ owner: member(owner), salt: ownSalt }, ...listSalts],
-        })
-          .spendPublic(owner.shieldedAddress().solanaAddress())
-          .withPayment({
-            to: new RingAddress({
-              recipient: paid.shieldedAddress(),
-              ringProgramId: fixture.ringProgramId,
-              listSalt: paidSalt,
-            }),
-            asset: SOL_MINT,
-            amount: 4n,
-            reply: null,
-          });
+        RingTransfer.publicOwner(
+          {
+            ringProgramId: fixture.ringProgramId,
+            keys: walletKeys(owner),
+            transfer: new ConfidentialTransfer(owner.shieldedAddress(), [note], fixture.authority),
+            assets,
+            listSalts: [{ owner: member(owner), salt: ownSalt }, ...listSalts],
+          },
+          owner.shieldedAddress().solanaAddress(),
+        ).withPayment({
+          to: new RingAddress({
+            recipient: paid.shieldedAddress(),
+            ringProgramId: fixture.ringProgramId,
+            listSalt: paidSalt,
+          }),
+          asset: SOL_MINT,
+          amount: 4n,
+          reply: null,
+        });
       const plan = await transfer([]).planForProgram(fixture.client);
       const built = program ? transfer([]).withProgram(plan.commitment()) : transfer([]);
       await built.prove(fixture.client);

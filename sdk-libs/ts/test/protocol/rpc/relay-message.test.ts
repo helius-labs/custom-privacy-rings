@@ -9,11 +9,11 @@ import {
 } from "@solana/kit";
 import type { Instruction } from "@heliuslabs/spr/interface";
 import { getCreateAssociatedTokenAccountInstructionAsync } from "@heliuslabs/spr/instructions";
-import { encodeBase58, equalBytes } from "@heliuslabs/spr/internal";
+import { SYSTEM_PROGRAM, encodeBase58, equalBytes } from "@heliuslabs/spr/internal";
 import {
-  openOutputSlot,
+  decryptOutputSlot,
+  encryptOutputSlot,
   openSealedDisclosure,
-  sealOutputSlot,
   type RingDisclosure,
 } from "../../../src/crypto/audit/ring-disclosure.js";
 import { txKeySlotSecret } from "../../../src/crypto/derivation/ring-stream.js";
@@ -72,7 +72,6 @@ import {
   expectedPublicOwner,
   mismatch,
   openingHash,
-  ZERO_ADDRESS,
   type ExpectedRelayMessage,
   type PublicLeg,
 } from "../../../src/rpc/relay-message.js";
@@ -441,10 +440,13 @@ describe("relay message check", () => {
           firstNullifier: RingTransactData.firstNullifier(frame),
         });
         const form = RingTransactData.recordForm(frame);
-        const { record } = openOutputSlot(secret, output.record, form);
+        const { record } = decryptOutputSlot(secret, output.record, form);
         if (!equalBytes(record.ownerKey, paid)) return output;
         const changed = change(record);
-        const resealed = { ...output, record: sealOutputSlot(secret, { record: changed, form }) };
+        const resealed = {
+          ...output,
+          record: encryptOutputSlot(secret, { record: changed, form }),
+        };
         // An exit publishes its full record under its owner's tag and a scheme 3 body.
         return changed.kind === RecordKind.exit
           ? {
@@ -779,8 +781,8 @@ describe("relay message check", () => {
     it("refuses a dummy opening that carries a value", async () => {
       const dummy = {
         ...first,
-        owner: ZERO_ADDRESS,
-        mint: ZERO_ADDRESS,
+        owner: SYSTEM_PROGRAM,
+        mint: SYSTEM_PROGRAM,
         nullifierPk: new Uint8Array(32) as Bytes32,
         dataHash: new Uint8Array(32) as Bytes32,
         ringDataHash: new Uint8Array(32) as Bytes32,

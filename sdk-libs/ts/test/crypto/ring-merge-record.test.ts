@@ -13,8 +13,8 @@ import {
   encodeRingMergeRequest,
   mergePublicInputElements,
   mergePublicInputHash,
-  openMergeRecord,
-  sealMergeRecordWith,
+  decryptMergeRecord,
+  encryptMergeRecordWith,
   type MergePublicInput,
 } from "../../src/crypto/audit/merge-disclosure.js";
 import {
@@ -43,7 +43,7 @@ describe("the merge record vector", () => {
       const merge = decodeMergeRecord(hex(testCase.record));
       expect(bytesToHex(encodeMergeRecord(merge))).toBe(testCase.record.replace(/^0x/, ""));
       const recipient = X25519PublicKey.fromBytes(Uint8Array.of(4, ...hex(request.recipientKey)));
-      const { sealed } = sealMergeRecordWith({
+      const { sealed } = encryptMergeRecordWith({
         merge,
         recipient,
         auditorPublicKey: X25519PublicKey.fromBytes(hex(vector.auditor_pk) as Bytes33),
@@ -56,7 +56,7 @@ describe("the merge record vector", () => {
         Uint8Array.of(...hex(request.ephSk), ...hex(request.recipientKey)),
       );
       expect(bytesToHex(sealed.ephemeralPublicKey)).toBe(vector.eph_pk.replace(/^0x/, ""));
-      expect(openMergeRecord(auditor(), sealed, hex(request.firstNullifier) as Bytes32)).toEqual(
+      expect(decryptMergeRecord(auditor(), sealed, hex(request.firstNullifier) as Bytes32)).toEqual(
         merge,
       );
     });
@@ -134,7 +134,7 @@ describe("the merge record seal", () => {
     const auditor = X25519Keypair.generate();
     const owner = ViewingKey.generate();
     const ephemeral = X25519Keypair.generate();
-    const { sealed: record } = sealMergeRecordWith({
+    const { sealed: record } = encryptMergeRecordWith({
       merge,
       recipient: owner.publicKey(),
       auditorPublicKey: auditor.publicKey(),
@@ -149,13 +149,13 @@ describe("the merge record seal", () => {
     const { auditor, record } = sealed();
     expect(record.envelope).toHaveLength(MERGE_ENVELOPE_LEN);
     expect(record.record).toHaveLength(MERGE_RECORD_LEN);
-    expect(openMergeRecord(auditor, record, firstNullifier)).toEqual(merge);
+    expect(decryptMergeRecord(auditor, record, firstNullifier)).toEqual(merge);
   });
 
   it("refuses an envelope sealing another ephemeral than the published one", async () => {
     await initializePoseidon();
     const { auditor, owner, record } = sealed();
-    const other = sealMergeRecordWith({
+    const other = encryptMergeRecordWith({
       merge,
       recipient: owner.publicKey(),
       auditorPublicKey: auditor.publicKey(),
@@ -163,7 +163,7 @@ describe("the merge record seal", () => {
       ephemeral: X25519Keypair.generate(),
     }).sealed;
     expect(() =>
-      openMergeRecord(auditor, { ...record, envelope: other.envelope }, firstNullifier),
+      decryptMergeRecord(auditor, { ...record, envelope: other.envelope }, firstNullifier),
     ).toThrow(RingError);
   });
 
@@ -172,17 +172,17 @@ describe("the merge record seal", () => {
     const { auditor, record } = sealed();
     const moved = new Uint8Array(32);
     moved[31] = 18;
-    expect(() => openMergeRecord(auditor, record, moved as Bytes32)).toThrow(RingError);
+    expect(() => decryptMergeRecord(auditor, record, moved as Bytes32)).toThrow(RingError);
   });
 
   it("refuses an envelope or a record off its length", async () => {
     await initializePoseidon();
     const { auditor, record } = sealed();
     expect(() =>
-      openMergeRecord(auditor, { ...record, envelope: new Uint8Array(63) }, firstNullifier),
+      decryptMergeRecord(auditor, { ...record, envelope: new Uint8Array(63) }, firstNullifier),
     ).toThrow(RingError);
     expect(() =>
-      openMergeRecord(auditor, { ...record, record: new Uint8Array(168) }, firstNullifier),
+      decryptMergeRecord(auditor, { ...record, record: new Uint8Array(168) }, firstNullifier),
     ).toThrow(RingError);
   });
 });

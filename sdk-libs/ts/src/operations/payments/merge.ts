@@ -87,7 +87,7 @@ import {
   compactMergeBody,
   encodeRingMergeRequest,
   type RingMergeDisclosureRequest,
-  type RingMergeSealer,
+  type RingMergeEncryptor,
   type SealedMergeRecord,
 } from "../../crypto/audit/merge-disclosure.js";
 import { newestTrackingRoot } from "../../rpc/tracking-resolver.js";
@@ -124,8 +124,8 @@ export interface RingMergeTransactionParams {
     Pick<TrackingReader, "getTrackingOpenings">;
   readonly ringProgramId: Address;
   readonly wallet: Wallet;
-  /** The seed reaches the record only through `sealRingMerge`. */
-  readonly keys: WalletKeys & Partial<RingMergeSealer>;
+  /** The seed reaches the record only through `encryptRingMerge`. */
+  readonly keys: WalletKeys & Partial<RingMergeEncryptor>;
   readonly feePayer: Address;
   readonly asset?: Address;
   /** The most notes merged, smallest first, from 2 through `MAX_RING_MERGE_INPUTS`, default `MERGE_INPUT_COUNT`. */
@@ -548,11 +548,11 @@ function mergeDisclosureRequest(
 }
 
 async function sealUnderHolder(
-  keys: Partial<RingMergeSealer>,
+  keys: Partial<RingMergeEncryptor>,
   request: RingMergeDisclosureRequest,
   context: RequestContext | undefined,
 ): Promise<SealedMergeRecord> {
-  const seal = keys.sealRingMerge?.bind(keys);
+  const seal = keys.encryptRingMerge?.bind(keys);
   if (seal === undefined) throw new RingError("RING_KEYS_REQUIRED");
   return seal(request, context);
 }

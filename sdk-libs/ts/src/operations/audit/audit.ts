@@ -4,7 +4,6 @@ import {
   addressBytes,
   hashBytes,
   ZERO_32,
-  ZERO_NULLIFIER_PK,
   equalBytes,
   bytesKey,
   isCanonicalField,
@@ -44,7 +43,7 @@ import {
   ABSENT_PAYLOAD,
   canonicalViewingKey,
   openExitRecord,
-  openOutputSlot,
+  decryptOutputSlot,
   type OpenedOutput,
 } from "../../crypto/audit/ring-disclosure.js";
 import { ringIdField, txKeySlotSecret } from "../../crypto/derivation/ring-stream.js";
@@ -52,7 +51,7 @@ import { x25519FromU } from "../../crypto/keys/x25519.js";
 import { ringBodyOutput } from "../../protocol/transaction/output.js";
 
 import { RingError } from "../../protocol/error.js";
-import { zeroKeyNullifier } from "../../state/exposed-notes.js";
+import { resolveUtxoNullifier } from "../../state/exposed-notes.js";
 import type { SkippedRingTransaction } from "../../rpc/ring-rpc.js";
 import {
   RpcTransactionOrigin,
@@ -60,7 +59,7 @@ import {
   type TransactionOrigin,
 } from "../../protocol/transaction/origin.js";
 import { isAnonymousFrame, type RingRail } from "../../protocol/transaction/transact.js";
-import { RingModeOrigin, RowOrigins, rowEventIndex } from "./row-origins.js";
+import { EventOrigins, RingModeOrigin, rowEventIndex } from "./row-origins.js";
 import {
   type AuditedUtxo,
   type KnownUtxo,
@@ -80,7 +79,7 @@ export {
   resolveKnownUtxo,
   unrebuiltUtxo,
 } from "./known-utxo.js";
-import { openRingMerge } from "./audit-merge.js";
+import { decryptRingMerge } from "./audit-merge.js";
 import { ringBlindingSeed, ringOutputBlinding } from "../../crypto/derivation/blinding.js";
 import { dummyUtxoHash } from "../../protocol/membership/utxo-hash.js";
 import { outputTreeId } from "../../protocol/membership/trees.js";
@@ -190,7 +189,7 @@ export interface CreatedRingUtxo {
 }
 
 /** A known UTXO under its commitment. */
-export interface KnownNote {
+export interface KnownUtxoEntry {
   readonly commitment: Bytes32;
   readonly utxo: KnownUtxo;
 }
@@ -199,7 +198,7 @@ export interface KnownNote {
 export interface KnownUtxos {
   utxo(commitment: Bytes32): KnownUtxo | undefined;
   /** A real input resolves by its nullifier alone. */
-  byNullifier?(nullifier: Bytes32): KnownNote | undefined;
+  byNullifier?(nullifier: Bytes32): KnownUtxoEntry | undefined;
 }
 
 /** An enrolled key's secret, right aligned, read to derive and never held. */
@@ -216,9 +215,9 @@ export interface KnownUtxoIndexOptions {
 
 export class KnownUtxoIndex implements KnownUtxos {
   readonly #utxos = new Map<string, KnownUtxo>();
-  readonly #notes = new Map<string, KnownNote>();
+  readonly #notes = new Map<string, KnownUtxoEntry>();
   /** Notes under a key whose secret is not yet readable. */
-  readonly #waiting = new Map<string, KnownNote>();
+  readonly #waiting = new Map<string, KnownUtxoEntry>();
   readonly #fallback: KnownUtxos | undefined;
   readonly #secrets: NullifierSecrets | undefined;
 
@@ -254,12 +253,12 @@ export class KnownUtxoIndex implements KnownUtxos {
     return this.#utxos.get(bytesKey(commitment)) ?? this.#fallback?.utxo(commitment);
   }
 
-  byNullifier(nullifier: Bytes32): KnownNote | undefined {
+  byNullifier(nullifier: Bytes32): KnownUtxoEntry | undefined {
     return this.#notes.get(bytesKey(nullifier)) ?? this.#fallback?.byNullifier?.(nullifier);
   }
 
   /** False while the owner's key or secret is unknown, a `deposited` owner names no key and stays out. */
-  #indexNote(note: KnownNote): boolean {
+  #indexNote(note: KnownUtxoEntry): boolean {
     const { commitment, utxo } = note;
     if (utxo.owner.kind === "unresolved") {
       // The held secret derives the nullifier from the published commitment and the proven
@@ -270,14 +269,12 @@ export class KnownUtxoIndex implements KnownUtxos {
       return true;
     }
     if (utxo.owner.kind !== "keyed") return true;
-    const { nullifierPk } = utxo.owner;
-    if (equalBytes(nullifierPk, ZERO_NULLIFIER_PK)) {
-      this.#notes.set(bytesKey(zeroKeyNullifier(commitment, utxo.blinding)), note);
-      return true;
-    }
-    const secret = this.#secrets?.secret(nullifierPk);
-    if (secret === undefined) return false;
-    this.#notes.set(bytesKey(poseidon([commitment, utxo.blinding, secret])), note);
+    const nullifier = resolveUtxoNullifier(
+      { nullifierPk: utxo.owner.nullifierPk, utxoHash: commitment, blinding: utxo.blinding },
+      (pk) => this.#secrets?.secret(pk),
+    );
+    if (nullifier === undefined) return false;
+    this.#notes.set(bytesKey(nullifier), note);
     return true;
   }
 }
@@ -295,7 +292,6 @@ export type RingAuditReader = KitRpcAccess &
   RegisteredKeysClient;
 
 const DEFAULT_PAGE_SIZE = 100;
-const DEFAULT_MAX_PAGES = 32;
 
 /** The program keeps the auditor's message last, an application message before it may carry any tag. */
 export function auditorMessage(
@@ -329,11 +325,11 @@ export interface OpenedRingAudit {
 
 /** Mirrors Rust `TransactionAudit::run`, every published commitment rebuilt from the stream. */
 export function auditRingTransaction(input: TransactionAuditInput): AuditedRingTransaction {
-  return openRingTransfer(input).audited;
+  return decryptRingTransfer(input).audited;
 }
 
 /** Reads the stream and the frame alone, no registry names a mint. */
-export function openRingTransfer(input: TransactionAuditInput): OpenedRingAudit {
+export function decryptRingTransfer(input: TransactionAuditInput): OpenedRingAudit {
   const { layout, auditor, transaction } = input;
   const unsealed = (reason: string): RingError =>
     new RingError("RING_AUDIT_UNSEALED", {
@@ -550,7 +546,7 @@ export async function auditRing(
     input.origin ?? new RpcTransactionOrigin(input.client.solanaRpc),
     input.client,
   );
-  const rows = new RowOrigins(origin, input.ringProgramId, context);
+  const rows = new EventOrigins(origin, input.ringProgramId, context);
   const history: ConfirmedRingTransaction[] = [];
   const { nextCursor } = await readRingHistory(
     {
@@ -559,7 +555,7 @@ export async function auditRing(
       rows,
       limits: scanLimits({
         pageSize: input.pageSize ?? DEFAULT_PAGE_SIZE,
-        maxPages: input.maxPages ?? DEFAULT_MAX_PAGES,
+        maxPages: input.maxPages,
       }),
       ...defined({ cursor: input.cursor }),
     },
@@ -612,7 +608,7 @@ interface HistoryAudit {
   readonly auditor: X25519Keypair;
   readonly ringProgramId: Address;
   readonly history: readonly ConfirmedRingTransaction[];
-  readonly rows: RowOrigins;
+  readonly rows: EventOrigins;
   readonly known: KnownUtxoIndex;
 }
 
@@ -627,7 +623,7 @@ function openedHistory(input: HistoryAudit): readonly OpenedTransfer[] {
   for (const confirmed of input.history) {
     rows.attempt(confirmed.transaction, () => {
       if (confirmed.kind === "merge") {
-        const merge = openRingMerge({
+        const merge = decryptRingMerge({
           confirmed,
           eventIndex: rowEventIndex(confirmed.transaction),
           auditor: input.auditor,
@@ -753,7 +749,7 @@ function openedSlot(
           record: openExitRecord(secret, input.body, input.form),
           payload: ABSENT_PAYLOAD,
         })
-      : openOutputSlot(secret, input.body, input.form);
+      : decryptOutputSlot(secret, input.body, input.form);
   } catch {
     return undefined;
   } finally {

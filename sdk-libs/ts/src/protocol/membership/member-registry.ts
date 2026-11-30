@@ -1,4 +1,10 @@
-import { checkedBytes, equalBytes, poseidon, ZERO_32 } from "@heliuslabs/spr/internal";
+import {
+  bytesToBigInt,
+  checkedBytes,
+  equalBytes,
+  poseidon,
+  ZERO_32,
+} from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 
 import type { MintPolicy } from "./mint-policy.js";
@@ -13,9 +19,12 @@ export const ROOT_HISTORY = 32;
 /** Rust `APPLY_BATCH`, the writes the larger apply key proves. */
 export const APPLY_BATCH = 16;
 
-export interface MemberRecord {
+export interface OrderedRecord {
   readonly member: Bytes32;
   readonly next: Bytes32;
+}
+
+export interface MemberRecord extends OrderedRecord {
   /** Bit `id - 1` marks list `id`. */
   readonly lists: bigint;
   readonly mintPolicy: MintPolicy;
@@ -129,9 +138,142 @@ export interface RecordPool {
 }
 
 /** A member under one root, its record or the low record bracketing it. */
-export type RecordOpening =
-  | Readonly<{ kind: "present"; record: MemberRecord; path: QuadPath }>
-  | Readonly<{ kind: "absent"; low: MemberRecord; path: QuadPath }>;
+export type IndexedOpening<R extends OrderedRecord> =
+  | Readonly<{ kind: "present"; record: R; path: QuadPath }>
+  | Readonly<{ kind: "absent"; low: R; path: QuadPath }>;
+
+export interface VerifiedPoolSubject<R extends OrderedRecord, S> {
+  readonly served: S;
+  readonly path: QuadPath;
+  readonly present: boolean;
+  readonly opening: IndexedOpening<R>;
+}
+
+export function brackets(record: OrderedRecord, member: Bytes32): boolean {
+  const value = bytesToBigInt(member);
+  return bytesToBigInt(record.member) < value && value < bytesToBigInt(record.next);
+}
+
+export function cyclic<T>(values: readonly T[], length: number): readonly T[] {
+  return Array.from({ length }, (_, index) => values[index % values.length] as T);
+}
+
+export function verifyIndexedOpening<R extends OrderedRecord>(
+  input: Readonly<{
+    opening: IndexedOpening<R>;
+    root: Bytes32;
+    member: Bytes32;
+    height: number;
+    hashRecord: (record: R) => Bytes32;
+    checkMember: (member: Bytes32) => void;
+    refuse: TreeRefusal;
+  }>,
+): R | undefined {
+  input.checkMember(input.member);
+  const leaf = input.opening.kind === "present" ? input.opening.record : input.opening.low;
+  const held =
+    input.opening.kind === "present"
+      ? equalBytes(leaf.member, input.member)
+      : brackets(leaf, input.member);
+  if (!held) input.refuse("NotBracketed");
+  if (
+    !equalBytes(
+      foldQuadPath(input.opening.path, input.hashRecord(leaf), input.refuse, input.height),
+      input.root,
+    )
+  )
+    input.refuse("RootMismatch");
+  return input.opening.kind === "present" ? input.opening.record : undefined;
+}
+
+export function verifyIndexedPool<
+  R extends OrderedRecord,
+  S extends Readonly<{ record: R; path: QuadPath }>,
+>(
+  input: Readonly<{
+    pool: Readonly<{
+      records: readonly S[];
+      canopy: readonly Bytes32[];
+      subjects: readonly number[];
+    }>;
+    root: Bytes32;
+    members: readonly Bytes32[];
+    openings: number;
+    height: number;
+    hashRecord: (record: R) => Bytes32;
+    checkMember: (member: Bytes32) => void;
+    refuse: TreeRefusal;
+    maxMembers?: number;
+  }>,
+): readonly VerifiedPoolSubject<R, S>[] {
+  const { pool, root, members, openings, height, hashRecord, checkMember, refuse } = input;
+  if (
+    pool.records.length < 1 ||
+    pool.records.length > openings ||
+    pool.subjects.length !== members.length ||
+    (input.maxMembers !== undefined && members.length > input.maxMembers)
+  )
+    refuse("PoolShape");
+  const paths = coveredPaths(
+    {
+      paths: pool.records.map(({ path }) => path),
+      canopy: pool.canopy,
+      openings,
+      root,
+      height,
+    },
+    refuse,
+  );
+  pool.records.forEach(({ record }, at) => {
+    if (!equalBytes(foldQuadPath(paths[at] as QuadPath, hashRecord(record), refuse, height), root))
+      refuse("RootMismatch");
+  });
+  return members.map((member, subject) => {
+    const at = pool.subjects[subject];
+    const served = at === undefined ? undefined : pool.records[at];
+    const path = at === undefined ? undefined : paths[at];
+    if (served === undefined || path === undefined) return refuse("SubjectIndex");
+    checkMember(member);
+    const present = equalBytes(served.record.member, member);
+    if (!present && !brackets(served.record, member)) return refuse("NotBracketed");
+    const opening: IndexedOpening<R> = present
+      ? { kind: "present", record: served.record, path }
+      : { kind: "absent", low: served.record, path };
+    return { served, path, present, opening };
+  });
+}
+
+export function fillRecordPool<R extends OrderedRecord>(
+  pool: Readonly<{
+    records: readonly Readonly<{ record: R; path: QuadPath }>[];
+    canopy: readonly Bytes32[];
+    subjects: readonly number[];
+  }>,
+  members: readonly Bytes32[],
+  openings: number,
+): Readonly<{
+  records: readonly R[];
+  canopy: readonly Bytes32[];
+  paths: readonly QuadPath[];
+  subjects: readonly PoolSubject[];
+}> {
+  const records = cyclic(pool.records, openings);
+  return Object.freeze({
+    records: Object.freeze(records.map(({ record }) => record)),
+    canopy: Object.freeze([...pool.canopy]),
+    paths: Object.freeze(records.map(({ path }) => path)),
+    subjects: Object.freeze(
+      cyclic(
+        members.map((member, index) =>
+          Object.freeze({ member, recordIndex: pool.subjects[index] ?? 0 }),
+        ),
+        openings,
+      ),
+    ),
+  });
+}
+
+export type RecordOpening = IndexedOpening<MemberRecord>;
 
 /** `lists' = (lists & !mask) | value`. */
 export interface RecordWrite {

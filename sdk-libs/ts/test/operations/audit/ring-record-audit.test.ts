@@ -32,22 +32,22 @@ import { readFileSync } from "node:fs";
 import { saltedAuditorSchedule } from "../../../src/crypto/audit/audit.js";
 import {
   decodeRingMergeRequest,
+  decryptMergeRecord,
+  encryptMergeRecord,
   forwardedMergeData,
-  openMergeRecord,
-  sealMergeRecord,
   sppMergeBody,
 } from "../../../src/crypto/audit/merge-disclosure.js";
-import { sealOutputSlot } from "../../../src/crypto/audit/ring-disclosure.js";
+import { encryptOutputSlot } from "../../../src/crypto/audit/ring-disclosure.js";
 import { ringIdField, txKeySlotSecret } from "../../../src/crypto/derivation/ring-stream.js";
 import { x25519FromU } from "../../../src/crypto/keys/x25519.js";
 import {
   classifyMergeNullifier,
-  openRingMerge,
+  decryptRingMerge,
 } from "../../../src/operations/audit/audit-merge.js";
 import {
   KnownUtxoIndex,
   knownUtxoHash,
-  openRingTransfer,
+  decryptRingTransfer,
   type KnownUtxo,
   type TransactionAuditInput,
 } from "../../../src/operations/audit/audit.js";
@@ -150,7 +150,7 @@ function audited(entry: Case, edits: StreamEdits = {}, rest: Partial<Transaction
     const edited = edits.records?.get(slot);
     const key = recipientKeys[slot];
     if (edited === undefined || key === undefined) return hex(record);
-    return sealOutputSlot(
+    return encryptOutputSlot(
       txKeySlotSecret({
         txViewingKey: txKey,
         recipientViewingKey: x25519FromU(key),
@@ -200,7 +200,7 @@ function audited(entry: Case, edits: StreamEdits = {}, rest: Partial<Transaction
     })),
   };
   txKey.destroy();
-  return openRingTransfer({
+  return decryptRingTransfer({
     auditor: auditor(),
     transaction,
     layout,
@@ -458,7 +458,7 @@ describe("the merge reader", () => {
   for (const entry of mergeVector.cases) {
     it(`opens the ${entry.name} record and rebuilds its commitment`, () => {
       const { request } = entry;
-      const record = openMergeRecord(
+      const record = decryptMergeRecord(
         X25519Keypair.fromBytes(field(mergeVector.auditor_sk)),
         {
           ephemeralPublicKey: hex(mergeVector.eph_pk) as Bytes33,
@@ -495,7 +495,7 @@ describe("the merge reader", () => {
   const ringDataHash = field(`${"00".repeat(31)}d0`);
 
   function mergeRow(hash: Bytes32) {
-    const { sealed } = sealMergeRecord({
+    const { sealed } = encryptMergeRecord({
       merge: {
         record: {
           kind: RecordKind.ring,
@@ -566,7 +566,7 @@ describe("the merge reader", () => {
     );
 
   it("names the output and classifies padding from the seed", () => {
-    const opened = openRingMerge({
+    const opened = decryptRingMerge({
       confirmed: mergeRow(commitment()),
       eventIndex: 0,
       auditor: auditor(),
@@ -586,7 +586,7 @@ describe("the merge reader", () => {
 
   it("refuses a record off the published commitment", () => {
     expect(() =>
-      openRingMerge({
+      decryptRingMerge({
         confirmed: mergeRow(field(`${"00".repeat(31)}01`)),
         eventIndex: 0,
         auditor: auditor(),

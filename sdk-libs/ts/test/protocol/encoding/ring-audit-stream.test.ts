@@ -12,10 +12,10 @@ import vectorJson from "../../../../../test-vectors/audit/audit-stream.json" wit
 import { parseAuditorMessage, sealSaltedAuditorStream } from "../../../src/crypto/audit/audit.js";
 import {
   ABSENT_PAYLOAD,
-  openOutputSlot,
-  openRingDisclosure,
-  sealOutputSlot,
-  sealRingDisclosure,
+  decryptOutputSlot,
+  decryptRingDisclosure,
+  encryptOutputSlot,
+  encryptRingDisclosure,
   type RingDisclosure,
 } from "../../../src/crypto/audit/ring-disclosure.js";
 import { ringBlindingSeed, ringOutputBlinding } from "../../../src/crypto/derivation/blinding.js";
@@ -271,13 +271,13 @@ describe("the stream vector", () => {
       );
       const other = Uint8Array.from(salt, (byte) => byte ^ 1) as Bytes16;
       expect(() =>
-        openRingDisclosure(auditor(), { layout, message: message(), salt: other }),
+        decryptRingDisclosure(auditor(), { layout, message: message(), salt: other }),
       ).toThrow(RingError);
     });
 
     it(`${testCase.name} opens under the auditor to its plaintexts`, async () => {
       await initializePoseidon();
-      const opened = openRingDisclosure(auditor(), { layout, message: message(), salt });
+      const opened = decryptRingDisclosure(auditor(), { layout, message: message(), salt });
       expect(bytesToHex(encodeAuditEnvelope(opened.envelope))).toBe(testCase.envelope_plaintext);
       expect(opened.recipientKeys.map((key) => bytesToHex(key))).toEqual(testCase.recipient_keys);
       expect(bytesToHex(opened.voucher ?? new Uint8Array())).toBe(testCase.voucher);
@@ -307,7 +307,7 @@ describe("the stream vector", () => {
 
     it(`${testCase.name} rebuilds every published hash from its record alone`, async () => {
       await initializePoseidon();
-      const opened = openRingDisclosure(auditor(), { layout, message: message(), salt });
+      const opened = decryptRingDisclosure(auditor(), { layout, message: message(), salt });
       const firstNullifier = hexToBytes(vector.first_nullifier) as Bytes32;
       const seed = ringBlindingSeed(hexToBytes(vector.tx_viewing_sk) as Bytes32, salt);
       testCase.records.forEach((plaintext, slot) => {
@@ -367,7 +367,7 @@ describe("the stream vector", () => {
     };
     const keypair = X25519Keypair.fromBytes(hexToBytes(vector.auditor_sk) as Bytes32);
     const salt = hexToBytes(vector.salt) as Bytes16;
-    const sealed = sealRingDisclosure({
+    const sealed = encryptRingDisclosure({
       layout,
       auditorPublicKey: keypair.publicKey(),
       salt,
@@ -385,15 +385,15 @@ describe("the stream vector", () => {
       1,
     );
     expect(message.exitRecords).toEqual([exitRecord]);
-    const opened = openRingDisclosure(keypair, { layout, message, salt });
+    const opened = decryptRingDisclosure(keypair, { layout, message, salt });
     expect(opened.recipientKeys).toEqual(keys);
     const [first, second] = message.recipientKeys;
     const crossed = { ...message, recipientKeys: [second as Uint8Array, first as Uint8Array] };
     expect(
-      openRingDisclosure(keypair, { layout, message: crossed, salt }).recipientKeys,
+      decryptRingDisclosure(keypair, { layout, message: crossed, salt }).recipientKeys,
     ).not.toEqual(keys);
     expect(() =>
-      sealRingDisclosure({
+      encryptRingDisclosure({
         layout: { ...layout, outputs: 1 },
         auditorPublicKey: keypair.publicKey(),
         salt,
@@ -488,7 +488,7 @@ describe("the stream codecs", () => {
     const keypair = X25519Keypair.fromBytes(hexToBytes(vector.auditor_sk) as Bytes32);
     const salt = hexToBytes(vector.salt) as Bytes16;
     const seal = { auditorPublicKey: keypair.publicKey(), salt };
-    const sealed = sealRingDisclosure({ ...seal, layout, disclosure });
+    const sealed = encryptRingDisclosure({ ...seal, layout, disclosure });
     expect(sealed.voucher).toHaveLength(32);
     expect(sealed.voucher).not.toEqual(voucher);
     const exitRecord = new Uint8Array(137).fill(5);
@@ -502,24 +502,28 @@ describe("the stream codecs", () => {
     const message = parseAuditorMessage(data, layout, 1);
     expect(message.voucher).toEqual(sealed.voucher);
     expect(message.exitRecords).toEqual([exitRecord]);
-    const opened = openRingDisclosure(keypair, { layout, message, salt });
+    const opened = decryptRingDisclosure(keypair, { layout, message, salt });
     expect(opened.voucher).toEqual(voucher);
     expect(opened.recipientKeys).toEqual(keys);
     // The voucher region starts at the capacity, a narrower key reads another counter.
     const narrow = { ...layout, capacity: 2 };
-    expect(openRingDisclosure(keypair, { layout: narrow, message, salt }).voucher).not.toEqual(
+    expect(decryptRingDisclosure(keypair, { layout: narrow, message, salt }).voucher).not.toEqual(
       voucher,
     );
     const plain = { ...layout, vouched: false };
     expect(() => parseAuditorMessage(data, plain, 1)).toThrow();
-    expect(() => openRingDisclosure(keypair, { layout: plain, message, salt })).toThrow();
-    expect(() => sealRingDisclosure({ ...seal, layout: plain, disclosure })).toThrow();
+    expect(() => decryptRingDisclosure(keypair, { layout: plain, message, salt })).toThrow();
+    expect(() => encryptRingDisclosure({ ...seal, layout: plain, disclosure })).toThrow();
     expect(() =>
-      sealRingDisclosure({ ...seal, layout, disclosure: { ...disclosure, recipientKeys: keys } }),
+      encryptRingDisclosure({
+        ...seal,
+        layout,
+        disclosure: { ...disclosure, recipientKeys: keys },
+      }),
     ).not.toThrow();
     const { voucher: _dropped, ...unvouched } = disclosure;
-    expect(() => sealRingDisclosure({ ...seal, layout, disclosure: unvouched })).toThrow();
-    expect(sealRingDisclosure({ ...seal, layout: plain, disclosure: unvouched }).voucher).toBe(
+    expect(() => encryptRingDisclosure({ ...seal, layout, disclosure: unvouched })).toThrow();
+    expect(encryptRingDisclosure({ ...seal, layout: plain, disclosure: unvouched }).voucher).toBe(
       undefined,
     );
   });
@@ -559,17 +563,17 @@ describe("the stream codecs", () => {
     const secret = new Uint8Array(32).fill(9) as Bytes32;
     secret[0] = 0;
     const payload = { data: new Uint8Array(40).fill(6) };
-    const body = sealOutputSlot(secret, { record, form, payload, payloadLength: 50 });
+    const body = encryptOutputSlot(secret, { record, form, payload, payloadLength: 50 });
     // A ring slot publishes the record with its two hashes, the payload follows at its end.
     expect(body).toHaveLength(TRANSFER_RECORD_LEN + 50);
-    expect(openOutputSlot(secret, body, form)).toEqual({
+    expect(decryptOutputSlot(secret, body, form)).toEqual({
       record,
       payload: { kind: "opened", payload },
     });
-    const bare = sealOutputSlot(secret, { record, form });
+    const bare = encryptOutputSlot(secret, { record, form });
     // One keystream from counter 2, the record bytes seal alike with or without a payload.
     expect(bare).toEqual(body.subarray(0, TRANSFER_RECORD_LEN));
-    expect(openOutputSlot(secret, bare, form)).toEqual({ record, payload: ABSENT_PAYLOAD });
-    expect(() => openOutputSlot(secret, bare.subarray(1), form)).toThrow();
+    expect(decryptOutputSlot(secret, bare, form)).toEqual({ record, payload: ABSENT_PAYLOAD });
+    expect(() => decryptOutputSlot(secret, bare.subarray(1), form)).toThrow();
   });
 });

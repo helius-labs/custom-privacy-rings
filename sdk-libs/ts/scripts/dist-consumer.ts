@@ -23,7 +23,7 @@ export {
   type AuditorEnvelope,
 } from "@heliuslabs/zolana-custom-rings/keypair";
 export {
-  openRingDisclosure,
+  decryptRingDisclosure,
   transferStatementHash,
 } from "@heliuslabs/zolana-custom-rings/advanced";
 export type { RingDisclosure } from "@heliuslabs/zolana-custom-rings/advanced";
@@ -41,9 +41,9 @@ export {
   prepareRingEntryRelay,
   createKitRingSubmissionTransport,
   listWrite,
-  sealNullifierKey,
-  fetchRingSealedKey,
-  openRingSealedKey,
+  encryptNullifierKey,
+  fetchEncryptedNullifierKey,
+  decryptNullifierKey,
   recoverRingMemberNotes,
   buildRingDelegateRecoveredTransaction,
   createRingDelegateRecoveredSubmission,
@@ -94,7 +94,7 @@ export type {
   RingPublicOwnerRail,
   PublicOwnerTransferClient,
 } from "@heliuslabs/zolana-custom-rings";
-export { PublicOwnerTransfer } from "@heliuslabs/zolana-custom-rings";
+export { RingTransfer } from "@heliuslabs/zolana-custom-rings";
 export { QUAD_CAPACITY } from "@heliuslabs/zolana-custom-rings/advanced";
 export type {
   MemberRecord,

@@ -96,10 +96,7 @@ import {
   publicMember,
 } from "../../../src/protocol/membership/policy.js";
 import type { ProvenRingTransfer } from "../../../src/operations/workflow/pipeline.js";
-import {
-  CustomRingTransfer,
-  type AnonymousTransfer,
-} from "../../../src/operations/payments/transfer-rails.js";
+import { RingTransfer } from "../../../src/operations/payments/transfer-rails.js";
 import {
   anonymousRingTransfers,
   buildRingEntryTransaction,
@@ -155,7 +152,10 @@ import {
 } from "../../helpers/ring-pipeline.js";
 import { ScanIndexer } from "../../helpers/ring-scan.js";
 import { type RingKeys } from "../../../src/state/ring-keys.js";
-import { openOutputSlot, openSealedDisclosure } from "../../../src/crypto/audit/ring-disclosure.js";
+import {
+  decryptOutputSlot,
+  openSealedDisclosure,
+} from "../../../src/crypto/audit/ring-disclosure.js";
 import { x25519FromU } from "../../../src/crypto/keys/x25519.js";
 import { publicListKey } from "../../../src/protocol/membership/private-list.js";
 import {
@@ -223,10 +223,10 @@ function rail(
     /** The wallet's selection, an entry is refused without it. */
     tags?: TransferTags;
   }>,
-): AnonymousTransfer {
+): RingTransfer<"anonymous"> {
   const { fixture, sender } = input;
   if (input.enrolled !== false) fixture.enroll(sender.keypair.shieldedAddress());
-  const owner = CustomRingTransfer.new({
+  const owner = RingTransfer.confidential({
     ringProgramId: fixture.ringProgramId,
     keys: input.keys ?? walletKeys(sender.keypair),
     transfer: input.transfer,
@@ -314,7 +314,7 @@ function openedBody(
 ) {
   const output = data.outputs[slotIndex];
   if (output?.body.kind !== "recipient") throw new Error("no recipient body");
-  const opened = openOutputSlot(
+  const opened = decryptOutputSlot(
     slotSecretOf(reader, data, call, slotIndex),
     concatBytes(output.record, output.body.payload),
     RingTransactData.recordForm(data),
@@ -3017,5 +3017,106 @@ describe("ring payment adapters", () => {
       await expect(proved).rejects.toMatchObject({ cause: { code } });
       noProofs(fixture);
     }
+  });
+
+  it("leaves the caller transfer unmutated and grows shape when payments exceed base.shape", async () => {
+    const ringOf = (prepared: PreparedTransfer): Address | undefined =>
+      (prepared as Readonly<{ ringProgramId?: Address }>).ringProgramId;
+
+    const confFixture = await ringFixture();
+    const confSender = ShieldedKeypair.generate();
+    const inside = ShieldedKeypair.generate();
+    const outside = ShieldedKeypair.generate();
+    confFixture.enroll(confSender.shieldedAddress());
+    confFixture.enroll(inside.shieldedAddress());
+    const confTransfer = new ConfidentialTransfer(
+      confSender.shieldedAddress(),
+      [noteInput(confSender, 10_000n, confFixture.ringProgramId)],
+      confFixture.authority,
+    );
+    confTransfer.send(inside.shieldedAddress(), SOL_MINT, 400n);
+    confTransfer.sendDefaultRing(outside.shieldedAddress(), SOL_MINT, 300n);
+    const beforeConf = confTransfer.prepare();
+    expect(ringOf(beforeConf)).toBeUndefined();
+    expect(beforeConf.outputs.map((output) => output.ringProgramId)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+
+    await RingTransfer.confidential({
+      ringProgramId: confFixture.ringProgramId,
+      keys: walletKeys(confSender),
+      transfer: confTransfer,
+      assets,
+    }).prove(confFixture.client);
+    const confOutputs = itemAt(confFixture.sppCalls, 0).proofInputs.outputs.filter(
+      (output) => !output.isDummy(),
+    );
+    expect(confOutputs.map((output) => output.ringProgramId)).toEqual([
+      confFixture.ringProgramId,
+      confFixture.ringProgramId,
+      undefined,
+    ]);
+    const afterConf = confTransfer.prepare();
+    expect(ringOf(afterConf)).toBeUndefined();
+    expect(afterConf.outputs.map((output) => output.ringProgramId)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+
+    const otherRing = randomAddress();
+    confTransfer.withRingProgramId(otherRing);
+    await RingTransfer.confidential({
+      ringProgramId: confFixture.ringProgramId,
+      keys: walletKeys(confSender),
+      transfer: confTransfer,
+      assets,
+    }).prove(confFixture.client);
+    expect(ringOf(confTransfer.prepare())).toBe(otherRing);
+
+    const fixture = await anonymousRing();
+    const sender = anonymousSender();
+    const firstRecipient = await addressOf(fixture, ShieldedKeypair.generate());
+    const secondRecipient = await addressOf(fixture, ShieldedKeypair.generate());
+    const transfer = spend(fixture, sender);
+    transfer.withShape({ inputs: 2, outputs: 2 });
+    const before = transfer.prepare();
+    expect(before.shape).toEqual({ inputs: 2, outputs: 2 });
+    expect(before.outputs).toHaveLength(1);
+    expect(ringOf(before)).toBeUndefined();
+
+    const proven = await rail({ fixture, sender, transfer })
+      .withPayment({ to: firstRecipient, asset: SOL_MINT, amount: 400n, reply: null })
+      .withPayment({ to: secondRecipient, asset: SOL_MINT, amount: 300n, reply: null })
+      .prove(fixture.client);
+    const { data } = await expanded(fixture, proven, "anonymous");
+    expect(data.nOut).toBe(4);
+    const after = transfer.prepare();
+    expect(after.shape).toEqual({ inputs: 2, outputs: 2 });
+    expect(after.outputs).toHaveLength(1);
+    expect(ringOf(after)).toBeUndefined();
+
+    const splFixture = await anonymousRing();
+    const splSender = anonymousSender();
+    const splRecipient = await addressOf(splFixture, ShieldedKeypair.generate());
+    const splTransfer = spend(splFixture, splSender, { asset: MINT });
+    const [splTokenInterface, splInterfaceBump] = await splInterfaceWithBump(MINT);
+    splTransfer.withdraw(
+      MINT,
+      4n,
+      WithdrawalTarget.spl({
+        recipientTokenAccount: randomAddress(),
+        splTokenInterface,
+        splInterfaceBump,
+      }),
+    );
+    await expect(
+      rail({ fixture: splFixture, sender: splSender, transfer: splTransfer })
+        .withPayment({ to: splRecipient, asset: MINT, amount: 100n, reply: null })
+        .prove(splFixture.client),
+    ).rejects.toThrow(ringError("RING_SETTLEMENT_ACCOUNTS_INVALID"));
+    expect(ringOf(splTransfer.prepare())).toBeUndefined();
   });
 });

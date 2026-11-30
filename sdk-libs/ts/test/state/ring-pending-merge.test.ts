@@ -113,7 +113,7 @@ describe("pending merge notes", () => {
       expect(initial.unknownMints).toEqual([mint]);
       expect(initial.unmatched.map(bytesToHex)).toEqual([bytesToHex(first.outputContext.hash)]);
       expect(initial.spentNullifiers.map(bytesToHex)).toEqual([bytesToHex(seed.nullifier)]);
-      await wallet.absorb(initial);
+      await wallet.applyScan(initial);
 
       const restored = AnonymousWallet.fromJson(wallet.toJson());
       const second = publishMerge({ indexer, owner, spent: first, slot: 3n });
@@ -123,7 +123,7 @@ describe("pending merge notes", () => {
         bytesToHex(second.outputContext.hash),
       ]);
       expect(next.spentNullifiers.map(bytesToHex)).toEqual([bytesToHex(first.nullifier)]);
-      await restored.absorb(next);
+      await restored.applyScan(next);
       expect(restored.notes()).toEqual([]);
 
       const persisted = AnonymousWallet.fromJson(restored.toJson());
@@ -154,7 +154,7 @@ describe("pending merge notes", () => {
     const initial = await AnonymousSync.create(owner.keys, wallet.wallet.registry)
       .withHeldNotes([seed])
       .fetch(indexer.client(), wallet.history());
-    await wallet.absorb(initial);
+    await wallet.applyScan(initial);
     const second = publishMerge({ indexer, owner, spent: first, slot: 3n });
     const source = indexer.client();
     const client = {
@@ -185,7 +185,7 @@ describe("pending merge notes", () => {
     for (let attempt = 0; attempt < 20 && status === "Paused"; attempt++) {
       const scan = await sync.fetchWallet(client, wallet);
       status = scan.status;
-      await wallet.absorb(scan);
+      await wallet.applyScan(scan);
       wallet = AnonymousWallet.fromJson(wallet.toJson());
     }
     expect(status).toBe("Complete");

@@ -1,5 +1,11 @@
 /** The ring output rails, mirrors Rust `zolana-ring-transaction` over the ring program's expansion. */
-import { encryptConfidential, equalBytes, isZero, ZERO_32 } from "@heliuslabs/spr/internal";
+import {
+  encryptConfidential,
+  equalBytes,
+  isZero,
+  U64_MAX,
+  ZERO_32,
+} from "@heliuslabs/spr/internal";
 import type { Address } from "@heliuslabs/spr/interface";
 import type { Bytes16, Bytes32, TransactOutput } from "@heliuslabs/spr/interface";
 import { randomSalt, ViewingKey } from "@heliuslabs/spr/keypair";
@@ -13,7 +19,6 @@ import {
   SppProofInputs,
   TransactionError,
   type AssetRegistry,
-  type ConfidentialTransfer,
   type PreparedTransfer,
   type ProofOutputUtxo,
 } from "@heliuslabs/spr/transaction";
@@ -33,7 +38,8 @@ import {
   type OutputRecord,
   type RecipientPayload,
 } from "../../protocol/codec/audit-stream.js";
-import { sealOutputSlot } from "../../crypto/audit/ring-disclosure.js";
+import { encryptOutputSlot } from "../../crypto/audit/ring-disclosure.js";
+import { randomBytes } from "../../crypto/random.js";
 import { bootstrapSlotTag, txKeySlotSecret } from "../../crypto/derivation/ring-stream.js";
 import { dummyRecipientKey } from "../../crypto/derivation/dummy-key.js";
 import { withOutputFields } from "../../protocol/proof/proof-output.js";
@@ -101,20 +107,20 @@ function outputRecord(output: ProofOutputUtxo): OutputRecord {
   });
 }
 
-/** Every check runs ahead of the one write, `payment` then holds an address object its output keeps as its owner. */
-export function declarePayment(
-  transfer: ConfidentialTransfer,
-  payment: AnonymousPayment,
-): AnonymousPayment {
+/** Clones the recipient address for unique output slot matching. */
+export function declarePayment(payment: AnonymousPayment): AnonymousPayment {
   const { ringProgramId, listSalt } = payment.to;
   const recipient = ShieldedAddress.fromBytes(payment.to.recipient.toBytes());
-  const declared = Object.freeze({
+  checkDataBound(payment.data);
+  if (typeof payment.amount !== "bigint" || payment.amount < 0n || payment.amount > U64_MAX)
+    throw new TransactionError("TRANSACTION_INVALID_AMOUNT", {
+      name: "recipient amount",
+      actual: String(payment.amount),
+    });
+  return Object.freeze({
     ...payment,
     to: new RingAddress({ recipient, ringProgramId, listSalt }),
   });
-  checkDataBound(payment.data);
-  transfer.sendToRing(recipient, payment.asset, payment.amount, ringProgramId);
-  return declared;
 }
 
 /** SPP commits the application hash unchecked, a zero one binds no data. */
@@ -465,11 +471,11 @@ export class RingOutputRail {
         return {
           hash,
           ownerTag: exitTag(output, slotIndex),
-          record: sealOutputSlot(secret, { record, form }),
+          record: encryptOutputSlot(secret, { record, form }),
           body: { kind: "exit", payload: this.#exitBody(output, slotIndex, assets) },
         };
       }
-      const sealed = sealOutputSlot(secret, {
+      const sealed = encryptOutputSlot(secret, {
         record,
         form,
         ...(lengths.payloadLength === undefined
@@ -502,7 +508,7 @@ export class RingOutputRail {
       return {
         hash,
         ownerTag,
-        record: sealOutputSlot(secret, { record: outputRecord(slot.output), form }),
+        record: encryptOutputSlot(secret, { record: outputRecord(slot.output), form }),
         body: {
           kind: "exit",
           payload: schemeBody(
@@ -638,10 +644,4 @@ function exitTag(output: ProofOutputUtxo, slotIndex: number): Bytes32 {
 
 function framingError(slotIndex: number): RingError {
   return new RingError("RING_OUTPUT_FRAMING", { details: { slotIndex } });
-}
-
-function randomBytes(length: number): Uint8Array {
-  const bytes = new Uint8Array(length);
-  globalThis.crypto.getRandomValues(bytes);
-  return bytes;
 }

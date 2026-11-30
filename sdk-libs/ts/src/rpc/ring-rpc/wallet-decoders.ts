@@ -1,10 +1,10 @@
 import {
   type RingWalletActivity,
   type RingWalletView,
-  type RingWalletNoteStatus,
+  type RingWalletUtxoStatus,
   type RingWalletStatusPage,
   checkedSnapshotCursor,
-  type RingWalletNote,
+  type RingWalletUtxo,
   type RingSpendCoverage,
   type RingSpendCoverageFrame,
   type RingSpendCoverageRow,
@@ -61,7 +61,7 @@ export function decodeWalletActivity(wire: Record<string, unknown>): RingWalletA
   });
 }
 
-const WALLET_NOTE_STATUSES: readonly RingWalletNoteStatus[] = [
+const WALLET_UTXO_STATUSES: readonly RingWalletUtxoStatus[] = [
   "spent",
   "unspent",
   "unknown",
@@ -93,15 +93,15 @@ export function decodeWalletStatus(wire: Record<string, unknown>): RingWalletSta
     ),
     notes: Object.freeze(
       list(wire["notes"], "notes").map((entry, index) =>
-        decodeWalletNote(record(entry, `notes[${index}]`), `notes[${index}]`),
+        decodeWalletUtxo(record(entry, `notes[${index}]`), `notes[${index}]`),
       ),
     ),
     ...(cursor == null ? {} : { cursor: checkedSnapshotCursor(base64(cursor, "cursor")) }),
   });
 }
 
-function decodeWalletNote(row: Record<string, unknown>, path: string): RingWalletNote {
-  const status = WALLET_NOTE_STATUSES.find((known) => known === row["status"]);
+function decodeWalletUtxo(row: Record<string, unknown>, path: string): RingWalletUtxo {
+  const status = WALLET_UTXO_STATUSES.find((known) => known === row["status"]);
   if (status === undefined) throw invalid(`${path}.status`);
   const asset = canonicalHash(row["asset"], `${path}.asset`);
   const mint = row["mint"] == null ? undefined : namedMint(row, asset, path);

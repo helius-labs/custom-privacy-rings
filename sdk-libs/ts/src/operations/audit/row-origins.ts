@@ -114,7 +114,7 @@ export class RingModeOrigin implements TransactionOrigin {
 }
 
 /** Rust `RowOrigins`, a row that fails opens nothing and stays listed for the caller. */
-export class RowOrigins {
+export class EventOrigins {
   readonly skipped: SkippedRingTransaction[] = [];
 
   constructor(

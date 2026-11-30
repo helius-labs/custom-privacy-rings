@@ -58,10 +58,9 @@ import {
 import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import type { ProvenRingTransfer } from "../workflow/pipeline.js";
-import type { SealRow } from "../workflow/transfer-plan.js";
+import type { CircuitWidth } from "../workflow/transfer-plan.js";
 import {
-  CustomRingTransfer,
-  type AnonymousTransfer,
+  RingTransfer,
   type AnonymousTransferClient,
   type CustomRingTransferClient,
   type CustomRingTransferInput,
@@ -99,7 +98,7 @@ export interface RingRelaySpend {
   /** Must hold the sender's signing key. */
   readonly signer: AnonymousSpendSigner;
   /** The row a Ring RPC reseal refusal names, unset seals under the public counts' row. */
-  readonly sealRow?: SealRow;
+  readonly sealRow?: CircuitWidth;
 }
 
 export interface AnonymousSpendOwner {
@@ -668,7 +667,7 @@ type SpendBase = Omit<RingSpendParams, "feePayer" | "cosigners" | "priorityFeeLa
 /** The spend selected, reserved and configured, before its rail proves or relays it. */
 interface StagedSpend {
   readonly selected: readonly WalletUtxo[];
-  readonly rail: CustomRingTransfer;
+  readonly rail: RingTransfer<"confidential">;
   readonly plan: RingSpendPlan;
   readonly planned: Bytes32;
   readonly anonymousPayments: readonly AnonymousPayment[];
@@ -820,7 +819,10 @@ function proveDirect(
   return owner.proveApproved(input.client, approval, context);
 }
 
-function anonymousTransfer(staged: StagedSpend, owner: AnonymousSpendOwner): AnonymousTransfer {
+function anonymousTransfer(
+  staged: StagedSpend,
+  owner: AnonymousSpendOwner,
+): RingTransfer<"anonymous"> {
   const signed = staged.rail.withAnonymousSigner(owner.signer);
   const paying = staged.anonymousPayments.reduce(
     (tagged, payment) => tagged.withPayment(payment),
@@ -910,7 +912,7 @@ async function stageRingSpend<R>(
   if (retry.intent !== undefined && !equalBytes(retry.intent, planned))
     throw ringIntentMismatch("retryIntent");
   retry.intent = planned;
-  const ownerRail = CustomRingTransfer.new({
+  const ownerRail = RingTransfer.confidential({
     ringProgramId: params.ringProgramId,
     keys: params.keys,
     transfer,
@@ -1121,7 +1123,7 @@ type RingPaymentRail = Readonly<{
 function ringTransfers(
   input: RingTransfersInput,
   rail: (
-    take: () => CustomRingTransfer,
+    take: () => RingTransfer<"confidential">,
     request: Parameters<RingTransfers["proveRingTransfer"]>[0],
     ring: Omit<RingTransfersInput, "client">,
     signer: AnonymousSpendSigner | undefined,
@@ -1132,8 +1134,8 @@ function ringTransfers(
     ringProgramId: ring.ringProgramId,
     proveRingTransfer: async (request, context) => {
       const { treeId } = await resolveRingOutputTree(client, undefined, context);
-      const take = (): CustomRingTransfer =>
-        CustomRingTransfer.new({
+      const take = (): RingTransfer<"confidential"> =>
+        RingTransfer.confidential({
           ...ring,
           keys: request.keys,
           transfer: request.transfer,

@@ -38,7 +38,7 @@ import { RecordKind } from "../../../src/protocol/codec/audit-stream.js";
 import { ringComputeUnitLimit } from "../../../src/operations/management/admin.js";
 import { buildRingDelegateRecoveredTransaction } from "../../../src/operations/management/delegate.js";
 import {
-  DelegateTransfer,
+  RingTransfer,
   type DelegateOutput,
 } from "../../../src/operations/payments/transfer-rails.js";
 import { ringProofInput } from "../../../src/operations/workflow/selection.js";
@@ -126,7 +126,7 @@ function movingFrom(
   sources: readonly ShieldedKeypair[],
   payee: ShieldedKeypair,
   amount: bigint,
-): Readonly<{ transfer: DelegateTransfer; notes: readonly ProofInputUtxo[] }> {
+): Readonly<{ transfer: RingTransfer<"delegate">; notes: readonly ProofInputUtxo[] }> {
   const notes = sources.map((source) => noteInput(source, 10n, fixture.ringProgramId));
   const change = sources.at(-1);
   if (change === undefined) throw new Error("a source");
@@ -138,7 +138,7 @@ function movingFrom(
           owner: source.shieldedAddress().solanaAddress(),
           nullifierKey: source.nullifierKey(),
         }),
-      DelegateTransfer.new({
+      RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -357,7 +357,7 @@ describe("delegate sources", () => {
       const owned = noteInput(member, 10n, fixture.ringProgramId);
       const stolen = noteInput(victim, 10n, fixture.ringProgramId);
       // The change returns to the requested source as its own output.
-      const transfer = DelegateTransfer.new({
+      const transfer = RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -411,7 +411,7 @@ describe("delegate sources", () => {
       const spent = noteInput(spender, 10n, fixture.ringProgramId);
       const held = noteInput(idle, 10n, fixture.ringProgramId);
       // The change of the spender's note returns to the idle source.
-      const transfer = DelegateTransfer.new({
+      const transfer = RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -474,7 +474,7 @@ describe("delegate sources", () => {
     const requested = new Uint8Array(32).fill(0x5a) as Bytes32;
     const note = noteInput(source, 10n, fixture.ringProgramId);
     const moved = async (tag?: Bytes32) => {
-      const transfer = DelegateTransfer.new({
+      const transfer = RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -533,7 +533,7 @@ describe("delegate sources", () => {
       noteInput(sender, 10n, fixture.ringProgramId),
     ];
     const moved = async (outputs: readonly DelegateOutput[]) => {
-      const proven = await DelegateTransfer.new({
+      const proven = await RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -604,7 +604,7 @@ describe("delegate sources", () => {
     const [source, payee] = [ShieldedKeypair.generate(), ShieldedKeypair.generate()];
     const { fixture, delegate } = await moveRing("confidential", [source, payee]);
     const move = (tag: Bytes32) =>
-      DelegateTransfer.new({
+      RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -999,7 +999,7 @@ describe("delegate sources", () => {
       ShieldedKeypair.generate(),
     ];
     const { fixture, delegate } = await moveRing("confidential", [member, other, payee]);
-    const transfer = DelegateTransfer.new({
+    const transfer = RingTransfer.delegate({
       ringProgramId: fixture.ringProgramId,
       delegate: delegate as never,
       payer: fixture.authority,

@@ -41,7 +41,7 @@ async function holding(keyed: bigint, zero: bigint) {
   );
   await alice.pay(indexer, [{ to: bob.address, amount: keyed }]);
   if (zero > 0n) await alice.pay(indexer, [{ to: zeroKeyed(bob), amount: zero }]);
-  await wallet.absorb(await bob.sync(indexer, wallet.history()));
+  await wallet.applyScan(await bob.sync(indexer, wallet.history()));
   return { wallet, bob };
 }
 

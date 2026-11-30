@@ -4,15 +4,16 @@ import type { Address } from "@solana/kit";
 import { RingDomain, domainField } from "../../crypto/derivation/ring-domain.js";
 import type { PolicyTableProofInputs } from "../proof/ring-proof-requests.js";
 import {
+  assetField,
   hashBytes,
   solanaOwnerIdentity,
   Reader,
   Writer,
   addressBytes,
   ZERO_32,
+  U64_MAX,
   bigIntBytes,
   bytesToBigInt,
-  decodeAddress,
   poseidon,
   rightAlign,
   equalBytes,
@@ -173,8 +174,6 @@ export interface SourceView {
 export interface RuleTable {
   readonly rules: readonly Rule[];
 }
-
-const U64_MAX = (1n << 64n) - 1n;
 
 /** By wire byte, Rust `Subject`, byte 3 names no subject. */
 const SUBJECT_BYTES: Readonly<Record<RuleSubject, number>> = Object.freeze({
@@ -737,7 +736,7 @@ export function ownerRecordKey(owner: Uint8Array): Member {
 
 /** Mirrors Rust `Member::asset`, the mint as the UTXO asset field. */
 export function memberOfAsset(mint: Address): Member {
-  return memberOfIdentity(hashBytes(decodeAddress(mint)) as Bytes32);
+  return memberOfIdentity(assetField(mint));
 }
 
 /** Mirrors Rust `Member::wallet_grant`, its `reader` list is the wallet's grant to `reader`. */

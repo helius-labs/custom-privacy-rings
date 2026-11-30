@@ -114,9 +114,9 @@ export interface MergeSeal {
   readonly firstNullifier: Bytes32;
 }
 
-/** The nullifier secret is the seed, so its holder seals and proves. */
-export interface RingMergeSealer {
-  sealRingMerge(
+/** The nullifier secret is the seed, so its holder encrypts and proves. */
+export interface RingMergeEncryptor {
+  encryptRingMerge(
     request: RingMergeDisclosureRequest,
     context?: RequestContext,
   ): Promise<SealedMergeRecord>;
@@ -138,7 +138,7 @@ export function completeRingMerge(
     },
     seed,
   };
-  const { sealed, ephemeralSecret } = sealMergeRecord({
+  const { sealed, ephemeralSecret } = encryptMergeRecord({
     merge,
     recipient: x25519FromU(request.recipientKey),
     auditorPublicKey: x25519FromU(request.auditorPk),
@@ -168,12 +168,12 @@ export function completeRingMerge(
   });
 }
 
-/** Seals under the held key and proves, the secret stays in the holder's process. */
+/** Encrypts under the held key and proves, the secret stays in the holder's process. */
 export function nullifierKeyMergeSealer(
   input: Readonly<{ nullifierKey: NullifierKey; prover: RingProver }>,
-): RingMergeSealer {
+): RingMergeEncryptor {
   return Object.freeze({
-    sealRingMerge: async (request: RingMergeDisclosureRequest, context?: RequestContext) => {
+    encryptRingMerge: async (request: RingMergeDisclosureRequest, context?: RequestContext) => {
       const secret = input.nullifierKey.secretBytes();
       const seed = rightAlign(secret) as Bytes32;
       secret.fill(0);
@@ -193,19 +193,19 @@ export function nullifierKeyMergeSealer(
 }
 
 /** Fresh ephemeral per call, one key and nonce serves one plaintext. */
-export function sealMergeRecord(
+export function encryptMergeRecord(
   input: MergeSeal,
 ): Readonly<{ sealed: Omit<SealedMergeRecord, "proof">; ephemeralSecret: Bytes32 }> {
   const ephemeral = X25519Keypair.generate();
   try {
-    return sealMergeRecordWith({ ...input, ephemeral });
+    return encryptMergeRecordWith({ ...input, ephemeral });
   } finally {
     ephemeral.destroy();
   }
 }
 
-/** @internal The vector seals under a chosen ephemeral. */
-export function sealMergeRecordWith(
+/** @internal The vector encrypts under a chosen ephemeral. */
+export function encryptMergeRecordWith(
   input: MergeSeal & Readonly<{ ephemeral: X25519Keypair }>,
 ): Readonly<{ sealed: Omit<SealedMergeRecord, "proof">; ephemeralSecret: Bytes32 }> {
   const { auditorPublicKey, ephemeral, recipient } = input;
@@ -240,7 +240,7 @@ export function sealMergeRecordWith(
 }
 
 /** The auditor's side, `eph_sk ‖ V` from the envelope, then the record under the merge's slot secret. */
-export function openMergeRecord(
+export function decryptMergeRecord(
   auditor: X25519Keypair,
   sealed: Pick<SealedMergeRecord, "ephemeralPublicKey" | "envelope" | "record">,
   firstNullifier: Bytes32,

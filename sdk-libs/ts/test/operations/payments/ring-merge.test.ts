@@ -86,11 +86,11 @@ import { RecordKind } from "../../../src/protocol/codec/audit-stream.js";
 import { CUSTOM_RING_PROOF_LENGTH } from "../../../src/protocol/codec/ring-codecs.js";
 import {
   decodeRingMergeRequest,
+  decryptMergeRecord,
   mergePublicInputHash,
   nullifierKeyMergeSealer,
-  openMergeRecord,
   type RingMergeDisclosureRequest,
-  type RingMergeSealer,
+  type RingMergeEncryptor,
 } from "../../../src/crypto/audit/merge-disclosure.js";
 import { AnonymousSync } from "../../../src/state/anonymous-sync.js";
 import { AnonymousWallet } from "../../../src/state/anonymous-wallet.js";
@@ -284,7 +284,7 @@ function remote(
   keys: LocalKeys,
   asked: RingMergeDisclosureRequest[] = [],
   proven: MergeProofRequest[] = [],
-): WalletKeys & RingMergeSealer {
+): WalletKeys & RingMergeEncryptor {
   const sealer = nullifierKeyMergeSealer({
     nullifierKey: owner.nullifierKey(),
     prover: {
@@ -302,9 +302,9 @@ function remote(
     transactionKeys: (requests) => keys.transactionKeys(requests),
     prove: (inputs, context) => keys.prove(inputs, context),
     proveMerge: (inputs, context) => keys.proveMerge(inputs, context),
-    sealRingMerge: (request, context) => {
+    encryptRingMerge: (request, context) => {
       asked.push(request);
-      return sealer.sealRingMerge(request, context);
+      return sealer.encryptRingMerge(request, context);
     },
   };
 }
@@ -455,7 +455,7 @@ describe("ring merge", () => {
       const retained = wallet.utxos();
       expect(() => checkRetainedEntries(wallet, retained)).not.toThrow();
       const sync = AnonymousSync.create(keys, wallet.registry).withScanLimits({ maxPages: 1 });
-      await tracked.absorb(await sync.fetchWallet(source, tracked));
+      await tracked.applyScan(await sync.fetchWallet(source, tracked));
       expect(tracked.recoveryCoverage().status).toBe("Paused");
       expect(tracked.notes().map((note) => tracked.noteState(note))).toEqual([
         "pendingSpendCheck",
@@ -479,7 +479,7 @@ describe("ring merge", () => {
       expect(params.client.proveRing).not.toHaveBeenCalled();
       expect(wallet._reservationEntries()).toHaveLength(0);
       expect(() => checkRetainedEntries(wallet, retained)).toThrow("RING_SYNC_INCOMPLETE");
-      await tracked.absorb(await sync.fetchWallet(source, tracked));
+      await tracked.applyScan(await sync.fetchWallet(source, tracked));
       expect(tracked.recoveryCoverage().status).toBe("Paused");
       expect(() => checkRetainedEntries(wallet, retained)).not.toThrow();
       expect(tracked.notes().map((note) => tracked.noteState(note))).toEqual(
@@ -533,7 +533,7 @@ describe("ring merge", () => {
       const proveMerge = vi.fn<MergeAssembler["proveMerge"]>();
       const local = LocalKeys.fromKeypair(owner, proofService());
       const keys = remote(local);
-      const sealRingMerge = vi.spyOn(keys, "sealRingMerge");
+      const encryptRingMerge = vi.spyOn(keys, "encryptRingMerge");
       try {
         const params = await ringMergeParams({
           proveMerge,
@@ -548,7 +548,7 @@ describe("ring merge", () => {
           causeCode,
         });
         expect(proveMerge).not.toHaveBeenCalled();
-        expect(sealRingMerge).not.toHaveBeenCalled();
+        expect(encryptRingMerge).not.toHaveBeenCalled();
         expect(wallet._reservationEntries()).toHaveLength(0);
       } finally {
         local.destroy();
@@ -946,7 +946,7 @@ describe("anonymous ring merge", () => {
       ).toEqual(request.publicInputHash);
       expect(request.outputCiphertextSalt).toEqual(rightAlign(spp.outputEncryption.salt));
       expect(request.tracking.kind).toBe("present");
-      const opened = openMergeRecord(mergeAuditor, merged.sealed, spp.nullifiers[0]!);
+      const opened = decryptMergeRecord(mergeAuditor, merged.sealed, spp.nullifiers[0]!);
       const secret = owner.nullifierKey().secretBytes();
       const seed = Uint8Array.of(0, ...secret) as Bytes32;
       expect(opened.record).toEqual({

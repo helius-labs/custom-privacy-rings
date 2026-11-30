@@ -74,7 +74,7 @@ import {
   type AuditLayout,
   type AuditStreamLayout,
 } from "../../src/protocol/codec/ring-disclosure-layout.js";
-import { sealOutputSlot } from "../../src/crypto/audit/ring-disclosure.js";
+import { encryptOutputSlot } from "../../src/crypto/audit/ring-disclosure.js";
 import { txKeySlotSecret } from "../../src/crypto/derivation/ring-stream.js";
 import { x25519FromU } from "../../src/crypto/keys/x25519.js";
 import {
@@ -83,16 +83,16 @@ import {
   SENTINEL_RECORD,
 } from "../../src/protocol/membership/member-opening.js";
 import { buildRuleTable } from "../../src/protocol/membership/policy.js";
-import { sealNullifierKeyWith } from "../../src/operations/management/register-key.js";
+import { encryptNullifierKeyWith } from "../../src/operations/management/register-key.js";
 import {
   applyRecordsStatementHash,
   registerKeyStatementHash,
-  signerBinding,
+  signerCommitment,
   transferStatementHash,
   type TransferStatement,
 } from "../../src/protocol/proof/statement.js";
 import { signingKeySpendSigner } from "../../src/operations/payments/anonymous.js";
-import { CustomRingTransfer } from "../../src/operations/payments/transfer-rails.js";
+import { RingTransfer } from "../../src/operations/payments/transfer-rails.js";
 import { RingAddress } from "../../src/crypto/keys/ring-address.js";
 import {
   freshWalletTags,
@@ -663,7 +663,7 @@ async function confidentialRequest(
     fixture.authority,
   );
   transfer.send(recipient.shieldedAddress(), SOL_MINT, 400n);
-  const rail = CustomRingTransfer.new({
+  const rail = RingTransfer.confidential({
     ringProgramId: fixture.ringProgramId,
     keys: walletKeys(sender),
     transfer,
@@ -692,13 +692,15 @@ async function anonymousRequest(
     [noteInput(sender, 1_000n, options.entry === true ? undefined : fixture.ringProgramId)],
     fixture.authority,
   );
-  await CustomRingTransfer.new({
-    ringProgramId: fixture.ringProgramId,
-    keys: walletKeys(sender),
-    transfer,
-    assets,
-  })
-    .withAnonymousSigner(signingKeySpendSigner(signing))
+  await RingTransfer.anonymous(
+    {
+      ringProgramId: fixture.ringProgramId,
+      keys: walletKeys(sender),
+      transfer,
+      assets,
+    },
+    signingKeySpendSigner(signing),
+  )
     .withTags(await freshWalletTags(sender))
     .withPayment({
       to: new RingAddress({
@@ -857,7 +859,7 @@ describe.runIf(HAS_GOLDENS)("ring statements rebuilt from the Go goldens", () =>
     const key = NullifierKey.fromSecret(typed.nullifierSecret.slice(1) as Bytes31);
     const ephemeral = X25519Keypair.fromBytes(typed.ephSk);
     try {
-      const envelope = sealNullifierKeyWith(
+      const envelope = encryptNullifierKeyWith(
         ephemeral,
         key,
         typed.listSalt,
@@ -1012,7 +1014,7 @@ function checkTransferStatement(typed: TransferProofRequest): void {
       firstNullifier: typed.firstNullifier,
     });
     return {
-      record: sealOutputSlot(secret, { record, form: typed.layout.records }),
+      record: encryptOutputSlot(secret, { record, form: typed.layout.records }),
       exit: isUtxo(output) && kind === RecordKind.exit,
     };
   });
@@ -1054,7 +1056,7 @@ function checkTransferStatement(typed: TransferProofRequest): void {
     capacity: typed.outputs.length,
     inputCount: typed.inputCount,
     privateTxHash: typed.privateTxHash,
-    signers: signerBinding(typed.signers.slice(0, typed.signerCount), typed.inputs.length),
+    signers: signerCommitment(typed.signers.slice(0, typed.signerCount), typed.inputs.length),
     roots: {
       policyHash: typed.policyHash,
       ownRoot: typed.ownRoot,

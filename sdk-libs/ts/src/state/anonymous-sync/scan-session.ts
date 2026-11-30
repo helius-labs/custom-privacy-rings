@@ -25,7 +25,8 @@ import { unseen } from "../batch.js";
 import { RingError } from "../../protocol/error.js";
 import type { FinalizedRingHistory } from "../../protocol/transaction/origin.js";
 import { requireFinalized } from "../ring-sync.js";
-import { ViewingHistory, type ViewingKeyEntry } from "../viewing-history.js";
+import { fetchNullifierSpends } from "../shared-nullifier-frontier.js";
+import { ViewingHistory, type RingViewingKeyEntry } from "../viewing-history.js";
 import {
   type SyncFields,
   RecoveryPaused,
@@ -149,25 +150,25 @@ export class Scan {
         };
         this.#queueHead += session.active.nullifiers.length;
       }
+      const active = session.active;
+      const task = active === null ? session.tasks[session.task] : undefined;
+      const page: RecoveryPage | undefined = active ?? task;
+      if (page === undefined) break;
       try {
-        if (session.active !== null) {
-          remaining--;
-          await this.#spendPage(session.active);
-          continue;
-        }
-        const task = session.tasks[session.task];
-        if (task === undefined) break;
         remaining--;
-        await this.#discoveryPage(task);
+        if (active !== null) {
+          await this.#spendPage(active);
+        } else if (task !== undefined) {
+          await this.#discoveryPage(task);
+        }
       } catch (error) {
         if (
           error instanceof ClientError &&
           error.code === "CLIENT_INDEXER_RESPONSE_TOO_LARGE" &&
-          this.#page !== undefined &&
-          this.#page.workOffset === 0 &&
-          this.#page.limit > 1
+          page.workOffset === 0 &&
+          page.limit > 1
         ) {
-          this.#page.limit = Math.floor(this.#page.limit / 2);
+          page.limit = Math.floor(page.limit / 2);
           continue;
         }
         if (!(error instanceof RecoveryPaused)) throw error;
@@ -322,11 +323,9 @@ export class Scan {
   }
 
   async #spendPage(active: RecoveryPage & { nullifiers: string[] }): Promise<void> {
+    const nullifiers = active.nullifiers.map((key) => hexToBytes(key) as Bytes32);
     const response = await this.#client.getShieldedTransactionsByNullifiers(
-      {
-        ...this.#query(active),
-        nullifiers: active.nullifiers.map((key) => hexToBytes(key) as Bytes32),
-      },
+      { ...this.#query(active), nullifiers },
       this.#queryConfig(),
       this.#context,
     );
@@ -348,7 +347,11 @@ export class Scan {
     const session = this.#session;
     if (session === undefined) throw new RingError("RING_HISTORY_PAGE_INVALID");
     const response = await this.#client.getShieldedTransactionsByTags(
-      { ...this.#query(task, task.afterSlot), tags: [], ringProgramId: task.ring as Address },
+      {
+        ...this.#query(task, task.afterSlot),
+        tags: [],
+        ringProgramId: task.ring as Address,
+      },
       this.#queryConfig(),
       this.#context,
     );
@@ -416,15 +419,12 @@ export class Scan {
     return openMerges(
       this.#mergeReads(),
       (frontier) =>
-        this.#paged(frontier, (nullifiers, token, limit) =>
-          this.#client
-            .getShieldedTransactionsByNullifiers(
-              { nullifiers, ...token, limit },
-              this.#sync.config,
-              this.#context,
-            )
-            .then((page) => ({ ...page, items: page.data.flatMap((item) => item.events) })),
-        ),
+        fetchNullifierSpends({
+          client: this.#client,
+          nullifiers: frontier,
+          pageLimit: this.#pageLimit,
+          ...defined({ config: this.#sync.config, context: this.#context }),
+        }),
       this.#sync.held.flatMap((utxo) => (utxo.spent ? [] : [utxo.nullifier])),
     );
   }
@@ -454,7 +454,7 @@ export class Scan {
     return scan;
   }
 
-  #holds(entry: ViewingKeyEntry): boolean {
+  #holds(entry: RingViewingKeyEntry): boolean {
     return this.#sync.keys.viewingPublicKeys().some((key) => key.equals(entry.viewingPublicKey));
   }
 
@@ -539,7 +539,7 @@ export class Scan {
         const read = new BodyRead(reads);
         read.sentPayments(tx, slot, txViewingKey);
         if (read.sent.length > 0 && (await this.#backs(tx)))
-          this.#ledger.absorb(viewingPublicKey, read);
+          this.#ledger.applyRead(viewingPublicKey, read);
       }
     } finally {
       for (const [, , txViewingKey] of sent) txViewingKey.destroy();
@@ -557,39 +557,9 @@ export class Scan {
       const read = open();
       const [note] = read.notes;
       if (note !== undefined && (await this.#backs(note.body.tx)))
-        this.#ledger.absorb(viewingPublicKey, read);
+        this.#ledger.applyRead(viewingPublicKey, read);
       if (this.#page !== undefined) this.#page.workOffset = step + 1;
     });
-  }
-
-  /** Every page of every chunk, a null token ends a chunk's read. */
-  async #paged<T>(
-    queried: readonly Bytes32[],
-    fetch: (
-      chunk: Bytes32[],
-      token: Readonly<{ paginationToken?: string }>,
-      limit: number,
-    ) => Promise<Readonly<{ items: readonly T[]; paginationToken: string | null }>>,
-  ): Promise<readonly T[]> {
-    const items: T[] = [];
-    for (let start = 0; start < queried.length; start += TAGS_PER_REQUEST) {
-      const chunk = queried.slice(start, start + TAGS_PER_REQUEST);
-      const followed = new Set<string>();
-      let token: string | undefined;
-      for (;;) {
-        const asked = token === undefined ? {} : { paginationToken: token };
-        const page = await this.#pageLimit.read((limit) => fetch(chunk, asked, limit));
-        items.push(...page.items);
-        token = page.paginationToken ?? undefined;
-        if (token === undefined) break;
-        if (followed.has(token))
-          throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
-            details: { path: "$.paginationToken" },
-          });
-        followed.add(token);
-      }
-    }
-    return items;
   }
 }
 

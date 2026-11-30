@@ -4,6 +4,7 @@ import type { ShieldedAddress, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { ProofOutputUtxo } from "@heliuslabs/spr/transaction";
 
 import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.js";
+import { randomBytes } from "../../crypto/random.js";
 import type { ReplyMetadata } from "../codec/anonymous-delivery.js";
 import { RingError } from "../error.js";
 
@@ -141,7 +142,7 @@ export class AnonymousPlan {
 
 /** A dummy's tag and an untagged change's, uniform as a live tag's published bytes are. */
 function randomSlotTag(): Bytes32 {
-  return slotTag(globalThis.crypto.getRandomValues(new Uint8Array(32)) as Bytes32);
+  return slotTag(randomBytes(32) as Bytes32);
 }
 
 /** Ring change owned by the sender and carrying no data, it leads the anonymous frame. */

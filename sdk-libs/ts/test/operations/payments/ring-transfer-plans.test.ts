@@ -15,7 +15,7 @@ import {
 } from "@heliuslabs/spr/transaction";
 
 import { RingAddress } from "../../../src/crypto/keys/ring-address.js";
-import { CustomRingTransfer } from "../../../src/operations/payments/transfer-rails.js";
+import { RingTransfer } from "../../../src/operations/payments/transfer-rails.js";
 import plans from "../../../../../test-vectors/proof/ring-transfer-plans.json" with { type: "json" };
 import { filled, pdaKeys, ringFixture, walletKeys } from "../../helpers/ring-pipeline.js";
 
@@ -81,12 +81,15 @@ describe("shared transfer plans", () => {
       const transfer = pinned.compact
         ? ConfidentialTransfer.compact(sender, notes, fixture.authority)
         : new ConfidentialTransfer(sender, notes, fixture.authority);
-      const start = CustomRingTransfer.new({
-        ringProgramId: ring,
-        keys: pinned.pdaOwner ? pdaKeys(holder) : walletKeys(wallet),
-        transfer,
-        assets,
-      }).spendPublic(sender.solanaAddress());
+      const start = RingTransfer.publicOwner(
+        {
+          ringProgramId: ring,
+          keys: pinned.pdaOwner ? pdaKeys(holder) : walletKeys(wallet),
+          transfer,
+          assets,
+        },
+        sender.solanaAddress(),
+      );
       return pinned.declared.reduce((built, declared) => {
         const asset = address(declared.mint);
         const amount = BigInt(declared.amount);

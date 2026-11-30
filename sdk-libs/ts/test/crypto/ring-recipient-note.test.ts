@@ -12,7 +12,7 @@ import {
   openRecipientNote,
   type RingOutputReader,
 } from "../../src/crypto/derivation/blinding.js";
-import { sealOutputSlot, type OpenedOutput } from "../../src/crypto/audit/ring-disclosure.js";
+import { encryptOutputSlot, type OpenedOutput } from "../../src/crypto/audit/ring-disclosure.js";
 import {
   RecordKind,
   UNPUBLISHED_RECORD_KEY,
@@ -239,7 +239,7 @@ describe("openRecipientNote", () => {
           ...(form.data ? { dataHash, appData } : {}),
           ...(form.ringData ? { ringDataHash } : {}),
         }),
-        ciphertext: sealOutputSlot(SECRET, {
+        ciphertext: encryptOutputSlot(SECRET, {
           record: opened(body).record,
           form,
           ...(form.data ? { payload: { data: appData }, payloadLength } : {}),

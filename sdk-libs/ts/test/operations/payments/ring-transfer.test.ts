@@ -82,10 +82,7 @@ import { signingKeySpendSigner } from "../../../src/operations/payments/anonymou
 import { RingOutputRail, bodyForm } from "../../../src/operations/payments/output-rail.js";
 import { CLEAR_RECORD_FORM } from "../../../src/protocol/codec/ring-disclosure-layout.js";
 import { withOutputFields } from "../../../src/protocol/proof/proof-output.js";
-import {
-  CustomRingTransfer,
-  DelegateTransfer,
-} from "../../../src/operations/payments/transfer-rails.js";
+import { RingTransfer } from "../../../src/operations/payments/transfer-rails.js";
 
 import { BLOCKHASH, kitReads } from "../../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
 
@@ -144,8 +141,8 @@ function senderRail(
   fixture: Fixture,
   sender: ShieldedKeypair,
   transfer: ConfidentialTransfer,
-): CustomRingTransfer {
-  return CustomRingTransfer.new({
+): RingTransfer<"confidential"> {
+  return RingTransfer.confidential({
     ringProgramId: fixture.ringProgramId,
     keys: walletKeys(sender),
     transfer,
@@ -166,7 +163,7 @@ async function prove(
         owner: coOwner.shieldedAddress().solanaAddress(),
         nullifierKey: coOwner.nullifierKey(),
       }),
-    CustomRingTransfer.new({
+    RingTransfer.confidential({
       ringProgramId: fixture.ringProgramId,
       keys: walletKeys(sender),
       transfer,
@@ -943,7 +940,7 @@ describe("policy ring", () => {
       );
       for (const recipient of paid) transfer.send(recipient.shieldedAddress(), SOL_MINT, 1n);
       await expect(
-        CustomRingTransfer.new({
+        RingTransfer.confidential({
           ringProgramId: fixture.ringProgramId,
           keys: walletKeys(sender),
           transfer,
@@ -1220,9 +1217,9 @@ describe("delegate rail", () => {
       recipients: readonly ShieldedKeypair[];
       spender?: ShieldedKeypair;
     }>,
-  ): DelegateTransfer {
+  ): RingTransfer<"delegate"> {
     const { fixture, source } = input;
-    return DelegateTransfer.new({
+    return RingTransfer.delegate({
       ringProgramId: fixture.ringProgramId,
       delegate: input.delegate,
       payer: fixture.authority,
@@ -1292,7 +1289,7 @@ describe("delegate rail", () => {
     const recipient = ShieldedKeypair.generate();
     const { fixture, delegate } = await delegateRing([source, recipient]);
     const destination = randomAddress();
-    const proven = await DelegateTransfer.new({
+    const proven = await RingTransfer.delegate({
       ringProgramId: fixture.ringProgramId,
       delegate,
       payer: fixture.authority,
@@ -1331,7 +1328,7 @@ describe("delegate rail", () => {
     const reads = fixture.client.getAccount;
     const getAccount = vi.fn(reads);
     await expect(
-      DelegateTransfer.new({
+      RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate,
         payer: fixture.authority,
