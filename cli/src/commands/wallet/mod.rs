@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{ensure, Context as _, Result};
 use solana_address::Address;
-use spr_client::{BlockingIndexer, BlockingRpc, IndexerRpcConfig, Rpc};
+use spr_client::{BlockingIndexer, BlockingRpc, IndexerRpcConfig};
 use spr_keypair::X25519Pubkey;
 use spr_transaction::SpendableDecryptionResult;
 use zolana_ring_client::{
@@ -154,9 +154,7 @@ impl WalletScan<'_> {
         let store = ctx.anonymous_wallet_store(self.keys.identity_viewing_pubkey());
         let rpc = ctx.rpc();
         let chain_assets = || crate::assets::ring_assets(rpc);
-        let sync = RingWalletSync::new(self.keys, self.assets)
-            .with_indexer_config(IndexerRpcConfig::at_slot(rpc.get_slot()?))
-            .with_chain_assets(&chain_assets);
+        let sync = RingWalletSync::new(self.keys, self.assets).with_chain_assets(&chain_assets);
         ScanAt {
             sync: match watch {
                 Some(_) => sync.with_recovery_scan(),
@@ -183,7 +181,12 @@ impl ScanAt<'_> {
             indexer: zolana.as_async().indexer(),
             origin,
         };
-        let scanned = self.sync.scan(sources, zolana.runtime())?;
+        // The sync reads finalized slots alone, the indexer must hold the newest of them.
+        let finalized = zolana.block_on(async { anyhow::Ok(origin.finalized_slot().await?) })?;
+        let scanned = self
+            .sync
+            .with_indexer_config(IndexerRpcConfig::at_slot(finalized))
+            .scan(sources, zolana.runtime())?;
         let synced = self.store.update(|wallet| {
             if let Some(ring) = self.watch {
                 let watched = wallet.history().clone().with_ring(ring, None);

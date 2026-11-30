@@ -84,7 +84,7 @@ use custom_ring_test_validator::{
         RegistryWrite, RingNotes, StorageRecords, EMPTY, LIMIT_CAP, LIMIT_COSIGN_ABOVE,
     },
     ring_rpc::RingRpcSpec,
-    ring_wallet::{fresh_wallet_tags, RingWallet},
+    ring_wallet::{fresh_wallet_tags, FinalizedChain, RingWallet},
     shared::{
         custom_ring_program_id, prover_url, send, send_expecting_rejection, setup,
         setup_with_programs, AuthorityRail, ExpectRejection, RegisterRing, RejectedTransact,

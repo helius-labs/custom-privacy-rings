@@ -10,7 +10,7 @@ use zolana_ring_policy::ListId;
 
 use crate::{
     catalogue::{discover, Catalogue},
-    config::{redact_url, Base58Address, ModeName, Target, Urls},
+    config::{redact_error, redact_url, Base58Address, ModeName, Target, Urls},
     line,
     policy::{
         describe, Alternative, AssetLimitSpec, ListName, PolicySpec, RuleSpec, SourceSpec,
@@ -131,8 +131,7 @@ pub fn live_catalogue(source: Option<&str>, target: Target, rpc_url: &str) -> Ca
             catalogue
         }
         Err(error) => {
-            let error = error.to_string();
-            let error = source.map_or(error.clone(), |location| error.replace(location, &shown));
+            let error = redact_error(&error);
             ui::warn(format!("the catalogue is unreadable, {error}"));
             Catalogue::default()
         }

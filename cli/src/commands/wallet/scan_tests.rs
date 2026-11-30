@@ -9,7 +9,7 @@ use solana_signature::Signature;
 use spr_client::{
     rpc::GetShieldedTransactionsByNullifiersResponse, AsyncProverClient, ClientError,
     Context as Page, GetEncryptedUtxosByTagsResponse, GetShieldedTransactionsByTagsResponse,
-    HistoryFilters, OutputContext, OutputSlot, PaginationToken, RingHistoryOptions,
+    HistoryFilters, OutputContext, OutputSlot, PaginationToken, RingHistoryOptions, Rpc,
     ShieldedTransaction, WitnessReader,
 };
 use spr_keypair::{ShieldedAddress, ShieldedKeypair};
@@ -48,6 +48,7 @@ const CAUGHT_UP: Page = Page {
 struct Ledger {
     transactions: Vec<ShieldedTransaction>,
     queried: Mutex<Vec<[u8; 32]>>,
+    required_slots: Mutex<Vec<Option<u64>>>,
     mints: Vec<Mint>,
 }
 
@@ -219,9 +220,13 @@ impl Rpc for Ledger {
         _pagination_token: Option<PaginationToken>,
         _limit: Option<u32>,
         filters: HistoryFilters,
-        _config: Option<IndexerRpcConfig>,
+        config: Option<IndexerRpcConfig>,
     ) -> Result<GetShieldedTransactionsByTagsResponse, ClientError> {
         self.queried.lock().unwrap().extend(&tags);
+        self.required_slots
+            .lock()
+            .unwrap()
+            .push(config.and_then(|config| config.require_slot));
         Ok(self.page(filters, |tx| {
             tx.output_slots
                 .iter()
@@ -284,7 +289,6 @@ impl Member {
         let keys = zolana_ring_keys::RotatingRingKeys::new(&self.keys).unwrap();
         ScanAt {
             sync: RingWalletSync::new(&keys, &assets)
-                .with_indexer_config(IndexerRpcConfig::at_slot(9))
                 .with_chain_assets(&|| Ok(RingAssets::new(zolana.indexer().mints.clone())?)),
             store: &self.store,
             watch: None,
@@ -353,6 +357,18 @@ fn the_wallet_resumes_at_the_last_finalized_slot() {
             .collect::<Vec<_>>(),
         [paid]
     );
+}
+
+#[test]
+fn a_scan_asks_the_indexer_for_the_finalized_slot_and_no_later_one() {
+    let wallet = Member::new(1, "finalized-floor");
+    let mut ledger = Ledger::default();
+    wallet.payment_from_2(&mut ledger, Mint::SOL);
+    let zolana = ledger.client();
+    wallet.scan_through(&zolana, 5);
+    let required = zolana.indexer().required_slots.lock().unwrap();
+    assert!(!required.is_empty());
+    assert!(required.iter().all(|slot| *slot == Some(5)), "{required:?}");
 }
 
 #[test]

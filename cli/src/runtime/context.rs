@@ -1,5 +1,7 @@
 //! Loaded ring context and transaction landing.
 
+use solana_commitment_config::CommitmentConfig;
+use solana_rpc_client::rpc_client::RpcClient;
 use zolana_ring_client::rpc::RECORD_UPDATE_SLOTS;
 
 use super::*;
@@ -167,6 +169,11 @@ impl Context {
             .map_err(transaction_failure)
     }
 
+    /// A wallet scan reads finalized slots alone, a command waits here before it reads back what it sent.
+    pub fn wait_for_finalized(&self, signature: Signature) -> Result<()> {
+        wait_for_finalized(self.rpc().client(), signature)
+    }
+
     pub fn wait_for_indexed(&self, signature: Signature) -> Result<()> {
         wait_for_indexed_transaction(&self.zolana, signature)
     }
@@ -263,6 +270,20 @@ impl Context {
     }
 }
 
+fn wait_for_finalized(rpc: &RpcClient, signature: Signature) -> Result<()> {
+    wait_for(
+        format_args!("transaction {signature} to finalize"),
+        || match rpc
+            .get_signature_status_with_commitment(&signature, CommitmentConfig::finalized())?
+        {
+            Some(Ok(())) => Ok(Probe::Ready(())),
+            Some(Err(error)) => Err(error.into()),
+            None => Ok(Probe::NotYet),
+        },
+    )
+    .with_context(|| format!("checking transaction {signature}"))
+}
+
 pub(crate) fn transaction_failure(error: ClientError) -> anyhow::Error {
     match hint(&error) {
         Some(hint) => anyhow::Error::new(error).context(hint),
@@ -321,6 +342,27 @@ pub(crate) mod tests {
             fee_payer_keypair: None,
         }
         .open()
+    }
+
+    #[test]
+    fn a_confirmed_transaction_waits_for_the_final_result() {
+        use solana_rpc_client_api::request::RpcRequest;
+
+        let confirmed = serde_json::json!({
+            "context": { "slot": 1 },
+            "value": [{
+                "slot": 1, "confirmations": 1, "confirmationStatus": "confirmed",
+                "err": null, "status": { "Ok": null }
+            }]
+        });
+        let rpc = RpcClient::new_mock_with_mocks(
+            "account_in_use",
+            [(RpcRequest::GetSignatureStatuses, confirmed)].into(),
+        );
+        let signature = Signature::from([3; 64]);
+        let error = wait_for_finalized(&rpc, signature).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&TransactionError::AccountInUse));
+        assert!(error.to_string().contains(&signature.to_string()));
     }
 
     #[test]

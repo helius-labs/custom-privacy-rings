@@ -5,7 +5,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let chain = format!("{error:?}");
-            eprintln!("Error: {}", zolana_ring_indexer::redact::redacted(&chain));
+            eprintln!("Error: {}", custom_ring_cli::config::redact_error(&chain));
             ExitCode::FAILURE
         }
     }
