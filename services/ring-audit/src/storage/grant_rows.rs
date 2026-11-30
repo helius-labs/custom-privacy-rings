@@ -66,17 +66,11 @@ impl GrantRowKey {
     }
 
     /// The stored scope selects a queried tag and never authenticates a row.
-    fn open_queried(
-        &self,
-        queried: [[u8; 32]; 2],
-        stored: &[u8; 32],
-        sealed: &[u8],
-    ) -> Result<GrantRow, RingAuditError> {
-        let scope = queried
-            .iter()
-            .find(|tag| *tag == stored)
-            .ok_or(RingAuditError::InvalidGrantRow)?;
-        self.open(scope, sealed)
+    fn queried(queried: [[u8; 32]; 2], stored: &[u8; 32]) -> Result<[u8; 32], RingAuditError> {
+        queried
+            .into_iter()
+            .find(|tag| tag == stored)
+            .ok_or(RingAuditError::InvalidGrantRow)
     }
 
     fn open(&self, scope: &[u8; 32], sealed: &[u8]) -> Result<GrantRow, RingAuditError> {
@@ -155,11 +149,8 @@ impl GrantRows {
         for row in rows {
             let stored = sql::read_bytes(&row, "scope")?;
             let sealed: Vec<u8> = row.try_get("", "sealed")?;
-            granted |= self
-                .key
-                .open_queried([scope, ring], &stored, &sealed)?
-                .action
-                == ReaderGrantAction::Grant;
+            let queried = GrantRowKey::queried([scope, ring], &stored)?;
+            granted |= self.key.open(&queried, &sealed)?.action == ReaderGrantAction::Grant;
         }
         Ok(granted)
     }
@@ -466,14 +457,11 @@ mod tests {
             .expect("other ring grant");
 
         assert!(matches!(
-            key.open_queried([queried, queried], &foreign, &sealed),
+            GrantRowKey::queried([queried, queried], &foreign),
             Err(RingAuditError::InvalidGrantRow)
         ));
-        assert_eq!(
-            key.open_queried([queried, foreign], &foreign, &sealed)
-                .expect("queried scope"),
-            grant(7)
-        );
+        let scope = GrantRowKey::queried([queried, foreign], &foreign).expect("queried scope");
+        assert_eq!(key.open(&scope, &sealed).expect("row"), grant(7));
     }
 
     #[test]
