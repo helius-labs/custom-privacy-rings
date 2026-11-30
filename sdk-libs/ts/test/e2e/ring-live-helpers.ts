@@ -305,8 +305,20 @@ export async function sync(client: CustomRingClient, actor: Actor): Promise<void
     client,
     wallet,
     keys: ringKeys(actor),
-    config: { requireSlot: await currentSlot(client) },
+    config: { requireSlot: await finalizedCurrentSlot(client) },
   });
+}
+
+/** A ring wallet sync reads finalized slots only. */
+export async function finalizedCurrentSlot(client: CustomRingClient): Promise<bigint> {
+  const slot = await currentSlot(client);
+  return poll(
+    async () =>
+      (await client.solanaRpc.getSlot({ commitment: "finalized" }).send()) >= slot
+        ? slot
+        : undefined,
+    { timeoutMs: 60_000, intervalMs: 250, timedOut: `slot ${slot} did not finalize` },
+  );
 }
 
 /** The harness ring rpc beside the localnet, its health names the key the harness started it with. */
