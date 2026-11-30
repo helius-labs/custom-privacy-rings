@@ -623,7 +623,13 @@ mod rpc {
         transaction: &EncodedConfirmedTransactionWithStatusMeta,
     ) -> Result<(), AuditError> {
         let refused = |reason: &str| Err(AuditError::InvalidConfirmedEvent(reason.into()));
-        if transaction.transaction.version != Some(TransactionVersion::Number(1)) {
+        if transaction
+            .transaction
+            .version
+            .as_ref()
+            .ok_or(AuditError::MissingTransactionVersion)?
+            != &TransactionVersion::Number(1)
+        {
             return refused("the transaction is not version 1");
         }
         let EncodedTransaction::Json(encoded) = &transaction.transaction.transaction else {
@@ -900,7 +906,11 @@ mod rpc {
             };
             validate_signature(signature, &transaction)?;
             if transaction.slot != location.slot
-                || transaction.transaction.version != Some(TransactionVersion::Number(1))
+                || transaction
+                    .transaction
+                    .version
+                    .as_ref()
+                    .is_some_and(|version| *version != TransactionVersion::Number(1))
                 || transaction
                     .transaction
                     .meta

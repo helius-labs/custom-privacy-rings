@@ -388,7 +388,6 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             keys: self.keys,
             assets: self.assets,
         };
-        row.salt.get_or_insert_default();
         let openings = codec.opened(row, &self.keys.viewing_public_keys())?;
         if openings.is_empty() {
             return Ok(false);
@@ -1220,23 +1219,23 @@ mod tests {
             mint: Mint::SOL,
         }
         .sealed(&owner, [0; 16]);
-        let origin = WalletChain::new(vec![payment.clone()]);
+        let mut origin = WalletChain::new(vec![payment.clone()]);
+        origin.finalized = payment.slot;
         let indexer = Rows::of(vec![ShieldedTransaction {
             salt: None,
             ..payment
         }]);
-        let update = scan
-            .sync(
-                &RingWalletSources {
-                    indexer: &indexer,
-                    origin: &origin,
-                },
-                &ledger(&owner),
-                &[],
-            )
-            .await
-            .unwrap();
+        let sources = RingWalletSources {
+            indexer: &indexer,
+            origin: &origin,
+        };
+        let update = scan.sync(&sources, &ledger(&owner), &[]).await.unwrap();
         assert_eq!(update.decrypted().utxos.len(), 1);
+        let recovered = scan.full_scan(&sources, RING).await.unwrap();
+        let [note] = recovered.owned.owned.utxos.as_slice() else {
+            panic!("expected one recovered note");
+        };
+        assert_eq!(note.utxo_hash, update.decrypted().utxos[0].utxo_hash);
     }
 
     #[tokio::test]

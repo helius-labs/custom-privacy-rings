@@ -19,7 +19,12 @@ import {
 } from "@heliuslabs/spr/internal";
 import { bootstrapSlotTag } from "../crypto/derivation/ring-stream.js";
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
-import type { ShieldedAddress, X25519PublicKey } from "@heliuslabs/spr/keypair";
+import {
+  bytes16,
+  SALT_LENGTH,
+  type ShieldedAddress,
+  type X25519PublicKey,
+} from "@heliuslabs/spr/keypair";
 import {
   assetField,
   decryptTransactions,
@@ -80,17 +85,13 @@ function claimingCodec(input: RingNoteCodecInput, reads: SlotReads): RingCodec {
   return {
     ringProgramId: input.ringProgramId,
     open: async (event, context) => {
-      const sites = [...sitesOf(event)].filter((site) => ringBodyOutput(site.slot.payload));
-      const [first] = sites;
-      const firstNullifier = event.nullifiers[0];
-      if (
-        first === undefined ||
-        firstNullifier === undefined ||
-        isSmallOrder(first.txViewingPublicKey) ||
-        !isCanonicalField(firstNullifier)
-      )
-        return [];
-      const { txViewingPublicKey, salt } = first;
+      const delivery = ringDeliveryContext(event);
+      if (delivery === undefined) return [];
+      const { ring, txViewingPublicKey, salt, firstNullifier } = delivery;
+      const sites = event.outputSlots.flatMap((slot, slotIndex) => {
+        const parts = ringBodyOutput(slot.payload);
+        return parts === undefined ? [] : [{ ring, slot, slotIndex, ...parts }];
+      });
       // One key's requests run together, the holder agrees once per key.
       const requests = input.keys.viewingPublicKeys().flatMap((viewingPublicKey) =>
         sites.map((site): Readonly<{ site: Site; request: RingDeliveryRequest }> => ({
@@ -137,12 +138,32 @@ export function claimOf(reply: Uint8Array, secret: Bytes32): ReplyClaim | undefi
   return reply.length === 0 ? undefined : decoded(() => openReply(secret, reply));
 }
 
-function* sitesOf(tx: IndexedShieldedTransaction): Generator<Site> {
-  const { ringProgramId: ring, txViewingPublicKey, salt } = tx;
-  if (ring === undefined || txViewingPublicKey === undefined || salt === undefined) return;
-  for (const [slotIndex, slot] of tx.outputSlots.entries()) {
-    yield { tx, ring, txViewingPublicKey, salt, slotIndex, slot };
-  }
+export interface RingDeliveryContext {
+  readonly ring: Address;
+  readonly txViewingPublicKey: X25519PublicKey;
+  readonly salt: RingDeliveryRequest["salt"];
+  readonly firstNullifier: Bytes32;
+}
+
+export function ringDeliveryContext(
+  tx: IndexedShieldedTransaction,
+): RingDeliveryContext | undefined {
+  const { ringProgramId: ring, txViewingPublicKey } = tx;
+  const firstNullifier = tx.nullifiers[0];
+  if (
+    ring === undefined ||
+    txViewingPublicKey === undefined ||
+    firstNullifier === undefined ||
+    isSmallOrder(txViewingPublicKey) ||
+    !isCanonicalField(firstNullifier)
+  )
+    return undefined;
+  return {
+    ring,
+    txViewingPublicKey,
+    firstNullifier,
+    salt: tx.salt ?? bytes16(new Uint8Array(SALT_LENGTH)),
+  };
 }
 
 export type RingSyncInput = Omit<SyncWalletInput, "wallet" | "keys"> &
@@ -306,10 +327,9 @@ export type RingSyncClient = SyncWalletInput["client"] &
   Pick<IndexerReader, "getShieldedTransactionsByNullifiers" | "getShieldedTransactionsByTags">;
 
 interface Site {
-  readonly tx: IndexedShieldedTransaction;
-  readonly ring: NonNullable<IndexedShieldedTransaction["ringProgramId"]>;
-  readonly txViewingPublicKey: X25519PublicKey;
-  readonly salt: NonNullable<IndexedShieldedTransaction["salt"]>;
+  readonly ring: Address;
+  readonly body: Uint8Array;
+  readonly reply: Uint8Array;
   readonly slotIndex: number;
   readonly slot: OutputSlot;
 }
@@ -387,9 +407,7 @@ function openedSlot(
 ):
   | Readonly<{ note: NonNullable<ReturnType<typeof openRecipientBody>>; claim?: ReplyClaim }>
   | undefined {
-  const parts = ringBodyOutput(site.slot.payload);
   try {
-    if (parts === undefined) return undefined;
     const note = decoded(() =>
       openRecipientBody(
         {
@@ -400,11 +418,11 @@ function openedSlot(
           assets: input.assets,
         },
         slotSecret,
-        parts.body,
+        site.body,
       ),
     );
     if (note === undefined) return undefined;
-    const claim = claimOf(parts.reply, slotSecret);
+    const claim = claimOf(site.reply, slotSecret);
     return claim === undefined ? { note } : { note, claim };
   } finally {
     slotSecret.fill(0);

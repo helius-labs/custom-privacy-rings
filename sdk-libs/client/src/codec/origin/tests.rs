@@ -217,6 +217,14 @@ fn a_lookup_table_transaction_is_refused() {
     legacy["version"] = "legacy".into();
     let mut unversioned = no_table.clone();
     unversioned.as_object_mut().unwrap().remove("version");
+    assert!(matches!(
+        read(&unversioned),
+        Err(AuditError::MissingTransactionVersion)
+    ));
+    assert!(matches!(
+        origin(&unversioned),
+        Err(AuditError::MissingTransactionVersion)
+    ));
     let mut version_zero = no_table.clone();
     version_zero["version"] = 0.into();
     assert!(!matches!(
@@ -229,7 +237,6 @@ fn a_lookup_table_transaction_is_refused() {
         &loaded_only,
         &table_only,
         &legacy,
-        &unversioned,
         &version_zero,
     ] {
         assert!(matches!(
@@ -1643,13 +1650,9 @@ mod finalized_candidates {
     #[tokio::test]
     async fn a_finalized_transaction_that_cannot_back_its_row_resolves_to_no_event() {
         let malformed_frame = bs58::encode([ring_tag::TRANSFER, 0xff]).into_string();
-        let edits: [&dyn Fn(&mut Value); 4] = [
-            &|transaction| transaction["version"] = Value::Null,
+        let edits: [&dyn Fn(&mut Value); 3] = [
+            &|transaction| transaction["version"] = 0.into(),
             &|transaction| transaction["version"] = "legacy".into(),
-            &|transaction| {
-                transaction["version"] = Value::Null;
-                transaction["meta"] = Value::Null;
-            },
             &|transaction| {
                 transaction["transaction"]["message"]["instructions"][0]["data"] =
                     malformed_frame.clone().into();
@@ -1670,12 +1673,14 @@ mod finalized_candidates {
     }
 
     #[tokio::test]
-    async fn a_version_one_transaction_without_metadata_stays_unread() {
-        let chain = serving(transaction_with(|transaction| {
-            transaction["meta"] = Value::Null;
-        }));
-        let unreadable = row(Signature::from([6; 64]), 7);
-        let error = verified(chain, unreadable).await.unwrap_err();
-        assert_eq!(error.disposition(), crate::RowDisposition::Retry);
+    async fn missing_version_or_metadata_keeps_the_finalized_row_unread() {
+        for field in ["version", "meta"] {
+            let chain = serving(transaction_with(|transaction| {
+                transaction.as_object_mut().unwrap().remove(field);
+            }));
+            let unreadable = row(Signature::from([6; 64]), 7);
+            let error = verified(chain, unreadable).await.unwrap_err();
+            assert_eq!(error.disposition(), crate::RowDisposition::Retry);
+        }
     }
 }

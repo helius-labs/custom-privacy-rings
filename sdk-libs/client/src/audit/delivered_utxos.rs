@@ -23,13 +23,13 @@ pub struct RingDeliveryContext {
 }
 
 impl RingDeliveryContext {
-    /// `None` without a ring, a contributory key, a salt or a canonical first nullifier.
+    /// Photon omits an all-zero transfer salt.
     #[must_use]
     pub fn of(tx: &ShieldedTransaction) -> Option<Self> {
         let context = Self {
             ring: tx.ring_program_id?,
             tx_viewing_pk: tx.tx_viewing_pk?,
-            salt: tx.salt?,
+            salt: tx.salt.unwrap_or_default(),
             first_nullifier: *tx.nullifiers.first()?,
         };
         (is_contributory(&context.tx_viewing_pk)

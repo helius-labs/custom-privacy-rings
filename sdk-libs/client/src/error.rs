@@ -85,6 +85,8 @@ pub enum AuditError {
     SettlementAccounts,
     #[error("trusted event index {0} is unavailable")]
     InvalidEventIndex(u16),
+    #[error("RPC response omits the transaction version")]
+    MissingTransactionVersion,
     #[error("confirmed SPP event cannot be reconstructed {0}")]
     InvalidConfirmedEvent(String),
     #[error("indexed event does not match the confirmed SPP instruction and event")]
@@ -175,7 +177,9 @@ impl AuditError {
     pub fn kind(&self) -> AuditFailureKind {
         match self {
             Self::Client(_) | Self::Indexer(_) => AuditFailureKind::Transport,
-            Self::Unavailable { .. } => AuditFailureKind::OriginUnavailable,
+            Self::Unavailable { .. } | Self::MissingTransactionVersion => {
+                AuditFailureKind::OriginUnavailable
+            }
             Self::InvalidStackHeight(_) => AuditFailureKind::InvalidStackHeight,
             Self::MissingAuditorMessage => AuditFailureKind::MissingAuditorMessage,
             Self::MissingEventIndex

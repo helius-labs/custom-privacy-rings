@@ -1,4 +1,4 @@
-import { bytesKey, equalBytes, isCanonicalField, isZero } from "@heliuslabs/spr/internal";
+import { bytesKey, equalBytes, isZero } from "@heliuslabs/spr/internal";
 import type { Address, Bytes16, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey, ShieldedAddress, ViewingKey } from "@heliuslabs/spr/keypair";
 import type {
@@ -24,17 +24,9 @@ import { ringBodyOutput } from "../../protocol/transaction/output.js";
 import { openRecipientBody } from "../../crypto/derivation/blinding.js";
 import { answered, decoded } from "../batch.js";
 import { registeredMint } from "../../operations/workflow/recover.js";
-import { claimOf } from "../ring-sync.js";
+import { claimOf, ringDeliveryContext, type RingDeliveryContext } from "../ring-sync.js";
 import type { RingKeys } from "../ring-keys.js";
 import type { AnonymousStream, SentPayment, BodyReads } from "./scan-result.js";
-
-/** Rust `RingDeliveryContext`. */
-export interface SlotContext {
-  readonly ring: Address;
-  readonly txViewingPublicKey: X25519PublicKey;
-  readonly salt: Bytes16;
-  readonly firstNullifier: Bytes32;
-}
 
 /** A ring body a held key may open, Rust `Body`. */
 export interface Body {
@@ -42,7 +34,7 @@ export interface Body {
   readonly position: number;
   readonly ciphertext: Uint8Array;
   readonly reply: Uint8Array;
-  readonly context: SlotContext;
+  readonly context: RingDeliveryContext;
   readonly found: AnonymousStream;
 }
 
@@ -92,14 +84,17 @@ export class BodyRead {
   /** Rust `Scan::list_sent`, an unverified payment is listed only under the one candidate layout or one naming a held key. */
   sentPayments(
     tx: IndexedShieldedTransaction,
-    context: SlotContext,
+    context: RingDeliveryContext,
     txViewingKey: ViewingKey,
   ): void {
     const held = this.#reads.keys.viewingPublicKeys().map((key) => key.u());
     const holds = (key: Bytes32): boolean => held.some((own) => equalBytes(own, key));
     const candidates = [
       ...new Map(
-        sentRecipientKeys(tx, txViewingKey).map((keys) => [keys.map(bytesKey).join(), keys]),
+        sentRecipientKeys(tx, txViewingKey, context.salt).map((keys) => [
+          keys.map(bytesKey).join(),
+          keys,
+        ]),
       ).values(),
     ];
     const listed = new Set<number>();
@@ -119,7 +114,7 @@ export class BodyRead {
   #sentPayment(
     sealed: Readonly<{
       tx: IndexedShieldedTransaction;
-      context: SlotContext;
+      context: RingDeliveryContext;
       position: number;
       recipient: X25519PublicKey;
       txViewingKey: ViewingKey;
@@ -218,9 +213,9 @@ export async function ownTransactionKeys(
   viewingPublicKey: X25519PublicKey,
   rows: readonly IndexedShieldedTransaction[],
   context: RequestContext | undefined,
-): Promise<readonly (readonly [IndexedShieldedTransaction, SlotContext, ViewingKey])[]> {
+): Promise<readonly (readonly [IndexedShieldedTransaction, RingDeliveryContext, ViewingKey])[]> {
   const sealed = rows.flatMap((tx) => {
-    const slot = slotContext(tx);
+    const slot = ringDeliveryContext(tx);
     return slot === undefined ? [] : [[tx, slot] as const];
   });
   if (sealed.length === 0) return [];
@@ -267,10 +262,10 @@ function rebuild(
 function sentRecipientKeys(
   tx: IndexedShieldedTransaction,
   txViewingKey: ViewingKey,
+  salt: Bytes16,
 ): readonly (readonly Bytes32[])[] {
-  const { salt } = tx;
   const message = tx.messages.at(-1);
-  if (message === undefined || salt === undefined) return [];
+  if (message === undefined) return [];
   const auditor = decoded(() => x25519FromU(message.viewTag));
   if (auditor === undefined || isSmallOrder(auditor)) return [];
   const exits = tx.outputSlots.filter((slot) => ringBodyOutput(slot.payload) === undefined).length;
@@ -337,7 +332,7 @@ function listedRecipients(
 
 /** Every ring body of `tx`, none selected by its tag, Rust `Body::every`. */
 export function ringBodies(tx: IndexedShieldedTransaction): readonly Body[] {
-  const context = slotContext(tx);
+  const context = ringDeliveryContext(tx);
   if (context === undefined) return [];
   return tx.outputSlots.flatMap((slot, position) => {
     const parts = ringBodyOutput(slot.payload);
@@ -348,19 +343,3 @@ export function ringBodies(tx: IndexedShieldedTransaction): readonly Body[] {
 }
 
 const FULL_SCAN: AnonymousStream = Object.freeze({ kind: "fullScan" });
-
-/** `undefined` without a ring, a contributory key, a salt or a canonical first nullifier. */
-function slotContext(tx: IndexedShieldedTransaction): SlotContext | undefined {
-  const { ringProgramId: ring, txViewingPublicKey, salt } = tx;
-  const firstNullifier = tx.nullifiers[0];
-  if (
-    ring === undefined ||
-    txViewingPublicKey === undefined ||
-    salt === undefined ||
-    firstNullifier === undefined ||
-    isSmallOrder(txViewingPublicKey) ||
-    !isCanonicalField(firstNullifier)
-  )
-    return undefined;
-  return { ring, txViewingPublicKey, salt, firstNullifier };
-}

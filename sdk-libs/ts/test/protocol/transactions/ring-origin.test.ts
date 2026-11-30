@@ -957,20 +957,36 @@ describe("RpcTransactionOrigin", () => {
 
   it("skips a transaction whose version is not 1", async () => {
     const { indexed, confirmed } = transferFixture();
-    const { version: _, ...unversioned } = confirmed;
-    for (const wire of [
-      { ...confirmed, version: "legacy" },
-      { ...confirmed, version: 0 },
-      unversioned,
-    ]) {
+    for (const version of ["legacy", 0, 2]) {
       const { verify } = await RpcTransactionOrigin.finalizedHistory(
         solanaRpcReads({
           getSlot: () => ({ send: async () => indexed.slot }),
-          getTransaction: () => ({ send: async () => wire }),
+          getTransaction: () => ({ send: async () => ({ ...confirmed, version }) }),
         }),
       );
       await expect(verify(indexed, RING)).resolves.toBeUndefined();
     }
+  });
+
+  it("retries the same finalized transaction after an incomplete RPC response", async () => {
+    const { indexed, confirmed } = transferFixture();
+    const { version: _, ...incomplete } = confirmed;
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(incomplete)
+      .mockResolvedValueOnce({ ...confirmed, meta: null })
+      .mockResolvedValueOnce(confirmed);
+    const { verify } = await RpcTransactionOrigin.finalizedHistory(
+      solanaRpcReads({
+        getSlot: () => ({ send: async () => indexed.slot }),
+        getTransaction: () => ({ send }),
+      }),
+    );
+    await expect(verify(indexed, RING)).rejects.toMatchObject({ code: "RING_ORIGIN_UNAVAILABLE" });
+    await expect(verify(indexed, RING)).rejects.toMatchObject({ code: "RING_ORIGIN_DECODE" });
+    await expect(verify(indexed, RING)).resolves.toMatchObject({
+      txSignature: indexed.txSignature,
+    });
   });
 
   it("checks the finalized block once for absent transaction signatures at one slot", async () => {
