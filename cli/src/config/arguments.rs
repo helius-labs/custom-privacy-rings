@@ -11,9 +11,9 @@ pub struct Cli {
     /// Cluster for one command instead of the one ring.toml records.
     #[arg(long, global = true, env = "RING_TARGET")]
     pub target: Option<Target>,
-    /// A curator catalogue file or URL instead of the bundled one.
-    #[arg(long, global = true, env = "RING_CATALOGUE")]
-    pub catalogue: Option<String>,
+    /// A curator catalog file or URL instead of the bundled one.
+    #[arg(long, alias = "catalogue", global = true, env = "RING_CATALOG")]
+    pub catalog: Option<String>,
     /// Require the prover to attest to the TEE policy in FILE, bare or as a {"deployment": ...}
     /// pin file.
     #[arg(
@@ -365,11 +365,16 @@ pub struct TransactArgs {
     #[command(flatten)]
     pub cosigner: CosignerArg,
     /// Use `in-proof` on a confidential ring to authorize the spend inside the proof.
-    #[arg(long, value_enum, default_value_t = OwnerRail::Signer)]
-    pub owner_rail: OwnerRail,
+    #[arg(
+        long,
+        alias = "owner-rail",
+        value_enum,
+        default_value_t = OwnerAuth::Signer
+    )]
+    pub owner_auth: OwnerAuth,
     /// Localnet only, the authority lists both demo parties on the ring's own allow list.
-    #[arg(long)]
-    pub enrol_allow: bool,
+    #[arg(long, alias = "enrol-allow")]
+    pub enroll_allow: bool,
 }
 
 #[derive(Debug, Args)]
@@ -387,14 +392,19 @@ pub struct TransferArgs {
     /// Payer's SPL funding account, its ATA by default.
     #[arg(long)]
     pub token_account: Option<Address>,
-    /// `deposit` funds the payments with two fresh deposits, `held` spends the sender's notes
+    /// `deposit` funds the payments with two fresh deposits, `wallet` spends the sender's UTXOs
     /// of the ring, and of the default ring on a confidential ring.
     #[arg(long, value_enum, default_value_t = Funding::Deposit)]
     pub funding: Funding,
-    /// Spending default-ring notes publishes the hidden owner's key, `allow` lets `--funding held`
-    /// spend them in place of ring notes that fall short.
-    #[arg(long, value_enum, default_value_t = EntrySpendName::Refuse)]
-    pub entry_spend: EntrySpendName,
+    /// Spending default-ring UTXOs publishes the hidden owner's key, `allow` lets `--funding wallet`
+    /// spend them in place of ring UTXOs that fall short.
+    #[arg(
+        long,
+        alias = "entry-spend",
+        value_enum,
+        default_value_t = DefaultRingInputs::Refuse
+    )]
+    pub allow_default_ring_inputs: DefaultRingInputs,
     /// The fewest output slots, dummies fill what the payments and the change leave.
     #[arg(long)]
     pub outputs: Option<usize>,
@@ -410,8 +420,13 @@ pub struct TransferArgs {
     #[command(flatten)]
     pub cosigner: CosignerArg,
     /// Use `in-proof` on a confidential ring to authorize the spend inside the proof.
-    #[arg(long, value_enum, default_value_t = OwnerRail::Signer)]
-    pub owner_rail: OwnerRail,
+    #[arg(
+        long,
+        alias = "owner-rail",
+        value_enum,
+        default_value_t = OwnerAuth::Signer
+    )]
+    pub owner_auth: OwnerAuth,
     /// Wallet that signs in public and spends its zero-key notes, each note's sender learns the spend.
     #[arg(long, value_name = "WALLET")]
     pub spend_public: Option<Address>,

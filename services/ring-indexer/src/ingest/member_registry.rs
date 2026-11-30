@@ -32,10 +32,7 @@ pub(crate) enum RecordRead<L = MemberRecord> {
 
 impl<L: StoredLeaf> TreeRead<L> {
     /// Reads for applying `entries`, each entry may insert a record.
-    pub fn batch(at: TreeVersion, entries: &[L::Entry]) -> Self
-    where
-        L: WritableLeaf,
-    {
+    pub fn batch(at: TreeVersion, entries: &[L::Entry]) -> Self {
         Self {
             at,
             records: RecordRead::Members(
@@ -117,7 +114,7 @@ pub(crate) struct AppliedBatch<'a, L: WritableLeaf> {
     pub revision: u64,
 }
 
-impl<L: StoredLeaf + WritableLeaf> AppliedBatch<'_, L>
+impl<L: StoredLeaf> AppliedBatch<'_, L>
 where
     L::Entry: Sync,
     L::WriteProof: Send,

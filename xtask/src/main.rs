@@ -10,6 +10,7 @@ use xtask::create_release::{
 use zolana_ring_client::proving_key_hashes;
 use zolana_ring_client::RING_KEYS;
 
+mod check_deps;
 mod frame_fit;
 
 const RING_KEYS_LOCK: &str = "prover/ring/proving-keys.lock";
@@ -138,6 +139,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("check-deps") => {
+            if let Err(error) = check_deps::run_workspace() {
+                eprintln!("check-deps failed: {error:?}");
+                std::process::exit(1);
+            }
+        }
         Some("frame-fit") => {
             if let Err(error) = frame_fit::run() {
                 eprintln!("frame-fit failed: {error:?}");
@@ -145,7 +152,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: ring-xtask create-release --tag <tag> [options] | frame-fit | inline-capacity");
+            eprintln!("usage: ring-xtask create-release --tag <tag> [options] | check-deps | frame-fit | inline-capacity");
             std::process::exit(2);
         }
     }

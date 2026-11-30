@@ -3,7 +3,7 @@
 use std::{sync::Mutex, time::Duration};
 
 use ring_cosigner::cosign::{
-    CoSignDecision, CoSignPolicy, CoSignRequest, CoSignSettlement, Ticket,
+    CoSignDecision, CoSignPolicy, CoSignRequest, CoSignSettlement, RequestDigest,
 };
 use ring_cosigner::RingCosignerError;
 use ring_service_core::landing::{ChainOutcome, ChainSubmit, FinalizedTip, LatestBlockhash};
@@ -268,7 +268,7 @@ async fn duplicate_submissions_send_once_and_keep_the_co_sign_allowance() {
     assert_eq!(overtaken, landed);
     assert_eq!(
         co_signer.settled(),
-        [CoSignSettlement::Confirmed(Ticket::of(
+        [CoSignSettlement::Confirmed(RequestDigest::compute(
             &co_signer.keypair.pubkey(),
             &sent.message
         ))]
@@ -318,7 +318,7 @@ async fn a_stale_worker_does_not_overwrite_a_settled_relay() {
     assert_eq!(stored_status(&fixture, &relay_id).await, "confirmed");
     assert_eq!(
         co_signer.settled(),
-        [CoSignSettlement::Confirmed(Ticket::of(
+        [CoSignSettlement::Confirmed(RequestDigest::compute(
             &co_signer.keypair.pubkey(),
             &sent.message
         ))]
@@ -410,7 +410,7 @@ async fn a_refused_first_send_keeps_a_pending_tracker_copy_open() {
     assert_eq!(status(&tracker, &relay_id).await, confirmed(&sent));
     assert_eq!(
         co_signer.settled(),
-        [CoSignSettlement::Confirmed(Ticket::of(
+        [CoSignSettlement::Confirmed(RequestDigest::compute(
             &co_signer.keypair.pubkey(),
             &sent.message
         ))]

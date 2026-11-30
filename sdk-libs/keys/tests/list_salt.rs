@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use spr_hasher::primitives::is_canonical_bn254_scalar_be;
 use spr_keypair::{NullifierKey, ShieldedKeypair, SigningKey, ViewingKey};
-use zolana_ring_keys::{ListSaltHolder, RingAddress, RingKeyError, RotatingRingKeys};
+use zolana_ring_keys::{
+    zero_nullifier_key, ListSaltHolder, RingAddress, RingKeyError, RotatingRingKeys,
+};
 
 const VECTOR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -106,7 +108,7 @@ fn an_enrolled_address_carries_the_wallet_salt_and_a_zero_secret_has_none() {
     let address = RingAddress::enrolled(&owner, RING).unwrap();
     assert_eq!(address.recipient, owner.shielded_address().unwrap());
     assert_eq!(address.list_salt, owner.list_salt(&RING).unwrap());
-    owner.nullifier_key = NullifierKey::from_secret([0; 31]);
+    owner.nullifier_key = zero_nullifier_key();
     assert_eq!(
         RingAddress::enrolled(&owner, RING).err(),
         Some(RingKeyError::InvalidRingAddressListSalt)

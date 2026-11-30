@@ -16,13 +16,14 @@ use zolana_ring_keys::AuditEvidence;
 use zolana_ring_keys::AuditorMessageRead;
 use zolana_ring_keys::EntryRecord;
 use zolana_ring_transaction::{
-    address_chain, note_count, published_outputs, ClassifiedInput, ExitSlot, RingOutputRail,
+    address_chain, published_outputs, utxo_count, ClassifiedInput, ExitSlot, RingOutputRail,
 };
 
-use super::{voucher::VoucherKey, SealRow};
+use super::{voucher::VoucherKey, AuditRow};
 use crate::{
+    disclosure::AuditStreamEncryptor,
     request::{owner_key, AuditParams, EntryOpening, Opening, OutputOpening},
-    AuditStreamSeal, RingError,
+    RingError,
 };
 
 pub(crate) struct SealedAudit {
@@ -38,7 +39,7 @@ pub(crate) struct SealedAudit {
 pub(crate) struct PresealedAudit {
     pub message: MessageData,
     /// The row the owner sealed under, a read keeps the seal only where its stream opens alike.
-    pub row: SealRow,
+    pub row: AuditRow,
 }
 
 pub(super) struct AuditSeal<'a> {
@@ -59,16 +60,16 @@ impl AuditSeal<'_> {
             .iter()
             .map(X25519Pubkey::u)
             .collect();
-        let sealed = AuditStreamSeal {
+        let encrypted = AuditStreamEncryptor {
             layout: self.layout,
             tx_viewing_key: self.rail.tx_viewing_key(),
             salt: &self.rail.salt(),
-            real_inputs: note_count(&self.inputs.input_utxos)?,
+            real_inputs: utxo_count(&self.inputs.input_utxos)?,
             evidence: self.evidence()?,
             recipient_keys,
             voucher: self.voucher.map(|voucher| voucher.0),
         }
-        .seal(self.auditor)?;
+        .encrypt(self.auditor)?;
         let first_nullifier = self.inputs.first_nullifier()?;
         let exit_records = slots
             .iter()
@@ -86,9 +87,9 @@ impl AuditSeal<'_> {
             .collect::<Result<_, _>>()?;
         Ok(SealedAudit {
             flags: self.flags,
-            eph_u: sealed.eph_u,
-            envelope: sealed.envelope,
-            keys: sealed.keys,
+            eph_u: encrypted.eph_u,
+            envelope: encrypted.envelope,
+            keys: encrypted.keys,
             exit_records,
         })
     }
@@ -115,11 +116,11 @@ impl AuditSeal<'_> {
 
 /// SPP's spent notes in slot order, the ring's input wires in note order.
 fn spent_notes(inputs: &SppProofInputs) -> impl Iterator<Item = &SppProofInputUtxo> {
-    inputs.input_utxos.iter().filter(|input| input.is_note())
+    inputs.input_utxos.iter().filter(|input| input.is_utxo())
 }
 
 pub(super) fn is_default_ring(input: &SppProofInputUtxo) -> bool {
-    input.is_note() && input.utxo.ring_program_id.is_none()
+    input.is_utxo() && input.utxo.ring_program_id.is_none()
 }
 
 /// `input_commitment` is the spent hash the proof reads into `private_tx_hash`.

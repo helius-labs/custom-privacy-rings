@@ -12,14 +12,14 @@ use serde_json::{json, Value};
 use spr_hasher::{primitives::hash_bytes, Hasher, Poseidon};
 use zolana_ring_keys::decode_recipient_keys;
 use zolana_ring_keys::encode_recipient_keys;
-use zolana_ring_keys::AuditEnvelope;
+use zolana_ring_keys::AuditCiphertext;
 use zolana_ring_keys::AuditEvidence;
 use zolana_ring_keys::AuditorMessageRead;
+use zolana_ring_keys::CiphertextLayout;
 use zolana_ring_keys::EntryRecord;
 use zolana_ring_keys::OutputRecord;
-use zolana_ring_keys::RecipientPayload;
+use zolana_ring_keys::RecipientAppData;
 use zolana_ring_keys::RecordKey;
-use zolana_ring_keys::SealedLayout;
 use zolana_ring_keys::RECORD_ZERO_KEY_BIT;
 
 const VECTORS: &str = concat!(
@@ -174,7 +174,7 @@ fn a_compact_frame_keeps_every_key_counter() {
         assert_eq!(full.recipient_key(slot), compact.recipient_key(slot));
     }
     assert_eq!(compact.recipient_key(2).len, 0);
-    assert_eq!(compact.sealed_len(), 33 + 2 * SEALED_KEY_LEN);
+    assert_eq!(compact.ciphertext_len(), 33 + 2 * SEALED_KEY_LEN);
 }
 
 #[test]
@@ -384,7 +384,7 @@ fn entry_record() -> EntryRecord {
 /// R counts notes, default bits and records follow note order.
 #[test]
 fn envelopes_read_back_by_note_order() {
-    let plain = AuditEnvelope {
+    let plain = AuditCiphertext {
         tx_viewing_secret: [7; 32],
         real_inputs: 2,
         evidence: AuditEvidence::None,
@@ -400,10 +400,10 @@ fn envelopes_read_back_by_note_order() {
     );
     assert_eq!(plain.encode().len(), plain_layout.envelope().len);
     assert_eq!(
-        AuditEnvelope::decode(&plain.encode(), plain_layout).unwrap(),
+        AuditCiphertext::decode(&plain.encode(), plain_layout).unwrap(),
         plain
     );
-    let entry = AuditEnvelope {
+    let entry = AuditCiphertext {
         tx_viewing_secret: [7; 32],
         real_inputs: 2,
         evidence: AuditEvidence::Entry {
@@ -418,23 +418,23 @@ fn envelopes_read_back_by_note_order() {
     let entry_layout = layout(entry_key(), 3, 2, 4);
     assert_eq!(entry.encode().len(), entry_layout.envelope().len);
     assert_eq!(
-        AuditEnvelope::decode(&entry.encode(), entry_layout).unwrap(),
+        AuditCiphertext::decode(&entry.encode(), entry_layout).unwrap(),
         entry
     );
-    let refuse = |envelope: AuditEnvelope, layout: AuditStreamLayout| {
+    let refuse = |ciphertext: AuditCiphertext, layout: AuditStreamLayout| {
         assert_eq!(
-            AuditEnvelope::decode(&envelope.encode(), layout),
+            AuditCiphertext::decode(&ciphertext.encode(), layout),
             Err(CustomRingError::RingTransactLength)
         );
     };
     refuse(
-        AuditEnvelope {
+        AuditCiphertext {
             real_inputs: 4,
             ..plain.clone()
         },
         plain_layout,
     );
-    let with_bits = |bits, inputs: Vec<EntryRecord>| AuditEnvelope {
+    let with_bits = |bits, inputs: Vec<EntryRecord>| AuditCiphertext {
         evidence: AuditEvidence::Entry {
             default_note_bits: bits,
             inputs,
@@ -540,26 +540,26 @@ fn the_auditor_message_holds_the_voucher_key_only_on_a_vouched_layout() {
 /// The payload carries the application data outside every proof, its padding stays zero.
 #[test]
 fn the_recipient_payload_reads_back_at_one_width() {
-    let payload = RecipientPayload {
+    let app_data = RecipientAppData {
         data: vec![1, 2, 3],
     };
-    let padded = payload.encode_padded(64).unwrap();
+    let padded = app_data.encode_padded(64).unwrap();
     assert_eq!(padded.len(), 64);
-    assert_eq!(RecipientPayload::decode(&padded).unwrap(), payload);
+    assert_eq!(RecipientAppData::decode(&padded).unwrap(), app_data);
     let mut tampered = padded.clone();
     tampered[63] = 1;
-    assert!(RecipientPayload::decode(&tampered).is_err());
+    assert!(RecipientAppData::decode(&tampered).is_err());
     assert_eq!(
-        payload.encode_padded(payload.encoded_len() - 1),
+        app_data.encode_padded(app_data.encoded_len() - 1),
         Err(CustomRingError::OutputBodyLength)
     );
-    let empty = RecipientPayload::default();
+    let empty = RecipientAppData::default();
     assert_eq!(
         empty.encode_padded(1),
         Err(CustomRingError::OutputBodyLength)
     );
     assert_eq!(
-        RecipientPayload::decode(&empty.encode_padded(2).unwrap()).unwrap(),
+        RecipientAppData::decode(&empty.encode_padded(2).unwrap()).unwrap(),
         empty
     );
 }
@@ -636,12 +636,12 @@ fn the_solved_go_stream_reads_back_under_the_rust_layout() {
         .checked()
         .unwrap();
         let plaintext = unhex(&case.envelope_plaintext);
-        let envelope = AuditEnvelope::decode(&plaintext, layout).unwrap();
+        let audit_ciphertext = AuditCiphertext::decode(&plaintext, layout).unwrap();
         assert_eq!(
-            hex::encode(envelope.tx_viewing_secret),
+            hex::encode(audit_ciphertext.tx_viewing_secret),
             vector.tx_viewing_sk
         );
-        assert_eq!(envelope.encode(), plaintext, "{}", case.name);
+        assert_eq!(audit_ciphertext.encode(), plaintext, "{}", case.name);
         let keys: Vec<[u8; 32]> = case
             .recipient_keys
             .iter()

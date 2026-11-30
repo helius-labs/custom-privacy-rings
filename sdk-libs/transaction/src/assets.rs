@@ -1,4 +1,5 @@
 use spr_hasher::primitives::hash_bytes;
+use spr_interface::SOL_ASSET_FIELD;
 use spr_transaction::{AssetRegistry, Mint, TransactionError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,7 +12,7 @@ impl RingAssets {
     /// `registered` excludes SOL, the registry refuses its reserved id.
     pub fn new(registered: impl IntoIterator<Item = Mint>) -> Result<Self, TransactionError> {
         let mut registry = AssetRegistry::default();
-        let mut fields = vec![(hash_bytes(Mint::SOL.asset.as_array())?, Mint::SOL)];
+        let mut fields = vec![(SOL_ASSET_FIELD, Mint::SOL)];
         for mint in registered {
             registry.insert(mint.asset_id, mint.asset)?;
             fields.push((hash_bytes(mint.asset.as_array())?, mint));

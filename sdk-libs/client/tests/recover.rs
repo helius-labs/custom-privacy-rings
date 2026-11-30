@@ -28,7 +28,7 @@ use spr_transaction::{
     ShieldedTransaction, SppProofOutputUtxo, Utxo, WalletUtxo,
 };
 use zolana_ring_client::{
-    AuditError, ConfirmedMergeDisclosure, MemberRecovery, MergeRecordSeal, RecoveredNotes,
+    AuditError, ConfirmedMergeDisclosure, MemberRecovery, MergeRecordEncryptor, RecoveredNotes,
     RecoveryStep, RingOrigin, RingRecovery, SourceMember, TransactionOrigin,
 };
 use zolana_ring_transaction::{carried_key, record_key, RingAssets};
@@ -304,7 +304,7 @@ impl Fixture {
         tree_id: u16,
     ) -> (WalletUtxo, ShieldedTransaction) {
         let (held, mut transaction) = self.merge(inputs, tree_id);
-        let sealed = MergeRecordSeal {
+        let sealed = MergeRecordEncryptor {
             record: MergeRecord {
                 record: OutputRecord {
                     key: carried_key(self.address.nullifier_pubkey),
@@ -315,7 +315,7 @@ impl Fixture {
             recipient: self.address.viewing_pubkey,
             first_nullifier: transaction.nullifiers[0],
         }
-        .seal(&self.auditor.pubkey())
+        .encrypt(&self.auditor.pubkey())
         .unwrap();
         self.merges.lock().unwrap().push((
             transaction.tx_signature,

@@ -67,31 +67,31 @@ fn entry_evidence() -> AuditEvidence {
     }
 }
 
-fn opened_envelope(
-    sealed: &SealedAuditStream,
+fn decrypt_stream_header(
+    encrypted: &EncryptedAuditStream,
     auditor: &X25519Keypair,
     layout: AuditStreamLayout,
-) -> Result<OpenedAudit, AuditError> {
-    AuditEnvelope {
-        eph_u: sealed.eph_u,
+) -> Result<DecryptedAudit, AuditError> {
+    AuditStreamCiphertext {
+        eph_u: encrypted.eph_u,
         salt: &SALT,
-        ciphertext: &sealed.envelope,
+        ciphertext: &encrypted.envelope,
     }
-    .open(auditor, layout)
+    .decrypt(auditor, layout)
 }
 
 /// Seals raw bytes as the envelope plaintext, no clamping runs on the way in.
-fn raw_envelope(plaintext: &[u8], auditor: &X25519Keypair) -> SealedAuditStream {
+fn raw_envelope(plaintext: &[u8], auditor: &X25519Keypair) -> EncryptedAuditStream {
     let ephemeral = X25519Keypair::new();
     let mut envelope = plaintext.to_vec();
     salted_stream(
-        &sealing_secret(&ephemeral, &auditor.pubkey()).unwrap(),
+        &encryption_secret(&ephemeral, &auditor.pubkey()).unwrap(),
         &SALT,
         AUDIT_STREAM_LABEL,
     )
     .unwrap()
     .apply_at(STREAM_FIRST_COUNTER, &mut envelope);
-    SealedAuditStream {
+    EncryptedAuditStream {
         eph_u: ephemeral.pubkey().u(),
         envelope,
         keys: Vec::new(),
@@ -103,8 +103,8 @@ fn the_envelope_opens_to_the_sealed_key_and_a_resend_seals_another_stream() {
     let auditor = X25519Keypair::new();
     let tx_viewing_key = ViewingKey::new();
     let keys = recipient_keys();
-    let seal = |salt: &[u8; 16]| {
-        AuditStreamSeal {
+    let encrypt = |salt: &[u8; 16]| {
+        AuditStreamEncryptor {
             layout: plain_layout(),
             tx_viewing_key: &tx_viewing_key,
             salt,
@@ -113,16 +113,16 @@ fn the_envelope_opens_to_the_sealed_key_and_a_resend_seals_another_stream() {
             recipient_keys: keys.clone(),
             voucher: None,
         }
-        .seal(&auditor.pubkey())
+        .encrypt(&auditor.pubkey())
         .unwrap()
     };
-    let first = seal(&SALT);
+    let first = encrypt(&SALT);
     assert_eq!(first.eph_u, tx_viewing_key.pubkey().u());
-    assert_ne!(first.envelope, seal(&[8; 16]).envelope);
-    let opened = opened_envelope(&first, &auditor, plain_layout()).unwrap();
-    assert_eq!(opened.tx_viewing_key.pubkey(), tx_viewing_key.pubkey());
-    assert_eq!(opened.real_inputs, 1);
-    assert_eq!(opened.evidence, AuditEvidence::None);
+    assert_ne!(first.envelope, encrypt(&[8; 16]).envelope);
+    let decrypted = decrypt_stream_header(&first, &auditor, plain_layout()).unwrap();
+    assert_eq!(decrypted.tx_viewing_key.pubkey(), tx_viewing_key.pubkey());
+    assert_eq!(decrypted.real_inputs, 1);
+    assert_eq!(decrypted.evidence, AuditEvidence::None);
 }
 
 #[test]
@@ -131,14 +131,14 @@ fn an_unclamped_envelope_secret_is_refused() {
     let canonical = ViewingKey::new();
     let mut unclamped = *canonical.secret_bytes();
     unclamped[0] |= 0b111;
-    let sealed = raw_envelope(&[&unclamped[..], &[1]].concat(), &auditor);
+    let encrypted = raw_envelope(&[&unclamped[..], &[1]].concat(), &auditor);
     assert!(matches!(
-        opened_envelope(&sealed, &auditor, plain_layout()),
+        decrypt_stream_header(&encrypted, &auditor, plain_layout()),
         Err(AuditError::NonCanonicalViewingKey)
     ));
-    let sealed = raw_envelope(&[&canonical.secret_bytes()[..], &[1]].concat(), &auditor);
+    let encrypted = raw_envelope(&[&canonical.secret_bytes()[..], &[1]].concat(), &auditor);
     assert_eq!(
-        opened_envelope(&sealed, &auditor, plain_layout())
+        decrypt_stream_header(&encrypted, &auditor, plain_layout())
             .unwrap()
             .tx_viewing_key
             .pubkey(),
@@ -152,7 +152,7 @@ fn a_recipient_key_opens_only_at_the_counter_of_its_slot() {
     let auditor = X25519Keypair::new();
     let tx_viewing_key = ViewingKey::new();
     let keys = recipient_keys();
-    let sealed = AuditStreamSeal {
+    let encrypted = AuditStreamEncryptor {
         layout: plain_layout(),
         tx_viewing_key: &tx_viewing_key,
         salt: &SALT,
@@ -161,19 +161,19 @@ fn a_recipient_key_opens_only_at_the_counter_of_its_slot() {
         recipient_keys: keys.clone(),
         voucher: None,
     }
-    .seal(&auditor.pubkey())
+    .encrypt(&auditor.pubkey())
     .unwrap();
-    let opened = opened_envelope(&sealed, &auditor, plain_layout()).unwrap();
-    let read: Vec<[u8; 32]> = opened
-        .recipient_keys(&sealed.keys)
+    let decrypted = decrypt_stream_header(&encrypted, &auditor, plain_layout()).unwrap();
+    let read: Vec<[u8; 32]> = decrypted
+        .recipient_keys(&encrypted.keys)
         .unwrap()
         .iter()
         .map(X25519Pubkey::u)
         .collect();
     assert_eq!(read, keys);
-    let swapped = [&sealed.keys[32..], &sealed.keys[..32]].concat();
+    let swapped = [&encrypted.keys[32..], &encrypted.keys[..32]].concat();
     assert!(!matches!(
-        opened.recipient_keys(&swapped),
+        decrypted.recipient_keys(&swapped),
         Ok(moved) if moved.iter().map(X25519Pubkey::u).collect::<Vec<_>>() == keys
     ));
 }
@@ -183,7 +183,7 @@ fn the_entry_evidence_and_the_keys_round_their_own_regions() {
     let auditor = X25519Keypair::new();
     let tx_viewing_key = ViewingKey::new();
     let keys = recipient_keys();
-    let sealed = AuditStreamSeal {
+    let encrypted = AuditStreamEncryptor {
         layout: entry_layout(),
         tx_viewing_key: &tx_viewing_key,
         salt: &SALT,
@@ -192,13 +192,13 @@ fn the_entry_evidence_and_the_keys_round_their_own_regions() {
         recipient_keys: keys.clone(),
         voucher: None,
     }
-    .seal(&auditor.pubkey())
+    .encrypt(&auditor.pubkey())
     .unwrap();
-    let opened = opened_envelope(&sealed, &auditor, entry_layout()).unwrap();
-    assert_eq!(opened.evidence, entry_evidence());
+    let decrypted = decrypt_stream_header(&encrypted, &auditor, entry_layout()).unwrap();
+    assert_eq!(decrypted.evidence, entry_evidence());
     assert_eq!(
-        opened
-            .recipient_keys(&sealed.keys)
+        decrypted
+            .recipient_keys(&encrypted.keys)
             .unwrap()
             .iter()
             .map(X25519Pubkey::u)
@@ -217,8 +217,8 @@ fn the_voucher_key_opens_past_the_last_slot_and_only_on_a_vouched_layout() {
         ..plain_layout()
     };
     let voucher = [0xc9; 32];
-    let seal = |layout, voucher| {
-        AuditStreamSeal {
+    let encrypt = |layout, voucher| {
+        AuditStreamEncryptor {
             layout,
             tx_viewing_key: &tx_viewing_key,
             salt: &SALT,
@@ -227,32 +227,32 @@ fn the_voucher_key_opens_past_the_last_slot_and_only_on_a_vouched_layout() {
             recipient_keys: keys.clone(),
             voucher,
         }
-        .seal(&auditor.pubkey())
+        .encrypt(&auditor.pubkey())
     };
-    let sealed = seal(vouched, Some(voucher)).unwrap();
-    let plain = seal(plain_layout(), None).unwrap();
-    assert_eq!(sealed.keys[..64], plain.keys);
-    assert_eq!(sealed.keys.len(), plain.keys.len() + 32);
-    let opened = opened_envelope(&sealed, &auditor, vouched).unwrap();
-    assert_eq!(opened.voucher(&sealed.keys).unwrap(), Some(voucher));
+    let encrypted = encrypt(vouched, Some(voucher)).unwrap();
+    let plain = encrypt(plain_layout(), None).unwrap();
+    assert_eq!(encrypted.keys[..64], plain.keys);
+    assert_eq!(encrypted.keys.len(), plain.keys.len() + 32);
+    let decrypted = decrypt_stream_header(&encrypted, &auditor, vouched).unwrap();
+    assert_eq!(decrypted.voucher(&encrypted.keys).unwrap(), Some(voucher));
     assert_eq!(
-        opened
-            .recipient_keys(&sealed.keys)
+        decrypted
+            .recipient_keys(&encrypted.keys)
             .unwrap()
             .iter()
             .map(X25519Pubkey::u)
             .collect::<Vec<_>>(),
         keys
     );
-    let unvouched = opened_envelope(&plain, &auditor, plain_layout()).unwrap();
+    let unvouched = decrypt_stream_header(&plain, &auditor, plain_layout()).unwrap();
     assert_eq!(unvouched.voucher(&plain.keys).unwrap(), None);
     assert!(matches!(
-        unvouched.voucher(&sealed.keys),
+        unvouched.voucher(&encrypted.keys),
         Err(AuditError::DisclosureLayout)
     ));
     for (layout, voucher) in [(vouched, None), (plain_layout(), Some(voucher))] {
         assert!(matches!(
-            seal(layout, voucher),
+            encrypt(layout, voucher),
             Err(AuditError::DisclosureLayout)
         ));
     }
@@ -262,8 +262,8 @@ fn the_voucher_key_opens_past_the_last_slot_and_only_on_a_vouched_layout() {
 fn a_seal_off_its_layout_is_refused() {
     let auditor = X25519Keypair::new().pubkey();
     let tx_viewing_key = ViewingKey::new();
-    let seal = |layout, evidence, recipient_keys| {
-        AuditStreamSeal {
+    let encrypt = |layout, evidence, recipient_keys| {
+        AuditStreamEncryptor {
             layout,
             tx_viewing_key: &tx_viewing_key,
             salt: &SALT,
@@ -272,7 +272,7 @@ fn a_seal_off_its_layout_is_refused() {
             recipient_keys,
             voucher: None,
         }
-        .seal(&auditor)
+        .encrypt(&auditor)
     };
     let one = vec![recipient_keys()[0]];
     let cases = [
@@ -282,7 +282,7 @@ fn a_seal_off_its_layout_is_refused() {
     ];
     for (layout, evidence, keys) in cases {
         assert!(matches!(
-            seal(layout, evidence, keys),
+            encrypt(layout, evidence, keys),
             Err(AuditError::DisclosureLayout)
         ));
     }
@@ -294,7 +294,7 @@ fn evidence_outside_the_field_is_refused() {
     let auditor = X25519Keypair::new();
     let secret = *ViewingKey::new().secret_bytes();
     let plaintext = |evidence: AuditEvidence| {
-        zolana_ring_keys::AuditEnvelope {
+        zolana_ring_keys::AuditCiphertext {
             tx_viewing_secret: secret,
             real_inputs: 1,
             evidence,
@@ -312,21 +312,21 @@ fn evidence_outside_the_field_is_refused() {
             unreachable!("the entry evidence");
         };
         spoil(&mut inputs[0]);
-        let sealed = raw_envelope(&plaintext(entry), &auditor);
+        let encrypted = raw_envelope(&plaintext(entry), &auditor);
         assert!(matches!(
-            opened_envelope(&sealed, &auditor, entry_layout()),
+            decrypt_stream_header(&encrypted, &auditor, entry_layout()),
             Err(AuditError::DisclosureField)
         ));
     }
-    let sealed = raw_envelope(&plaintext(entry_evidence()), &auditor);
-    assert!(opened_envelope(&sealed, &auditor, entry_layout()).is_ok());
+    let encrypted = raw_envelope(&plaintext(entry_evidence()), &auditor);
+    assert!(decrypt_stream_header(&encrypted, &auditor, entry_layout()).is_ok());
 }
 
 #[test]
 fn an_entry_record_of_another_length_is_refused() {
     const FULL_OPENING_LEN: usize = 200;
     let auditor = X25519Keypair::new();
-    let plaintext = zolana_ring_keys::AuditEnvelope {
+    let plaintext = zolana_ring_keys::AuditCiphertext {
         tx_viewing_secret: *ViewingKey::new().secret_bytes(),
         real_inputs: 1,
         evidence: entry_evidence(),
@@ -341,15 +341,15 @@ fn an_entry_record_of_another_length_is_refused() {
     let widened = [&plaintext[..records_at], &widened].concat();
     let short = &plaintext[..plaintext.len() - 1];
     for malformed in [widened.as_slice(), short] {
-        let sealed = raw_envelope(malformed, &auditor);
+        let encrypted = raw_envelope(malformed, &auditor);
         assert!(matches!(
-            opened_envelope(&sealed, &auditor, entry_layout()),
+            decrypt_stream_header(&encrypted, &auditor, entry_layout()),
             Err(AuditError::DisclosureField)
         ));
     }
-    let sealed = raw_envelope(&plaintext, &auditor);
+    let encrypted = raw_envelope(&plaintext, &auditor);
     assert_eq!(
-        opened_envelope(&sealed, &auditor, entry_layout())
+        decrypt_stream_header(&encrypted, &auditor, entry_layout())
             .unwrap()
             .evidence,
         entry_evidence()

@@ -4,8 +4,8 @@ use custom_ring_interface::RecordKind;
 use solana_address::Address;
 use spr_keypair::{ShieldedKeypair, SigningKey};
 use zolana_ring_keys::{
-    AuditEnvelope, AuditEvidence, MergeEnvelope, MergeRecord, OutputRecord, RecordKey, RingAddress,
-    RingPaymentRequest,
+    AuditCiphertext, AuditEvidence, MergeEnvelope, MergeRecord, OutputRecord, RecordKey,
+    RingAddress, RingPaymentRequest,
 };
 
 /// Fills every secret below, its decimal and hex forms appear in no other field.
@@ -53,8 +53,8 @@ fn an_output_record_prints_no_blinding() {
 }
 
 #[test]
-fn an_audit_envelope_prints_no_transaction_viewing_secret() {
-    assert_redacted(&AuditEnvelope {
+fn an_audit_ciphertext_prints_no_transaction_viewing_secret() {
+    assert_redacted(&AuditCiphertext {
         tx_viewing_secret: [SECRET; 32],
         real_inputs: 1,
         evidence: AuditEvidence::None,

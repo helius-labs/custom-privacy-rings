@@ -51,7 +51,7 @@ async fn a_zero_key_pda_source_moves_with_no_enrollment() {
         data: Data::default(),
     };
     resolved
-        .check_notes(&[wallet(note, resolved.nullifier_key(), TREE_ID, 0)])
+        .check_utxos(&[wallet(note, resolved.nullifier_key(), TREE_ID, 0)])
         .unwrap();
 }
 
@@ -73,7 +73,7 @@ async fn a_nonzero_source_spends_under_its_enrolled_key() {
         owner.nullifier_key.secret()
     );
     resolved
-        .check_notes(&[ring_utxo(&owner, Mint::SOL, 5, 0)])
+        .check_utxos(&[ring_utxo(&owner, Mint::SOL, 5, 0)])
         .unwrap();
 }
 
@@ -135,7 +135,7 @@ async fn a_recovered_note_of_another_owner_is_refused() {
         .await
         .unwrap();
 
-    let refused = resolved.check_notes(&[
+    let refused = resolved.check_utxos(&[
         ring_utxo(&owner, Mint::SOL, 5, 0),
         ring_utxo(&stranger, Mint::SOL, 5, 1),
     ]);
@@ -192,7 +192,7 @@ fn zero_key_note(owner: &ShieldedAddress, leaf: u64) -> WalletUtxo {
         ring_program_id: Some(program()),
         data: Data::default(),
     };
-    wallet(note, &NullifierKey::from_secret([0; 31]), TREE_ID, leaf)
+    wallet(note, &zolana_ring_keys::zero_nullifier_key(), TREE_ID, leaf)
 }
 
 /// Own and member notes pass around an address and padding, a victim's note leaves `R` unmet.

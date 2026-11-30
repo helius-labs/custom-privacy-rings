@@ -3,6 +3,7 @@ use custom_ring_interface::{
     TokenAccountState,
 };
 use solana_address::Address;
+use solana_sdk_ids::system_program;
 use spl_token_2022_interface::pod::{PodAccount, PodCOption};
 use spr_hasher::primitives::solana_owner_identity;
 use spr_interface::{
@@ -12,7 +13,6 @@ use spr_interface::{
 use zolana_ring_client::AnonymousExitDestination;
 use zolana_ring_client::AnonymousExitRefusal;
 use zolana_ring_client::WithdrawalLeg;
-use zolana_ring_client::SYSTEM_PROGRAM_ID;
 
 const MINT: [u8; 32] = [1; 32];
 const OWNER: [u8; 32] = [2; 32];
@@ -53,7 +53,7 @@ impl SettlementAccount for Account {
 fn filler() -> Account {
     Account {
         address: Address::new_from_array([9; 32]),
-        owner: SYSTEM_PROGRAM_ID,
+        owner: system_program::ID,
         data: vec![],
     }
 }
@@ -63,7 +63,7 @@ fn sol_group(recipient: Address, data: Vec<u8>) -> Vec<Account> {
         filler(),
         Account {
             address: recipient,
-            owner: SYSTEM_PROGRAM_ID,
+            owner: system_program::ID,
             data,
         },
     ]
@@ -142,10 +142,10 @@ fn an_anonymous_exit_names_one_key_or_its_refusal() {
         control,
     };
     for (exit, named) in [
-        (sol(&SYSTEM_PROGRAM_ID, 0), Ok([5; 32])),
+        (sol(&system_program::ID, 0), Ok([5; 32])),
         (spl(&OFF_CURVE, &sole), Ok(OWNER)),
         (
-            sol(&SYSTEM_PROGRAM_ID, 80),
+            sol(&system_program::ID, 80),
             Err(AnonymousExitRefusal::AccountHasData(wallet)),
         ),
         (
@@ -237,7 +237,7 @@ fn policy_withdrawals_authenticate_live_owners_and_preserve_order() {
     accounts[5].data.clear();
     assert!(policy_withdrawals(&[sol, spl], &accounts, &[OWNER]).is_err());
     accounts[5].data = token_account(|_| {});
-    accounts[5].owner = SYSTEM_PROGRAM_ID;
+    accounts[5].owner = system_program::ID;
     assert!(policy_withdrawals(&[sol, spl], &accounts, &[OWNER]).is_err());
 }
 

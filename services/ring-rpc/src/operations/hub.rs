@@ -26,7 +26,7 @@ use ring_service_core::{
     keyed_tasks::{KeyedTasks, MAX_CONCURRENT_KEYED_TASKS},
     keys::{GrantRowsSecret, KeySource, RootSecret},
     limits::{Lane, RequestRate, MAX_CONCURRENT_AUTHENTICATIONS, MAX_CONCURRENT_READS},
-    origins::Origins,
+    origins::CorsOrigins,
     upstream::TransactionSource,
 };
 use zolana_ring_indexer::redact::redacted;
@@ -47,7 +47,7 @@ use ring_writer::{
 use ring_audit::RingAuditError;
 use ring_cosigner::{
     cosign::{CoSignPolicy, CoSignerApproval},
-    cosign_limits::{CoSignPolicyInit, ExitCap},
+    cosign_limits::{CoSignPolicyInit, OutflowCap},
     RingCosignerError,
 };
 use ring_relay::{
@@ -114,7 +114,7 @@ pub struct HubBuilder<S> {
     source: S,
     identity: ServiceIdentity,
     assets: Option<RingAssets>,
-    origins: Origins,
+    origins: CorsOrigins,
     clock: Clock,
     store: Option<ServiceStore>,
     snapshot_limits: WalletSnapshotLimits,
@@ -123,7 +123,7 @@ pub struct HubBuilder<S> {
     grant_rows: Option<GrantRowsSecret>,
     co_signer: Option<SigningIdentity>,
     co_signer_approval: CoSignerApproval,
-    co_signer_exit_caps: Vec<ExitCap>,
+    co_signer_exit_caps: Vec<OutflowCap>,
     relay_budget: RelayBudget,
     relay: Option<RelayParts>,
     enrollments: Option<Arc<EnrollmentApplier>>,
@@ -141,7 +141,7 @@ impl<S: TransactionSource> Hub<S> {
             source,
             identity,
             assets: None,
-            origins: Origins::default(),
+            origins: CorsOrigins::default(),
             clock: Clock::System,
             store: None,
             snapshot_limits: WalletSnapshotLimits::default(),
@@ -212,7 +212,7 @@ impl<S: TransactionSource> Hub<S> {
         Ok(self.signer.sign(attestation).await?)
     }
 
-    pub fn origins(&self) -> &Origins {
+    pub fn origins(&self) -> &CorsOrigins {
         &self.shared.origins
     }
 
@@ -252,21 +252,28 @@ impl<S: TransactionSource> Hub<S> {
     where
         S: 'static,
     {
-        let rings = KeyedTasks::new(MAX_CONCURRENT_KEYED_TASKS);
-        let mut ticks = tokio::time::interval(interval);
-        loop {
-            ticks.tick().await;
-            if let Err(error) = self.shared.cleanup_wallet_snapshots().await {
-                log::warn!(
-                    "wallet snapshot cleanup failed because {}",
-                    redacted(&error)
-                );
-            }
-            rings.spawn_idle(self.backfill_rings(), |ring| {
-                let hub = self.clone();
-                async move { hub.backfill_ring(ring).await }
-            });
-        }
+        let lookup = self.clone();
+        KeyedTasks::new(MAX_CONCURRENT_KEYED_TASKS)
+            .run_periodic(
+                interval,
+                move || {
+                    let hub = lookup.clone();
+                    async move {
+                        if let Err(error) = hub.shared.cleanup_wallet_snapshots().await {
+                            log::warn!(
+                                "wallet snapshot cleanup failed because {}",
+                                redacted(&error)
+                            );
+                        }
+                        hub.backfill_rings()
+                    }
+                },
+                move |ring| {
+                    let hub = self.clone();
+                    async move { hub.backfill_ring(ring).await }
+                },
+            )
+            .await;
     }
 
     async fn backfill_ring(&self, ring: Address) {
@@ -427,7 +434,7 @@ impl<S: TransactionSource + 'static> HubBuilder<S> {
     }
 
     #[must_use = "use the updated builder"]
-    pub fn with_origins(mut self, origins: Origins) -> Self {
+    pub fn with_origins(mut self, origins: CorsOrigins) -> Self {
         self.origins = origins;
         self
     }
@@ -490,7 +497,7 @@ impl<S: TransactionSource + 'static> HubBuilder<S> {
     }
 
     #[must_use = "use the updated builder"]
-    pub fn with_co_signer_exit_caps(mut self, exit_caps: Vec<ExitCap>) -> Self {
+    pub fn with_co_signer_exit_caps(mut self, exit_caps: Vec<OutflowCap>) -> Self {
         self.co_signer_exit_caps = exit_caps;
         self
     }
@@ -574,7 +581,7 @@ impl<S: TransactionSource + 'static> HubBuilder<S> {
             shared: shared.clone(),
             store: durable,
             approval: self.co_signer_approval,
-            exit_caps: self.co_signer_exit_caps,
+            outflow_caps: self.co_signer_exit_caps,
         }
         .build()?;
         if co_signer.signer().is_some() && self.relay.is_none() {

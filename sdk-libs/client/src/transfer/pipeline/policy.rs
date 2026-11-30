@@ -10,7 +10,7 @@ use solana_address::Address;
 use spr_client::AsyncRpc;
 use spr_hasher::primitives::right_align;
 use spr_interface::{N_PUBLIC_SLOTS, ZERO_NULLIFIER_PUBKEY};
-use spr_transaction::instructions::transact::SppProofInputs;
+use spr_transaction::instructions::transact::{SppProofInputs, SppProofOutputUtxo};
 use zolana_ring_policy::{
     ApprovalInputs, EncodedRuleTable, Member, MintPolicy, OutputSubjects, OwnerDebit,
     PaymentSubjects, PublicGross, RecordLists, SourceMap,
@@ -18,6 +18,7 @@ use zolana_ring_policy::{
 use zolana_ring_transaction::ClassifiedInput;
 
 use super::{
+    anonymous::SplTokenAccount,
     audit::is_default_ring,
     plan::{PlannedTransfer, TransferPlanner},
     pool_subjects::{
@@ -131,14 +132,14 @@ impl PolicyRead<'_> {
             }
         };
         let pinned = match read {
-            RootRead::Policy => Some(PinnedPolicy::of(policy)?),
+            RootRead::Policy => Some(PinnedPolicy::from_policy(policy)?),
             RootRead::Own | RootRead::None => None,
         };
         if self.voucher.is_some() && pinned.is_none() {
             return Err(RingError::VoucherUnscreened);
         }
         let gates = pinned.as_ref().map_or_else(SourceGates::default, |pinned| {
-            SourceGates::of(&pinned.sources)
+            SourceGates::from_sources(&pinned.sources)
         });
         let live_rows = self.owner_rows()?;
         let live_owners = self.output_owners()?;
@@ -290,14 +291,17 @@ impl PolicyRead<'_> {
         owner_rows(self.rail(), self.inputs)
     }
 
-    fn ring_owners(&self) -> Result<Vec<Option<[u8; 32]>>, RingError> {
+    fn collect_output_owners(
+        &self,
+        include: impl Fn(&SppProofOutputUtxo) -> bool,
+    ) -> Result<Vec<Option<[u8; 32]>>, RingError> {
         self.inputs
             .output_utxos
             .iter()
             .map(|output| {
                 output
                     .owner_address
-                    .filter(|_| output.ring_program_id.is_some() && !output.is_dummy())
+                    .filter(|_| !output.is_dummy() && include(output))
                     .map(|owner| owner.signing_pubkey.owner_proof_input_hash())
                     .transpose()
                     .map_err(RingError::from)
@@ -305,19 +309,12 @@ impl PolicyRead<'_> {
             .collect()
     }
 
+    fn ring_owners(&self) -> Result<Vec<Option<[u8; 32]>>, RingError> {
+        self.collect_output_owners(|output| output.ring_program_id.is_some())
+    }
+
     fn output_owners(&self) -> Result<Vec<Option<[u8; 32]>>, RingError> {
-        self.inputs
-            .output_utxos
-            .iter()
-            .map(|output| {
-                output
-                    .owner_address
-                    .filter(|_| !output.is_dummy())
-                    .map(|owner| owner.signing_pubkey.owner_proof_input_hash())
-                    .transpose()
-                    .map_err(RingError::from)
-            })
-            .collect()
+        self.collect_output_owners(|_| true)
     }
 
     fn output_assets(&self) -> Result<Vec<Option<[u8; 32]>>, RingError> {
@@ -340,7 +337,7 @@ impl PolicyRead<'_> {
             .iter()
             .filter(|input| !input.is_compact())
             .map(|input| {
-                if !input.is_note() {
+                if !input.is_utxo() {
                     return Ok(None);
                 }
                 Ok(Some(*Member::asset(&input.utxo.asset.asset)?.as_bytes()))
@@ -351,7 +348,7 @@ impl PolicyRead<'_> {
     /// A keyed ring note spends under its owner's enrolled key, a zero key waives the equality alone.
     fn check_input_keys(&self, pool: &TrackingPoolRead) -> Result<(), RingError> {
         for (index, input) in self.inputs.input_utxos.iter().enumerate() {
-            if !input.is_note()
+            if !input.is_utxo()
                 || is_default_ring(input)
                 || input.nullifier_pubkey == ZERO_NULLIFIER_PUBKEY
             {
@@ -391,7 +388,7 @@ impl PolicyRead<'_> {
                 .inputs
                 .input_utxos
                 .iter()
-                .any(|input| input.is_note() && input.utxo.owner == address.signing_pubkey);
+                .any(|input| input.is_utxo() && input.utxo.owner == address.signing_pubkey);
             // A rotation that lands after the frame's root leaves the payment sealed to the key read.
             if let Some(row) = row.filter(|_| !spends) {
                 let seq = pool
@@ -415,7 +412,7 @@ pub(super) fn owner_rows(
     let mut rows = inputs
         .input_utxos
         .iter()
-        .filter(|input| input.is_note())
+        .filter(|input| input.is_utxo())
         .filter(|input| !(delegate && input.nullifier_pubkey == ZERO_NULLIFIER_PUBKEY))
         .map(|input| Ok(input.utxo.owner.owner_proof_input_hash()?))
         .collect::<Result<Vec<_>, RingError>>()?;
@@ -803,13 +800,12 @@ impl PolicyInputs {
     }
 }
 
-/// Resolve token owners once; the program checks the snapshot again at execution.
+/// Resolve token owners once, the program checks the snapshot again at execution.
 async fn read_withdrawals<R: AsyncRpc + ?Sized>(
     client: &R,
     transfers: &[spr_transaction::instructions::transact::SettlementTransfer],
     hint: Option<Address>,
 ) -> Result<(Vec<PolicyWithdrawal>, Vec<[u8; 32]>), RingError> {
-    use spr_interface::{SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID};
     use spr_transaction::instructions::transact::SettlementTransfer;
     let mut payments = Vec::new();
     let mut owners = Vec::new();
@@ -826,39 +822,14 @@ async fn read_withdrawals<R: AsyncRpc + ?Sized>(
                 amount,
                 ..
             } => {
-                let invalid = || RingError::AnonymousExitTokenAccountInvalid(user_spl_token);
-                let owner = match client.get_account(user_spl_token).await? {
-                    Some(account) => {
-                        if ![SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID]
-                            .contains(account.owner.as_array())
-                        {
-                            return Err(invalid());
-                        }
-                        let token =
-                            custom_ring_interface::TokenAccountState::unpack(&account.data)?;
-                        if token.mint != mint.to_bytes() {
-                            return Err(invalid());
-                        }
-                        *token.control.owner()
-                    }
-                    None => {
-                        let owner = hint.ok_or_else(invalid)?;
-                        let program = client
-                            .get_account(mint)
-                            .await?
-                            .map(|a| a.owner)
-                            .ok_or_else(invalid)?;
-                        if ![SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID]
-                            .contains(program.as_array())
-                            || spr_interface::pda::associated_token_address_with_program(
-                                &owner, &mint, &program,
-                            ) != user_spl_token
-                        {
-                            return Err(invalid());
-                        }
-                        owner.to_bytes()
-                    }
-                };
+                let resolved = SplTokenAccount {
+                    mint,
+                    token_account: user_spl_token,
+                    named_owner: hint,
+                }
+                .resolve(client)
+                .await?;
+                let owner = *resolved.control.owner();
                 owners.push(owner);
                 PolicyWithdrawal::new(&owner, Some(mint.as_array()), amount)?
             }

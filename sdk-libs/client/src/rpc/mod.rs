@@ -1218,7 +1218,7 @@ pub fn unix_now() -> Result<u64, RequestBuildError> {
         .map_err(|_| RequestBuildError::Clock)
 }
 
-const PUBKEY_FILE_MAX_BYTES: u64 = 128;
+const PUBKEY_FILE_MAX_BYTES: u64 = 1024;
 
 /// Clamping keeps every scalar off the identity, the unset all-zero secret is the only refusal.
 pub fn auditor_keypair(secret: &[u8; 32]) -> Result<X25519Keypair, KeyFileError> {

@@ -114,7 +114,7 @@ pub fn discover(rpc: &SolanaRpc) -> Result<Vec<Curator>> {
         let Some(policy) = RingPolicy::decode(&account.owner, &program, &account.data) else {
             continue;
         };
-        if let Ok(Some(pinned)) = Pinned::of(Box::new(policy)) {
+        if let Ok(Some(pinned)) = Pinned::from_account(Box::new(policy)) {
             curators.push(curator_of(ring, &pinned.account));
         }
     }
@@ -156,7 +156,7 @@ pub fn check_curator(ctx: &Context, curator: CustomRing, list: ListId) -> Result
     let policy = ctx
         .block(curator.policy(ctx.chain()))?
         .with_context(|| format!("curator {program} has no ring policy"))?;
-    let pinned = Pinned::of(policy)
+    let pinned = Pinned::from_account(policy)
         .with_context(|| format!("curator {program} pins a policy it does not reproduce"))?
         .with_context(|| format!("curator {program} pins no policy"))?;
     ensure!(

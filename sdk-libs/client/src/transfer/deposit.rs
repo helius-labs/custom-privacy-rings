@@ -8,33 +8,38 @@ use std::sync::{
 
 use custom_ring_interface::{
     cosign::{ApprovalMask, CoSignOperation},
+    key_catalog::{TransferShape, TRANSFER_SHAPES},
     CoSignScope, RingMode,
 };
 use solana_address::Address;
 use solana_instruction::Instruction;
 use solana_signature::Signature;
 use solana_signer::Signer;
-use spr_client::{AsyncRpc, ClientError};
+use spr_client::{AsyncRpc, ClientError, ProgramAccountsFilter};
 use spr_indexer_api::SerializablePubkey;
-use spr_interface::{pda, state::SplAssetRegistry, N_PUBLIC_SLOTS, PROGRAM_ID_PUBKEY};
-use spr_keypair::{viewing_key::ViewTag, NullifierKey, ShieldedAddress, ShieldedKeypair};
+use spr_interface::{
+    pda,
+    state::{discriminator::SPL_ASSET_REGISTRY, SplAssetRegistry},
+    N_PUBLIC_SLOTS, PROGRAM_ID_PUBKEY,
+};
+use spr_keypair::{viewing_key::ViewTag, ShieldedAddress, ShieldedKeypair};
 use spr_program::instruction::{
     DepositAsset, TransactInterfaceTransferAccounts, TransactSolTransferAccounts,
     TransactSplDepositAccounts,
 };
 use spr_transaction::{
-    instructions::transact::ConfidentialTransaction, Data, Mint, SppProofOutputUtxo, Utxo,
-    SOL_ASSET_ID, SOL_MINT,
+    instructions::transact::ConfidentialTransaction, AssetRegistry, Data, Mint, SppProofOutputUtxo,
+    Utxo, SOL_ASSET_ID, SOL_MINT,
 };
-use zolana_ring_keys::RingAddress;
+use zolana_ring_keys::{zero_nullifier_key, RingAddress};
 use zolana_ring_policy::Member;
 
 use crate::{
     client::{RingClient, RingIndexerBackend},
     co_signer::CoSignerChoice,
     pipeline::{
-        AnonymousPayment, CustomRingTransfer, CustomRingTransferInput, HiddenOwner, NoteData,
-        ProvenRingTransfer, PublicOwnerTransfer, RingSender,
+        AnonymousPayment, CustomRingTransfer, CustomRingTransferInput, HiddenOwner,
+        ProvenRingTransfer, PublicOwnerTransfer, RingSender, UtxoData,
     },
     relay_message::ExpectedMessage,
     rpc::{
@@ -50,8 +55,19 @@ use crate::{
 #[path = "../tests/transfer/deposit.rs"]
 mod tests;
 
-/// The widest output row of a standard transfer key.
-const MAX_DEPOSIT_RECIPIENTS: usize = 8;
+pub const MAX_DEPOSIT_RECIPIENTS: usize = max_deposit_recipients();
+
+const fn max_deposit_recipients() -> usize {
+    let mut widest = 0;
+    let mut shapes: &[TransferShape] = &TRANSFER_SHAPES;
+    while let Some((shape, rest)) = shapes.split_first() {
+        if !shape.entry && (shape.outputs as usize) > widest {
+            widest = shape.outputs as usize;
+        }
+        shapes = rest;
+    }
+    widest
+}
 
 #[derive(Clone, Copy)]
 pub enum DepositRecipient<'a> {
@@ -129,6 +145,12 @@ pub struct PreparedRingDeposit {
     utxos: OnceLock<Vec<Utxo>>,
 }
 
+#[must_use]
+pub struct ProvenRingDeposit {
+    pub instruction: Instruction,
+    pub utxos: Vec<Utxo>,
+}
+
 #[derive(Clone)]
 struct DepositTerms {
     ring: CustomRing,
@@ -137,13 +159,13 @@ struct DepositTerms {
     fee_payer: Address,
     depositor: Address,
     cosigner: Option<Address>,
-    outputs: Vec<NoteTerms>,
+    outputs: Vec<UtxoTerms>,
     legs: Vec<DepositLeg>,
     tags: Option<TransferTags>,
 }
 
 #[derive(Clone)]
-struct NoteTerms {
+struct UtxoTerms {
     recipient: ShieldedAddress,
     mint: Mint,
     amount: u64,
@@ -266,7 +288,7 @@ impl<'a> RingDepositBatch<'a> {
                 .map(SerializablePubkey)
                 .collect(),
         })
-        .expecting(ExpectedMessage::Sealed(terms)))
+        .expecting(ExpectedMessage::Encrypted(terms)))
     }
 
     pub async fn send<R: AsyncRpc + SignatureHistory, I: RingIndexerBackend>(
@@ -282,9 +304,7 @@ impl<'a> RingDepositBatch<'a> {
         client: &RingClient<R, I>,
         fee_payer: &(dyn Signer + Sync),
     ) -> Result<RingDepositBatchReceipt, RingError> {
-        let prepared = self
-            .prepare_paid(client.zolana(), fee_payer.pubkey())
-            .await?;
+        let prepared = self.prepare_paid(client.spr(), fee_payer.pubkey()).await?;
         let signers = self.signers(&prepared);
         let mut submission = RingSubmission::new(prepared);
         let signature = submission.land(client, fee_payer, &signers).await?;
@@ -331,22 +351,27 @@ impl<'a> RingDepositBatch<'a> {
                 Ok((output, recipient, list_salt.or(output.list_salt)))
             })
             .collect::<Result<Vec<_>, RingError>>()?;
-        let mut notes = Vec::with_capacity(outputs.len());
-        for (output, recipient, list_salt) in outputs {
-            notes.push(NoteTerms {
-                recipient,
-                mint: mint_of(rpc, output.asset).await?,
-                amount: output.amount,
-                list_salt,
-                request_tag: output.recipient.request_tag(),
-            });
-        }
         let mut deposit_legs = Vec::with_capacity(legs.len());
         for (asset, amount) in legs {
             deposit_legs.push(DepositLeg {
                 asset,
-                mint: mint_of(rpc, asset).await?,
+                mint: mint_from_asset(rpc, asset).await?,
                 amount,
+            });
+        }
+        let mut utxo_terms = Vec::with_capacity(outputs.len());
+        for (output, recipient, list_salt) in outputs {
+            let mint = deposit_legs
+                .iter()
+                .find(|leg| leg.asset == output.asset)
+                .map(|leg| leg.mint)
+                .ok_or(RingError::DepositUnkeyed)?;
+            utxo_terms.push(UtxoTerms {
+                recipient,
+                mint,
+                amount: output.amount,
+                list_salt,
+                request_tag: output.recipient.request_tag(),
             });
         }
         // 3. A deposit leg demands its class alone, no note is spent.
@@ -371,7 +396,7 @@ impl<'a> RingDepositBatch<'a> {
             fee_payer,
             depositor: self.payer.pubkey(),
             cosigner,
-            outputs: notes,
+            outputs: utxo_terms,
             legs: deposit_legs,
             tags: self.tags.cloned(),
         };
@@ -471,6 +496,15 @@ impl PreparedRingDeposit {
         self.prove_transfer(client).await?.instruction()
     }
 
+    pub async fn prove_once<R: AsyncRpc, I: RingIndexerBackend>(
+        self,
+        client: &RingClient<R, I>,
+    ) -> Result<ProvenRingDeposit, RingError> {
+        let instruction = self.prove_transfer(client).await?.instruction()?;
+        let utxos = self.utxos.into_inner().unwrap_or_default();
+        Ok(ProvenRingDeposit { instruction, utxos })
+    }
+
     pub(crate) async fn prove_transfer<R: AsyncRpc, I: RingIndexerBackend>(
         &self,
         client: &RingClient<R, I>,
@@ -506,8 +540,9 @@ impl PreparedRingDeposit {
             return Ok(());
         }
         let signers: Vec<Address> = signers.into_iter().collect();
-        self.terms.outputs.iter().try_for_each(|note| {
-            HiddenOwner::of(&note.recipient.signing_pubkey)?.check_signers(signers.iter().copied())
+        self.terms.outputs.iter().try_for_each(|utxo| {
+            HiddenOwner::from_public_key(&utxo.recipient.signing_pubkey)?
+                .check_signers(signers.iter().copied())
         })
     }
 
@@ -528,7 +563,7 @@ impl PreparedRingDeposit {
         // The fresh sender holds no tracking row, a zero SOL change it takes in a spare slot
         // refuses under any key but the zero key.
         let mut sender = ShieldedKeypair::new_ed25519()?;
-        sender.nullifier_key = NullifierKey::from_secret([0; 31]);
+        sender.nullifier_key = zero_nullifier_key();
         Ok(Self {
             sender,
             transaction,
@@ -545,11 +580,11 @@ impl PreparedRingDeposit {
         let ring = terms.ring.program_id();
         let mut transaction = self.transaction.clone();
         if terms.mode == RingMode::Confidential {
-            for note in &terms.outputs {
+            for utxo in &terms.outputs {
                 transaction.transfer_with_ring(
-                    &note.recipient,
-                    note.mint,
-                    note.amount,
+                    &utxo.recipient,
+                    utxo.mint,
+                    utxo.amount,
                     Some(ring),
                 )?;
             }
@@ -573,25 +608,25 @@ impl PreparedRingDeposit {
             transfer = transfer.with_priority_fee(lamports);
         }
         if terms.mode == RingMode::Confidential {
-            for note in &terms.outputs {
-                if let Some(salt) = note.list_salt {
-                    transfer = transfer.with_list_salt(note.member()?, salt);
+            for utxo in &terms.outputs {
+                if let Some(salt) = utxo.list_salt {
+                    transfer = transfer.with_list_salt(utxo.member()?, salt);
                 }
             }
             return Ok(DepositTransfer::Confidential(transfer));
         }
         // An anonymous payment carries its salt in its ring address.
-        let payments = terms.outputs.iter().map(|note| AnonymousPayment {
+        let payments = terms.outputs.iter().map(|utxo| AnonymousPayment {
             to: RingAddress {
-                recipient: note.recipient,
+                recipient: utxo.recipient,
                 ring_program_id: ring,
-                list_salt: note.list_salt.unwrap_or_default(),
+                list_salt: utxo.list_salt.unwrap_or_default(),
             },
-            asset: note.mint,
-            amount: note.amount,
+            asset: utxo.mint,
+            amount: utxo.amount,
             reply: None,
-            data: NoteData::default(),
-            request_tag: note.request_tag,
+            data: UtxoData::default(),
+            request_tag: utxo.request_tag,
         });
         let mut transfer = transfer.spend_public(self.sender.shielded_address()?.solana_address()?);
         for payment in payments {
@@ -604,7 +639,7 @@ impl PreparedRingDeposit {
     }
 }
 
-impl NoteTerms {
+impl UtxoTerms {
     fn member(&self) -> Result<Member, RingError> {
         Ok(Member::from_bytes(
             self.recipient.signing_pubkey.owner_proof_input_hash()?,
@@ -657,12 +692,46 @@ fn deposited(output: &SppProofOutputUtxo, sender: &ShieldedAddress) -> Option<Ut
     })
 }
 
-async fn mint_of(rpc: &(impl AsyncRpc + ?Sized), asset: DepositAsset) -> Result<Mint, RingError> {
+async fn mint_from_asset(
+    rpc: &(impl AsyncRpc + ?Sized),
+    asset: DepositAsset,
+) -> Result<Mint, RingError> {
     let mint = match asset {
         DepositAsset::Sol => SOL_MINT,
         DepositAsset::Spl(spl) => spl.mint,
     };
     Ok(Mint::new(mint, fetch_asset_id_async(rpc, mint).await?))
+}
+
+pub async fn fetch_spl_asset_registrations_async<R: AsyncRpc + ?Sized>(
+    rpc: &R,
+    min_context_slot: Option<u64>,
+) -> Result<Vec<Mint>, ClientError> {
+    let mut filter =
+        ProgramAccountsFilter::new(SplAssetRegistry::SIZE).with_memcmp(0, [SPL_ASSET_REGISTRY]);
+    if let Some(slot) = min_context_slot {
+        filter = filter.with_min_context_slot(slot);
+    }
+    let accounts = rpc
+        .get_program_accounts_filtered(PROGRAM_ID_PUBKEY, &filter)
+        .await?;
+    let mut assets = AssetRegistry::default();
+    let mut registrations = Vec::with_capacity(accounts.len());
+    for (address, account) in accounts {
+        let invalid = || ClientError::InvalidSplAssetRegistration { address };
+        if account.owner != PROGRAM_ID_PUBKEY || !filter.matches(&account.data) {
+            return Err(invalid());
+        }
+        let registration = decode_spl_asset_registration(&account.data).ok_or_else(invalid)?;
+        if address != pda::spl_asset_registry(&registration.mint) || registration.mint == SOL_MINT {
+            return Err(invalid());
+        }
+        assets
+            .insert(registration.asset_id, registration.mint)
+            .map_err(|_| invalid())?;
+        registrations.push(Mint::new(registration.mint, registration.asset_id));
+    }
+    Ok(registrations)
 }
 
 /// The asset id SPP keys `asset` by, SOL without a read, an SPL mint from its registry account.
@@ -683,9 +752,13 @@ pub async fn fetch_asset_id_async<R: AsyncRpc + ?Sized>(
         return Err(not_registered());
     }
     let invalid = || ClientError::InvalidSplAssetRegistry { mint: asset };
-    let registry = SplAssetRegistry::from_account_bytes(&account.data).map_err(|_| invalid())?;
+    let registry = decode_spl_asset_registration(&account.data).ok_or_else(invalid)?;
     if registry.mint != asset {
         return Err(invalid());
     }
     Ok(registry.asset_id)
+}
+
+fn decode_spl_asset_registration(data: &[u8]) -> Option<SplAssetRegistry> {
+    SplAssetRegistry::from_account_bytes(data).ok().copied()
 }

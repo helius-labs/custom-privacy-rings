@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use custom_ring_interface::{
     storage::{Revision, StorageRegistry},
     storage_instruction::{RecordWriteClassification, StorageUpdateIxData},
-    ApplyRecordsIxData, CustomRingError, RecordWrite, RecordWriteData, RingPolicy, APPLY_BATCH,
+    ApplyRecordsIxData, CustomRingError, RecordWrite, RecordWriteData, RingPolicy,
 };
 use log::warn;
 use ring_service_core::{
@@ -34,8 +34,8 @@ use zolana_ring_client::{
     rpc::{
         CreateRecordsRegistryResponse, GetPendingListApprovalsRequest,
         GetPendingListApprovalsResponse, GetRecordUpdateStatusRequest, PendingListApproval,
-        RecordUpdateError, RecordUpdateId, RecordUpdateStatus, RefuseListApprovalRequest,
-        SubmitRecordUpdateRequest, SubmitRecordUpdateResponse, PENDING_LIST_APPROVALS_PAGE_LIMIT,
+        RecordUpdateId, RecordUpdateStatus, RefuseListApprovalRequest, SubmitRecordUpdateRequest,
+        SubmitRecordUpdateResponse, PENDING_LIST_APPROVALS_PAGE_LIMIT,
     },
     CustomRing, PrivateStorageWrite, ProvenPrivateWrite, RecordsCreation, RingError,
     SaltedOwnerWrite, StorageTip, UpdateStorage, PROOF_UNITS,
@@ -47,7 +47,7 @@ use zolana_ring_member_registry::ApplyProofInputs;
 use crate::{
     error::WriterError,
     record_update::{
-        limits_within_bounds, ApplyInputsCheck, CheckedUpdate, ListApproval, QueuedCheck,
+        verify_submit_request, ApplyInputsCheck, CheckedUpdate, ListApproval, QueuedCheck,
         QueuedState, QueuedUpdate, ReaderGrantStore, RecordUpdateCheck, RecordUpdateRefusal,
         RefusalReason, UpdateContext,
     },
@@ -106,6 +106,13 @@ pub struct RecordWriter {
 enum BatchProof {
     Public(Box<ApplyRecordsIxData>),
     Private(Box<ProvenPrivateWrite>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchLiveness {
+    Live,
+    Refused,
+    Deferred,
 }
 
 #[must_use]
@@ -175,27 +182,15 @@ impl RecordWriter {
         &self,
         mut request: SubmitRecordUpdateRequest,
     ) -> Result<SubmitRecordUpdateResponse, WriterError> {
-        let entries_len = request.update.entries.len();
-        if !(1..=APPLY_BATCH).contains(&entries_len) {
-            return Err(RecordUpdateRefusal::EntryCount.into());
-        }
-        if request.unregistered_owners.len() > entries_len {
-            return Err(RecordUpdateRefusal::UnregisteredOwnerUnmatched.into());
-        }
-        // Precedes the id, an unpaired cap hashes to no statement.
-        if !request.update.entries.iter().all(limits_within_bounds) {
-            return Err(RecordUpdateRefusal::InvalidLimits.into());
-        }
-        if request.update.genesis_hash.0 != self.genesis_hash {
-            return Err(RecordUpdateRefusal::WrongCluster.into());
-        }
-        let id = request.verify().map_err(|error| match error {
-            RecordUpdateError::Signature => RecordUpdateRefusal::Signature,
-            _ => RecordUpdateRefusal::InvalidEntry,
-        })?;
+        let id = verify_submit_request(&request, &self.genesis_hash)?;
         dedup_owners(&mut request.unregistered_owners);
+        let unregistered_owners: Vec<Address> = request
+            .unregistered_owners
+            .iter()
+            .map(|owner| owner.0)
+            .collect();
         let queue = self.queue();
-        if request.unregistered_owners.is_empty() && queue.contains(&id.0 .0).await? {
+        if unregistered_owners.is_empty() && queue.contains(&id.0 .0).await? {
             return Ok(SubmitRecordUpdateResponse { update_id: id });
         }
         let ring = request.update.ring.0;
@@ -211,9 +206,9 @@ impl RecordWriter {
             .ok_or(RecordUpdateRefusal::RegistryNotServed)?;
         let slot = self.chain.submit().slot().await?;
         let update = RecordUpdateCheck {
+            id,
             request: &request,
             context: UpdateContext {
-                genesis_hash: &self.genesis_hash,
                 config: &config,
                 policy: &policy,
                 registry: &registry,
@@ -223,19 +218,16 @@ impl RecordWriter {
             },
         }
         .check()?;
-        self.check_unregistered_owners(&request, &update, &policy)
+        self.check_unregistered_owners(ring, &unregistered_owners, &update, &policy)
             .await?;
         let records = StorageTip::newest(policy.records, &registry);
         self.check_limited_assets(&update, &records).await?;
         let _queueing = self.submits.lock().await;
         if queue.contains(&update.id.0 .0).await? {
-            if !request.unregistered_owners.is_empty() {
-                let owners: Vec<Address> = request
-                    .unregistered_owners
-                    .iter()
-                    .map(|owner| owner.0)
-                    .collect();
-                queue.merge_unregistered(&update.id.0 .0, &owners).await?;
+            if !unregistered_owners.is_empty() {
+                queue
+                    .merge_unregistered(&update.id.0 .0, &unregistered_owners)
+                    .await?;
             }
             return Ok(SubmitRecordUpdateResponse {
                 update_id: update.id,
@@ -345,22 +337,25 @@ impl RecordWriter {
     ///
     /// A registry still flushing sits out the tick, a stalled send never holds another registry.
     pub async fn run(self: Arc<Self>, interval: Duration) {
-        let registries = KeyedTasks::new(MAX_CONCURRENT_KEYED_TASKS);
-        let mut ticks = tokio::time::interval(interval);
-        loop {
-            ticks.tick().await;
-            let due = match self.queue().registries().await {
-                Ok(due) => due,
-                Err(error) => {
-                    warn!("record flush failed because {}", redacted(&error));
-                    continue;
-                }
-            };
-            registries.spawn_idle(due, |registry| {
-                let writer = self.clone();
-                async move { writer.flush_logged(registry).await }
-            });
-        }
+        let lookup = self.clone();
+        KeyedTasks::new(MAX_CONCURRENT_KEYED_TASKS)
+            .run_periodic(
+                interval,
+                move || {
+                    let writer = lookup.clone();
+                    async move {
+                        writer.queue().registries().await.unwrap_or_else(|error| {
+                            warn!("record flush failed because {}", redacted(&error));
+                            Vec::new()
+                        })
+                    }
+                },
+                move |registry| {
+                    let writer = self.clone();
+                    async move { writer.flush_logged(registry).await }
+                },
+            )
+            .await;
     }
 
     /// One pass over every registry with work, a failing registry never holds up another.
@@ -396,25 +391,10 @@ impl RecordWriter {
             };
             // 3. Each planned signer still holds the role it signed as, an unread ring account
             //    holds the registry.
-            let policies = self.queued_authorities(batch.iter()).await?;
-            let mut refused = false;
-            for update in &batch {
-                let check = QueuedCheck {
-                    update,
-                    slot,
-                    policy_authority: policies.get(&update.ring).copied().flatten(),
-                };
-                match check.check() {
-                    Ok(QueuedState::Live) => {}
-                    Ok(QueuedState::Deferred) => return Ok(()),
-                    Err(refusal) => {
-                        queue.refuse(&update.id, refusal).await?;
-                        refused = true;
-                    }
-                }
-            }
-            if !refused {
-                return self.prove_and_send(registry, &batch).await;
+            match self.check_batch_liveness(&batch, slot).await? {
+                BatchLiveness::Live => return self.prove_and_send(registry, &batch).await,
+                BatchLiveness::Refused => {}
+                BatchLiveness::Deferred => return Ok(()),
             }
         }
         Ok(())
@@ -495,26 +475,8 @@ impl RecordWriter {
         )?;
         // Signed ahead of the checks, a slow signer never ages the slot they read.
         let transaction = signed_transaction(&message, &[self.authority.as_ref()]).await?;
-        let policies = self.queued_authorities(batch.iter()).await?;
         let slot = self.chain.submit().slot().await?;
-        let mut rejected = false;
-        for update in batch {
-            match (QueuedCheck {
-                update,
-                slot,
-                policy_authority: policies.get(&update.ring).copied().flatten(),
-            })
-            .check()
-            {
-                Ok(QueuedState::Live) => {}
-                Ok(QueuedState::Deferred) => rejected = true,
-                Err(refusal) => {
-                    self.queue().refuse(&update.id, refusal).await?;
-                    rejected = true;
-                }
-            }
-        }
-        if rejected {
+        if self.check_batch_liveness(batch, slot).await? != BatchLiveness::Live {
             return Ok(());
         }
         // 4. The batch is durable before it is sent, a restart settles it by its signature.
@@ -531,6 +493,39 @@ impl RecordWriter {
             .await?;
         self.chain.submit().send(&transaction).await?;
         Ok(())
+    }
+
+    async fn check_batch_liveness(
+        &self,
+        batch: &[QueuedUpdate],
+        slot: u64,
+    ) -> Result<BatchLiveness, WriterError> {
+        let policies = self.queued_authorities(batch.iter()).await?;
+        let queue = self.queue();
+        let mut refused = false;
+        let mut deferred = false;
+        for update in batch {
+            let check = QueuedCheck {
+                update,
+                slot,
+                policy_authority: policies.get(&update.ring).copied().flatten(),
+            };
+            match check.check() {
+                Ok(QueuedState::Live) => {}
+                Ok(QueuedState::Deferred) => deferred = true,
+                Err(refusal) => {
+                    queue.refuse(&update.id, refusal).await?;
+                    refused = true;
+                }
+            }
+        }
+        if deferred {
+            Ok(BatchLiveness::Deferred)
+        } else if refused {
+            Ok(BatchLiveness::Refused)
+        } else {
+            Ok(BatchLiveness::Live)
+        }
     }
 
     async fn queued_authorities<'a>(
@@ -564,28 +559,21 @@ impl RecordWriter {
     /// Unsigned hint, admitted only on a key match under the committed ring salt.
     async fn check_unregistered_owners(
         &self,
-        request: &SubmitRecordUpdateRequest,
+        ring: Address,
+        owners: &[Address],
         update: &CheckedUpdate,
         policy: &RingPolicy,
     ) -> Result<(), WriterError> {
-        if request.unregistered_owners.is_empty() {
+        if owners.is_empty() {
             return Ok(());
         }
         let source = self
             .private_writes
             .get()
             .ok_or(RecordUpdateRefusal::Disabled)?;
-        let salt = Zeroizing::new(source.ring_salt(request.update.ring.0).await?);
+        let salt = Zeroizing::new(source.ring_salt(ring).await?);
         RecordUpdateRefusal::unless_committed(&salt, &policy.ring_list_tag)?;
-        let owners: Vec<_> = request
-            .unregistered_owners
-            .iter()
-            .map(|owner| owner.0)
-            .collect();
-        let ring_salted = RingSalted {
-            owners: &owners,
-            salt,
-        };
+        let ring_salted = RingSalted { owners, salt };
         let matched = owners.iter().all(|owner| {
             ring_salted
                 .key(owner)
@@ -603,7 +591,7 @@ impl RecordWriter {
         update: &CheckedUpdate,
         records: &StorageTip,
     ) -> Result<(), WriterError> {
-        let assets = update.limited_assets()?;
+        let assets = update.limited_assets();
         if assets.is_empty() {
             return Ok(());
         }

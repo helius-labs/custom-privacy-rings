@@ -29,7 +29,7 @@ use zolana_ring_client::{
 use crate::{config::redact_url, line, probe, wait_for, Context, Probe};
 
 /// More pages than a ring rpc returns for one transaction search.
-const MAX_PAGES: usize = 64;
+const MAX_PAGES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
@@ -652,14 +652,21 @@ mod tests {
         let repeated = find_decrypted(wanted, 0, |_| Ok(page(Some(9), Vec::new())));
         let error = repeated.err().expect("repeated cursor").to_string();
         assert_eq!(error, "the ring rpc repeated its cursor");
-        let next = Cell::new(0u8);
+        let next = Cell::new(0usize);
         let endless = find_decrypted(wanted, 0, |_| {
-            next.set(next.get().wrapping_add(1));
-            Ok(page(Some(next.get()), Vec::new()))
+            let index = next.get() + 1;
+            next.set(index);
+            Ok(DecryptedTransactionsPage {
+                cursor: Some(index.to_le_bytes().to_vec().into()),
+                ..page(None, Vec::new())
+            })
         });
         let error = endless.err().expect("endless walk").to_string();
-        assert!(error.contains("more than 64 pages"), "{error}");
-        assert_eq!(usize::from(next.get()), MAX_PAGES);
+        assert!(
+            error.contains(&format!("more than {MAX_PAGES} pages")),
+            "{error}"
+        );
+        assert_eq!(next.get(), MAX_PAGES);
     }
 
     #[test]

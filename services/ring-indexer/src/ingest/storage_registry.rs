@@ -11,8 +11,8 @@ use zolana_ring_indexer::tree::MemberRecord;
 use crate::{
     block::Instruction,
     indexer::{fault, ApplyError, Projection, RegistryCall, RegistryInstruction},
-    member_registry::{plant_tree, AppliedBatch},
-    storage::{StorageRoot, StorageState, StorageStore},
+    member_registry::AppliedBatch,
+    storage::{StorageRoot, StorageState},
 };
 
 pub(crate) enum StorageCall<'a> {
@@ -91,17 +91,6 @@ impl RegistryCall<StorageRegistry> for StorageCall<'_> {
             account: Box::new(StorageRegistry::new(init.creator, init.data)),
             fault: None,
         })
-    }
-
-    async fn create<C: ConnectionTrait>(
-        store: &StorageStore<'_, C>,
-        state: &StorageState,
-    ) -> anyhow::Result<()> {
-        plant_tree(store.tree()).await?;
-        store
-            .save_root(&StorageRoot::current(&*state.account))
-            .await?;
-        store.save_state(state).await
     }
 
     /// A refusal of the program's own checks means the projection drifted.

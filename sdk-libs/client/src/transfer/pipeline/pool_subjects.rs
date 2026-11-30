@@ -83,7 +83,7 @@ pub(crate) struct SourceGates {
 }
 
 impl SourceGates {
-    pub fn of(sources: &SourceMap) -> Self {
+    pub fn from_sources(sources: &SourceMap) -> Self {
         let foreign = sources
             .slots()
             .iter()
@@ -174,12 +174,12 @@ impl KnownSalts {
             .then_some(first)
             .filter(|salt| domain::list_tag(salt).is_ok_and(|tag| tag == row.list_tag))
             .ok_or(RingError::ListSaltMismatch { member: *member })?;
-        SaltedKey::of(member, list_salt).map(Some)
+        SaltedKey::from_member_salt(member, list_salt).map(Some)
     }
 }
 
 impl SaltedKey {
-    fn of(member: &[u8; 32], list_salt: [u8; 32]) -> Result<Self, RingError> {
+    fn from_member_salt(member: &[u8; 32], list_salt: [u8; 32]) -> Result<Self, RingError> {
         let key = Member::salted(&Member::from_bytes(*member)?, &list_salt)?;
         Ok(Self {
             list_salt,

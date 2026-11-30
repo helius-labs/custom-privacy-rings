@@ -12,7 +12,7 @@ use zolana_ring_indexer::{
             GetStorageApplyProofInputs, GetStorageMemberOpenings, GetStorageMemberRecords,
             GetStorageRecordPool,
         },
-        RingRpcError,
+        RingIndexerError as RingIndexerRpcError,
     },
     tracking::method::{
         GetTrackingApplyProofInputs, GetTrackingOpenings, GetTrackingRecordPool, GetTrackingRecords,
@@ -22,7 +22,7 @@ use zolana_ring_indexer::{
 #[derive(Debug, Error)]
 pub enum RingIndexerError {
     #[error(transparent)]
-    Refused(#[from] RingRpcError),
+    Refused(#[from] RingIndexerRpcError),
     #[error(transparent)]
     Client(#[from] ClientError),
 }
@@ -132,7 +132,7 @@ fn ring_error(error: ApiError) -> RingIndexerError {
         code: Some(code), ..
     } = &error
     {
-        if let Some(refusal) = RingRpcError::from_code(*code) {
+        if let Some(refusal) = RingIndexerRpcError::from_code(*code) {
             return refusal.into();
         }
     }
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn preserves_ring_error_codes() {
-        for expected in RingRpcError::ALL {
+        for expected in RingIndexerRpcError::ALL {
             let error = ring_error(ApiError::JsonRpc {
                 method: GetStorageMemberRecords::NAME,
                 code: Some(i64::from(expected.code())),

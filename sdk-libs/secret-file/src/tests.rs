@@ -57,7 +57,7 @@ fn a_pair_round_trips_and_is_never_overwritten() {
     let dir = temp_dir("pair");
     let secret = dir.join("nested/auditor.key");
     let public = dir.join("nested/auditor.key.pub");
-    KeyPairFiles {
+    KeypairFiles {
         secret_path: &secret,
         secret: SECRET.as_bytes(),
         public_path: &public,
@@ -71,7 +71,7 @@ fn a_pair_round_trips_and_is_never_overwritten() {
     );
     assert_eq!(fs::read_to_string(&public).expect("public"), "02ab");
     assert!(matches!(
-        KeyPairFiles {
+        KeypairFiles {
             secret_path: &secret,
             secret: b"other",
             public_path: &dir.join("other.pub"),
@@ -204,7 +204,7 @@ fn a_symlinked_public_path_leaves_no_secret() {
     fs::write(&target, "unchanged").expect("target");
     std::os::unix::fs::symlink(&target, &public).expect("symlink");
     assert!(matches!(
-        KeyPairFiles {
+        KeypairFiles {
             secret_path: &secret,
             secret: SECRET.as_bytes(),
             public_path: &public,

@@ -343,7 +343,7 @@ impl ClientRateLimiter {
     ) -> Result<(), Admission> {
         let mut buckets = self.buckets.lock().map_err(|_| Admission::Unavailable)?;
         let class = call.class();
-        let rate = self.rates.of(class);
+        let rate = self.rates.for_class(class);
         let client_charge = Charge {
             key: BucketKey::Client(class, client),
             rate,
@@ -457,7 +457,7 @@ impl Admission {
 }
 
 impl ClientRates {
-    fn of(&self, class: MethodClass) -> BucketRate {
+    fn for_class(&self, class: MethodClass) -> BucketRate {
         match class {
             MethodClass::PublicRead => self.public_reads,
             MethodClass::SignedRead => self.signed_reads,
@@ -489,7 +489,7 @@ where
         request: Request<'a>,
     ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
         let now = Instant::now();
-        let call = RatedCall::of(&request);
+        let call = RatedCall::from_request(&request);
         let admission = match request.extensions().get::<ClientIdentity>() {
             Some(client) => self.limiter.admit(*client, call, now),
             None => Err(Admission::Unavailable),
@@ -539,7 +539,7 @@ impl RatedCall {
         }
     }
 
-    pub(crate) fn of(request: &Request<'_>) -> Self {
+    pub(crate) fn from_request(request: &Request<'_>) -> Self {
         let params = request.params();
         let write = |signer: Option<Address>| Self::SignedWrite { signer };
         match request.method_name() {

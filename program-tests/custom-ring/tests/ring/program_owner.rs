@@ -95,7 +95,7 @@ fn a_program_pda_receives_and_spends_a_ring_note_through_cpi() -> Result<()> {
     let mut spend = ConfidentialTransaction::new_with_ring(vec![note], manager, ring_program)?
         .with_output_tree_id(tree_id)?;
     spend.transfer_sol(&sender.shielded_address()?, SPENT)?;
-    let zero_key = NullifierKey::from_secret([0; 31]);
+    let zero_key = zero_nullifier_key();
     let transfer = CustomRingTransfer::new(CustomRingTransferInput {
         ring,
         sender: &holder,

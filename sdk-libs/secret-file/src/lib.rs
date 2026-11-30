@@ -47,7 +47,7 @@ pub enum SecretFileError {
 
 /// Neither new file remains when either cannot be written.
 #[must_use]
-pub struct KeyPairFiles<'a> {
+pub struct KeypairFiles<'a> {
     pub secret_path: &'a Path,
     pub secret: &'a [u8],
     pub public_path: &'a Path,
@@ -64,7 +64,7 @@ impl Visibility {
     }
 }
 
-impl KeyPairFiles<'_> {
+impl KeypairFiles<'_> {
     pub fn create(self) -> Result<(), SecretFileError> {
         create_new(self.secret_path, self.secret, Visibility::Secret)?;
         create_new(self.public_path, self.public, Visibility::Public).inspect_err(|_| {

@@ -15,15 +15,18 @@ mod slot_secret;
 mod stream_cipher;
 
 pub use audit_records::{
-    decode_recipient_keys, encode_recipient_keys, AuditEnvelope, AuditEvidence, EntryRecord,
-    MergeEnvelope, MergeRecord, OutputRecord, RecipientBodyForms, RecipientPayload, RecordKey,
-    SealedLayout, RECORD_ZERO_KEY_BIT,
+    decode_recipient_keys, encode_recipient_keys, AuditCiphertext, AuditEvidence, CiphertextLayout,
+    EntryRecord, MergeEnvelope, MergeRecord, OutputRecord, RecipientAppData, RecipientOutputForms,
+    RecordKey, RECORD_ZERO_KEY_BIT,
 };
 pub use auditor_message::AuditorMessageRead;
 pub use blinding::ring_blinding_seed;
 pub use dummy_key::{dummy_recipient_key, DUMMY_KEY_DOMAIN};
 pub use error::RingKeyError;
-pub use keys::{RingDeliveryRequest, RingKeys, RotatingRingKeys, ViewTagRequest, ViewTagStream};
+pub use keys::{
+    resolve_nullifier_key, zero_nullifier_key, RingDeliveryRequest, RingKeys, RotatingRingKeys,
+    ViewTagRequest, ViewTagStream,
+};
 pub use labels::{
     AUDIT_STREAM_LABEL, MERGE_OUTPUT_LABEL, MERGE_RECORD_LABEL, RECIPIENT_BODY_LABEL,
     REGISTER_KEY_LABEL, REPLY_LABEL,

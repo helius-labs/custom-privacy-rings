@@ -18,10 +18,12 @@ use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::EntryRecord;
 use zolana_ring_keys::OutputRecord;
 
-use zolana_ring_transaction::{open_recipient_body, published_nullifier_pk, OpenedRecipientBody};
+use zolana_ring_transaction::{
+    decrypt_recipient_output, published_nullifier_pk, DecryptedRecipientOutput,
+};
 
 use crate::{
-    disclosure::{canonical, AuditEnvelope},
+    disclosure::{canonical, AuditStreamCiphertext},
     encryption::auditor_view_tag,
     types::{
         AuditedEntryInput, AuditedOutput, AuditedTransaction, AuditedUtxo, OutputOpening,
@@ -109,29 +111,29 @@ impl<'a> TransactionAudit<'a> {
         let first_nullifier = *tx.nullifiers.first().ok_or(AuditError::MissingNullifier)?;
         let data = auditor_message(tx, &auditor.pubkey())?;
         let message = parse_message(tx, data, layout)?;
-        let opened = AuditEnvelope {
+        let decrypted = AuditStreamCiphertext {
             eph_u: X25519Pubkey::from_bytes(*message.eph_pk)?.u(),
             salt: &salt,
             ciphertext: message.envelope,
         }
-        .open(auditor, layout)?;
-        let tx_key = &opened.tx_viewing_key;
+        .decrypt(auditor, layout)?;
+        let tx_key = &decrypted.tx_viewing_key;
         // The audit proof binds the envelope to the published key.
         if tx_key.pubkey() != tx_viewing_pk {
             return Err(AuditError::TxViewingKeyMismatch);
         }
-        let keys = opened.recipient_keys(message.recipient_keys)?;
-        let voucher = opened.voucher(message.recipient_keys)?;
+        let keys = decrypted.recipient_keys(message.recipient_keys)?;
+        let voucher = decrypted.voucher(message.recipient_keys)?;
         let transfer = Transfer::new(ring, first_nullifier, tx_key, &salt)?;
         let mut audited = AuditedTransaction {
             tx_signature: tx.tx_signature,
             slot: tx.slot,
             tx_viewing_pk,
-            real_inputs: opened.real_inputs,
+            real_inputs: decrypted.real_inputs,
             outputs: Vec::new(),
             payload_errors: Vec::new(),
             nullifiers: tx.nullifiers.clone(),
-            entries: entry_inputs(&opened.evidence)?,
+            entries: entry_inputs(&decrypted.evidence)?,
             voucher,
         };
         let mut exit = 0;
@@ -158,7 +160,7 @@ impl<'a> TransactionAudit<'a> {
                     record
                 }
             };
-            let read = match open_recipient_body(ciphertext, &secret, layout.records) {
+            let read = match decrypt_recipient_output(ciphertext, &secret, layout.records) {
                 Ok(body) => transfer.slot(slot, body)?,
                 Err(_) => SlotRead::refused(OutputPayloadErrorKind::Disclosure),
             };
@@ -171,29 +173,29 @@ impl<'a> TransactionAudit<'a> {
 /// The recipient keys a sender's own transaction sealed to the auditor, the sender's only record of
 /// its payments' keys.
 #[must_use]
-pub struct SealedRecipientKeys<'a> {
+pub struct EncryptedRecipientKeys<'a> {
     pub transaction: &'a ShieldedTransaction,
     pub layout: AuditStreamLayout,
     pub auditor_pk: &'a X25519Pubkey,
 }
 
-impl SealedRecipientKeys<'_> {
+impl EncryptedRecipientKeys<'_> {
     /// `tx_viewing_key` must reopen the envelope to itself, another key decrypts noise.
-    pub fn open(self, tx_viewing_key: &ViewingKey) -> Result<Vec<X25519Pubkey>, AuditError> {
+    pub fn decrypt(self, tx_viewing_key: &ViewingKey) -> Result<Vec<X25519Pubkey>, AuditError> {
         let tx = self.transaction;
         let salt = tx.salt.ok_or(AuditError::MissingSalt)?;
         let data = auditor_message(tx, self.auditor_pk)?;
         let message = parse_message(tx, data, self.layout)?;
-        let opened = AuditEnvelope {
+        let decrypted = AuditStreamCiphertext {
             eph_u: X25519Pubkey::from_bytes(*message.eph_pk)?.u(),
             salt: &salt,
             ciphertext: message.envelope,
         }
-        .open_sealed(tx_viewing_key, self.auditor_pk, self.layout)?;
-        if opened.tx_viewing_key.pubkey() != tx_viewing_key.pubkey() {
+        .decrypt_stream(tx_viewing_key, self.auditor_pk, self.layout)?;
+        if decrypted.tx_viewing_key.pubkey() != tx_viewing_key.pubkey() {
             return Err(AuditError::TxViewingKeyMismatch);
         }
-        opened.recipient_keys(message.recipient_keys)
+        decrypted.recipient_keys(message.recipient_keys)
     }
 }
 
@@ -291,8 +293,8 @@ impl Transfer {
 
     /// The proof binds each record field, the data hashes among them, to the published commitment,
     /// the payload enters no rebuild.
-    fn slot(&self, slot: Slot<'_>, body: OpenedRecipientBody) -> Result<SlotRead, AuditError> {
-        let OpenedRecipientBody { record, .. } = body;
+    fn slot(&self, slot: Slot<'_>, body: DecryptedRecipientOutput) -> Result<SlotRead, AuditError> {
+        let DecryptedRecipientOutput { record, .. } = body;
         let ring = match record.kind {
             RecordKind::Dummy => return self.verify_dummy(slot),
             RecordKind::Ring => Some(self.ring),

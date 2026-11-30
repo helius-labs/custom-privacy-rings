@@ -29,7 +29,7 @@ struct PolicyFile {
 }
 
 /// Every answer is taken before anything is written.
-pub fn run(args: NewArgs, ask: &mut dyn Ask, catalogue: Option<&str>) -> Result<()> {
+pub fn run(args: NewArgs, ask: &mut dyn Ask, catalog: Option<&str>) -> Result<()> {
     ensure!(
         args.name.is_some() || ask.interactive(),
         "a name is needed without a terminal, pass it as the argument"
@@ -41,7 +41,7 @@ pub fn run(args: NewArgs, ask: &mut dyn Ask, catalogue: Option<&str>) -> Result<
     let local = |port: u16| format!("http://127.0.0.1:{port}");
     let answers = Wizard {
         ask: &mut *ask,
-        curators: &mut |target: Target, rpc_url: &str| live_catalogue(catalogue, target, rpc_url),
+        curators: &mut |target: Target, rpc_url: &str| live_catalogue(catalog, target, rpc_url),
         localnet: Urls {
             rpc: local(8899),
             indexer: local(8786),

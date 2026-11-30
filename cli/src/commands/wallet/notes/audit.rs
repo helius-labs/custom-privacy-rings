@@ -8,11 +8,11 @@ use std::{
 use anyhow::{Context as _, Result};
 use custom_ring_interface::RingMode;
 use solana_address::Address;
-use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{NullifierKey, X25519Keypair};
 use zolana_ring_client::{
     AuditedTransaction, AuditedUtxo, OutputOpening, RegisteredKeys, RingScan,
 };
+use zolana_ring_keys::resolve_nullifier_key;
 
 use crate::{
     controls::ring_auditor_key,
@@ -21,7 +21,7 @@ use crate::{
     AuditArgs, Context,
 };
 
-pub(crate) struct OpenedSlot<'a> {
+pub(crate) struct DecryptedSlot<'a> {
     pub slot: u32,
     pub kind: &'a str,
     pub owner: Address,
@@ -59,11 +59,7 @@ pub fn run(ctx: &Context, args: AuditArgs) -> Result<()> {
     Ok(())
 }
 
-/// The owner of the note each nullifier spends, over the ring's whole history.
-///
-/// An anonymous spend publishes no owner. The auditor opens each owner's nullifier key from the
-/// seal its enrollment holds, and a published nullifier the key derives from a created note names
-/// that note's owner. The match binds the key to the note, so an unverified seal names no sender.
+/// Unverified ciphertexts name no sender, the nullifier match binds the key to the UTXO.
 #[derive(Default)]
 struct HiddenSenders(HashMap<[u8; 32], Address>);
 
@@ -74,33 +70,26 @@ impl HiddenSenders {
         mode: RingMode,
         tracking: &Address,
     ) -> Result<Self> {
-        // A zero key note spends under the public zero secret, every other under the enrolled key.
-        let zero = NullifierKey::from_secret([0; 31]);
         let mut keys = HashMap::new();
         let mut spent = HashMap::new();
-        for (hash, utxo) in created_notes(ctx, auditor, mode, tracking)? {
+        for (hash, utxo) in created_utxos(ctx, auditor, mode, tracking)? {
             let owner = Address::new_from_array(utxo.owner_key);
-            let key = match keys.entry(owner) {
+            let enrolled = match keys.entry(owner) {
                 Entry::Occupied(held) => held.into_mut(),
-                Entry::Vacant(open) => open.insert(enrolled_key(ctx, auditor, tracking, &owner)?),
+                Entry::Vacant(vacant) => {
+                    vacant.insert(enrolled_key(ctx, auditor, tracking, &owner)?)
+                }
             };
-            // A note no key rebuilds still traces under the enrolled secret, a note under another
-            // key derives a nullifier no spend publishes.
-            let key = match utxo.owner.nullifier_pk() {
-                Some(ZERO_NULLIFIER_PUBKEY) => Some(&zero),
-                Some(nullifier_pk) => key
-                    .as_ref()
-                    .filter(|key| key.pubkey().ok() == Some(nullifier_pk)),
-                None => key.as_ref(),
-            };
-            if let Some(key) = key {
+            if let Some(key) =
+                resolve_nullifier_key(utxo.owner.nullifier_pk().as_ref(), enrolled.as_ref())
+            {
                 spent.insert(key.nullifier(&hash, &utxo.blinding)?, owner);
             }
         }
         Ok(Self(spent))
     }
 
-    fn of(&self, transaction: &AuditedTransaction) -> BTreeSet<Address> {
+    fn for_transaction(&self, transaction: &AuditedTransaction) -> BTreeSet<Address> {
         transaction
             .nullifiers
             .iter()
@@ -109,15 +98,14 @@ impl HiddenSenders {
     }
 }
 
-/// A spend can name a note any earlier page created, so the read starts at the first page.
-fn created_notes(
+fn created_utxos(
     ctx: &Context,
     auditor: &X25519Keypair,
     mode: RingMode,
     tracking: &Address,
 ) -> Result<Vec<([u8; 32], AuditedUtxo)>> {
     let chain = ctx.chain();
-    let mut notes = Vec::new();
+    let mut utxos = Vec::new();
     let mut cursor = None;
     loop {
         let mut scan = RingScan::new(ctx.ring.program_id(), auditor.pubkey())
@@ -127,7 +115,7 @@ fn created_notes(
             scan = scan.with_cursor(cursor);
         }
         let page = ctx.block(scan.audit(auditor, chain.indexer(), chain.rpc()))?;
-        notes.extend(page.transactions.iter().flat_map(|transaction| {
+        utxos.extend(page.transactions.iter().flat_map(|transaction| {
             transaction
                 .outputs
                 .iter()
@@ -135,7 +123,7 @@ fn created_notes(
         }));
         match page.next_cursor {
             Some(next) => cursor = Some(next),
-            None => return Ok(notes),
+            None => return Ok(utxos),
         }
     }
 }
@@ -164,9 +152,9 @@ fn enrolled_key(
         .transpose()?)
 }
 
-impl fmt::Display for OpenedSlot<'_> {
+impl fmt::Display for DecryptedSlot<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let OpenedSlot {
+        let DecryptedSlot {
             slot,
             kind,
             owner,
@@ -183,7 +171,7 @@ impl fmt::Display for OpenedSlot<'_> {
 fn print(transaction: &AuditedTransaction, senders: &HiddenSenders) {
     let heading = format!("{} at slot {}", transaction.tx_signature, transaction.slot);
     ui::heading(icon::AUDITOR, &heading);
-    for sender in senders.of(transaction) {
+    for sender in senders.for_transaction(transaction) {
         println!("  hidden sender {sender}");
     }
     println!("  nullifiers {}", transaction.nullifiers.len());
@@ -196,7 +184,7 @@ fn print(transaction: &AuditedTransaction, senders: &HiddenSenders) {
                 continue;
             }
         };
-        let opened = OpenedSlot {
+        let decrypted = DecryptedSlot {
             slot: output.slot_index,
             kind,
             owner: Address::new_from_array(utxo.owner_key),
@@ -205,7 +193,7 @@ fn print(transaction: &AuditedTransaction, senders: &HiddenSenders) {
                 .map_or_else(|| hex::encode(utxo.asset), |mint| mint.to_string()),
             amount: utxo.amount,
         };
-        println!("{opened}");
+        println!("{decrypted}");
     }
     for error in &transaction.payload_errors {
         println!("  slot {} payload {:?}", error.slot_index, error.kind);

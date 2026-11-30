@@ -11,7 +11,7 @@ use zolana_ring_keys::ListSaltHolder;
 
 use crate::{line, wait_for, Context, KeyCommand, Probe, Zolana};
 
-const SEAL_PROMPT: &str = "seal the member key to the ring auditor and enroll it?";
+const ENROLL_PROMPT: &str = "encrypt the member key to the ring auditor and enroll it?";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Plan {
@@ -37,7 +37,7 @@ fn register_key(ctx: &Context) -> Result<()> {
     let member = ShieldedKeypair::from_keypair(&sender)?;
     line("member", sender.pubkey());
     let registered = registered(ctx.ring, &ctx.zolana, &member)?;
-    match plan(registered, || ctx.ask_yes(SEAL_PROMPT, true))? {
+    match plan(registered, || ctx.ask_yes(ENROLL_PROMPT, true))? {
         Plan::AlreadyRegistered => line("key", "already enrolled"),
         Plan::Declined => line("key", "not enrolled"),
         Plan::Enroll => {

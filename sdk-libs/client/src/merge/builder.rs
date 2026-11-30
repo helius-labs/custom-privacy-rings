@@ -42,8 +42,8 @@ use crate::{
         RelayRequestAttestation, ServiceTarget,
     },
     submission::{check_transaction_size, send_budget, BoundRoot},
-    tree_id, CustomRing, CustomRingConfig, CustomRingMergeIxData, MergeRecordSeal, PreparedRelay,
-    RingError, SealedMergeRecord,
+    tree_id, CustomRing, CustomRingConfig, CustomRingMergeIxData, MergeRecordEncryptor,
+    PreparedRelay, RingError, SealedMergeRecord,
 };
 
 pub use spr_transaction::instructions::merge::MERGE_DEFAULT_INPUT_COUNT;
@@ -91,7 +91,7 @@ impl<K: ShieldedKeys + ?Sized> FittedMerge<'_, K> {
                 .iter()
                 .map(|input| input.nullifier)
                 .collect();
-            match site.check_size(MergeLayout::unsealed(nullifiers), budget) {
+            match site.check_size(MergeLayout::placeholder(nullifiers), budget) {
                 Ok(()) => break,
                 Err(RingError::TransactionTooLarge { .. } | RingError::TooManyAddresses { .. }) => {
                     count -= 1
@@ -273,8 +273,8 @@ impl PreparedCustomRingMerge {
         payer: Address,
         client: &RingClient<R, I>,
     ) -> Result<ProvenCustomRingMerge, RingError> {
-        let config = self.ring.require_config(client.zolana()).await?;
-        self.ring.require_active(client.zolana()).await?;
+        let config = self.ring.require_config(client.spr()).await?;
+        self.ring.require_active(client.spr()).await?;
         self.hidden_owner()?.check_signers([payer])?;
         self.check_width()?;
         check_transaction_size(
@@ -283,14 +283,14 @@ impl PreparedCustomRingMerge {
             send_budget(InstructionTag::Merge, self.priority_fee),
         )?;
         let owner_pk_hash = self.inner.signing_pubkey.owner_proof_input_hash()?;
-        let root = BoundRoot::tracking(config.account(), client.zolana()).await?;
+        let root = BoundRoot::tracking(config.account(), client.spr()).await?;
         let opening = TrackingMemberRead {
             root,
             member: owner_pk_hash,
         }
-        .read(client.zolana())
+        .read(client.spr())
         .await?;
-        let input_tree_id = tree_id(client.zolana(), input.input_tree).await?;
+        let input_tree_id = tree_id(client.spr(), input.input_tree).await?;
         if self
             .inner
             .input_utxos
@@ -299,7 +299,7 @@ impl PreparedCustomRingMerge {
         {
             return Err(RingError::InputTreeMismatch);
         }
-        self.inner.output_tree_id = tree_id(client.zolana(), input.output_tree).await?;
+        self.inner.output_tree_id = tree_id(client.spr(), input.output_tree).await?;
         let commitments = self.inner.input_utxo_hashes()?;
         let witnesses = AsyncWitnessReader::input_witnesses(
             client.indexer(),
@@ -333,7 +333,7 @@ impl PreparedCustomRingMerge {
             .owner_address
             .ok_or(TransactionError::OutputWithoutOwner { slot_index: 0 })?;
         // The record seals to the merged owner's viewing key, the envelope names it to the auditor.
-        let sealed = MergeRecordSeal {
+        let sealed = MergeRecordEncryptor {
             record: MergeRecord {
                 record: OutputRecord {
                     kind: RecordKind::Ring,
@@ -349,7 +349,7 @@ impl PreparedCustomRingMerge {
             recipient: merged_owner.viewing_pubkey,
             first_nullifier,
         }
-        .seal(&config.auditor_pubkey)?;
+        .encrypt(&config.auditor_pubkey)?;
         let ring_id = self.ring.ring_id()?;
         let payer_identity = solana_owner_identity(payer.as_array())?;
         let auditor = config.auditor_pubkey;
@@ -439,8 +439,7 @@ struct MergeLayout {
 }
 
 impl MergeLayout {
-    /// Sealed fields at their fixed width, values arbitrary.
-    fn unsealed(nullifiers: Vec<[u8; 32]>) -> Self {
+    fn placeholder(nullifiers: Vec<[u8; 32]>) -> Self {
         Self {
             nullifiers,
             expiry_unix_ts: u64::MAX,

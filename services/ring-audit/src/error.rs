@@ -16,7 +16,7 @@ use crate::tracking::TrackingRefusal;
 pub enum RingAuditError {
     #[error(transparent)]
     Service(#[from] ServiceError),
-    #[error("ring_program_id is required when keys are derived per ring")]
+    #[error("ringProgramId is required when keys are derived per ring")]
     RingRequired,
     #[error("ring is not served by the local auditor key")]
     RingNotServed,

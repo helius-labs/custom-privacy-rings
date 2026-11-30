@@ -28,7 +28,7 @@ pub(crate) enum OwnedBody {
 }
 
 impl OwnedBody {
-    fn of(body: SlotBody<'_>) -> Self {
+    fn from_slot_body(body: SlotBody<'_>) -> Self {
         match body {
             SlotBody::Recipient(body) => Self::Recipient(body.to_vec()),
             SlotBody::Exit(body) => Self::Exit(body.to_vec()),
@@ -53,11 +53,11 @@ pub(crate) struct OwnedOutput {
 }
 
 impl OwnedOutput {
-    pub fn of(output: RingOutput<'_>) -> Self {
+    pub fn from_ring_output(output: RingOutput<'_>) -> Self {
         Self {
             hash: *output.hash,
             owner_tag: output.owner_tag,
-            body: OwnedBody::of(output.body),
+            body: OwnedBody::from_slot_body(output.body),
             record: output.record.to_vec(),
         }
     }
@@ -145,8 +145,8 @@ pub(crate) struct TransactParts {
 }
 
 impl TransactParts {
-    /// The stream's envelope and keys, each exit's record beside its slot in slot order.
-    pub fn seal_audit(
+    /// The stream's ciphertext and keys, each exit's record beside its slot in slot order.
+    pub fn attach_audit_ciphertext(
         &mut self,
         envelope: Vec<u8>,
         recipient_keys: Vec<u8>,

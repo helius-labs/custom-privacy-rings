@@ -2,11 +2,8 @@
 
 use solana_account::Account;
 use solana_address::Address;
-use spr_interface::BPF_LOADER_UPGRADEABLE_ID;
-
-/// Tag, slot and optional authority, the bytes before the program.
-pub const PROGRAM_DATA_METADATA_LEN: usize = 45;
-const PROGRAM_DATA_TAG: [u8; 4] = [3, 0, 0, 0];
+use solana_loader_v3_interface::state::UpgradeableLoaderState;
+use solana_sdk_ids::bpf_loader_upgradeable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramData {
@@ -20,20 +17,22 @@ pub struct ProgramData {
 
 /// `None` for an account the upgradeable loader does not own as ProgramData.
 pub fn program_data(account: &Account) -> Option<ProgramData> {
-    let data = &account.data;
-    if account.owner.to_bytes() != BPF_LOADER_UPGRADEABLE_ID || data.get(..4)? != PROGRAM_DATA_TAG {
+    let metadata_len = UpgradeableLoaderState::size_of_programdata_metadata();
+    if account.owner != bpf_loader_upgradeable::ID || account.data.len() < metadata_len {
         return None;
     }
-    let slot = u64::from_le_bytes(data.get(4..12)?.try_into().ok()?);
-    let upgrade_authority = match *data.get(12)? {
-        0 => None,
-        1 => Some(Address::new_from_array(data.get(13..45)?.try_into().ok()?)),
-        _ => return None,
+    let UpgradeableLoaderState::ProgramData {
+        slot,
+        upgrade_authority_address,
+    } = wincode::deserialize(&account.data).ok()?
+    else {
+        return None;
     };
     Some(ProgramData {
         slot,
-        upgrade_authority,
-        capacity: data.len().saturating_sub(PROGRAM_DATA_METADATA_LEN),
+        upgrade_authority: upgrade_authority_address
+            .filter(|authority| *authority != Address::default()),
+        capacity: account.data.len() - metadata_len,
     })
 }
 
@@ -41,26 +40,23 @@ pub fn program_data(account: &Account) -> Option<ProgramData> {
 mod tests {
     use super::*;
 
-    fn account(owner: [u8; 32], data: Vec<u8>) -> Account {
+    fn account(owner: Address, data: Vec<u8>) -> Account {
         Account {
             lamports: 1,
             data,
-            owner: Address::new_from_array(owner),
+            owner,
             executable: false,
             rent_epoch: 0,
         }
     }
 
     fn header(slot: u64, authority: Option<[u8; 32]>) -> Vec<u8> {
-        let mut data = PROGRAM_DATA_TAG.to_vec();
-        data.extend(slot.to_le_bytes());
-        match authority {
-            Some(key) => {
-                data.push(1);
-                data.extend(key);
-            }
-            None => data.extend([0; 33]),
-        }
+        let state = UpgradeableLoaderState::ProgramData {
+            slot,
+            upgrade_authority_address: authority.map(Address::new_from_array),
+        };
+        let mut data = wincode::serialize(&state).expect("program data state");
+        data.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
         data
     }
 
@@ -69,35 +65,61 @@ mod tests {
         let mut data = header(7, Some([6; 32]));
         data.extend([0; 100]);
         assert_eq!(
-            program_data(&account(BPF_LOADER_UPGRADEABLE_ID, data)),
+            program_data(&account(bpf_loader_upgradeable::ID, data)),
             Some(ProgramData {
                 slot: 7,
                 upgrade_authority: Some(Address::new_from_array([6; 32])),
                 capacity: 100,
             })
         );
-        let immutable = program_data(&account(BPF_LOADER_UPGRADEABLE_ID, header(9, None)));
+        let immutable = program_data(&account(bpf_loader_upgradeable::ID, header(9, None)));
         assert_eq!(immutable.map(|data| data.upgrade_authority), Some(None));
+    }
+
+    #[test]
+    fn normalizes_zero_authority_to_none() {
+        let mut data = header(11, Some([0; 32]));
+        data.extend([0; 64]);
+        assert_eq!(
+            program_data(&account(bpf_loader_upgradeable::ID, data)),
+            Some(ProgramData {
+                slot: 11,
+                upgrade_authority: None,
+                capacity: 64,
+            })
+        );
     }
 
     #[test]
     fn refuses_another_owner_tag_or_option() {
         let valid = header(7, Some([6; 32]));
-        assert_eq!(program_data(&account([1; 32], valid.clone())), None);
+        assert_eq!(
+            program_data(&account(Address::new_from_array([1; 32]), valid.clone())),
+            None
+        );
         let mut program = valid.clone();
         program[0] = 2;
         assert_eq!(
-            program_data(&account(BPF_LOADER_UPGRADEABLE_ID, program)),
+            program_data(&account(bpf_loader_upgradeable::ID, program)),
             None
         );
         let mut option = valid.clone();
         option[12] = 2;
         assert_eq!(
-            program_data(&account(BPF_LOADER_UPGRADEABLE_ID, option)),
+            program_data(&account(bpf_loader_upgradeable::ID, option)),
             None
         );
         assert_eq!(
-            program_data(&account(BPF_LOADER_UPGRADEABLE_ID, valid[..20].to_vec())),
+            program_data(&account(bpf_loader_upgradeable::ID, valid[..20].to_vec())),
+            None
+        );
+        let short_none = wincode::serialize(&UpgradeableLoaderState::ProgramData {
+            slot: 9,
+            upgrade_authority_address: None,
+        })
+        .expect("short state");
+        assert_eq!(
+            program_data(&account(bpf_loader_upgradeable::ID, short_none)),
             None
         );
     }

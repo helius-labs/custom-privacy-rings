@@ -6,14 +6,13 @@ use custom_ring_interface::{
     RingTransactData, RootRead, TransferApproval, TransferLayout, RING_TRANSACT_RING_CONFIG_INDEX,
 };
 use solana_address::Address;
+use solana_sdk_ids::system_program;
 use spr_hasher::{
     primitives::{hash_bytes, solana_owner_identity},
     HasherError,
 };
 use spr_interface::SOL_ASSET_FIELD;
 use zolana_ring_policy::{ListId, RuleTable, SourceMap};
-
-pub const SYSTEM_PROGRAM_ID: Address = Address::new_from_array([0u8; 32]);
 
 /// A prefix its builder or a located SPP window fixes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,7 +131,7 @@ impl<'a> AnonymousExitDestination<'a> {
                 owner,
                 data_len,
             } => {
-                if *owner == SYSTEM_PROGRAM_ID && data_len == 0 {
+                if *owner == system_program::ID && data_len == 0 {
                     Ok(recipient.as_array())
                 } else {
                     Err(AnonymousExitRefusal::AccountHasData(*recipient))

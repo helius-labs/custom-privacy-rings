@@ -24,7 +24,7 @@ use spr_interface::{
     SPL_TOKEN_ACCOUNT_INITIALIZED, SPL_TOKEN_PROGRAM_ID,
 };
 use zolana_ring_client::MAX_CPI_DATA_LEN;
-use zolana_ring_keys::RecipientPayload;
+use zolana_ring_keys::RecipientAppData;
 
 use crate::{
     common::{policy_pda, Ring, Sent, Setup, PROGRAM},
@@ -274,7 +274,7 @@ fn instruction(ring: &mut Ring, case: Wide) -> Option<Instruction> {
         .map(|leg| [0x70 + leg as u8; 32])
         .collect();
     // One record and one payload width per slot, the record leads its body.
-    let payload = RecipientPayload::default();
+    let payload = RecipientAppData::default();
     let form = RecordForm {
         data: true,
         ring_data: true,

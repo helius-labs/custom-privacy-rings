@@ -153,6 +153,18 @@ pub(crate) struct RelayReservations<'a, C> {
     db: &'a C,
 }
 
+impl Claim {
+    fn from_reservation(held: Reservation) -> Self {
+        Self {
+            lease: Lease {
+                key: held.key,
+                generation: held.generation,
+            },
+            held,
+        }
+    }
+}
+
 /// Random, a reinserted key never reissues a stalled holder's generation, top bits stay clear for
 /// raises.
 fn first_generation() -> u64 {
@@ -236,13 +248,7 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
             return Ok(Admission::Busy);
         };
         if claimed {
-            return Ok(Admission::Claimed(Box::new(Claim {
-                lease: Lease {
-                    key,
-                    generation: held.generation,
-                },
-                held,
-            })));
+            return Ok(Admission::Claimed(Box::new(Claim::from_reservation(held))));
         }
         // 3. Any other row answers with its phase and changes nothing, a bound row keeps its live message.
         Ok(match held.phase {
@@ -252,13 +258,7 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
     }
 
     pub(crate) async fn by_relay(&self, relay_id: &RelayId) -> Result<Option<Reservation>, DbErr> {
-        let row = sql::Query::new(
-            format!("SELECT {COLUMNS} FROM relay_reservations WHERE relay_id=$1"),
-            vec![sql::bytes(&relay_id.0 .0)],
-        )
-        .one(self.db)
-        .await?;
-        row.as_ref().map(read_reservation).transpose()
+        self.fetch_one("relay_id", &relay_id.0 .0).await
     }
 
     /// Runs in the transaction that stores the relay, an unfunded row or a holder that lost the
@@ -355,13 +355,7 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
         if updated == 0 {
             return Ok(None);
         }
-        Ok(self.get(&held.key).await?.map(|held| Claim {
-            lease: Lease {
-                key: held.key,
-                generation: held.generation,
-            },
-            held,
-        }))
+        Ok(self.get(&held.key).await?.map(Claim::from_reservation))
     }
 
     /// Deletes an unfunded open row, any other row stays for a retry or the sweep.
@@ -390,9 +384,17 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
     }
 
     pub(crate) async fn get(&self, key: &[u8; 32]) -> Result<Option<Reservation>, DbErr> {
+        self.fetch_one("key", key).await
+    }
+
+    async fn fetch_one(
+        &self,
+        column: &str,
+        value: &[u8; 32],
+    ) -> Result<Option<Reservation>, DbErr> {
         let row = sql::Query::new(
-            format!("SELECT {COLUMNS} FROM relay_reservations WHERE key=$1"),
-            vec![sql::bytes(key)],
+            format!("SELECT {COLUMNS} FROM relay_reservations WHERE {column}=$1"),
+            vec![sql::bytes(value)],
         )
         .one(self.db)
         .await?;

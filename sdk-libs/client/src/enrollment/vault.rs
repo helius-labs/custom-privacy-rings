@@ -40,7 +40,7 @@ impl EnrollVault<'_> {
         client: &RingClient<R, I>,
     ) -> Result<Signature, RingError> {
         let change = self.enrollment.prove(client).await?;
-        let config = change.ring.require_config(client.zolana()).await?;
+        let config = change.ring.require_config(client.spr()).await?;
         let writer = config.account().roles.enrollment_writer;
         let inner = change.prove_cpi(writer, client).await?;
         let request = VaultEnrollmentRequest {
@@ -75,7 +75,7 @@ impl EnrollVault<'_> {
             return Err(RingError::WriterSignature { writer });
         }
         loop {
-            match outcome(client.zolana(), sent, block.last_valid_block_height).await? {
+            match outcome(client.spr(), sent, block.last_valid_block_height).await? {
                 Outcome::Confirmed { .. } => return Ok(sent),
                 Outcome::Unknown => tokio::time::sleep(PENDING_POLL).await,
                 Outcome::Stale(error) | Outcome::Failed(error) => {

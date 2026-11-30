@@ -26,7 +26,7 @@ async fn member_records_come_back_in_member_order() {
         ring: ring(),
         members: &[owner_record(&stranger), owner_record(&registered)],
     }
-    .read(client.zolana())
+    .read(client.spr())
     .await
     .unwrap();
     assert!(reads[0].record().is_none());
@@ -44,7 +44,7 @@ async fn read(chain: Chain, owner: Address) -> Option<EnrolledLeaf> {
         tracking_registry: TRACKING,
         owner,
     }
-    .read(chain.client().zolana())
+    .read(chain.client().spr())
     .await
     .unwrap()
 }

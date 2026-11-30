@@ -15,10 +15,24 @@ use sha2::{Digest, Sha256};
 
 use crate::{error::ServiceError, migration::Migrator};
 
+pub const SQLITE_DEFAULT_CONNECTIONS: u32 = 4;
+pub const POSTGRES_DEFAULT_CONNECTIONS: u32 = 10;
 /// One flush at a time, the rest serve submits and status reads.
-pub const STORE_CONNECTIONS: u32 = 4;
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const STORE_CONNECTIONS: u32 = SQLITE_DEFAULT_CONNECTIONS;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn default_max_connections(url: &str) -> u32 {
+    match url.split_once("://").map(|(scheme, _)| scheme) {
+        Some(scheme)
+            if scheme.eq_ignore_ascii_case("postgres")
+                || scheme.eq_ignore_ascii_case("postgresql") =>
+        {
+            POSTGRES_DEFAULT_CONNECTIONS
+        }
+        _ => SQLITE_DEFAULT_CONNECTIONS,
+    }
+}
 
 /// `replica` survives a restart, `instance` is drawn per open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,5 +373,25 @@ mod tests {
                 .await
                 .expect("restart");
         }
+    }
+
+    #[test]
+    fn default_max_connections_matches_backend_scheme() {
+        assert_eq!(
+            default_max_connections("postgres://user:pass@localhost/ring"),
+            POSTGRES_DEFAULT_CONNECTIONS
+        );
+        assert_eq!(
+            default_max_connections("postgresql://localhost/ring"),
+            POSTGRES_DEFAULT_CONNECTIONS
+        );
+        assert_eq!(
+            default_max_connections("POSTGRES://localhost/ring"),
+            POSTGRES_DEFAULT_CONNECTIONS
+        );
+        assert_eq!(
+            default_max_connections("sqlite://ring.sqlite"),
+            SQLITE_DEFAULT_CONNECTIONS
+        );
     }
 }

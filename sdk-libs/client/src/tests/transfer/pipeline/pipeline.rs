@@ -17,7 +17,7 @@ use spr_transaction::{
 use zolana_ring_keys::bootstrap_slot_tag;
 use zolana_ring_keys::ring_body_output;
 use zolana_ring_keys::RingAddress;
-use zolana_ring_transaction::{open_recipient_body, RingDelivery};
+use zolana_ring_transaction::{decrypt_recipient_output, RingDelivery};
 
 use super::*;
 use crate::{
@@ -67,9 +67,9 @@ fn ring_address(owner: &ShieldedKeypair) -> RingAddress {
     }
 }
 
-fn own_reply(sender: &ShieldedKeypair) -> zolana_ring_transaction::ReplyMetadata {
+fn own_reply(sender: &ShieldedKeypair) -> zolana_ring_transaction::SenderMemo {
     let address = sender.shielded_address().unwrap();
-    zolana_ring_transaction::ReplyMetadata {
+    zolana_ring_transaction::SenderMemo {
         viewing_key: address.viewing_pubkey,
         owner_key: address.signing_pubkey.as_ed25519().unwrap(),
         nullifier_pk: address.nullifier_pubkey,
@@ -83,7 +83,7 @@ fn payment(to: &RingAddress, amount: u64) -> AnonymousPayment {
         asset: Mint::SOL,
         amount,
         reply: None,
-        data: crate::NoteData::default(),
+        data: crate::UtxoData::default(),
         request_tag: None,
     }
 }
@@ -367,12 +367,12 @@ fn payment_at(
     staged: &Staged<'_>,
     reader: &ShieldedKeypair,
     position: usize,
-) -> zolana_ring_transaction::OpenedRecipientBody {
+) -> zolana_ring_transaction::DecryptedRecipientOutput {
     let body = published(staged)[position].1.expect("a recipient body");
-    let form = zolana_ring_transaction::BodyForm::of(&staged.proof_inputs.output_utxos)
+    let form = zolana_ring_transaction::BodyForm::from_outputs(&staged.proof_inputs.output_utxos)
         .unwrap()
         .records;
-    open_recipient_body(body, &slot_secret(staged, reader, position), form).unwrap()
+    decrypt_recipient_output(body, &slot_secret(staged, reader, position), form).unwrap()
 }
 
 /// One change slot leads under the sender tag, a payment takes its request tag or its recipient's bootstrap tag, each slot opens under its party's key.
@@ -665,7 +665,7 @@ async fn an_own_data_note_beside_change_publishes_the_sender_tag_once() {
     let sender = &keypair(1);
     let tags = fresh_wallet_tags(sender);
     let own = AnonymousPayment {
-        data: crate::NoteData {
+        data: crate::UtxoData {
             ring_data_hash: None,
             application: Some(crate::ApplicationData {
                 hash: [4; 32],
@@ -1020,7 +1020,7 @@ async fn an_anonymous_transfer_led_by_an_address_stages_reads_a_cache_and_writes
             .unwrap()
             .with_read_cache(ReadCache {
                 cache,
-                notes: vec![CachedNote { nullifier, slot: 3 }],
+                notes: vec![CachedUtxo { nullifier, slot: 3 }],
             })
     };
     let transfer = read(note.nullifier);
@@ -1057,7 +1057,9 @@ async fn an_anonymous_move_its_owner_would_pay_is_refused_before_proving() {
     let utxos = [ring_utxo(&sender, Mint::SOL, 5, 0)];
     let owner = MoveSender {
         sender: &sender,
-        payer: HiddenOwner::of(&sender.signing_pubkey()).unwrap().0,
+        payer: HiddenOwner::from_public_key(&sender.signing_pubkey())
+            .unwrap()
+            .0,
     };
     let selection = owner
         .anonymous_move(&utxos, vec![RingPayment::new(paid.clone(), 5)])
@@ -1938,7 +1940,7 @@ async fn compact_padding_publishes_the_prefix_under_the_keys_capacity() {
 async fn a_reply_joins_the_frame_only_through_with_reply() {
     use crate::tests::support::keypair;
     let (sender, recipient) = (keypair(1), keypair(2));
-    let frame_of = |reply: Option<zolana_ring_transaction::ReplyMetadata>| {
+    let frame_of = |reply: Option<zolana_ring_transaction::SenderMemo>| {
         let paid = ring_address(&recipient);
         let sender = &sender;
         let recipient = &recipient;
@@ -2261,7 +2263,7 @@ async fn the_request_carries_a_signature_over_the_vouch_digest_vouched_or_not() 
     assert!(matches!(
         transfer()
             .with_voucher(vouching)
-            .seal_unread(client(0, 1).zolana())
+            .encrypt_unread(client(0, 1).spr())
             .await,
         Err(RingError::VouchedRelay)
     ));
@@ -2496,7 +2498,7 @@ impl Measured {
 
     fn keyed(self, shape: spr_client::Shape) -> bool {
         if self.entry() {
-            super::anonymous::AnonymousKey::Entry.serves(shape)
+            super::anonymous::AnonymousKey::Entry.supports_shape(shape)
         } else {
             shape_keyed(self.ring_rail(), shape)
         }
@@ -2970,9 +2972,9 @@ impl FrameSize<'_> {
 fn measured_reply(
     sender: &ShieldedKeypair,
     reply_len: usize,
-) -> zolana_ring_transaction::ReplyMetadata {
+) -> zolana_ring_transaction::SenderMemo {
     let memo = reply_len.saturating_sub(custom_ring_interface::MIN_REPLY_LEN + 3);
-    zolana_ring_transaction::ReplyMetadata {
+    zolana_ring_transaction::SenderMemo {
         data: match memo {
             0 => spr_transaction::Data::default(),
             memo => {
@@ -4318,13 +4320,13 @@ async fn a_salted_owner_passes_under_its_rows_tag_alone() {
 /// SPP holds a data hash to a signing owner, a ring data hash to nobody.
 #[tokio::test]
 async fn a_hidden_sender_pays_a_note_carrying_data() {
-    use crate::{tests::support::keypair, ApplicationData, NoteData};
+    use crate::{tests::support::keypair, ApplicationData, UtxoData};
 
     let sender = keypair(1);
     let reader = keypair(2);
     let recipient = ring_address(&reader);
     let chain = enrolled(&[&sender, &reader]);
-    let pay = |data: NoteData| {
+    let pay = |data: UtxoData| {
         owner_transfer(
             &sender,
             ring_transaction(vec![ring_utxo(&sender, Mint::SOL, 10, 0)]),
@@ -4334,7 +4336,7 @@ async fn a_hidden_sender_pays_a_note_carrying_data() {
         .unwrap()
     };
 
-    let hashed = pay(NoteData {
+    let hashed = pay(UtxoData {
         ring_data_hash: Some([3; 32]),
         application: None,
     });
@@ -4351,7 +4353,7 @@ async fn a_hidden_sender_pays_a_note_carrying_data() {
     };
     assert_eq!(paid(&staged).ring_data_hash, Some([3; 32]));
 
-    let signed = pay(NoteData {
+    let signed = pay(UtxoData {
         ring_data_hash: None,
         application: Some(ApplicationData {
             hash: [4; 32],
@@ -4368,7 +4370,7 @@ async fn a_hidden_sender_pays_a_note_carrying_data() {
         .unwrap();
     assert_eq!(
         match payment_at(&staged, &reader, position).payload {
-            zolana_ring_transaction::PayloadRead::Opened(payload) => payload.data,
+            zolana_ring_transaction::AppDataRead::Opened(payload) => payload.data,
             other => panic!("an opened payload, got {other:?}"),
         },
         b"app"
@@ -4391,7 +4393,7 @@ async fn a_hidden_sender_pays_a_note_carrying_data() {
         .unwrap();
     assert_eq!(staged.owner_signers, [Address::new_from_array(owner)]);
 
-    let unbound = pay(NoteData {
+    let unbound = pay(UtxoData {
         ring_data_hash: None,
         application: Some(ApplicationData {
             hash: [0; 32],
@@ -4642,10 +4644,10 @@ async fn a_delegate_move_selects_a_zero_key_balance_alone() {
     .select(&client)
     .await
     .unwrap();
-    let config = ring().require_config(client.zolana()).await.unwrap();
+    let config = ring().require_config(client.spr()).await.unwrap();
     let staged = transfer
         .rail
-        .stage(ring(), client.zolana(), &config)
+        .stage(ring(), client.spr(), &config)
         .await
         .unwrap();
     assert_eq!(
@@ -5700,7 +5702,7 @@ async fn every_pinned_transfer_seals_to_the_plan_both_sdks_share() {
                             return transfer
                                 .with_payment(AnonymousPayment {
                                     asset: *asset,
-                                    data: crate::NoteData {
+                                    data: crate::UtxoData {
                                         ring_data_hash: None,
                                         application: Some(crate::ApplicationData {
                                             hash: STATE_HASH,
@@ -5722,15 +5724,19 @@ async fn every_pinned_transfer_seals_to_the_plan_both_sdks_share() {
                     transfer
                 })
         };
-        let plan = ProgramPlan::of(
+        let plan = ProgramPlan::from_proof_inputs(
             &transfer()
                 .rail
-                .seal(&config, Some(SALT))
+                .encrypt_outputs(&config, Some(SALT))
                 .unwrap()
                 .proof_inputs,
         )
         .unwrap();
-        let direct = transfer().rail.seal(&config, None).unwrap().proof_inputs;
+        let direct = transfer()
+            .rail
+            .encrypt_outputs(&config, None)
+            .unwrap()
+            .proof_inputs;
         cases.push(serde_json::json!({
             "name": pinned.name,
             "mode": match pinned.mode {

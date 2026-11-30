@@ -9,6 +9,9 @@ use solana_hash::Hash;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_rpc_client_api::{
     client_error::{reqwest, Error as ClientError, ErrorKind},
+    custom_error::{
+        JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED, JSON_RPC_SERVER_ERROR_SLOT_SKIPPED,
+    },
     request::{RpcError as RequestError, RpcRequest},
     response::Response,
 };
@@ -16,9 +19,6 @@ use solana_transaction_status_client_types::{TransactionDetails, UiConfirmedBloc
 use thiserror::Error;
 
 const TIMEOUT: Duration = Duration::from_secs(90);
-/// Both codes name a slot without a block, in recent and in long term storage.
-const SLOT_SKIPPED: i64 = -32007;
-const LONG_TERM_STORAGE_SLOT_SKIPPED: i64 = -32009;
 
 pub struct SolanaRpc {
     client: RpcClient,
@@ -54,7 +54,8 @@ impl RpcError {
         matches!(
             self,
             Self::Response {
-                code: SLOT_SKIPPED | LONG_TERM_STORAGE_SLOT_SKIPPED,
+                code: JSON_RPC_SERVER_ERROR_SLOT_SKIPPED
+                    | JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED,
                 ..
             }
         )

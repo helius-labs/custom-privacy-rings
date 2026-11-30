@@ -39,11 +39,11 @@ mod tests {
         }
     }
 
-    fn sealed_note(tx: &ViewingKey, recipient: &X25519Pubkey) -> Vec<u8> {
-        tx.encrypt_slot(recipient, b"old note", [5; 16], 0).unwrap()
+    fn encrypted_utxo(tx: &ViewingKey, recipient: &X25519Pubkey) -> Vec<u8> {
+        tx.encrypt_slot(recipient, b"old utxo", [5; 16], 0).unwrap()
     }
 
-    fn open<K: ShieldedKeys>(
+    fn decrypt<K: ShieldedKeys>(
         keys: &K,
         tx: &ViewingKey,
         recipient: X25519Pubkey,
@@ -60,17 +60,17 @@ mod tests {
     }
 
     #[test]
-    fn a_note_sealed_to_the_old_key_opens_only_with_the_retained_key() {
+    fn an_encrypted_utxo_decrypts_only_with_the_retained_key() {
         let identity = identity(2);
         let next = ViewingKey::new();
         let rotated = rotation(&identity).rotate(next.clone(), 1).unwrap();
         let (tx, old) = (ViewingKey::new(), identity.viewing_pubkey());
-        let ciphertext = sealed_note(&tx, &old);
-        let opened = open(&rotated.keys, &tx, old, &ciphertext).unwrap();
-        assert_eq!(opened, [b"old note".to_vec()]);
+        let ciphertext = encrypted_utxo(&tx, &old);
+        let decrypted = decrypt(&rotated.keys, &tx, old, &ciphertext).unwrap();
+        assert_eq!(decrypted, [b"old utxo".to_vec()]);
         let mut current_only = identity.clone();
         current_only.viewing_key = next;
         let forgotten = RotatingRingKeys::new(&current_only).unwrap();
-        assert!(open(&forgotten, &tx, old, &ciphertext).is_err());
+        assert!(decrypt(&forgotten, &tx, old, &ciphertext).is_err());
     }
 }

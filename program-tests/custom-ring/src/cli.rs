@@ -56,7 +56,7 @@ impl RingProject {
     /// Blocks until the indexer serves the written record.
     pub fn write_list(&self, write: ListWrite<'_>) -> Result<()> {
         let verb = if write.present { "add" } else { "clear" };
-        let list = ListName::of(write.list_id)?.to_string();
+        let list = ListName::from_list_id(write.list_id)?.to_string();
         self.run(&[
             "list",
             verb,

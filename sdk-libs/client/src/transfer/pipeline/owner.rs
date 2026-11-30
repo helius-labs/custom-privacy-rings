@@ -1,9 +1,7 @@
 //! The confidential rail.
 
 use custom_ring_interface::{RingMode, RingRail};
-use spr_client::{
-    AsyncRpc, OwnerAuthorization, ProofAuthority, RingAuthorizer, SettlementAccountValidation,
-};
+use spr_client::{AsyncRpc, OwnerAuthorization, ProofAuthority, RingAuthorizer};
 
 use super::VouchSigner;
 pub(super) use crate::rpc::deposit_funder;
@@ -11,14 +9,15 @@ use crate::rpc::TokenAccountSetup;
 use spr_interface::shape::Shape;
 use spr_keypair::{viewing_key::Salt, NullifierKey, ShieldedAddress, SigningKey};
 use spr_program::instruction::TransactInterfaceTransferAccounts;
-use spr_transaction::instructions::transact::ConfidentialTransaction;
+use spr_transaction::{instructions::transact::ConfidentialTransaction, TransactionError};
 
 use super::{
     anonymous::{CoOwner, HiddenOwner},
-    canonical_shape,
+    canonical_shape, delivered_rail,
     public_owners::check_zero_key_inputs,
-    sealed, shape_keyed, ApprovalDisclosure, CoOwnerKey, DeliveredRail, OutputSeal, OwnerKey, Rail,
-    RailKind, RingSender, RingTransfer, SealedOutputs, Spend, Staged, TransferAuthority,
+    sealed, shape_keyed, validate_settlement_accounts, CoOwnerKey, EncryptedOutputs,
+    OutputEncryptor, OwnerKey, Rail, RailKind, RingSender, RingTransfer, Spend, Staged,
+    TransferAuthority,
 };
 use crate::{CustomRing, CustomRingConfig, RingError};
 
@@ -58,11 +57,9 @@ impl Rail for Owner<'_> {
 
 impl<'a> RingTransfer<Owner<'a>> {
     pub fn new(input: CustomRingTransferInput<'a>) -> Self {
-        Self {
-            ring: input.ring,
-            co_signers: Vec::new(),
-            priority_fee: None,
-            rail: Owner {
+        Self::from_rail(
+            input.ring,
+            Owner {
                 sender: input.sender,
                 owner_key: input.nullifier_key.map(OwnerKey::Held),
                 transaction: input.transaction,
@@ -74,12 +71,7 @@ impl<'a> RingTransfer<Owner<'a>> {
                 co_owners: Vec::new(),
                 voucher: None,
             },
-            list_salts: Vec::new(),
-            ring_salt: None,
-            approval: ApprovalDisclosure::None,
-            seal_row: None,
-            program: None,
-        }
+        )
     }
 
     /// Another owner of the spent notes, it signs the transaction and one prover holds its secret.
@@ -145,6 +137,18 @@ impl<'a> RingTransfer<Owner<'a>> {
 }
 
 impl<'a> Owner<'a> {
+    pub(super) fn set_supported_shape(&mut self, shape: Shape) -> Result<(), RingError> {
+        if !shape.is_supported() {
+            return Err(TransactionError::UnsupportedShape {
+                n_in: shape.n_inputs(),
+                n_out: shape.n_outputs(),
+            }
+            .into());
+        }
+        self.shape = Some(shape);
+        Ok(())
+    }
+
     /// The rail pads under its own blinding seed, a caller never pads.
     pub(super) fn shape(&self, sender: &ShieldedAddress) -> Result<Shape, RingError> {
         match self.shape {
@@ -154,18 +158,8 @@ impl<'a> Owner<'a> {
     }
 
     pub(super) fn check_settlement_accounts(&self) -> Result<(), RingError> {
-        let transfers: Vec<_> = self
-            .transaction
-            .interface_transfers()?
-            .into_iter()
-            .map(|transfer| transfer.interface_transfer())
-            .collect();
-        SettlementAccountValidation {
-            transfers: &transfers,
-            accounts: &self.interface_transfer_accounts,
-        }
-        .validate()?;
-        Ok(())
+        let transfers = self.transaction.interface_transfers()?;
+        validate_settlement_accounts(&transfers, &self.interface_transfer_accounts)
     }
 
     /// A funder signs its public leg and owns no spent note, so it joins neither the owner run nor
@@ -194,13 +188,13 @@ impl<'a> Owner<'a> {
         self.stage_signers(sender, config, program_salt)
     }
 
-    pub(super) fn seal(
+    pub(super) fn encrypt_outputs(
         &self,
         config: &CustomRingConfig,
         program_salt: Option<Salt>,
-    ) -> Result<SealedOutputs, RingError> {
+    ) -> Result<EncryptedOutputs, RingError> {
         let sender = self.signer_rail_sender(config)?;
-        self.seal_signers(&sender, config, program_salt)
+        self.encrypt_signer_outputs(&sender, config, program_salt)
     }
 
     fn signer_rail_sender(&self, config: &CustomRingConfig) -> Result<ShieldedAddress, RingError> {
@@ -212,30 +206,26 @@ impl<'a> Owner<'a> {
         Ok(sender)
     }
 
-    pub(super) fn seal_signers(
+    pub(super) fn encrypt_signer_outputs(
         &self,
         sender: &ShieldedAddress,
         config: &CustomRingConfig,
         program_salt: Option<Salt>,
-    ) -> Result<SealedOutputs, RingError> {
+    ) -> Result<EncryptedOutputs, RingError> {
         if program_salt.is_some() && self.in_proof_owner.is_some() {
             return Err(RingError::ProgramRailUnsupported);
         }
         self.check_settlement_accounts()?;
         let shape = self.shape(sender)?;
-        OutputSeal {
+        OutputEncryptor {
             keys: self.sender,
             sender,
             auditor: config.auditor_pubkey,
-            delivery: DeliveredRail {
-                outputs: shape.n_outputs(),
-                rail: RingRail::Confidential,
-            }
-            .delivery()?,
+            delivery: delivered_rail(shape.n_outputs(), RingRail::Confidential)?,
             shape,
             program_salt,
         }
-        .seal(self.transaction.clone())
+        .encrypt(self.transaction.clone())
     }
 
     /// The signer rail, zero-key notes admitted by the caller.
@@ -245,8 +235,8 @@ impl<'a> Owner<'a> {
         config: &CustomRingConfig,
         program_salt: Option<Salt>,
     ) -> Result<Staged<'_>, RingError> {
-        let SealedOutputs { rail, proof_inputs } =
-            self.seal_signers(&sender, config, program_salt)?;
+        let EncryptedOutputs { rail, proof_inputs } =
+            self.encrypt_signer_outputs(&sender, config, program_salt)?;
         let (owner_signers, spend) = match self.in_proof_owner {
             Some(signer) => {
                 if signer.pubkey() != sender.signing_pubkey {
@@ -288,7 +278,7 @@ impl<'a> Owner<'a> {
             co_owners: self
                 .co_owners
                 .iter()
-                .map(CoOwnerKey::of)
+                .map(CoOwnerKey::from_co_owner)
                 .collect::<Result<_, RingError>>()?,
         })
     }

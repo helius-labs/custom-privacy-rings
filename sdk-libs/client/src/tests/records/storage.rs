@@ -163,7 +163,7 @@ fn a_full_batch_of_first_enrollments_fits_one_transaction() {
         .find(|meta| meta.pubkey == ring().ring_auth_pda())
         .expect("ring auth");
     assert!(!ring_auth.is_writable);
-    let fit = TransactionFit::of(
+    let fit = TransactionFit::check(
         &enroll,
         FitSigners::new(AUTHORITY).with_setup(core::slice::from_ref(&precompile)),
         ComputeBudgetConfig::new(compute_unit_limit(InstructionTag::EnrollBatch)),

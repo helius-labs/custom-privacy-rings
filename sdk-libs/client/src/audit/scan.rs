@@ -1,5 +1,8 @@
 //! Photon matches the auditor tag on outputs and messages alike, the message match is re-applied.
 
+#[path = "wallet_scan.rs"]
+pub(crate) mod wallet_scan;
+
 use std::{
     future::Future,
     num::{NonZeroU32, NonZeroUsize},
@@ -87,7 +90,10 @@ impl Pages {
 
 impl SkippedRow {
     /// `Err` when `error` must stop the read instead.
-    pub(crate) fn of(row: &ShieldedTransaction, error: AuditError) -> Result<Self, AuditError> {
+    pub(crate) fn from_error(
+        row: &ShieldedTransaction,
+        error: AuditError,
+    ) -> Result<Self, AuditError> {
         match error.disposition() {
             RowDisposition::Retry => Err(error),
             RowDisposition::Invalid => Ok(Self {
@@ -119,7 +125,7 @@ impl<O: TransactionOrigin> RowOrigins<'_, O> {
         {
             Ok(confirmed) => Ok(Some(confirmed)),
             Err(error) => {
-                self.skipped.push(SkippedRow::of(row, error)?);
+                self.skipped.push(SkippedRow::from_error(row, error)?);
                 Ok(None)
             }
         }
@@ -304,7 +310,7 @@ impl RingScan {
                 .and_then(|frame| TransactionAudit::new(transaction, frame).run(auditor));
             match opened {
                 Ok(audited) => transactions.push(audited),
-                Err(error) => skipped.push(SkippedRow::of(transaction, error)?),
+                Err(error) => skipped.push(SkippedRow::from_error(transaction, error)?),
             }
         }
         // One read for the page, an owner with no leaf yet stays unresolved for a later scan.

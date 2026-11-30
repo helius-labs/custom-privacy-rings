@@ -10,8 +10,8 @@ use zolana_ring_client::rpc::{WalletBalance, WalletEnrollment};
 
 use crate::{
     error::{RingAuditError, ServiceError},
-    owner_notes::{snapshot_history_through, OwnerNotesPage, OWNER_ROW_BATCH},
-    spent_index::{read_revision, read_snapshot, NoteSeal},
+    owner_notes::{snapshot_history_through, OwnerUtxoPage, OWNER_ROW_BATCH},
+    spent_index::{read_revision, read_snapshot, ProjectionCipher},
     utxos::{Balances, OwnerPage, OwnerRange, WalletCursor, WalletCursorScope, WalletStatusQuery},
 };
 use ring_service_core::sql;
@@ -61,7 +61,7 @@ pub struct WalletSnapshotRelease {
 
 pub(crate) struct WalletSnapshots<'a> {
     pub db: &'a DatabaseConnection,
-    pub seal: &'a NoteSeal,
+    pub cipher: &'a ProjectionCipher,
     pub limits: WalletSnapshotLimits,
 }
 
@@ -144,19 +144,12 @@ impl WalletSnapshots<'_> {
         )
         .all(&transaction)
         .await?;
-        let reader = OwnerNotesPage {
+        let reader = OwnerUtxoPage {
             ring: query.ring,
-            seal: self.seal,
+            cipher: self.cipher,
             range,
         };
-        let page = OwnerPage {
-            more: rows.len() > query.limit,
-            notes: rows
-                .iter()
-                .take(query.limit)
-                .map(|row| reader.open(row, &range.member))
-                .collect::<Result<_, _>>()?,
-        };
+        let page = reader.decode_page(&rows)?;
         transaction.commit().await?;
         Ok(SnapshotPage {
             page,
@@ -176,28 +169,17 @@ impl WalletSnapshots<'_> {
             after: None,
             limit: query.limit,
         };
-        let reader = OwnerNotesPage {
+        let reader = OwnerUtxoPage {
             ring: query.ring,
-            seal: self.seal,
+            cipher: self.cipher,
             range,
         };
         let initial = read_snapshot(self.db).await?;
         let page = reader.read(&initial).await?;
         if !page.more {
-            let through = snapshot_history_through(&initial, query.ring).await?;
-            let mut metadata = SnapshotMetadata::new(query, through)?;
-            metadata.revision = Some(read_revision(&initial, &query.ring).await?);
-            let mut balances = Balances::default();
-            for note in &page.notes {
-                balances.add(note, through);
-            }
-            metadata.balances = balances.into_values();
+            let metadata = load_metadata(&initial, query).await?;
             initial.commit().await?;
-            return Ok(SnapshotPage {
-                page,
-                metadata,
-                id: None,
-            });
+            return Ok(finish_single_page(page, metadata));
         }
         initial.commit().await?;
         let transaction = match self.db.get_database_backend() {
@@ -224,24 +206,13 @@ impl WalletSnapshots<'_> {
             }
         };
         let page = reader.read(&transaction).await?;
-        let through = snapshot_history_through(&transaction, query.ring).await?;
-        let mut metadata = SnapshotMetadata::new(query, through)?;
-        metadata.revision = Some(read_revision(&transaction, &query.ring).await?);
-        let mut balances = Balances::default();
+        let mut metadata = load_metadata(&transaction, query).await?;
         if !page.more {
-            for note in &page.notes {
-                balances.add(note, through);
-            }
-            metadata.balances = balances.into_values();
             transaction.commit().await?;
-            return Ok(SnapshotPage {
-                page,
-                metadata,
-                id: None,
-            });
+            return Ok(finish_single_page(page, metadata));
         }
         let scope = self
-            .seal
+            .cipher
             .tags
             .snapshot_scope(&query.principal, &query.wallet)?;
         self.admit(
@@ -266,8 +237,9 @@ impl WalletSnapshots<'_> {
         )
         .execute(&transaction)
         .await?;
-        let owner_tag = self.seal.tags.owner_tag(&range.member)?;
-        let mut batch = OwnerNotesPage {
+        let owner_tag = self.cipher.tags.owner_tag(&range.member)?;
+        let mut balances = Balances::default();
+        let mut batch = OwnerUtxoPage {
             range: OwnerRange {
                 limit: OWNER_ROW_BATCH,
                 ..range
@@ -276,10 +248,10 @@ impl WalletSnapshots<'_> {
         };
         loop {
             let captured = batch.read(&transaction).await?;
-            for note in &captured.notes {
-                balances.add(note, through);
+            for utxo in &captured.utxos {
+                balances.add(utxo, metadata.through);
             }
-            let Some(last) = captured.notes.last() else {
+            let Some(last) = captured.utxos.last() else {
                 break;
             };
             let mut values: Vec<Value> = vec![
@@ -313,11 +285,11 @@ impl WalletSnapshots<'_> {
         metadata.balances = balances.into_values();
         let body = serde_json::to_vec(&metadata)
             .map_err(|_| RingAuditError::Service(ServiceError::StateUnavailable))?;
-        let key = self.seal.tags.snapshot_metadata(&id)?;
-        let sealed = self.seal.seal(&key, &body)?;
+        let key = self.cipher.tags.snapshot_metadata(&id)?;
+        let ciphertext = self.cipher.encrypt(&key, &body)?;
         sql::Query::new(
             "UPDATE wallet_snapshots SET sealed=$2 WHERE id=$1",
-            vec![sql::bytes(&id), sealed.into()],
+            vec![sql::bytes(&id), ciphertext.into()],
         )
         .execute(&transaction)
         .await?;
@@ -379,10 +351,10 @@ impl WalletSnapshots<'_> {
         .await?;
         let Some(row) = row else { return Ok(None) };
         let stored_expiry = row.try_get::<i64>("", "expires_at")?;
-        let key = self.seal.tags.snapshot_metadata(&lookup.id)?;
+        let key = self.cipher.tags.snapshot_metadata(&lookup.id)?;
         let body = self
-            .seal
-            .open(&key, &row.try_get::<Vec<u8>>("", "sealed")?)?;
+            .cipher
+            .decrypt(&key, &row.try_get::<Vec<u8>>("", "sealed")?)?;
         let mut metadata: SnapshotMetadata = serde_json::from_slice(&body)
             .map_err(|_| RingAuditError::Service(ServiceError::StateUnavailable))?;
         if stored_expiry == 0 {
@@ -434,6 +406,29 @@ struct SnapshotAdmission {
     scope: [u8; 32],
 }
 
+async fn load_metadata(
+    db: &impl ConnectionTrait,
+    query: WalletStatusQuery,
+) -> Result<SnapshotMetadata, RingAuditError> {
+    let through = snapshot_history_through(db, query.ring).await?;
+    let mut metadata = SnapshotMetadata::new(query, through)?;
+    metadata.revision = Some(read_revision(db, &query.ring).await?);
+    Ok(metadata)
+}
+
+fn finish_single_page(page: OwnerPage, mut metadata: SnapshotMetadata) -> SnapshotPage {
+    let mut balances = Balances::default();
+    for utxo in &page.utxos {
+        balances.add(utxo, metadata.through);
+    }
+    metadata.balances = balances.into_values();
+    SnapshotPage {
+        page,
+        metadata,
+        id: None,
+    }
+}
+
 impl WalletSnapshotCleanup<'_> {
     /// True when the run removed a row.
     pub(crate) async fn run(&self) -> Result<bool, RingAuditError> {
@@ -449,7 +444,7 @@ impl WalletSnapshotCleanup<'_> {
             return Ok(false);
         };
         let id = row.try_get::<Vec<u8>>("", "id")?;
-        let notes = sql::Query::new(
+        let utxos = sql::Query::new(
             "DELETE FROM wallet_snapshot_notes WHERE snapshot_id=$1 AND note_tag IN \
              (SELECT note_tag FROM wallet_snapshot_notes WHERE snapshot_id=$1 ORDER BY \
              note_tag LIMIT $2)",
@@ -465,6 +460,6 @@ impl WalletSnapshotCleanup<'_> {
         .execute(&transaction)
         .await?;
         transaction.commit().await?;
-        Ok(notes > 0 || snapshots > 0)
+        Ok(utxos > 0 || snapshots > 0)
     }
 }

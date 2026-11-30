@@ -1096,7 +1096,7 @@ mod tests {
             serde_json::from_value(vector["proofInputs"].clone()).unwrap();
         let mut decoded = RelayMergeInputs::decode(&encoded.0).unwrap();
         decoded.sender.nullifier_pubkey = ZERO_NULLIFIER_PUBKEY;
-        decoded.nullifier_key = NullifierKey::from_secret([0; BLINDING_LEN]);
+        decoded.nullifier_key = zolana_ring_keys::zero_nullifier_key();
         assert!(matches!(
             decoded.encode(),
             Err(RelayProofInputsError::NullifierKey)

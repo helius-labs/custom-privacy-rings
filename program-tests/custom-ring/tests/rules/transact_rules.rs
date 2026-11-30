@@ -25,7 +25,7 @@ use wincode::{containers, len::FixIntLen, Serialize};
 use zolana_ring_client::CoSignerPairs;
 use zolana_ring_client::FrameEncode;
 use zolana_ring_client::KnownPrefix;
-use zolana_ring_keys::SealedLayout;
+use zolana_ring_keys::CiphertextLayout;
 
 use crate::common::{
     delegate_ring, off_curve_g2, on_curve_g2, policy_pda, reaches_verification, refused, ring_auth,
@@ -659,7 +659,7 @@ fn a_truncated_or_appended_ciphertext_is_refused() {
             .windows(data.envelope.len())
             .position(|window| window == data.envelope)
             .unwrap()
-            + stream.sealed_len();
+            + stream.ciphertext_len();
         let mut truncated = compact.clone();
         truncated.remove(end - 1);
         let mut appended = compact;

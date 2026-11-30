@@ -31,8 +31,8 @@ use spr_transaction::{OutputContext, OutputSlot};
 use zolana_ring_client::{
     auditor_view_tag, confirmed_merge,
     history::{HistoryCursor, HistoryQuery, HistoryStream},
-    AsyncRingIndexer, AuditError, AuditStreamSeal, AuditedEntryInput, AuditedTransaction,
-    ConfirmedMerge, ConfirmedMergeDisclosure, MergeAudit, MergeLedger, MergeRecordSeal,
+    AsyncRingIndexer, AuditError, AuditStreamEncryptor, AuditedEntryInput, AuditedTransaction,
+    ConfirmedMerge, ConfirmedMergeDisclosure, MergeAudit, MergeLedger, MergeRecordEncryptor,
     OutputOpening, OutputPayloadError, OutputPayloadErrorKind, RingOrigin, RingOwnerTag, RingScan,
     TransactionAudit, TransactionOrigin, UtxoOwner,
 };
@@ -605,7 +605,7 @@ fn merged(transfer: &Transfer, spend: &Spend) -> Confirmed {
         ring: Some(transfer.ring),
         tree_id: transfer.tree_id,
     });
-    let sealed = MergeRecordSeal {
+    let sealed = MergeRecordEncryptor {
         record: MergeRecord {
             record: OutputRecord {
                 kind: RecordKind::Ring,
@@ -621,7 +621,7 @@ fn merged(transfer: &Transfer, spend: &Spend) -> Confirmed {
         recipient: X25519Pubkey::from_u(x25519_u(0x4e)).unwrap(),
         first_nullifier,
     }
-    .seal(&auditor().pubkey())
+    .encrypt(&auditor().pubkey())
     .unwrap();
     let payload = encode_merge_output_data(MergeOutputDataRef {
         salt: &[0x4d; 16],
@@ -848,7 +848,7 @@ fn the_envelope_must_seal_the_published_transaction_key() {
     let built = build(&Transfer::fixture(), Rail::Delivered, delivered_outputs());
     let mut forged = built.transaction.clone();
     let other_key = ViewingKey::new();
-    let sealed = AuditStreamSeal {
+    let sealed = AuditStreamEncryptor {
         layout: built.layout,
         tx_viewing_key: &other_key,
         salt: &built.transaction.salt.unwrap(),
@@ -857,7 +857,7 @@ fn the_envelope_must_seal_the_published_transaction_key() {
         recipient_keys: built.disclosure.recipient_keys.clone(),
         voucher: None,
     }
-    .seal(&auditor().pubkey())
+    .encrypt(&auditor().pubkey())
     .unwrap();
     let stream = [&sealed.eph_u[..], &sealed.envelope].concat();
     forged.messages[0].data[1..=stream.len()].copy_from_slice(&stream);

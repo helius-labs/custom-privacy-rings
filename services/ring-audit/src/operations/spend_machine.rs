@@ -15,9 +15,9 @@ pub(crate) enum SpendState {
     /// A merge's padding slot, its record names every real nullifier.
     Padding,
     Resolved {
-        note: [u8; 32],
+        utxo: [u8; 32],
     },
-    /// No opened note owns it yet, an unopened note, address, default-ring note or transfer
+    /// No decrypted UTXO owns it yet, an encrypted UTXO, address, default-ring UTXO or transfer
     /// padding.
     Unclassified,
 }
@@ -35,11 +35,11 @@ pub struct SpendRow {
 pub(crate) enum InputRead {
     Unreadable,
     Padding,
-    /// Any slot the index may resolve to a note.
+    /// Any slot the index may resolve to a UTXO.
     Spend,
 }
 
-/// One nullifier as a frame publishes it, `hit` is the note index's answer.
+/// One nullifier as a frame publishes it, `hit` is the UTXO index's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Observation {
     pub nullifier: [u8; 32],
@@ -63,7 +63,7 @@ impl Observation {
         match (self.read, self.hit) {
             (InputRead::Unreadable, _) => SpendState::Observed,
             (InputRead::Padding, _) => SpendState::Padding,
-            (InputRead::Spend, Some(note)) => SpendState::Resolved { note },
+            (InputRead::Spend, Some(utxo)) => SpendState::Resolved { utxo },
             (InputRead::Spend, None) => SpendState::Unclassified,
         }
     }
@@ -96,34 +96,35 @@ impl Observation {
 }
 
 impl SpendRow {
-    /// A newly opened note or a late secret moves an unclassified row only.
-    pub(crate) fn opened(self, note: [u8; 32]) -> Transition {
+    /// A newly decrypted UTXO or a late secret moves an unclassified row only.
+    pub(crate) fn resolve_utxo(self, utxo: [u8; 32]) -> Transition {
         match self.state {
             SpendState::Unclassified => Transition::Write(Self {
-                state: SpendState::Resolved { note },
+                state: SpendState::Resolved { utxo },
                 ..self
             }),
-            SpendState::Resolved { note: held } if held != note => Transition::Integrity(self),
+            SpendState::Resolved { utxo: existing } if existing != utxo => {
+                Transition::Integrity(self)
+            }
             SpendState::Resolved { .. } | SpendState::Observed | SpendState::Padding => {
                 Transition::Unchanged
             }
         }
     }
 }
-/// The inputs of one note's status, each read from its own nullifier and no other row.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NoteRead {
+pub(crate) struct UtxoStatusInput {
     pub nullifier_known: bool,
-    /// The commitment rebuilt under the owner's key, an unrebuilt note never counts as spendable.
-    pub opened: bool,
-    /// The published row of the note's nullifier.
+    /// Commitment rebuilt under the owner's key, an unrebuilt UTXO never counts as spendable.
+    pub rebuilt: bool,
     pub spent_at: Option<u64>,
     pub zero_key_wallet: bool,
     pub history_through: u64,
 }
 
-impl NoteRead {
-    /// `Spent` comes first, a spent zero key note leaves the exposed list.
+impl UtxoStatusInput {
+    /// `Spent` comes first, a spent zero key UTXO leaves the exposed list.
     pub(crate) fn status(self) -> WalletNoteStatus {
         let spent = self
             .spent_at
@@ -131,7 +132,7 @@ impl NoteRead {
         match (spent, self.nullifier_known, self.zero_key_wallet) {
             (true, _, _) => WalletNoteStatus::Spent,
             (false, _, true) => WalletNoteStatus::ExposedIfSpent,
-            (false, true, false) if self.opened => WalletNoteStatus::Unspent,
+            (false, true, false) if self.rebuilt => WalletNoteStatus::Unspent,
             (false, _, false) => WalletNoteStatus::Unknown,
         }
     }
@@ -174,7 +175,7 @@ mod tests {
         for (read, hit, state) in [
             (InputRead::Padding, None, SpendState::Padding),
             (spend, None, SpendState::Unclassified),
-            (spend, Some([2; 32]), SpendState::Resolved { note: [2; 32] }),
+            (spend, Some([2; 32]), SpendState::Resolved { utxo: [2; 32] }),
             (InputRead::Unreadable, None, SpendState::Observed),
             (InputRead::Unreadable, Some([2; 32]), SpendState::Observed),
         ] {
@@ -210,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_replay_changes_no_terminal_row() {
-        for state in [SpendState::Padding, SpendState::Resolved { note: [2; 32] }] {
+        for state in [SpendState::Padding, SpendState::Resolved { utxo: [2; 32] }] {
             let row = SpendRow {
                 nullifier: [1; 32],
                 frame: frame(1),
@@ -232,7 +233,7 @@ mod tests {
             nullifier: [1; 32],
             frame: frame(1),
             position: 0,
-            state: SpendState::Resolved { note: [2; 32] },
+            state: SpendState::Resolved { utxo: [2; 32] },
         };
         let second = Observation {
             frame: frame(2),
@@ -245,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn an_opened_note_resolves_an_unclassified_row_and_no_other() {
+    fn a_decrypted_utxo_resolves_an_unclassified_row_and_no_other() {
         let row = |state| SpendRow {
             nullifier: [1; 32],
             frame: frame(1),
@@ -253,34 +254,34 @@ mod tests {
             state,
         };
         assert_eq!(
-            written(row(SpendState::Unclassified).opened([2; 32])),
-            SpendState::Resolved { note: [2; 32] }
+            written(row(SpendState::Unclassified).resolve_utxo([2; 32])),
+            SpendState::Resolved { utxo: [2; 32] }
         );
         for state in [
             SpendState::Observed,
             SpendState::Padding,
-            SpendState::Resolved { note: [2; 32] },
+            SpendState::Resolved { utxo: [2; 32] },
         ] {
-            assert_eq!(row(state).opened([2; 32]), Transition::Unchanged);
+            assert_eq!(row(state).resolve_utxo([2; 32]), Transition::Unchanged);
         }
         assert!(matches!(
-            row(SpendState::Resolved { note: [3; 32] }).opened([2; 32]),
+            row(SpendState::Resolved { utxo: [3; 32] }).resolve_utxo([2; 32]),
             Transition::Integrity(_)
         ));
     }
 
     #[test]
     fn spent_comes_before_every_other_status() {
-        let read = NoteRead {
+        let read = UtxoStatusInput {
             nullifier_known: true,
-            opened: true,
+            rebuilt: true,
             spent_at: None,
             zero_key_wallet: false,
             history_through: 10,
         };
         assert_eq!(read.status(), WalletNoteStatus::Unspent);
         assert_eq!(
-            NoteRead {
+            UtxoStatusInput {
                 nullifier_known: false,
                 ..read
             }
@@ -288,21 +289,21 @@ mod tests {
             WalletNoteStatus::Unknown
         );
         assert_eq!(
-            NoteRead {
-                opened: false,
+            UtxoStatusInput {
+                rebuilt: false,
                 ..read
             }
             .status(),
             WalletNoteStatus::Unknown,
-            "a known nullifier of an unrebuilt note never counts"
+            "a known nullifier of an unrebuilt UTXO never counts"
         );
-        let exposed = NoteRead {
+        let exposed = UtxoStatusInput {
             zero_key_wallet: true,
             ..read
         };
         assert_eq!(exposed.status(), WalletNoteStatus::ExposedIfSpent);
         assert_eq!(
-            NoteRead {
+            UtxoStatusInput {
                 spent_at: Some(10),
                 ..exposed
             }
@@ -312,10 +313,10 @@ mod tests {
     }
 
     #[test]
-    fn a_spend_past_the_history_slot_stays_unspent_so_a_note_and_its_change_never_both_count() {
-        let read = NoteRead {
+    fn a_spend_past_the_history_slot_stays_unspent_so_a_utxo_and_its_change_never_both_count() {
+        let read = UtxoStatusInput {
             nullifier_known: true,
-            opened: true,
+            rebuilt: true,
             spent_at: Some(11),
             zero_key_wallet: false,
             history_through: 10,

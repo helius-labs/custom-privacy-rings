@@ -2,7 +2,7 @@
 
 use custom_ring_interface::{RingMode, RingRail};
 use solana_address::Address;
-use spr_client::{prover::transact::OwnerAuthorization, AsyncRpc, SettlementAccountValidation};
+use spr_client::{prover::transact::OwnerAuthorization, AsyncRpc};
 use spr_interface::shape::Shape;
 use zolana_ring_transaction::{ClassifiedInput, RingDelivery, RingOutputRail};
 
@@ -13,9 +13,10 @@ use super::{
     },
     audit::PresealedAudit,
     delegate::DelegateSigner,
+    delivered_rail,
     public_owners::check_zero_key_inputs,
-    sealed, shape_keyed, ApprovalDisclosure, CoOwner, CoOwnerKey, DeliveredRail, OwnerKey,
-    OwnerSource, Rail, RailKind, RingTransfer, SealRow, Spend, Staged, TransferAuthority,
+    sealed, shape_keyed, validate_settlement_accounts, AuditRow, CoOwner, CoOwnerKey, OwnerKey,
+    OwnerSource, Rail, RailKind, RingTransfer, Spend, Staged, TransferAuthority,
 };
 use crate::{
     rpc::{RelayProofInputs, RelayRail},
@@ -45,21 +46,14 @@ impl Rail for Relayed<'_> {
 
 impl<'a> RingTransfer<Relayed<'a>> {
     pub fn relayed(input: RelayedTransferInput<'a>) -> Self {
-        Self {
-            ring: input.ring,
-            co_signers: Vec::new(),
-            priority_fee: None,
-            rail: Relayed {
+        Self::from_rail(
+            input.ring,
+            Relayed {
                 proof_inputs: input.proof_inputs,
                 fee_payer: input.fee_payer,
                 owner_signature: None,
             },
-            list_salts: Vec::new(),
-            ring_salt: None,
-            approval: ApprovalDisclosure::None,
-            seal_row: None,
-            program: None,
-        }
+        )
     }
 
     /// The prepared owner signature over `SppProofInputs::message_hash`, the owner signs no transaction.
@@ -97,16 +91,10 @@ impl Relayed<'_> {
             .messages
             .pop()
             .ok_or(RingError::RelayAuditorMessage)?;
-        SettlementAccountValidation {
-            transfers: &proof_inputs
-                .external_data
-                .interface_transfers
-                .iter()
-                .map(|transfer| transfer.interface_transfer())
-                .collect::<Vec<_>>(),
-            accounts: &relayed.interface_transfer_accounts,
-        }
-        .validate()?;
+        validate_settlement_accounts(
+            &proof_inputs.external_data.interface_transfers,
+            &relayed.interface_transfer_accounts,
+        )?;
         // The fee payer signs whatever the relay sends, a leg naming it would fund the wallet's note
         // from the relay.
         if relayed
@@ -117,7 +105,7 @@ impl Relayed<'_> {
         }
         let sender = relayed.sender;
         let rail = |delivery| {
-            RingOutputRail::sealed(
+            RingOutputRail::encrypted(
                 relayed.tx_viewing_key.clone(),
                 proof_inputs.external_data.salt,
                 config.auditor_pubkey,
@@ -138,8 +126,8 @@ impl Relayed<'_> {
                     .owner_signature
                     .ok_or(RingError::MissingAnonymousSigner)?;
                 // Outside the owner's signature.
-                let exposure = OwnerExposure::of(*owner_exposed);
-                let guarded = exposure.guard(HiddenOwner::of(&sender.signing_pubkey)?);
+                let exposure = OwnerExposure::from_exposed(*owner_exposed);
+                let guarded = exposure.guard(HiddenOwner::from_public_key(&sender.signing_pubkey)?);
                 if let Some(owner) = guarded {
                     owner.check_signers([self.fee_payer])?;
                     owner.check_signers(relayed.deposit_funders())?;
@@ -177,11 +165,7 @@ impl Relayed<'_> {
                         rail: RingRail::Confidential,
                     });
                 }
-                let delivery = DeliveredRail {
-                    outputs: n_outputs,
-                    rail: RingRail::Confidential,
-                }
-                .delivery()?;
+                let delivery = delivered_rail(n_outputs, RingRail::Confidential)?;
                 let signature = self
                     .owner_signature
                     .ok_or(RingError::MissingInProofOwnerSignature)?;
@@ -210,11 +194,7 @@ impl Relayed<'_> {
                         Spend::PublicOwners,
                     ),
                     (RingMode::Confidential, None) => {
-                        let delivery = DeliveredRail {
-                            outputs: n_outputs,
-                            rail: RingRail::Confidential,
-                        }
-                        .delivery()?;
+                        let delivery = delivered_rail(n_outputs, RingRail::Confidential)?;
                         (rail(delivery), Vec::new(), Spend::Owner(None))
                     }
                     (RingMode::Anonymous, None) => return Err(RingError::AnonymousDepositUntagged),
@@ -228,7 +208,7 @@ impl Relayed<'_> {
                     spent: proof_inputs
                         .input_utxos
                         .iter()
-                        .filter(|input| input.is_note())
+                        .filter(|input| input.is_utxo())
                         .map(|input| input.utxo.asset.asset),
                 }
                 .mint(client)
@@ -239,11 +219,7 @@ impl Relayed<'_> {
                 }
                 let delivery = match plan {
                     Some(plan) => RingDelivery::Anonymous(plan.clone()),
-                    None => DeliveredRail {
-                        outputs: n_outputs,
-                        rail: ring_rail,
-                    }
-                    .delivery()?,
+                    None => delivered_rail(n_outputs, ring_rail)?,
                 };
                 (
                     rail(delivery),
@@ -266,7 +242,7 @@ impl Relayed<'_> {
                     .co_owners
                     .iter()
                     .map(|co_owner| {
-                        CoOwnerKey::of(&CoOwner {
+                        CoOwnerKey::from_co_owner(&CoOwner {
                             owner: co_owner.owner,
                             nullifier_key: &co_owner.nullifier_key,
                         })
@@ -278,7 +254,7 @@ impl Relayed<'_> {
             spend,
             presealed: Some(PresealedAudit {
                 message: auditor_message,
-                row: SealRow::of(relayed.wide_owners),
+                row: AuditRow::from_wide(relayed.wide_owners),
             }),
             list_salts: relayed.list_salts.clone(),
         })

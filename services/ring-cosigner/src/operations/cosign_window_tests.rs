@@ -12,7 +12,7 @@ use solana_signer::Signer;
 use zolana_ring_policy::AssetLimits;
 
 use super::*;
-use crate::cosign::{ApproveClass, CoSignDecision, CoSignPolicy, CoSignRequest, Ticket};
+use crate::cosign::{ApproveClass, CoSignDecision, CoSignPolicy, CoSignRequest, RequestDigest};
 
 const RING: Address = Address::new_from_array([9; 32]);
 const SOL: Address = Address::new_from_array([3; 32]);
@@ -52,7 +52,7 @@ fn exit(owner: u8, amount: u64) -> OwnerFlow {
     moved
 }
 
-const EXIT_CAP: ExitCap = ExitCap {
+const OUTFLOW_CAP: OutflowCap = OutflowCap {
     mint: SOL,
     cap: NonZeroU64::new(CAP).unwrap(),
     window_slots: NonZeroU64::new(WINDOW).unwrap(),
@@ -101,7 +101,7 @@ impl AssetLimitSource for Clocked {
         self.frame_reads.fetch_add(1, Ordering::Relaxed);
         Ok(FrameRead::Transfer(TransferRead {
             flows: self.frame.clone(),
-            spends_note: true,
+            spends_utxo: true,
             approval_bits: None,
             co_signers: Vec::new(),
             inputs: WalletInputs::default(),
@@ -152,7 +152,7 @@ impl Window {
             },
             store: Arc::new(store.clone()),
             approval: CoSignerApproval::new([ApproveClass::Transfers, ApproveClass::Deposits]),
-            exit_caps: Vec::new(),
+            outflow_caps: Vec::new(),
         }
         .build();
         Self {
@@ -169,9 +169,9 @@ impl Window {
             .expect("decision")
     }
 
-    async fn signed(&self, nonce: u8, flows: Vec<OwnerFlow>) -> Ticket {
+    async fn signed(&self, nonce: u8, flows: Vec<OwnerFlow>) -> RequestDigest {
         match self.decide(nonce, flows).await {
-            CoSignDecision::Signed(_) => ticket(nonce),
+            CoSignDecision::Signed(_) => request_digest(nonce),
             refused => panic!("within the cap, got {refused:?}"),
         }
     }
@@ -189,7 +189,7 @@ impl Window {
 
     fn exits(mut self) -> Self {
         self.limit(AssetLimits::EMPTY);
-        self.co_signer.rule.exit_caps.insert(SOL, EXIT_CAP);
+        self.co_signer.rule.outflow_caps.insert(SOL, OUTFLOW_CAP);
         self
     }
 
@@ -248,8 +248,8 @@ fn message(nonce: u8) -> VersionedMessage {
     })
 }
 
-fn ticket(nonce: u8) -> Ticket {
-    Ticket::of(&Keypair::new_from_array([5; 32]).pubkey(), &message(nonce))
+fn request_digest(nonce: u8) -> RequestDigest {
+    RequestDigest::compute(&Keypair::new_from_array([5; 32]).pubkey(), &message(nonce))
 }
 
 fn request(nonce: u8, flows: Vec<OwnerFlow>) -> CoSignRequest {
@@ -469,9 +469,9 @@ async fn a_settlement_touches_only_its_own_message() {
     assert_eq!(window.rows().await, [(7, start_slot, 40)]);
     window
         .co_signer
-        .settle(CoSignSettlement::Failed(ticket(0x42)))
+        .settle(CoSignSettlement::Failed(request_digest(0x42)))
         .await
-        .expect("an unknown ticket frees nothing");
+        .expect("an unknown digest frees nothing");
     assert_eq!(window.rows().await.len(), 1);
 }
 

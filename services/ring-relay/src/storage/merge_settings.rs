@@ -23,12 +23,12 @@ pub(crate) struct WalletMergeSettings {
 }
 
 /// A zero target stays stored, an older request never revives it.
-pub(crate) struct MergeSettingsBook<'a> {
+pub(crate) struct MergeSettingsStore<'a> {
     db: &'a DatabaseConnection,
 }
 
-impl<'a> MergeSettingsBook<'a> {
-    pub(crate) fn open(store: Option<&'a Store>) -> Result<Self, RingRelayError> {
+impl<'a> MergeSettingsStore<'a> {
+    pub(crate) fn from_store(store: Option<&'a Store>) -> Result<Self, RingRelayError> {
         let store = store.ok_or(RingRelayError::MergeSettingsUnavailable)?;
         Ok(Self {
             db: store.connection(),
@@ -160,8 +160,8 @@ mod tests {
     async fn check_pages(url: &str) {
         let first = Store::open(url, 2).await.expect("first");
         let second = Store::open(url, 2).await.expect("second");
-        let a = MergeSettingsBook::open(Some(&first)).expect("book");
-        let b = MergeSettingsBook::open(Some(&second)).expect("book");
+        let a = MergeSettingsStore::from_store(Some(&first)).expect("store");
+        let b = MergeSettingsStore::from_store(Some(&second)).expect("store");
         let mut active = Vec::new();
         for i in 0..=2 * SETTINGS_PER_PASS {
             let item = if i < SETTINGS_PER_PASS + 1 {
@@ -199,25 +199,26 @@ mod tests {
         drop((first, second));
 
         let reopened = Store::open(url, 2).await.expect("restart");
-        let book = MergeSettingsBook::open(Some(&reopened)).expect("book");
+        let settings_store = MergeSettingsStore::from_store(Some(&reopened)).expect("store");
         assert_eq!(
-            book.next_page(RING).await.expect("resume"),
+            settings_store.next_page(RING).await.expect("resume"),
             active[2 * SETTINGS_PER_PASS..]
         );
         let disabled = MergeSettings {
             target_note_count: 0,
             ..active[0].settings
         };
-        book.save(SignedMergeSettings {
-            ring: RING,
-            owner: active[0].owner,
-            settings: &disabled,
-            signed_at: 2,
-        })
-        .await
-        .expect("disable");
+        settings_store
+            .save(SignedMergeSettings {
+                ring: RING,
+                owner: active[0].owner,
+                settings: &disabled,
+                signed_at: 2,
+            })
+            .await
+            .expect("disable");
         assert_eq!(
-            book.next_page(RING).await.expect("retry"),
+            settings_store.next_page(RING).await.expect("retry"),
             active[1..=SETTINGS_PER_PASS]
         );
         for item in &active[SETTINGS_PER_PASS + 1..] {
@@ -225,17 +226,18 @@ mod tests {
                 target_note_count: 0,
                 ..item.settings
             };
-            book.save(SignedMergeSettings {
-                ring: RING,
-                owner: item.owner,
-                settings: &disabled,
-                signed_at: 2,
-            })
-            .await
-            .expect("disable the rows after the cursor");
+            settings_store
+                .save(SignedMergeSettings {
+                    ring: RING,
+                    owner: item.owner,
+                    settings: &disabled,
+                    signed_at: 2,
+                })
+                .await
+                .expect("disable the rows after the cursor");
         }
         assert_eq!(
-            book.next_page(RING).await.expect("wrap"),
+            settings_store.next_page(RING).await.expect("wrap"),
             active[1..=SETTINGS_PER_PASS]
         );
     }

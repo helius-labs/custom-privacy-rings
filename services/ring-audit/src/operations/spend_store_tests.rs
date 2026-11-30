@@ -5,15 +5,15 @@ use spr_hasher::primitives::solana_owner_identity;
 use spr_keypair::NullifierKey;
 use zolana_ring_client::{rpc::WalletNoteStatus, CreatedUtxo, KnownUtxo, UtxoOwner};
 
-use super::{page_work::MAX_LATE_NOTES, *};
+use super::{page_work::MAX_LATE_UTXOS, *};
 use ring_service_core::{clock::Clock, database::Store};
 
 use crate::{
-    owner_notes::{OwnerNotesPage, OPENED_ROWS},
+    owner_notes::{OwnerUtxoPage, DECRYPTED_ROWS},
     projection_lease::LeaseClaim,
     projection_reads::{ProjectionReads, StoredRows},
     spend_machine::{InputRead, Observation},
-    spent_index::{LoadSpends, NoteSeal, ProjectionWriter},
+    spent_index::{LoadSpends, ProjectionCipher, ProjectionWriter},
     tracking::TrackingCursor,
 };
 
@@ -184,7 +184,7 @@ async fn a_note_reads_unspent_then_leaves_the_wallet_once_spent() {
     let owner = wallet(1);
     let keys = Keys::with(owner, 7);
     let created = note(owner, &secret(7), 0x10, 50);
-    apply(&store, &keys, |work| work.open(frame(5), [created])).await;
+    apply(&store, &keys, |work| work.record_utxos(frame(5), [created])).await;
     through(&store, &keys, 10).await;
     let read = status_of(&store, owner).await;
     assert_eq!(statuses(&read), [WalletNoteStatus::Unspent]);
@@ -205,7 +205,7 @@ async fn a_note_with_no_readable_secret_is_unknown_and_never_counts() {
     let owner = wallet(1);
     let keys = Keys::none();
     let created = note(owner, &secret(7), 0x10, 50);
-    apply(&store, &keys, |work| work.open(frame(5), [created])).await;
+    apply(&store, &keys, |work| work.record_utxos(frame(5), [created])).await;
     through(&store, &keys, 10).await;
     let read = status_of(&store, owner).await;
     assert_eq!(statuses(&read), [WalletNoteStatus::Unknown]);
@@ -220,7 +220,7 @@ async fn a_late_key_recomputes_the_owners_notes_and_resolves_their_rows() {
     let created = note(owner, &secret(7), 0x10, 50);
     let nullifier = nullifier_of(&created, &secret(7));
     apply(&store, &keys, |work| {
-        work.open(frame(5), [created]);
+        work.record_utxos(frame(5), [created]);
         work.observe(real(nullifier, frame(6), 0));
     })
     .await;
@@ -234,7 +234,7 @@ async fn a_late_key_recomputes_the_owners_notes_and_resolves_their_rows() {
     assert_eq!(
         store.row_state(&nullifier),
         Some(SpendState::Resolved {
-            note: created.commitment
+            utxo: created.commitment
         })
     );
     assert!(store.late_owners.read().expect("late").is_empty());
@@ -275,7 +275,7 @@ async fn an_unresolved_note_keys_once_when_its_owner_enrolls_late() {
     let keys = Keys::none();
     let created = rebuilt(owner, &secret(7));
     apply(&store, &keys, |work| {
-        work.open(frame(5), [unresolved(&created, [0; 32])]);
+        work.record_utxos(frame(5), [unresolved(&created, [0; 32])]);
     })
     .await;
     through(&store, &keys, 10).await;
@@ -305,7 +305,7 @@ async fn an_unresolved_note_keys_once_when_its_owner_enrolls_late() {
     assert_eq!(
         store.row_state(&nullifier),
         Some(SpendState::Resolved {
-            note: created.commitment
+            utxo: created.commitment
         })
     );
 }
@@ -330,13 +330,13 @@ async fn an_unresolved_note_that_does_not_rebuild_under_the_registered_key_stays
             unresolved(&under_the_key, [9; 32]),
             nullifier_of(&under_the_key, &secret(7)),
             SpendState::Resolved {
-                note: under_the_key.commitment,
+                utxo: under_the_key.commitment,
             },
         ),
     ];
     for (name, created, spend, traced) in cases {
         let store = book().await;
-        apply(&store, &keys, |work| work.open(frame(5), [created])).await;
+        apply(&store, &keys, |work| work.record_utxos(frame(5), [created])).await;
         through(&store, &keys, 10).await;
         let read = status_of(&store, owner).await;
         assert_eq!(statuses(&read), [WalletNoteStatus::Unknown], "{name}");
@@ -370,11 +370,11 @@ async fn a_spend_of_an_unknown_note_stays_unresolved_then_resolves_when_it_opens
         .expect("coverage");
     assert_eq!(coverage.unclassified.len(), 1);
     assert_eq!(coverage.totals.expect("first page totals").padding, 0);
-    apply(&store, &keys, |work| work.open(frame(5), [created])).await;
+    apply(&store, &keys, |work| work.record_utxos(frame(5), [created])).await;
     assert_eq!(
         store.row_state(&nullifier),
         Some(SpendState::Resolved {
-            note: created.commitment
+            utxo: created.commitment
         })
     );
     let coverage = store
@@ -394,7 +394,10 @@ async fn notes_merged_with_a_late_read_never_count_twice() {
     let first = note(owner, &secret(7), 0x10, 50);
     let second = note(owner, &secret(7), 0x11, 50);
     let merged = note(owner, &secret(7), 0x12, 100);
-    apply(&store, &keys, |work| work.open(frame(2), [first, second])).await;
+    apply(&store, &keys, |work| {
+        work.record_utxos(frame(2), [first, second])
+    })
+    .await;
     through(&store, &keys, 3).await;
     assert_eq!(balance(&status_of(&store, owner).await), 100);
     // The merge at slot 4 is unreadable, its output has not opened.
@@ -418,7 +421,7 @@ async fn notes_merged_with_a_late_read_never_count_twice() {
     assert_eq!(held.history_through, 3);
     assert_eq!(balance(&held), 100, "as of the slot before the gap");
     let late_read = |work: &mut PageWork<'_>| {
-        work.open(merge_frame, [merged]);
+        work.record_utxos(merge_frame, [merged]);
         for (position, nullifier) in spends.iter().enumerate() {
             work.observe(real(*nullifier, merge_frame, position as u16));
         }
@@ -440,7 +443,7 @@ async fn another_wallets_unresolved_spend_leaves_a_wallet_read_byte_equal() {
         let owner = wallet(1);
         let keys = Keys::with(owner, 7);
         let created = note(owner, &secret(7), 0x10, 50);
-        apply(&store, &keys, |work| work.open(frame(5), [created])).await;
+        apply(&store, &keys, |work| work.record_utxos(frame(5), [created])).await;
         if stranger_row {
             apply(&store, &keys, |work| {
                 work.observe(real([0xee; 32], frame(6), 0));
@@ -495,10 +498,10 @@ async fn a_note_past_the_history_slot_stays_out_so_input_and_change_never_both_c
     let keys = Keys::with(owner, 7);
     let input = note(owner, &secret(7), 0x10, 50);
     let change = note(owner, &secret(7), 0x11, 50);
-    apply(&store, &keys, |work| work.open(frame(2), [input])).await;
+    apply(&store, &keys, |work| work.record_utxos(frame(2), [input])).await;
     through(&store, &keys, 3).await;
     apply(&store, &keys, |work| {
-        work.open(frame(5), [change]);
+        work.record_utxos(frame(5), [change]);
         work.observe(real(nullifier_of(&input, &secret(7)), frame(5), 0));
     })
     .await;
@@ -535,7 +538,7 @@ async fn a_duplicate_nullifier_is_surfaced_and_the_first_state_stays() {
     let created = note(owner, &secret(7), 0x10, 50);
     let nullifier = nullifier_of(&created, &secret(7));
     apply(&store, &keys, |work| {
-        work.open(frame(2), [created]);
+        work.record_utxos(frame(2), [created]);
         work.observe(real(nullifier, frame(3), 0));
     })
     .await;
@@ -563,19 +566,19 @@ async fn an_enrolled_owner_can_have_the_public_zero_key_as_its_address() {
     let owned = note(owner, &key, 0x10, 50);
     let public = note(wallet(1), &zero, 0x11, 30);
     apply(&store, &Keys::with(owner, 7), |work| {
-        work.open(frame(5), [public, owned]);
+        work.record_utxos(frame(5), [public, owned]);
     })
     .await;
-    let notes = store
-        .notes(&[owned.commitment, public.commitment])
+    let utxos = store
+        .utxos(&[owned.commitment, public.commitment])
         .await
-        .expect("notes");
+        .expect("utxos");
     assert_eq!(
-        notes[&owned.commitment].nullifier,
+        utxos[&owned.commitment].nullifier,
         Some(nullifier_of(&owned, &key))
     );
     assert_eq!(
-        notes[&public.commitment].nullifier,
+        utxos[&public.commitment].nullifier,
         Some(nullifier_of(&public, &zero))
     );
 }
@@ -584,7 +587,7 @@ async fn an_enrolled_owner_can_have_the_public_zero_key_as_its_address() {
 async fn a_zero_key_note_of_a_wallet_is_exposed_and_a_pda_note_is_not() {
     let store = book().await;
     let keys = Keys::none();
-    let zero = NullifierKey::from_secret([0; 31]);
+    let zero = zolana_ring_keys::zero_nullifier_key();
     assert_eq!(zero.pubkey().expect("zero"), ZERO_NULLIFIER_PUBKEY);
     let owner = wallet(1);
     let exposed = note(owner, &zero, 0x10, 50);
@@ -592,7 +595,7 @@ async fn a_zero_key_note_of_a_wallet_is_exposed_and_a_pda_note_is_not() {
     assert!(!program.is_on_curve());
     let vault = note(program, &zero, 0x11, 70);
     apply(&store, &keys, |work| {
-        work.open(frame(2), [exposed, vault]);
+        work.record_utxos(frame(2), [exposed, vault]);
     })
     .await;
     through(&store, &keys, 3).await;
@@ -624,7 +627,7 @@ async fn spendable_scan_skips_a_published_nullifier_and_ignores_an_unrelated_row
     };
     let (spent, kept) = (named(0x10, 50), named(0x11, 20));
     apply(&store, &keys, |work| {
-        work.open(frame(2), [spent, kept]);
+        work.record_utxos(frame(2), [spent, kept]);
         work.observe(real(nullifier_of(&spent, &secret(7)), frame(3), 0));
         work.observe(real([0xee; 32], frame(3), 1));
     })
@@ -632,15 +635,15 @@ async fn spendable_scan_skips_a_published_nullifier_and_ignores_an_unrelated_row
     let key = secret(7);
     let mut hashes = Vec::new();
     store
-        .visit_spendable_notes(
-            SpendableNotes {
+        .visit_spendable_utxos(
+            SpendableUtxos {
                 ring: RING,
                 owner_key: owner.to_bytes(),
                 nullifier_key: &key,
                 mints: &[Mint::new(mint, 6)],
                 held: &HashSet::new(),
             },
-            |note| hashes.push(note.utxo_hash),
+            |utxo| hashes.push(utxo.utxo_hash),
         )
         .await
         .expect("selection");
@@ -653,7 +656,7 @@ type PageScript<'a> = Box<dyn Fn(&mut PageWork<'_>) + 'a>;
 fn script<'a>(created: &'a [CreatedUtxo; 2], key: &'a NullifierKey) -> Vec<PageScript<'a>> {
     vec![
         Box::new(move |work| {
-            work.open(frame(2), [created[0]]);
+            work.record_utxos(frame(2), [created[0]]);
             work.observe(Observation {
                 read: InputRead::Padding,
                 ..real([3; 32], frame(2), 1)
@@ -668,7 +671,7 @@ fn script<'a>(created: &'a [CreatedUtxo; 2], key: &'a NullifierKey) -> Vec<PageS
             );
         }),
         Box::new(move |work| {
-            work.open(frame(3), [created[1]]);
+            work.record_utxos(frame(3), [created[1]]);
             work.observe(real(nullifier_of(&created[0], key), frame(3), 0));
             work.observe(real([9; 32], frame(3), 1));
             work.observe(real([9; 32], frame(4), 0));
@@ -687,7 +690,7 @@ fn script<'a>(created: &'a [CreatedUtxo; 2], key: &'a NullifierKey) -> Vec<PageS
 async fn commit_page(
     store: &Store,
     book: &AuditStore,
-    seal: &NoteSeal,
+    cipher: &ProjectionCipher,
     keys: &Keys,
     page: &dyn Fn(&mut PageWork<'_>),
 ) -> Result<(), RingAuditError> {
@@ -703,13 +706,13 @@ async fn commit_page(
     let writer = ProjectionWriter {
         db: store.connection(),
         ring: RING,
-        seal,
+        cipher,
         lease,
         clock: Clock::Fixed(NOW),
     };
     keys.enroll(book, &writer).await;
-    let opener = |held: &HeldEnrollment| keys.open(held);
-    let mut work = PageWork::new(book, &opener);
+    let decryptor = |held: &HeldEnrollment| keys.open(held);
+    let mut work = PageWork::new(book, &decryptor);
     page(&mut work);
     let delta = work.finish().await?;
     let revision = writer.commit_page(&delta).await?;
@@ -737,11 +740,11 @@ struct Stored {
     checkpoint: Checkpoint,
 }
 
-async fn stored(store: &Store, seal: &NoteSeal) -> Stored {
+async fn stored(store: &Store, cipher: &ProjectionCipher) -> Stored {
     let rows = ProjectionReads {
         db: store.connection(),
         ring: RING,
-        seal,
+        cipher,
     }
     .everything()
     .await
@@ -759,8 +762,9 @@ async fn stored(store: &Store, seal: &NoteSeal) -> Stored {
     }
 }
 
-fn seal() -> NoteSeal {
-    NoteSeal::derive(&spr_keypair::X25519Keypair::from_bytes(&[0x41; 32]), RING).expect("seal")
+fn seal() -> ProjectionCipher {
+    ProjectionCipher::derive(&spr_keypair::X25519Keypair::from_bytes(&[0x41; 32]), RING)
+        .expect("cipher")
 }
 
 #[tokio::test]
@@ -875,11 +879,12 @@ async fn a_note_row_opens_only_under_the_auditor_key_and_holds_no_plaintext() {
         .await
         .expect("page");
     let other =
-        NoteSeal::derive(&spr_keypair::X25519Keypair::from_bytes(&[0x42; 32]), RING).expect("seal");
+        ProjectionCipher::derive(&spr_keypair::X25519Keypair::from_bytes(&[0x42; 32]), RING)
+            .expect("cipher");
     assert!(ProjectionReads {
         db: store.connection(),
         ring: RING,
-        seal: &other,
+        cipher: &other,
     }
     .everything()
     .await
@@ -906,7 +911,7 @@ fn indexed_store(store: &Store) -> AuditStore {
         Backing::Database {
             store: store.clone(),
             ring: RING,
-            seal: Box::new(seal()),
+            cipher: Box::new(seal()),
             capacity: MAX_CACHED_ENTRIES,
         },
     )
@@ -955,7 +960,7 @@ async fn a_wallet_page_and_balance_read_only_the_owners_active_rows() {
     let seal = seal();
     let pages: [PageScript<'_>; 3] = [
         Box::new(|work| {
-            work.open(frame(2), [spent[0], spent[1], live, others[0], others[1]]);
+            work.record_utxos(frame(2), [spent[0], spent[1], live, others[0], others[1]]);
             terminal(work, 3);
         }),
         Box::new(|work| {
@@ -977,9 +982,9 @@ async fn a_wallet_page_and_balance_read_only_the_owners_active_rows() {
             .expect("member")
             .as_bytes()
     };
-    let read = |owner| OwnerNotesPage {
+    let read = |owner| OwnerUtxoPage {
         ring: RING,
-        seal: &seal,
+        cipher: &seal,
         range: OwnerRange {
             member: member(owner),
             after: None,
@@ -987,10 +992,10 @@ async fn a_wallet_page_and_balance_read_only_the_owners_active_rows() {
         },
     };
     let rows = read(first).read(store.connection()).await.expect("rows");
-    assert_eq!(rows.notes.len(), 1, "the spent notes left the index");
-    assert_eq!(rows.notes[0].commitment, live.commitment);
+    assert_eq!(rows.utxos.len(), 1, "the spent UTXOs left the index");
+    assert_eq!(rows.utxos[0].commitment, live.commitment);
     let others = read(second).read(store.connection()).await.expect("rows");
-    assert_eq!(others.notes.len(), 2);
+    assert_eq!(others.utxos.len(), 2);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM owner_notes").await, 3);
     let status = book.wallet_status(query(first)).await.expect("status");
     assert_eq!((status.notes.len(), balance(&status)), (1, 5));
@@ -1026,7 +1031,7 @@ async fn a_spend_leaves_the_owner_index_in_the_transaction_of_its_row() {
     let book = indexed_store(&store);
     let seal = seal();
     let open: PageScript<'_> = Box::new(|work| {
-        work.open(frame(2), [created]);
+        work.record_utxos(frame(2), [created]);
         terminal(work, 3);
     });
     let spend: PageScript<'_> = Box::new(|work| {
@@ -1080,7 +1085,7 @@ fn cached_store(store: &Store, capacity: usize) -> AuditStore {
         Backing::Database {
             store: store.clone(),
             ring: RING,
-            seal: Box::new(seal()),
+            cipher: Box::new(seal()),
             capacity,
         },
     )
@@ -1098,7 +1103,7 @@ async fn a_bounded_cache_holds_its_bound_and_storage_answers_every_evicted_row()
         .collect();
     for (index, utxo) in created.iter().enumerate() {
         let open: PageScript<'_> = Box::new(move |work| {
-            work.open(frame(2 + index as u64), [*utxo]);
+            work.record_utxos(frame(2 + index as u64), [*utxo]);
             terminal(work, 2 + index as u64);
         });
         commit_page(&store, &book, &seal, &keys, open.as_ref())
@@ -1115,17 +1120,17 @@ async fn a_bounded_cache_holds_its_bound_and_storage_answers_every_evicted_row()
         .expect("spend");
     assert!(book.cached_entries().iter().all(|entries| *entries <= 4));
 
-    // 1. The evicted note and its spend still answer, from storage.
+    // 1. The evicted UTXO and its spend still answer, from storage.
     let commitment = created[0].commitment;
     assert!(book
-        .notes(&[commitment])
+        .utxos(&[commitment])
         .await
-        .expect("note")
+        .expect("utxo")
         .contains_key(&commitment));
     let rows = book.spend_rows(&[first]).await.expect("row");
     assert_eq!(
         rows[&first].state,
-        SpendState::Resolved { note: commitment }
+        SpendState::Resolved { utxo: commitment }
     );
     // 2. A second spend of the evicted nullifier reads its stored row and faults.
     let repeat: PageScript<'_> = Box::new(|work| work.observe(real(first, frame(30), 0)));
@@ -1165,7 +1170,7 @@ async fn a_follower_invalidates_changed_caches_without_loading_history() {
         .map(|index| note(owner, &secret(7), 0x10 + index, 10))
         .collect();
     let history: PageScript<'_> = Box::new(|work| {
-        work.open(frame(2), created.iter().copied());
+        work.record_utxos(frame(2), created.iter().copied());
         terminal(work, 3);
     });
     commit_page(&store, &writer, &seal, &keys, history.as_ref())
@@ -1174,14 +1179,14 @@ async fn a_follower_invalidates_changed_caches_without_loading_history() {
     let cold = reload().await;
     follower.refresh(cold.spends, cold.revision);
     let retained = PageDelta {
-        notes: [(
+        utxos: [(
             created[0].commitment,
             StoredUtxo {
                 utxo: created[0].utxo,
                 created_in: frame(2),
                 slot_index: 0,
                 leaf_index: 0,
-                ring_note: true,
+                ring_utxo: true,
                 nullifier: Some(nullifier_of(&created[0], &secret(7))),
             },
         )]
@@ -1208,7 +1213,7 @@ async fn a_follower_invalidates_changed_caches_without_loading_history() {
     ];
     let spent = nullifier_of(&created[0], &secret(7));
     let next: PageScript<'_> = Box::new(|work| {
-        work.open(frame(5), fresh);
+        work.record_utxos(frame(5), fresh);
         work.observe(real(spent, frame(5), 0));
         terminal(work, 6);
     });
@@ -1237,7 +1242,7 @@ async fn a_restart_after_enrollment_resumes_old_note_derivation() {
     let nullifier = nullifier_of(&created, &key);
     let before = indexed_store(&database);
     commit_page(&database, &before, &seal, &Keys::none(), &|work| {
-        work.open(frame(5), [created]);
+        work.record_utxos(frame(5), [created]);
         work.observe(real(nullifier, frame(6), 0));
         terminal(work, 6);
     })
@@ -1246,7 +1251,7 @@ async fn a_restart_after_enrollment_resumes_old_note_derivation() {
     let writer = ProjectionWriter {
         db: database.connection(),
         ring: RING,
-        seal: &seal,
+        cipher: &seal,
         lease: LeaseClaim {
             db: database.connection(),
             ring: RING,
@@ -1271,40 +1276,40 @@ async fn a_restart_after_enrollment_resumes_old_note_derivation() {
     after.replace_late_owners(writer.pending_owners().await.expect("pending"));
     let keys = Keys::with(owner, 7);
     let opened = std::sync::OnceLock::new();
-    let opener = |held: &HeldEnrollment| {
+    let decryptor = |held: &HeldEnrollment| {
         opened.set(()).expect("one enrollment opening per page");
         keys.open(held)
     };
-    let mut work = PageWork::new(&after, &opener);
+    let mut work = PageWork::new(&after, &decryptor);
     work.late_keys();
     let delta = work.finish().await.expect("derive");
     writer.commit_page(&delta).await.expect("derived page");
     let durable = ProjectionReads {
         db: database.connection(),
         ring: RING,
-        seal: &seal,
+        cipher: &seal,
     }
     .everything()
     .await
     .expect("durable result");
     assert_eq!(
-        durable.notes[&created.commitment].nullifier,
+        durable.utxos[&created.commitment].nullifier,
         Some(nullifier)
     );
     assert_eq!(
         durable.rows[&nullifier].state,
         SpendState::Resolved {
-            note: created.commitment
+            utxo: created.commitment
         }
     );
     assert!(writer.pending_owners().await.expect("completed").is_empty());
 }
 
-/// The read's value and the owner rows it opened.
+/// The read's value and the owner rows it decrypted.
 async fn opened_by<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
-    OPENED_ROWS.with(|opened| opened.set(0));
+    DECRYPTED_ROWS.with(|decrypted| decrypted.set(0));
     let value = read.await;
-    (value, OPENED_ROWS.with(std::cell::Cell::get))
+    (value, DECRYPTED_ROWS.with(std::cell::Cell::get))
 }
 
 /// Commitment and blinding end in a 16 bit index, leading bytes below the field modulus.
@@ -1352,7 +1357,7 @@ async fn wallet_snapshot_survives_a_same_slot_spend_and_change() {
             indexed_note(owner, &key, 50, 10),
         ];
         let open = |work: &mut PageWork<'_>| {
-            work.open(frame(2), initial);
+            work.record_utxos(frame(2), initial);
             terminal(work, 5);
         };
         commit_page(&store, &book, &seal, &keys, &open)
@@ -1404,7 +1409,7 @@ async fn wallet_snapshot_survives_a_same_slot_spend_and_change() {
         let change = indexed_note(owner, &key, 0, 9);
 
         let spend = |work: &mut PageWork<'_>| {
-            work.open(frame(4), [change]);
+            work.record_utxos(frame(4), [change]);
             work.observe(real(nullifier_of(spent, &key), frame(4), 0));
             terminal(work, 5);
         };
@@ -1454,18 +1459,18 @@ async fn a_snapshot_of_another_ring_continues_no_read() {
     let other_ring = Address::new_from_array([9; 32]);
     {
         let store = Store::in_memory().await.expect("store");
-        let other_seal = NoteSeal::derive(
+        let other_cipher = ProjectionCipher::derive(
             &spr_keypair::X25519Keypair::from_bytes(&[0x41; 32]),
             other_ring,
         )
-        .expect("seal");
+        .expect("cipher");
         let book = indexed_store(&store);
         let other = AuditStore::new(
             other_ring,
             Backing::Database {
                 store: store.clone(),
                 ring: other_ring,
-                seal: Box::new(other_seal),
+                cipher: Box::new(other_cipher),
                 capacity: MAX_CACHED_ENTRIES,
             },
         );
@@ -1478,7 +1483,7 @@ async fn a_snapshot_of_another_ring_continues_no_read() {
             indexed_note(owner, &key, 50, 10),
         ];
         let open = |work: &mut PageWork<'_>| {
-            work.open(frame(2), notes);
+            work.record_utxos(frame(2), notes);
             terminal(work, 5);
         };
         commit_page(&store, &book, &seal(), &keys, &open)
@@ -1522,7 +1527,7 @@ async fn a_wallet_read_and_a_page_commit_complete_on_one_connection() {
         indexed_note(owner, &key, 50, 10),
     ];
     let open = |work: &mut PageWork<'_>| {
-        work.open(frame(2), notes);
+        work.record_utxos(frame(2), notes);
         terminal(work, 5);
     };
     commit_page(&store, &book, &seal, &keys, &open)
@@ -1568,7 +1573,7 @@ async fn paged_wallet_read(store: Store) {
         .map(|index| indexed_note(owner, &secret(7), index, 10))
         .collect();
     let history: PageScript<'_> = Box::new(|work| {
-        work.open(frame(2), created.iter().copied());
+        work.record_utxos(frame(2), created.iter().copied());
         terminal(work, 3);
     });
     commit_page(&store, &book, &seal, &keys, history.as_ref())
@@ -1611,7 +1616,7 @@ async fn a_wallet_read_never_pairs_rows_with_a_mirror_that_moved_past_them() {
     let book = indexed_store(&store);
     let seal = seal();
     let open: PageScript<'_> = Box::new(|work| {
-        work.open(frame(2), [created]);
+        work.record_utxos(frame(2), [created]);
         terminal(work, 3);
     });
     commit_page(&store, &book, &seal, &keys, open.as_ref())
@@ -1624,7 +1629,7 @@ async fn a_wallet_read_never_pairs_rows_with_a_mirror_that_moved_past_them() {
     work.observe(real(nullifier_of(&created, &secret(7)), frame(4), 0));
     terminal(&mut work, 5);
     book.commit(work.finish().await.expect("spend page"));
-    assert_eq!(book.read_book().history_through(), 5);
+    assert_eq!(book.read_spends().history_through(), 5);
     let read = book.wallet_status(query(owner)).await.expect("status");
     assert_eq!(
         read.history_through, 3,
@@ -1643,11 +1648,11 @@ async fn stale_follower_read(store: Store) {
     let seal = seal();
     let pages: [PageScript<'_>; 3] = [
         Box::new(|work| {
-            work.open(frame(2), [input]);
+            work.record_utxos(frame(2), [input]);
             terminal(work, 3);
         }),
         Box::new(|work| {
-            work.open(frame(4), [change]);
+            work.record_utxos(frame(4), [change]);
             work.observe(real(nullifier_of(&input, &secret(8)), frame(4), 0));
             terminal(work, 5);
         }),
@@ -1659,7 +1664,7 @@ async fn stale_follower_read(store: Store) {
             .expect("page");
     }
     // The follower never reloaded, its mirror still holds slot zero.
-    assert_eq!(follower.read_book().history_through(), 0);
+    assert_eq!(follower.read_spends().history_through(), 0);
     let read = follower.wallet_status(query(owner)).await.expect("status");
     assert_eq!((read.history_through, balance(&read)), (6, 30));
     assert_eq!(read.notes[0].utxo_hash.0, change.commitment);
@@ -1670,13 +1675,13 @@ async fn a_late_owner_derives_in_bounded_steps_and_resumes_after_each_restart() 
     let database = Store::in_memory().await.expect("store");
     let seal = seal();
     let owner = wallet(1);
-    let count_notes = MAX_LATE_NOTES * 2 + 1;
-    let created: Vec<CreatedUtxo> = (0..count_notes)
+    let count_utxos = MAX_LATE_UTXOS * 2 + 1;
+    let created: Vec<CreatedUtxo> = (0..count_utxos)
         .map(|index| indexed_note(owner, &secret(7), index as u16, 1))
         .collect();
     let before = indexed_store(&database);
     commit_page(&database, &before, &seal, &Keys::none(), &|work| {
-        work.open(frame(5), created.iter().copied());
+        work.record_utxos(frame(5), created.iter().copied());
         terminal(work, 6);
     })
     .await
@@ -1685,7 +1690,7 @@ async fn a_late_owner_derives_in_bounded_steps_and_resumes_after_each_restart() 
     let writer = ProjectionWriter {
         db: database.connection(),
         ring: RING,
-        seal: &seal,
+        cipher: &seal,
         lease: LeaseClaim {
             db: database.connection(),
             ring: RING,
@@ -1708,11 +1713,11 @@ async fn a_late_owner_derives_in_bounded_steps_and_resumes_after_each_restart() 
     let keys = Keys::with(owner, 7);
     let derived = "SELECT COUNT(*) FROM finalized_notes WHERE nullifier_tag IS NOT NULL";
     // Each step is a fresh replica, it knows only the resume tag the last commit stored.
-    for expected in [MAX_LATE_NOTES, MAX_LATE_NOTES * 2, count_notes] {
+    for expected in [MAX_LATE_UTXOS, MAX_LATE_UTXOS * 2, count_utxos] {
         let restarted = indexed_store(&database);
         let pending = writer.pending_owners().await.expect("pending");
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].resume.is_some(), expected != MAX_LATE_NOTES);
+        assert_eq!(pending[0].resume.is_some(), expected != MAX_LATE_UTXOS);
         restarted.replace_late_owners(pending);
         let opener = |held: &HeldEnrollment| keys.open(held);
         let mut work = PageWork::new(&restarted, &opener);
@@ -1737,7 +1742,7 @@ async fn wallet_snapshot_capacity_release_and_restart_preserve_sessions() {
         let keys = Keys::with(owner, 7);
         let seal = seal();
         commit_page(&store, &book, &seal, &keys, &|work| {
-            work.open(
+            work.record_utxos(
                 frame(2),
                 [
                     indexed_note(owner, &key, 30, 10),
@@ -1851,7 +1856,7 @@ async fn wallet_snapshot_cleanup_keeps_capacity_until_all_rows_are_removed() {
             .map(|index| indexed_note(owner, &key, index.try_into().expect("note index"), 10))
             .collect();
         commit_page(&store, &book, &seal, &keys, &|work| {
-            work.open(frame(2), created.iter().copied());
+            work.record_utxos(frame(2), created.iter().copied());
             terminal(work, 5);
         })
         .await
@@ -1920,7 +1925,7 @@ async fn overlapping_wallet_snapshots_preserve_both_quotas_on_postgres() {
     let keys = Keys::with(owner, 7);
     let book = indexed_store(&coordinator);
     commit_page(&coordinator, &book, &seal(), &keys, &|work| {
-        work.open(
+        work.record_utxos(
             frame(2),
             [
                 indexed_note(owner, &key, 30_000, 10),
@@ -2057,7 +2062,7 @@ async fn coverage_pages_visit_all_faults_without_retaining_database_history() {
     commit_page(&database, &bounded, &seal, &keys, &history)
         .await
         .expect("history");
-    assert_eq!(bounded.read_book().first_unread, Some(frame(1)));
+    assert_eq!(bounded.read_spends().first_unread, Some(frame(1)));
     let loaded = LoadSpends {
         db: database.connection(),
         ring: RING,
@@ -2122,7 +2127,7 @@ async fn durable_repairs_select_due_frames_and_keep_only_one_batch() {
     })
     .await
     .expect("history");
-    let mut repairs = RepairBook::default();
+    let mut repairs = RepairQueueStore::default();
     let first = book.due_repairs(&mut repairs, NOW).await.expect("due");
     assert_eq!(first.len(), MAX_REPAIRED_FRAMES);
     assert_eq!(first[0], frame(1));
@@ -2142,7 +2147,7 @@ async fn durable_repairs_select_due_frames_and_keep_only_one_batch() {
     })
     .await
     .expect("repair");
-    assert_eq!(book.read_book().history_through(), 1);
+    assert_eq!(book.read_spends().history_through(), 1);
 }
 
 #[tokio::test]

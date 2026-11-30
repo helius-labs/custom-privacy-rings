@@ -1,4 +1,7 @@
-use std::thread;
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    thread,
+};
 
 use anyhow::{anyhow, ensure, Context as _, Result};
 use sha2::{Digest, Sha256};
@@ -12,13 +15,16 @@ use solana_signature::Signature;
 use solana_system_interface::instruction as system;
 use solana_transaction_error::TransactionError;
 use spr_client::{ClientError, Rpc};
-use zolana_operator_custody::CustodyError;
+use zolana_operator_custody::{signed_transaction, CustodyError};
 
 use super::{system_wallet, ProgramUpload, UploadBuffer, LOADER, SLOT_POLL};
 use crate::{
+    context::transaction_failure,
     submission::{OperatorTransaction, Operators},
     transaction_error, Context,
 };
+
+const UPLOAD_CONCURRENCY: usize = 8;
 
 struct Chunk<'a> {
     offset: usize,
@@ -79,7 +85,7 @@ impl UploadBuffer<'_> {
         let held = account
             .as_ref()
             .map_or(0, |account| account.lamports.min(rent));
-        let operators = Operators::solo(self.source.authority);
+        let operators = Operators::payer_only(self.source.authority);
         let payer = self.source.authority.address();
 
         let (blockhash, _) = ctx.rpc().get_latest_blockhash()?;
@@ -147,7 +153,7 @@ impl UploadBuffer<'_> {
             if self.contents(&account)?.is_some() {
                 let payer = self.source.authority.address();
                 let close = loader::close(&self.address, &payer, &payer, false);
-                ctx.send_operator(Operators::solo(self.source.authority), &[close])?;
+                ctx.send_operator(Operators::payer_only(self.source.authority), &[close])?;
                 println!("refunded {}", self.address);
                 return Ok(());
             }
@@ -158,33 +164,64 @@ impl UploadBuffer<'_> {
 
     /// One blockhash signs each write, a transient failure is retried until it expires.
     fn write_batch(&self, ctx: &Context, pending: &[Chunk<'_>]) -> Result<BatchEnd> {
-        let operators = Operators::solo(self.source.authority);
+        let authority = self.source.authority;
+        let operators = Operators::payer_only(authority);
         let (blockhash, last_valid_block_height) = ctx.rpc().get_latest_blockhash()?;
-        for chunk in pending {
-            let message = OperatorTransaction {
-                operators,
-                instructions: &[self.write(chunk)?],
-            }
-            .message(ctx, blockhash)?;
+        let messages: Vec<(usize, VersionedMessage)> = pending
+            .iter()
+            .map(|chunk| {
+                let message = OperatorTransaction {
+                    operators,
+                    instructions: &[self.write(chunk)?],
+                }
+                .message(ctx, blockhash)?;
+                Ok((chunk.offset, message))
+            })
+            .collect::<Result<_>>()?;
+        let rpc = ctx.rpc();
+        let runtime = ctx.zolana.runtime();
+        run_concurrent_writes(&messages, UPLOAD_CONCURRENCY, |(offset, message), stop| {
+            let mut signed = None;
             loop {
-                match Attempt::of(operators.land(ctx, &message)) {
-                    Attempt::Landed => break,
+                if stop.load(Ordering::Acquire) {
+                    return Ok(BatchEnd::Complete);
+                }
+                let prepared = match signed.take() {
+                    Some(transaction) => Ok(transaction),
+                    None => runtime.block_on(async {
+                        anyhow::Ok(signed_transaction(message, &[authority]).await?)
+                    }),
+                };
+                let sent = match prepared {
+                    Ok(transaction) => {
+                        let result = rpc
+                            .process_transaction(transaction.clone())
+                            .map_err(transaction_failure);
+                        signed = Some(transaction);
+                        result
+                    }
+                    Err(error) => Err(error),
+                };
+                match Attempt::from_send(sent) {
+                    Attempt::Landed => return Ok(BatchEnd::Complete),
                     Attempt::Refused(error) => {
                         return Err(error.context(format!(
-                            "write to buffer {} failed at byte {}",
-                            self.address, chunk.offset
+                            "write to buffer {} failed at byte {offset}",
+                            self.address
                         )))
                     }
                     Attempt::Transient(error) => {
-                        if ctx.rpc().get_block_height()? > last_valid_block_height {
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(BatchEnd::Complete);
+                        }
+                        if rpc.get_block_height()? > last_valid_block_height {
                             return Ok(BatchEnd::Expired(error));
                         }
                         thread::sleep(SLOT_POLL);
                     }
                 }
             }
-        }
-        Ok(BatchEnd::Complete)
+        })
     }
 
     /// A zero chunk stays unwritten, the loader allocates a zeroed buffer.
@@ -268,9 +305,77 @@ impl UploadCost {
     }
 }
 
+struct StopOnDrop<'a> {
+    stop: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn run_concurrent_writes<T: Sync>(
+    items: &[T],
+    concurrency: usize,
+    write_one: impl Fn(&T, &AtomicBool) -> Result<BatchEnd> + Sync,
+) -> Result<BatchEnd> {
+    let workers = items.len().min(concurrency.max(1));
+    if workers == 0 {
+        return Ok(BatchEnd::Complete);
+    }
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let outcomes: Vec<Result<BatchEnd>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut stop_guard = StopOnDrop {
+                        stop: &stop,
+                        armed: true,
+                    };
+                    while !stop.load(Ordering::Acquire) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            break;
+                        };
+                        match write_one(item, &stop) {
+                            Ok(BatchEnd::Complete) => {}
+                            Ok(BatchEnd::Expired(error)) => return Ok(BatchEnd::Expired(error)),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    stop_guard.armed = false;
+                    Ok(BatchEnd::Complete)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("upload worker panicked")))
+            })
+            .collect()
+    });
+    let mut expired = None;
+    for outcome in outcomes {
+        match outcome {
+            Err(error) => return Err(error),
+            Ok(BatchEnd::Expired(error)) if expired.is_none() => expired = Some(error),
+            Ok(BatchEnd::Complete | BatchEnd::Expired(_)) => {}
+        }
+    }
+    Ok(expired.map_or(BatchEnd::Complete, BatchEnd::Expired))
+}
+
 impl Attempt {
     /// A repeat of a confirmed write answers `AlreadyProcessed`.
-    fn of(sent: Result<Signature>) -> Self {
+    fn from_send(sent: Result<Signature>) -> Self {
         let Err(error) = sent else {
             return Self::Landed;
         };
@@ -306,7 +411,7 @@ mod tests {
         super::{ProgramBinary, ProgramFile},
         *,
     };
-    use crate::{context::transaction_failure, tests::transaction_error};
+    use crate::tests::transaction_error;
 
     const TAIL: usize = 10;
 
@@ -316,7 +421,7 @@ mod tests {
     }
 
     impl Upload {
-        fn of(bytes: Vec<u8>) -> Self {
+        fn from_bytes(bytes: Vec<u8>) -> Self {
             Self {
                 authority: Keypair::new(),
                 file: ProgramFile {
@@ -339,7 +444,7 @@ mod tests {
                 vec![5; TAIL],
             ]
             .concat();
-            Self::of(bytes)
+            Self::from_bytes(bytes)
         }
 
         fn buffer(&self) -> UploadBuffer<'_> {
@@ -367,7 +472,7 @@ mod tests {
     }
 
     fn chunk_len() -> usize {
-        let probe = Upload::of(vec![1; 2 * PACKET_DATA_SIZE]);
+        let probe = Upload::from_bytes(vec![1; 2 * PACKET_DATA_SIZE]);
         let buffer = probe.buffer();
         let pending = buffer.pending(None).expect("pending");
         pending[0].bytes.len()
@@ -500,7 +605,7 @@ mod tests {
             .expect("bound")
             .address
         };
-        let other = Upload::of(vec![1; TAIL]).file;
+        let other = Upload::from_bytes(vec![1; TAIL]).file;
         assert_eq!(bind([3; 32], &upload.file), upload.buffer().address);
         assert_ne!(bind([4; 32], &upload.file), upload.buffer().address);
         assert_ne!(bind([3; 32], &other), upload.buffer().address);
@@ -535,14 +640,17 @@ mod tests {
             Ok(Signature::default()),
             cluster(TransactionError::AlreadyProcessed),
         ] {
-            assert!(matches!(Attempt::of(landed), Attempt::Landed));
+            assert!(matches!(Attempt::from_send(landed), Attempt::Landed));
         }
         for transient in [
             cluster(TransactionError::BlockhashNotFound),
             Err(transaction_failure(ClientError::Rpc("reset".to_owned()))),
             custody(CustodyError::Service("throttled".into())),
         ] {
-            assert!(matches!(Attempt::of(transient), Attempt::Transient(_)));
+            assert!(matches!(
+                Attempt::from_send(transient),
+                Attempt::Transient(_)
+            ));
         }
         for refused in [
             cluster(TransactionError::InstructionError(
@@ -555,7 +663,72 @@ mod tests {
                 "reset".to_owned(),
             ))),
         ] {
-            assert!(matches!(Attempt::of(refused), Attempt::Refused(_)));
+            assert!(matches!(Attempt::from_send(refused), Attempt::Refused(_)));
         }
+    }
+
+    #[test]
+    fn concurrent_writes_bound_parallelism_and_stop_on_failure() {
+        let items: Vec<usize> = (0..24).collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        let outcome = run_concurrent_writes(&items, 4, |_, _| {
+            let current = active.fetch_add(1, Ordering::AcqRel) + 1;
+            peak.fetch_max(current, Ordering::AcqRel);
+            thread::sleep(std::time::Duration::from_millis(5));
+            active.fetch_sub(1, Ordering::AcqRel);
+            completed.fetch_add(1, Ordering::AcqRel);
+            Ok(BatchEnd::Complete)
+        })
+        .expect("complete");
+        assert!(matches!(outcome, BatchEnd::Complete));
+        assert_eq!(completed.load(Ordering::Acquire), items.len());
+        assert!(peak.load(Ordering::Acquire) <= 4);
+
+        let refused = run_concurrent_writes(&items, 4, |index, _| {
+            if *index == 1 {
+                return Err(anyhow!("refused chunk"));
+            }
+            if *index == 2 {
+                return Ok(BatchEnd::Expired(anyhow!("expired")));
+            }
+            Ok(BatchEnd::Complete)
+        });
+        assert!(refused.is_err());
+
+        let expired = run_concurrent_writes(&items, 4, |index, _| {
+            if *index == 0 {
+                return Ok(BatchEnd::Expired(anyhow!("expired")));
+            }
+            Ok(BatchEnd::Complete)
+        })
+        .expect("expired");
+        assert!(matches!(expired, BatchEnd::Expired(_)));
+    }
+
+    #[test]
+    fn concurrent_writes_stop_siblings_when_a_worker_panics() {
+        let items = [0usize, 1, 2, 3];
+        let saw_stop = AtomicBool::new(false);
+        let ran_tail = AtomicBool::new(false);
+        let outcome = run_concurrent_writes(&items, 2, |index, stop| {
+            if *index == 1 {
+                panic!("simulated worker panic");
+            }
+            if *index == 0 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+                saw_stop.store(stop.load(Ordering::Acquire), Ordering::Release);
+                return Ok(BatchEnd::Complete);
+            }
+            ran_tail.store(true, Ordering::Release);
+            Ok(BatchEnd::Complete)
+        });
+        assert!(saw_stop.load(Ordering::Acquire));
+        assert!(!ran_tail.load(Ordering::Acquire));
+        assert_eq!(refusal(outcome), "upload worker panicked");
     }
 }

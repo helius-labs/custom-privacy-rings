@@ -2,14 +2,14 @@
 
 use solana_address::Address;
 use spr_hasher::primitives::is_canonical_bn254_scalar_be;
-use spr_keypair::{NullifierKey, ShieldedAddress, X25519Pubkey};
+use spr_keypair::{ShieldedAddress, X25519Pubkey};
 use spr_transaction::{
     DeriveRequest, RingCodec, RingOpening, ShieldedKeys, ShieldedTransaction, WalletUtxo,
 };
-use zolana_ring_keys::ring_body_output;
-use zolana_ring_keys::SlotSecret;
-use zolana_ring_keys::{RingDeliveryRequest, RingKeys};
-use zolana_ring_transaction::{is_contributory, AnonymousOutput, OpenedBody, RingAssets};
+use zolana_ring_keys::{
+    ring_body_output, zero_nullifier_key, RingDeliveryRequest, RingKeys, SlotSecret,
+};
+use zolana_ring_transaction::{is_contributory, AnonymousOutput, DecryptedOutput, RingAssets};
 
 use crate::{exactly_one_each, is_zero_key, AnonymousError};
 
@@ -25,7 +25,7 @@ pub struct RingDeliveryContext {
 impl RingDeliveryContext {
     /// Photon omits an all-zero transfer salt.
     #[must_use]
-    pub fn of(tx: &ShieldedTransaction) -> Option<Self> {
+    pub fn from_transaction(tx: &ShieldedTransaction) -> Option<Self> {
         let context = Self {
             ring: tx.ring_program_id?,
             tx_viewing_pk: tx.tx_viewing_pk?,
@@ -53,7 +53,7 @@ pub(crate) fn assign_nullifiers<K: ShieldedKeys + ?Sized>(
         })
         .collect();
     let nullifiers = exactly_one_each(shielded_keys.derive(&requests)?, utxos.len())?;
-    let zero_secret = NullifierKey::from_secret([0; 31]);
+    let zero_secret = zero_nullifier_key();
     for (input, nullifier) in utxos.iter_mut().zip(nullifiers) {
         // A zero-key note spends under secret zero, never the wallet's.
         input.nullifier = if is_zero_key(input) {
@@ -88,12 +88,12 @@ pub(crate) struct OpenedSlot {
     pub slot_index: u32,
     pub viewing_pubkey: X25519Pubkey,
     pub secret: SlotSecret,
-    pub body: OpenedBody,
+    pub body: DecryptedOutput,
 }
 
 impl OpenedSlot {
     fn opening(self) -> RingOpening {
-        let (OpenedBody::Note(note) | OpenedBody::UnknownMint(note)) = self.body;
+        let (DecryptedOutput::Note(note) | DecryptedOutput::UnknownMint(note)) = self.body;
         RingOpening {
             slot_index: self.slot_index,
             nullifier_pubkey: note.nullifier_pk,
@@ -130,7 +130,7 @@ impl<K: ShieldedKeys + RingKeys + ?Sized> RingNoteCodec<'_, K> {
         event: &ShieldedTransaction,
         viewing_keys: &[X25519Pubkey],
     ) -> Result<Vec<OpenedSlot>, AnonymousError> {
-        let Some(context) = RingDeliveryContext::of(event) else {
+        let Some(context) = RingDeliveryContext::from_transaction(event) else {
             return Ok(Vec::new());
         };
         let address = self.keys.address()?;
@@ -190,14 +190,15 @@ fn open_recipient_candidate(
     address: &ShieldedAddress,
     assets: &RingAssets,
     candidate: &RingDeliveredCandidate<'_>,
-) -> Result<Option<OpenedBody>, AnonymousError> {
+) -> Result<Option<DecryptedOutput>, AnonymousError> {
     let tx = candidate.tx;
     let Some(slot) = tx.output_slots.get(candidate.slot_index as usize) else {
         return Ok(None);
     };
-    let (Some((ciphertext, _)), Some(context)) =
-        (ring_body_output(&slot.payload), RingDeliveryContext::of(tx))
-    else {
+    let (Some((ciphertext, _)), Some(context)) = (
+        ring_body_output(&slot.payload),
+        RingDeliveryContext::from_transaction(tx),
+    ) else {
         return Ok(None);
     };
     Ok(AnonymousOutput {
@@ -207,6 +208,6 @@ fn open_recipient_candidate(
         tree_id: slot.output_context.tree_id,
         assets,
     }
-    .open(ciphertext, &candidate.slot_secret)
+    .decrypt(ciphertext, &candidate.slot_secret)
     .unwrap_or(None))
 }

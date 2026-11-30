@@ -14,7 +14,7 @@ use thiserror::Error;
 use zolana_ring_client::rpc::{CoSignTransactionResponse, RelayId};
 use zolana_ring_policy::Member;
 
-pub use ring_cosigner::cosign::{AssetFlow, CoSignFlows, OwnerFlow, Ticket};
+pub use ring_cosigner::cosign::{AssetFlow, CoSignFlows, OwnerFlow, RequestDigest};
 use ring_service_core::sql;
 use zolana_operator_custody::CollectedSignature;
 
@@ -40,7 +40,7 @@ pub(crate) struct RelayRevision(u64);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
 pub(crate) enum RelayState {
-    AwaitingSignature(Awaiting),
+    AwaitingSignature(PendingSignatureRelay),
     /// Stored before its first send, a restart resends the same transaction.
     Sent(SentAttempt),
     Confirmed {
@@ -61,7 +61,7 @@ pub(crate) enum RelayState {
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Awaiting {
+pub(crate) struct PendingSignatureRelay {
     #[serde_as(as = "Vec<SignatureEntry>")]
     pub signatures: Vec<CollectedSignature>,
     #[serde_as(as = "Vec<DisplayFromStr>")]
@@ -93,16 +93,16 @@ pub(crate) struct PendingCoSign {
 
 /// Made only once every wallet signer signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Closing {
+pub(crate) struct FinalizingRelay {
     pub co_signature: Option<CollectedSignature>,
     pub fee_payer: CollectedSignature,
 }
 
 pub(crate) enum RelayEvent {
-    /// The last awaited one carries the closing signatures.
+    /// The last awaited one carries the finalizing signatures.
     Signed {
         signature: CollectedSignature,
-        closing: Option<Box<Closing>>,
+        finalizing: Option<Box<FinalizingRelay>>,
     },
     Landed {
         slot: u64,
@@ -122,7 +122,7 @@ pub(crate) enum RelayEvent {
 pub(crate) enum SignerAdmission {
     /// The signer signed already, the same submission changes nothing.
     Collected,
-    /// `last` once no other wallet signer is awaited, the signature then closes the relay.
+    /// `last` once no other wallet signer is awaited, the signature then finalizes the relay.
     Awaited { last: bool },
 }
 
@@ -138,8 +138,8 @@ pub(crate) enum Transition {
 pub(crate) enum TransitionError {
     #[error("the relay awaits no signature from the signer")]
     UnexpectedSigner,
-    #[error("the closing signatures do not match the awaited signers")]
-    Closing,
+    #[error("the finalizing signatures do not match the awaited signers")]
+    Finalizing,
     #[error("the relay was never sent")]
     Unsent,
 }
@@ -196,7 +196,7 @@ impl RelayRevision {
 
 impl RelayRecord {
     /// `None` until the co-signer signed, bound to the required signer the co-signature verifies under.
-    pub(crate) fn ticket(&self) -> Option<Ticket> {
+    pub(crate) fn request_digest(&self) -> Option<RequestDigest> {
         let co_signature = self.state.co_signature()?;
         let bytes = self.message.serialize();
         let required = usize::from(self.message.header().num_required_signatures);
@@ -205,17 +205,20 @@ impl RelayRecord {
             .iter()
             .take(required)
             .find(|signer| co_signature.verify(signer.as_ref(), &bytes))
-            .map(|signer| Ticket::of(signer, &self.message))
+            .map(|signer| RequestDigest::compute(signer, &self.message))
     }
 }
 
 impl RelayState {
-    /// A relay awaiting no wallet signer goes to `Sent`, only with the closing signatures.
-    pub fn open(awaiting: Awaiting, closing: Option<Closing>) -> Result<Self, TransitionError> {
-        match (awaiting.awaiting.is_empty(), closing) {
-            (true, Some(closing)) => Ok(Self::Sent(awaiting.close(closing))),
-            (false, None) => Ok(Self::AwaitingSignature(awaiting)),
-            _ => Err(TransitionError::Closing),
+    /// A relay awaiting no wallet signer goes to `Sent`, only with the finalizing signatures.
+    pub(crate) fn from_pending(
+        pending: PendingSignatureRelay,
+        finalizing: Option<FinalizingRelay>,
+    ) -> Result<Self, TransitionError> {
+        match (pending.awaiting.is_empty(), finalizing) {
+            (true, Some(finalizing)) => Ok(Self::Sent(pending.finalize(finalizing))),
+            (false, None) => Ok(Self::AwaitingSignature(pending)),
+            _ => Err(TransitionError::Finalizing),
         }
     }
 
@@ -223,16 +226,22 @@ impl RelayState {
     pub(crate) fn apply(&self, event: RelayEvent) -> Result<Transition, TransitionError> {
         let next = match (self, event) {
             (Self::Confirmed { .. } | Self::Failed { .. }, _) => return Ok(Transition::Unchanged),
-            (Self::AwaitingSignature(awaiting), RelayEvent::Signed { signature, closing }) => {
-                if awaiting.admit(signature.signer)? == SignerAdmission::Collected {
+            (
+                Self::AwaitingSignature(pending),
+                RelayEvent::Signed {
+                    signature,
+                    finalizing,
+                },
+            ) => {
+                if pending.check_signer(signature.signer)? == SignerAdmission::Collected {
                     return Ok(Transition::Unchanged);
                 }
-                let mut signed = awaiting.clone();
+                let mut signed = pending.clone();
                 signed
                     .awaiting
                     .retain(|awaited| *awaited != signature.signer);
                 signed.signatures.push(signature);
-                Self::open(signed, closing.map(|closing| *closing))?
+                Self::from_pending(signed, finalizing.map(|finalizing| *finalizing))?
             }
             (Self::Sent(_), RelayEvent::Signed { .. }) => return Ok(Transition::Unchanged),
             (Self::Sent(sent), RelayEvent::Landed { slot }) => Self::Confirmed {
@@ -279,8 +288,8 @@ impl RelayState {
     }
 }
 
-impl Awaiting {
-    pub(crate) fn admit(&self, signer: Address) -> Result<SignerAdmission, TransitionError> {
+impl PendingSignatureRelay {
+    pub(crate) fn check_signer(&self, signer: Address) -> Result<SignerAdmission, TransitionError> {
         if self
             .signatures
             .iter()
@@ -296,11 +305,11 @@ impl Awaiting {
         })
     }
 
-    fn close(self, closing: Closing) -> SentAttempt {
-        let Closing {
+    fn finalize(self, finalizing: FinalizingRelay) -> SentAttempt {
+        let FinalizingRelay {
             co_signature,
             fee_payer,
-        } = closing;
+        } = finalizing;
         SentAttempt {
             signature: fee_payer.signature,
             signatures: self
@@ -315,7 +324,7 @@ impl Awaiting {
 }
 
 impl RelayPhase {
-    pub(crate) fn of_status(status: &str) -> Result<Self, DbErr> {
+    pub(crate) fn from_status(status: &str) -> Result<Self, DbErr> {
         match status {
             CONFIRMED => Ok(Self::Confirmed),
             FAILED => Ok(Self::Failed),
@@ -551,7 +560,7 @@ fn relay_state(stored: StoredState) -> Result<RelayState, DbErr> {
             signatures,
             awaiting,
             co_sign,
-        } => RelayState::AwaitingSignature(Awaiting {
+        } => RelayState::AwaitingSignature(PendingSignatureRelay {
             signatures,
             awaiting,
             co_sign: co_sign.map(pending_co_sign).transpose()?,
@@ -622,25 +631,25 @@ mod tests {
         }
     }
 
-    fn closing() -> Closing {
-        Closing {
+    fn finalizing() -> FinalizingRelay {
+        FinalizingRelay {
             co_signature: None,
             fee_payer: collected(FEE_PAYER, 9),
         }
     }
 
     fn awaiting(signers: &[Address]) -> RelayState {
-        RelayState::AwaitingSignature(Awaiting {
+        RelayState::AwaitingSignature(PendingSignatureRelay {
             signatures: Vec::new(),
             awaiting: signers.to_vec(),
             co_sign: None,
         })
     }
 
-    fn signed(signer: Address, closing: Option<Closing>) -> RelayEvent {
+    fn signed(signer: Address, finalizing: Option<FinalizingRelay>) -> RelayEvent {
         RelayEvent::Signed {
             signature: collected(signer, 1),
-            closing: closing.map(Box::new),
+            finalizing: finalizing.map(Box::new),
         }
     }
 
@@ -648,16 +657,19 @@ mod tests {
     fn the_last_awaited_signature_sends_only_with_the_closing_signatures() {
         let state = awaiting(&[SIGNER]);
 
-        let sent = state.apply(signed(SIGNER, Some(closing())));
+        let sent = state.apply(signed(SIGNER, Some(finalizing())));
         let unclosed = state.apply(signed(SIGNER, None));
-        let stranger = state.apply(signed(FEE_PAYER, Some(closing())));
+        let stranger = state.apply(signed(FEE_PAYER, Some(finalizing())));
 
         let Ok(Transition::Next(RelayState::Sent(sent))) = sent else {
             panic!("the last signature sends the relay, got {sent:?}");
         };
-        assert_eq!(sent.signature, closing().fee_payer.signature);
-        assert_eq!(sent.signatures, [collected(SIGNER, 1), closing().fee_payer]);
-        assert_eq!(unclosed, Err(TransitionError::Closing));
+        assert_eq!(sent.signature, finalizing().fee_payer.signature);
+        assert_eq!(
+            sent.signatures,
+            [collected(SIGNER, 1), finalizing().fee_payer]
+        );
+        assert_eq!(unclosed, Err(TransitionError::Finalizing));
         assert_eq!(stranger, Err(TransitionError::UnexpectedSigner));
     }
 
@@ -758,22 +770,22 @@ mod tests {
                 co_signature,
             }))
         };
-        let co_signed = Some(Ticket::of(&co_signer.pubkey(), &message));
+        let co_signed = Some(RequestDigest::compute(&co_signer.pubkey(), &message));
 
-        assert_eq!(record(awaiting(&[wallet.pubkey()])).ticket(), None);
-        assert_eq!(sent(None).ticket(), None);
-        assert_eq!(sent(Some(&co_signer)).ticket(), co_signed);
+        assert_eq!(record(awaiting(&[wallet.pubkey()])).request_digest(), None);
+        assert_eq!(sent(None).request_digest(), None);
+        assert_eq!(sent(Some(&co_signer)).request_digest(), co_signed);
         assert_eq!(
-            sent(Some(&wallet)).ticket(),
-            Some(Ticket::of(&wallet.pubkey(), &message))
+            sent(Some(&wallet)).request_digest(),
+            Some(RequestDigest::compute(&wallet.pubkey(), &message))
         );
-        assert_eq!(sent(Some(&stranger)).ticket(), None);
-        assert_eq!(sent(Some(&unsigned)).ticket(), None);
+        assert_eq!(sent(Some(&stranger)).request_digest(), None);
+        assert_eq!(sent(Some(&unsigned)).request_digest(), None);
         let failed = record(RelayState::Failed {
             reason: "expired".to_owned(),
             co_signature: Some(co_signer.sign_message(&message.serialize())),
         });
-        assert_eq!(failed.ticket(), co_signed);
+        assert_eq!(failed.request_digest(), co_signed);
     }
 
     /// Deposit legs sum past `u64::MAX`, the stored amounts read back exact.
@@ -790,7 +802,7 @@ mod tests {
         )
         .expect("message");
         let past_u64 = u128::from(u64::MAX) + 2;
-        let state = RelayState::AwaitingSignature(Awaiting {
+        let state = RelayState::AwaitingSignature(PendingSignatureRelay {
             signatures: Vec::new(),
             awaiting: vec![SIGNER],
             co_sign: Some(PendingCoSign {
@@ -822,7 +834,7 @@ mod tests {
     }
 
     fn co_signed(owner: Member) -> RelayState {
-        RelayState::AwaitingSignature(Awaiting {
+        RelayState::AwaitingSignature(PendingSignatureRelay {
             signatures: Vec::new(),
             awaiting: vec![SIGNER],
             co_sign: Some(PendingCoSign {

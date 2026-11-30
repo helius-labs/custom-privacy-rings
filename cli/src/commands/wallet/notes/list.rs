@@ -85,7 +85,7 @@ pub fn run(ctx: &Context, command: ListCommand) -> Result<()> {
         } => {
             let source = match curator.filter(|_| !own) {
                 Some(curator) => {
-                    let curator = Catalogue::load(ctx.catalogue.as_deref())?
+                    let curator = Catalogue::load(ctx.catalog.as_deref())?
                         .resolve(ctx.config.target, &curator)?;
                     check_curator(ctx, curator, list_id.id())?;
                     SourceOwner::Curator(policy::curator_records(ctx, curator)?)
@@ -557,7 +557,7 @@ fn set_source(ctx: &Context, list_id: ListId, source: SourceOwner) -> Result<()>
             update: PolicyUpdate::Source { list_id, source },
         }
         .instruction()?;
-        ctx.send_operator(Operators::solo(authority.as_ref()), &[point])?;
+        ctx.send_operator(Operators::payer_only(authority.as_ref()), &[point])?;
         "created"
     };
     let registry = policy::pinned(ctx)?

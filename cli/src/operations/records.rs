@@ -24,7 +24,7 @@ pub(crate) fn read<R: BlockingRpc, I: BlockingIndexer + RingIndexer>(
     records: MemberRecords<'_>,
 ) -> Result<Vec<MemberOpeningRead>> {
     let label = format!("the member records of {}", records.ring.program_id());
-    patiently(label, || zolana.block_on(records.read(zolana.as_async())))
+    retry_while_lagging(label, || zolana.block_on(records.read(zolana.as_async())))
 }
 
 pub(crate) fn read_one<R: BlockingRpc, I: BlockingIndexer + RingIndexer>(
@@ -57,7 +57,7 @@ pub(crate) fn read_curator<R: BlockingRpc, I: BlockingIndexer + RingIndexer>(
 }
 
 /// Read again under the newest root while the projection lags the chain.
-pub fn patiently<T>(
+pub fn retry_while_lagging<T>(
     label: impl Display,
     mut read: impl FnMut() -> Result<T, RingError>,
 ) -> Result<T> {
@@ -74,7 +74,7 @@ pub(crate) fn mint_policies(
     ctx: &Context,
 ) -> Result<std::collections::BTreeMap<[u8; 32], zolana_ring_policy::MintPolicy>> {
     let label = format!("the mint policies of {}", ctx.ring.program_id());
-    patiently(label, || read_mint_policies(ctx))
+    retry_while_lagging(label, || read_mint_policies(ctx))
 }
 
 fn read_mint_policies(

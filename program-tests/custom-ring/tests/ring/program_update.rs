@@ -9,6 +9,7 @@ use ring_writer::record_update::MAX_LIMIT_WINDOW_SLOTS;
 use solana_message::VersionedMessage;
 use solana_signer::null_signer::NullSigner;
 use solana_transaction::versioned::VersionedTransaction;
+use spr_keypair::NullifierKey;
 use spr_program::{
     hasher::{data_hash, DataHasher},
     proof::compressed_proof,
@@ -21,7 +22,7 @@ use zk_ring_program::{
     client::{owner, ProvenInstruction},
 };
 use zolana_ring_client::{
-    rpc::CoSignTransactionRequest, ApplicationData, ApprovalEncode, NoteData, ProgramCommitment,
+    rpc::CoSignTransactionRequest, ApplicationData, ApprovalEncode, ProgramCommitment, UtxoData,
 };
 use zolana_ring_policy::AssetLimits;
 
@@ -79,7 +80,7 @@ impl ProgramStep<'_> {
             asset: Mint::SOL,
             amount,
             reply: None,
-            data: NoteData {
+            data: UtxoData {
                 ring_data_hash: None,
                 application,
             },
@@ -379,7 +380,7 @@ impl Updated {
 
         // 2. A wallet deposits to the program's PDA, the program then creates its counter.
         let keys = pda_keys(owner(&ring.program_id()).pda(), &env.recipient.keypair)?;
-        let zero_key = NullifierKey::from_secret([0; 31]);
+        let zero_key = zero_nullifier_key();
         let address = keys.address()?;
         let payer = &env.sender.keypair;
         let deposit = RingDeposit {

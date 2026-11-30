@@ -482,14 +482,14 @@ fn simple_rule(subject: SubjectName, source: SourceSpec) -> RuleSpec {
 fn require(subject: SubjectName, list: ListId) -> Result<RuleSpec> {
     Ok(simple_rule(
         subject,
-        SourceSpec::Require(ListName::of(list)?),
+        SourceSpec::Require(ListName::from_list_id(list)?),
     ))
 }
 
 fn forbid(subject: SubjectName, list: ListId) -> Result<RuleSpec> {
     Ok(simple_rule(
         subject,
-        SourceSpec::Forbid(ListName::of(list)?),
+        SourceSpec::Forbid(ListName::from_list_id(list)?),
     ))
 }
 
@@ -600,7 +600,7 @@ pub(crate) mod tests {
         assert_eq!(policy.rules[0].subject, SubjectName::Asset);
         assert_eq!(
             policy.rules[0].source,
-            SourceSpec::Require(ListName::of(ListId::Allow).unwrap())
+            SourceSpec::Require(ListName::from_list_id(ListId::Allow).unwrap())
         );
         assert!(policy
             .compile(Target::Devnet)
@@ -875,7 +875,7 @@ pub(crate) mod tests {
         assert_eq!(policy.rules[0].above, Some(7));
         assert_eq!(
             policy.rules[0].source,
-            SourceSpec::Require(ListName::of(ListId::Allow).unwrap())
+            SourceSpec::Require(ListName::from_list_id(ListId::Allow).unwrap())
         );
         policy.compile(Target::Localnet).expect("compiles");
     }
@@ -934,7 +934,7 @@ pub(crate) mod tests {
             Target::Localnet,
             vec![simple_rule(
                 SubjectName::OutputOwner,
-                SourceSpec::Forbid(ListName::of(ListId::Block).unwrap()),
+                SourceSpec::Forbid(ListName::from_list_id(ListId::Block).unwrap()),
             )],
         );
         assert_eq!(spec.rules.len(), 1);
@@ -944,11 +944,11 @@ pub(crate) mod tests {
             vec![
                 simple_rule(
                     SubjectName::Sender,
-                    SourceSpec::Forbid(ListName::of(ListId::Frozen).unwrap()),
+                    SourceSpec::Forbid(ListName::from_list_id(ListId::Frozen).unwrap()),
                 ),
                 simple_rule(
                     SubjectName::Asset,
-                    SourceSpec::Forbid(ListName::of(ListId::Block).unwrap()),
+                    SourceSpec::Forbid(ListName::from_list_id(ListId::Block).unwrap()),
                 ),
             ],
         );

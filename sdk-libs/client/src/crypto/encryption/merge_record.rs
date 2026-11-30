@@ -15,10 +15,10 @@ use zolana_ring_keys::MERGE_OUTPUT_LABEL;
 use zolana_ring_keys::MERGE_RECORD_LABEL;
 use zolana_ring_keys::{symmetric_apply_audit, RingStream};
 
-use super::{opening_secret, sealing_secret, Result};
+use super::{decryption_secret, encryption_secret, Result};
 use crate::AuditError;
 
-pub struct MergeRecordSeal {
+pub struct MergeRecordEncryptor {
     pub record: MergeRecord,
     /// The merged owner's viewing key `V`.
     pub recipient: X25519Pubkey,
@@ -26,40 +26,40 @@ pub struct MergeRecordSeal {
 }
 
 /// The ephemeral secret is the merge proof's witness.
-pub struct SealedMergeOpening {
+pub struct EncryptedMergeOpening {
     pub eph_pk: X25519Pubkey,
     pub envelope: [u8; MERGE_ENVELOPE_LEN],
     pub record: [u8; MERGE_RECORD_LEN],
     pub ephemeral_sk: Zeroizing<[u8; 32]>,
 }
 
-impl MergeRecordSeal {
+impl MergeRecordEncryptor {
     /// A reused ephemeral key repeats both streams under another record.
-    pub fn seal(self, auditor_pk: &X25519Pubkey) -> Result<SealedMergeOpening> {
-        self.seal_with(X25519Keypair::new(), auditor_pk)
+    pub fn encrypt(self, auditor_pk: &X25519Pubkey) -> Result<EncryptedMergeOpening> {
+        self.encrypt_with(X25519Keypair::new(), auditor_pk)
     }
 
     /// Vectors only.
     #[doc(hidden)]
-    pub fn seal_with(
+    pub fn encrypt_with(
         self,
         ephemeral: X25519Keypair,
         auditor_pk: &X25519Pubkey,
-    ) -> Result<SealedMergeOpening> {
+    ) -> Result<EncryptedMergeOpening> {
         let mut envelope = MergeEnvelope {
             eph_sk: *ephemeral.secret_bytes(),
             recipient_u: self.recipient.u(),
         }
         .encode();
         RingStream::new(
-            &*sealing_secret(&ephemeral, auditor_pk)?,
+            &*encryption_secret(&ephemeral, auditor_pk)?,
             MERGE_RECORD_LABEL,
         )?
         .apply_at(STREAM_FIRST_COUNTER, &mut envelope);
         let secret = record_secret(&ephemeral, &self.recipient, &self.first_nullifier)?;
         let mut record = self.record.encode();
         symmetric_apply_audit(secret.as_bytes(), MERGE_OUTPUT_LABEL, &mut record)?;
-        Ok(SealedMergeOpening {
+        Ok(EncryptedMergeOpening {
             eph_pk: ephemeral.pubkey(),
             envelope,
             record,
@@ -69,30 +69,31 @@ impl MergeRecordSeal {
 }
 
 /// The auditor's read, unauthenticated, the caller rebuilds the output from the record.
-pub fn open_merge_record(
+pub fn decrypt_merge_record(
     auditor: &X25519Keypair,
-    sealed: &SealedMergeCiphertexts<'_>,
+    encrypted: &EncryptedMergeCiphertexts<'_>,
 ) -> Result<MergeRecord> {
-    let mut envelope = Zeroizing::new(*sealed.envelope);
+    let mut envelope = Zeroizing::new(*encrypted.envelope);
     RingStream::new(
-        &*opening_secret(auditor, sealed.eph_pk)?,
+        &*decryption_secret(auditor, encrypted.eph_pk)?,
         MERGE_RECORD_LABEL,
     )?
     .apply_at(STREAM_FIRST_COUNTER, &mut *envelope);
-    let mut opened = MergeEnvelope::decode(&*envelope).map_err(|_| AuditError::DisclosureField)?;
-    let ephemeral = X25519Keypair::from_bytes(&opened.eph_sk);
-    opened.eph_sk.zeroize();
+    let mut decrypted =
+        MergeEnvelope::decode(&*envelope).map_err(|_| AuditError::DisclosureField)?;
+    let ephemeral = X25519Keypair::from_bytes(&decrypted.eph_sk);
+    decrypted.eph_sk.zeroize();
     // The proof derives the published key from the sealed secret, another secret is no seal of it.
-    if ephemeral.pubkey() != *sealed.eph_pk {
+    if ephemeral.pubkey() != *encrypted.eph_pk {
         return Err(AuditError::DisclosureField);
     }
-    let recipient = X25519Pubkey::from_u(opened.recipient_u)?;
-    let secret = record_secret(&ephemeral, &recipient, sealed.first_nullifier)?;
-    open_record(&secret, sealed.record)
+    let recipient = X25519Pubkey::from_u(decrypted.recipient_u)?;
+    let secret = record_secret(&ephemeral, &recipient, encrypted.first_nullifier)?;
+    decrypt_record(&secret, encrypted.record)
 }
 
 #[derive(Clone, Copy)]
-pub struct SealedMergeCiphertexts<'a> {
+pub struct EncryptedMergeCiphertexts<'a> {
     pub eph_pk: &'a X25519Pubkey,
     pub envelope: &'a [u8; MERGE_ENVELOPE_LEN],
     pub record: &'a [u8; MERGE_RECORD_LEN],
@@ -117,7 +118,7 @@ fn record_secret(
     .secret()?)
 }
 
-fn open_record(secret: &SlotSecret, ciphertext: &[u8; MERGE_RECORD_LEN]) -> Result<MergeRecord> {
+fn decrypt_record(secret: &SlotSecret, ciphertext: &[u8; MERGE_RECORD_LEN]) -> Result<MergeRecord> {
     let mut plaintext = Zeroizing::new(*ciphertext);
     symmetric_apply_audit(secret.as_bytes(), MERGE_OUTPUT_LABEL, &mut *plaintext)?;
     MergeRecord::decode(&*plaintext).map_err(|_| AuditError::DisclosureField)
@@ -153,9 +154,9 @@ mod tests {
             let envelope = array(&case["envelope_ciphertext"]);
             let record = array(&case["ciphertext"]);
             let first_nullifier = first_nullifier(case);
-            let opened = open_merge_record(
+            let decrypted = decrypt_merge_record(
                 &auditor,
-                &SealedMergeCiphertexts {
+                &EncryptedMergeCiphertexts {
                     eph_pk: &eph_pk,
                     envelope: &envelope,
                     record: &record,
@@ -163,19 +164,19 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(opened.encode().to_vec(), hex_bytes(&case["record"]));
+            assert_eq!(decrypted.encode().to_vec(), hex_bytes(&case["record"]));
             let ephemeral = X25519Keypair::from_bytes(&array(&case["request"]["ephSk"]));
             let recipient = X25519Pubkey::from_u(array(&case["request"]["recipientKey"])).unwrap();
-            let sealed = MergeRecordSeal {
-                record: opened,
+            let encrypted = MergeRecordEncryptor {
+                record: decrypted,
                 recipient,
                 first_nullifier,
             }
-            .seal_with(ephemeral, &auditor.pubkey())
+            .encrypt_with(ephemeral, &auditor.pubkey())
             .unwrap();
-            assert_eq!((sealed.envelope, sealed.record), (envelope, record));
-            assert_eq!(sealed.eph_pk, eph_pk);
-            let blinding = MergeSeed::from_bytes(opened.seed)
+            assert_eq!((encrypted.envelope, encrypted.record), (envelope, record));
+            assert_eq!(encrypted.eph_pk, eph_pk);
+            let blinding = MergeSeed::from_bytes(decrypted.seed)
                 .unwrap()
                 .output_blinding(&first_nullifier)
                 .unwrap();
@@ -194,16 +195,16 @@ mod tests {
         let first_nullifier = first_nullifier(case);
         let record = hex_bytes(&case["record"]);
         let read = |auditor: &X25519Keypair, ciphertext: &[u8; MERGE_RECORD_LEN]| {
-            open_merge_record(
+            decrypt_merge_record(
                 auditor,
-                &SealedMergeCiphertexts {
+                &EncryptedMergeCiphertexts {
                     eph_pk: &eph_pk,
                     envelope: &envelope,
                     record: ciphertext,
                     first_nullifier: &first_nullifier,
                 },
             )
-            .map(|opened| opened.encode().to_vec())
+            .map(|decrypted| decrypted.encode().to_vec())
         };
         assert!(read(&X25519Keypair::new(), &ciphertext).unwrap_or_default() != record);
         ciphertext[100] ^= 1;

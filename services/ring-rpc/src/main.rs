@@ -9,7 +9,7 @@ use ring_relay::managed_merge::MANAGED_MERGE_INTERVAL;
 use ring_relay::relay_reservations::RelayBudget;
 use ring_relay::relay_services::RelayServicesInit;
 use ring_relay::role_pins::RolePins;
-use ring_service_core::database::{ServiceStore, Store, STORE_CONNECTIONS};
+use ring_service_core::database::{ServiceStore, Store};
 use ring_service_core::keys::KeySource;
 use ring_service_core::origins::OriginPolicy;
 use ring_service_core::upstream::{TransactionSource, Upstreams};
@@ -99,7 +99,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     };
     let store = match &args.store_url {
         Some(url) => {
-            let store = Store::open(url, STORE_CONNECTIONS)
+            let store = Store::open(url, args.store_max_connections(url))
                 .await
                 .context("opening the service store")?;
             ServiceStore::Durable(match &args.replica_id {

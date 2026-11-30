@@ -323,25 +323,29 @@ impl NodeKey {
 impl<C: ConnectionTrait> Nodes<'_, C> {
     async fn read(&self, keys: &BTreeSet<NodeKey>) -> Result<BTreeMap<NodeKey, Amounts>, DbErr> {
         let keys: Vec<_> = keys.iter().copied().collect();
+        let rows = sql::Chunks::new(&keys)
+            .with_size(NODE_BATCH)
+            .query_all(self.conn, |batch| {
+                let mut values = Vec::new();
+                let mut conditions = Vec::new();
+                for key in batch {
+                    let start = values.len() + 1;
+                    conditions.push(format!(
+                        "(ring=${start} AND asset=${} AND epoch=${} AND scope_kind=${} AND owner=${} AND node=${})",
+                        start + 1, start + 2, start + 3, start + 4, start + 5
+                    ));
+                    values.extend(key.values()?);
+                }
+                let sql = format!(
+                    "SELECT ring,asset,epoch,scope_kind,owner,node,outflow,deposited,withdrawn,exiting FROM cosign_totals WHERE {}",
+                    conditions.join(" OR ")
+                );
+                Ok(sql::Query::new(sql, values))
+            })
+            .await?;
         let mut nodes = BTreeMap::new();
-        for batch in keys.chunks(NODE_BATCH) {
-            let mut values = Vec::new();
-            let mut conditions = Vec::new();
-            for key in batch {
-                let start = values.len() + 1;
-                conditions.push(format!(
-                    "(ring=${start} AND asset=${} AND epoch=${} AND scope_kind=${} AND owner=${} AND node=${})",
-                    start + 1, start + 2, start + 3, start + 4, start + 5
-                ));
-                values.extend(key.values()?);
-            }
-            let sql = format!(
-                "SELECT ring,asset,epoch,scope_kind,owner,node,outflow,deposited,withdrawn,exiting FROM cosign_totals WHERE {}",
-                conditions.join(" OR ")
-            );
-            for row in sql::Query::new(sql, values).all(self.conn).await? {
-                nodes.insert(NodeKey::read(&row)?, Amounts::read(&row)?);
-            }
+        for row in rows {
+            nodes.insert(NodeKey::read(&row)?, Amounts::read(&row)?);
         }
         Ok(nodes)
     }
@@ -350,21 +354,24 @@ impl<C: ConnectionTrait> Nodes<'_, C> {
 impl Nodes<'_, DatabaseTransaction> {
     async fn write(&self, nodes: BTreeMap<NodeKey, Amounts>) -> Result<(), DbErr> {
         let rows: Vec<_> = nodes.into_iter().collect();
-        for batch in rows.chunks(NODE_BATCH) {
-            let mut values = Vec::new();
-            let mut slots = Vec::new();
-            for (key, amount) in batch {
-                let start = values.len() + 1;
-                slots.push(format!("({})", placeholders(start, 10)));
-                values.extend(key.values()?);
-                values.extend(amount.values());
-            }
-            let sql = format!(
-                "INSERT INTO cosign_totals(ring,asset,epoch,scope_kind,owner,node,outflow,deposited,withdrawn,exiting) VALUES {} ON CONFLICT(ring,asset,epoch,scope_kind,owner,node) DO UPDATE SET outflow=excluded.outflow,deposited=excluded.deposited,withdrawn=excluded.withdrawn,exiting=excluded.exiting",
-                slots.join(",")
-            );
-            sql::Query::new(sql, values).execute(self.conn).await?;
-        }
+        sql::Chunks::new(&rows)
+            .with_size(NODE_BATCH)
+            .execute_all(self.conn, |batch| {
+                let mut values = Vec::new();
+                let mut slots = Vec::new();
+                for (key, amount) in batch {
+                    let start = values.len() + 1;
+                    slots.push(format!("({})", placeholders(start, 10)));
+                    values.extend(key.values()?);
+                    values.extend(amount.values());
+                }
+                let sql = format!(
+                    "INSERT INTO cosign_totals(ring,asset,epoch,scope_kind,owner,node,outflow,deposited,withdrawn,exiting) VALUES {} ON CONFLICT(ring,asset,epoch,scope_kind,owner,node) DO UPDATE SET outflow=excluded.outflow,deposited=excluded.deposited,withdrawn=excluded.withdrawn,exiting=excluded.exiting",
+                    slots.join(",")
+                );
+                Ok(sql::Query::new(sql, values))
+            })
+            .await?;
         Ok(())
     }
 }

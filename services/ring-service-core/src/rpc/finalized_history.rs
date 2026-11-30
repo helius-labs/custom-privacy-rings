@@ -39,8 +39,7 @@ use zolana_ring_client::{
 use crate::upstream::RingFrame;
 
 const SIGNATURE_PAGE_SIZE: usize = 1_000;
-/// Index size falls with a longer run, a page refetches up to a few runs past its limit.
-const RUN_LEN: usize = 100;
+const SEGMENT_LEN: usize = 100;
 
 #[derive(Default)]
 pub(crate) struct FinalizedHistory {
@@ -101,23 +100,23 @@ pub(crate) struct CanonicalOrigins {
 struct Snapshot {
     floor: Option<u64>,
     context: Context,
-    /// Directly above the newest run, absent when nothing was newer at the walk.
+    /// Directly above the newest segment, absent when nothing was newer at the walk.
     top: Option<PaginationToken>,
-    /// Oldest first, a run refetches from the oldest signature of the next newer run.
-    runs: Vec<Run>,
+    /// Oldest first, each segment refetches from the oldest signature of the next newer segment.
+    segments: Vec<SignatureSegment>,
 }
 
 #[derive(Clone)]
-struct Run {
+struct SignatureSegment {
     oldest_slot: u64,
     newest_slot: u64,
     oldest: Signature,
-    body: RunBody,
+    body: SegmentBody,
 }
 
 #[derive(Clone)]
-enum RunBody {
-    /// The newest run without a `top`, no signature above it bounds a refetch.
+enum SegmentBody {
+    /// Newest segment without `top`, no signature above it bounds a refetch.
     Resident(Box<[SignatureEntry]>),
     Anchored {
         len: usize,
@@ -348,7 +347,7 @@ impl Refresh {
             .map_or(self.floor, |previous| Some(previous.context.slot));
         let mut index = SnapshotIndex::default();
         if from != Some(context.slot) {
-            Walk {
+            HistoryWalk {
                 ring: self.ring,
                 floor: from,
                 context,
@@ -363,21 +362,21 @@ impl Refresh {
                     .map_or(self.floor, |previous| previous.floor),
                 context,
                 top: previous.as_ref().and_then(|previous| previous.top),
-                runs: previous
+                segments: previous
                     .as_ref()
-                    .map_or_else(Vec::new, |previous| previous.runs.clone()),
+                    .map_or_else(Vec::new, |previous| previous.segments.clone()),
             }),
         ))
     }
 }
 
-struct Walk {
+struct HistoryWalk {
     ring: Address,
     floor: Option<u64>,
     context: Context,
 }
 
-impl Walk {
+impl HistoryWalk {
     /// Streams the signatures above the floor into `index`, newest first.
     async fn run<S: FinalizedSource>(
         self,
@@ -419,51 +418,52 @@ impl Walk {
     }
 }
 
-/// Runs in walk order, newest first, sealed every `RUN_LEN` entries.
+/// Segments in walk order, newest first, flushed every `SEGMENT_LEN` entries.
 #[derive(Default)]
 struct SnapshotIndex {
     top: Option<PaginationToken>,
-    sealed: Vec<Run>,
-    open: Vec<SignatureEntry>,
+    segments: Vec<SignatureSegment>,
+    pending: Vec<SignatureEntry>,
 }
 
 impl SnapshotIndex {
     fn push(&mut self, entry: SignatureEntry, snapshot: u64) {
         if entry.slot > snapshot {
-            // Above the snapshot, the last one anchors the newest run.
+            // Above the snapshot, the last one anchors the newest segment.
             self.top = Some(entry.position());
             return;
         }
-        self.open.push(entry);
-        if self.open.len() == RUN_LEN {
-            self.seal();
+        self.pending.push(entry);
+        if self.pending.len() == SEGMENT_LEN {
+            self.flush_segment();
         }
     }
 
-    fn seal(&mut self) {
-        let resident = self.top.is_none() && self.sealed.is_empty();
-        self.sealed.extend(Run::new(&self.open, resident));
-        self.open.clear();
+    fn flush_segment(&mut self) {
+        let resident = self.top.is_none() && self.segments.is_empty();
+        self.segments
+            .extend(SignatureSegment::new(&self.pending, resident));
+        self.pending.clear();
     }
 
-    /// Lays the walked runs over `below`, the snapshot the walk stopped at.
+    /// Lays the walked segments over `below`, the snapshot the walk stopped at.
     fn finish(mut self, mut below: Snapshot) -> Snapshot {
-        self.seal();
+        self.flush_segment();
         // The walk stopped at the newest entry of `below`, the signature above it is
         // the oldest walked one or the walk `top`.
-        if self.top.is_some() || !self.sealed.is_empty() {
+        if self.top.is_some() || !self.segments.is_empty() {
             below.top = self.top;
-            if let Some(newest) = below.runs.last_mut() {
+            if let Some(newest) = below.segments.last_mut() {
                 newest.anchor();
             }
         }
-        below.runs.reserve_exact(self.sealed.len());
-        below.runs.extend(self.sealed.into_iter().rev());
+        below.segments.reserve_exact(self.segments.len());
+        below.segments.extend(self.segments.into_iter().rev());
         below
     }
 }
 
-impl Run {
+impl SignatureSegment {
     /// `entries` newest first.
     fn new(entries: &[SignatureEntry], resident: bool) -> Option<Self> {
         let (newest, oldest) = (entries.first()?, entries.last()?);
@@ -472,11 +472,11 @@ impl Run {
             newest_slot: newest.slot,
             oldest: oldest.signature,
             body: if resident {
-                RunBody::Resident(entries.into())
+                SegmentBody::Resident(entries.into())
             } else {
-                RunBody::Anchored {
+                SegmentBody::Anchored {
                     len: entries.len(),
-                    digest: run_digest(entries),
+                    digest: segment_digest(entries),
                 }
             },
         })
@@ -484,29 +484,29 @@ impl Run {
 
     fn len(&self) -> usize {
         match &self.body {
-            RunBody::Resident(entries) => entries.len(),
-            RunBody::Anchored { len, .. } => *len,
+            SegmentBody::Resident(entries) => entries.len(),
+            SegmentBody::Anchored { len, .. } => *len,
         }
     }
 
     fn is_resident(&self) -> bool {
-        matches!(self.body, RunBody::Resident(_))
+        matches!(self.body, SegmentBody::Resident(_))
     }
 
     fn anchor(&mut self) {
-        if let RunBody::Resident(entries) = &self.body {
-            self.body = RunBody::Anchored {
+        if let SegmentBody::Resident(entries) = &self.body {
+            self.body = SegmentBody::Anchored {
                 len: entries.len(),
-                digest: run_digest(entries),
+                digest: segment_digest(entries),
             };
         }
     }
 
     fn check(&self, entries: &[SignatureEntry]) -> Result<(), ClientError> {
         let matches = match &self.body {
-            RunBody::Resident(resident) => **resident == *entries,
-            RunBody::Anchored { len, digest } => {
-                *len == entries.len() && *digest == run_digest(entries)
+            SegmentBody::Resident(resident) => **resident == *entries,
+            SegmentBody::Anchored { len, digest } => {
+                *len == entries.len() && *digest == segment_digest(entries)
             }
         };
         matches.then_some(()).ok_or_else(invalid_history)
@@ -524,73 +524,77 @@ impl Snapshot {
         source: &S,
     ) -> Result<Window, ClientError> {
         let limit = request.limit.get() as usize;
-        // 1. Seek the oldest run reaching the first slot the page can return.
+        // 1. Seek the oldest segment reaching the first slot the page can return.
         let start = request.floor().map_or(0, |floor| floor.saturating_add(1));
-        let mut next = self.runs.partition_point(|run| run.newest_slot < start);
+        let mut next = self
+            .segments
+            .partition_point(|segment| segment.newest_slot < start);
         let mut pool: Vec<SignatureEntry> = Vec::new();
         loop {
-            // 2. A slot can straddle runs. Entries below the oldest slot of the next
-            //    unread run are complete, and the page needs one past its limit.
+            // 2. A slot can straddle segments, entries below the next unread segment are complete.
             pool.sort_unstable_by_key(SignatureEntry::position);
-            let complete = self.runs.get(next).map_or(pool.len(), |run| {
-                pool.partition_point(|entry| entry.slot < run.oldest_slot)
+            let complete = self.segments.get(next).map_or(pool.len(), |segment| {
+                pool.partition_point(|entry| entry.slot < segment.oldest_slot)
             });
-            if complete > limit || next == self.runs.len() {
+            if complete > limit || next == self.segments.len() {
                 pool.truncate(limit);
                 return Ok(Window {
                     entries: pool,
                     more: complete > limit,
                 });
             }
-            // 3. Each call refetches the missing entries plus a run for the cursor run
+            // 3. Each call refetches the missing entries plus a segment for the cursor segment
             //    and a straddled slot.
-            let batch = self.batch(next, limit + 1 - complete + RUN_LEN);
+            let batch = self.batch(next, limit + 1 - complete + SEGMENT_LEN);
             let entries = self.load(batch.clone(), request.ring, source).await?;
             pool.extend(entries.into_iter().filter(|entry| request.includes(entry)));
             next = batch.end;
         }
     }
 
-    /// Runs from `first` upward, one call long, a resident run alone.
+    /// Segments from `first` upward, one call long, a resident segment alone.
     fn batch(&self, first: usize, wanted: usize) -> Range<usize> {
-        if self.runs[first].is_resident() {
+        if self.segments[first].is_resident() {
             return first..first + 1;
         }
         let mut end = first;
         let mut total = 0;
-        while let Some(run) = self.runs.get(end) {
-            if run.is_resident() || total >= wanted || total + run.len() > SIGNATURE_PAGE_SIZE {
+        while let Some(segment) = self.segments.get(end) {
+            if segment.is_resident()
+                || total >= wanted
+                || total + segment.len() > SIGNATURE_PAGE_SIZE
+            {
                 break;
             }
-            total += run.len();
+            total += segment.len();
             end += 1;
         }
         first..end
     }
 
-    /// Entries of `runs` newest first, each run checked against its walk.
+    /// Entries of `segments` newest first, each segment checked against its walk.
     async fn load<S: FinalizedSource>(
         &self,
-        runs: Range<usize>,
+        segments: Range<usize>,
         ring: Address,
         source: &S,
     ) -> Result<Vec<SignatureEntry>, ClientError> {
-        let batch = &self.runs[runs.clone()];
-        if let [Run {
-            body: RunBody::Resident(entries),
+        let batch = &self.segments[segments.clone()];
+        if let [SignatureSegment {
+            body: SegmentBody::Resident(entries),
             ..
         }] = batch
         {
             return Ok(entries.to_vec());
         }
         let anchor = self
-            .runs
-            .get(runs.end)
+            .segments
+            .get(segments.end)
             .map_or(self.top, |newer| {
                 Some(PaginationToken::new(newer.oldest_slot, newer.oldest))
             })
             .ok_or_else(invalid_history)?;
-        let limit = batch.iter().map(Run::len).sum();
+        let limit = batch.iter().map(SignatureSegment::len).sum();
         let entries = source
             .signatures(SignatureRead {
                 ring,
@@ -604,9 +608,9 @@ impl Snapshot {
             return Err(invalid_history());
         }
         let mut rest = entries.as_slice();
-        for run in batch.iter().rev() {
-            let (read, older) = rest.split_at(run.len());
-            run.check(read)?;
+        for segment in batch.iter().rev() {
+            let (read, older) = rest.split_at(segment.len());
+            segment.check(read)?;
             rest = older;
         }
         Ok(entries)
@@ -616,19 +620,12 @@ impl Snapshot {
 /// Opted in by `ZOLANA_RING_SURFPOOL_FIXTURE=1` against a loopback RPC alone.
 #[cfg(feature = "surfpool-fixture")]
 fn surfpool_fixture(rpc_url: &str) -> bool {
-    let loopback = reqwest::Url::parse(rpc_url).ok().is_some_and(|url| {
-        url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
-    });
-    loopback && std::env::var_os("ZOLANA_RING_SURFPOOL_FIXTURE").is_some_and(|opt_in| opt_in == "1")
+    crate::origins::is_loopback_url(rpc_url)
+        && std::env::var_os("ZOLANA_RING_SURFPOOL_FIXTURE").is_some_and(|opt_in| opt_in == "1")
 }
 
-/// Binds every entry field, a refetch answering other history fails its run.
-fn run_digest(entries: &[SignatureEntry]) -> [u8; 32] {
+/// Binds every entry field, a refetch answering other history fails its segment.
+fn segment_digest(entries: &[SignatureEntry]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     for entry in entries {
         hasher.update(entry.signature);
@@ -1211,7 +1208,7 @@ mod tests {
         assert_eq!(page.pagination_token, Some(ascending[18_099].position()));
         let (later_calls, later_entries) = source.fetched();
         assert!(later_calls - calls <= 2);
-        assert!(later_entries - entries < 100 + 1 + 4 * RUN_LEN);
+        assert!(later_entries - entries < 100 + 1 + 4 * SEGMENT_LEN);
     }
 
     #[tokio::test]
@@ -1219,12 +1216,12 @@ mod tests {
         let ascending = long_history(3_000);
         let history = FinalizedHistory::default();
         let source = Source::new(&ascending);
-        let limit = SIGNATURE_PAGE_SIZE - RUN_LEN;
+        let limit = SIGNATURE_PAGE_SIZE - SEGMENT_LEN;
         history
             .read(sized(HistoryPosition::default(), 1), &source)
             .await
             .unwrap();
-        for cursor in 0..2 * RUN_LEN {
+        for cursor in 0..2 * SEGMENT_LEN {
             let page = history
                 .read(
                     sized(

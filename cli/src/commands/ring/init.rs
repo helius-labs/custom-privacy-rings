@@ -233,7 +233,7 @@ impl ConfigCreation<'_> {
                 if config.has_policy { "a policy ring" } else { "audit-only" }
             );
             ensure!(
-                ModeName::of(config.mode) == self.mode,
+                ModeName::from_mode(config.mode) == self.mode,
                 "ring.toml selects the {} mode, the deployed config has another, redeploy is not a mode change",
                 self.mode
             );
@@ -435,7 +435,7 @@ impl PolicyPin<'_> {
                         },
                     }
                     .instruction()?;
-                    ctx.send_operator(Operators::solo(authority), &[point])?;
+                    ctx.send_operator(Operators::payer_only(authority), &[point])?;
                     pointed = true;
                     CREATED
                 };

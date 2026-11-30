@@ -96,7 +96,7 @@ impl Enroll<'_> {
         &self,
         client: &RingClient<R, I>,
     ) -> Result<OwnerEnrollment, RingError> {
-        let config = self.ring.require_config(client.zolana()).await?;
+        let config = self.ring.require_config(client.spr()).await?;
         let tracking_registry = config.account().tracking;
         let enrollment = |change| OwnerEnrollment {
             ring: self.ring,
@@ -109,7 +109,7 @@ impl Enroll<'_> {
             tracking_registry,
             owner: self.owner,
         }
-        .read(client.zolana())
+        .read(client.spr())
         .await?;
         let viewing_u = self.viewing_pubkey.u();
         if let Some(enrolled) = enrolled {

@@ -130,6 +130,44 @@ fn stack_height_without_a_parent_is_an_error() {
     ));
 }
 
+#[test]
+fn cpi_parent_walker_pairs_nested_calls_and_refuses_orphan_heights() {
+    let nested = group(OTHER, &[(RING, 2), (POOL, 3), (OTHER, 2), (POOL, 3)]);
+    let mut pairs = Vec::new();
+    walk_cpi_parents(
+        &nested.outer,
+        &nested.inner,
+        |ix| ix.stack_height,
+        |parent, child| pairs.push((parent.program_id, child.program_id)),
+    )
+    .expect("valid stack");
+    assert_eq!(
+        pairs,
+        vec![(OTHER, RING), (RING, POOL), (OTHER, OTHER), (OTHER, POOL)]
+    );
+    assert_eq!(
+        cpi_parent(&nested.outer, &nested.inner, 1, |ix| ix.stack_height)
+            .map(|parent| parent.program_id),
+        Some(RING)
+    );
+    assert_eq!(
+        cpi_parent(&nested.outer, &nested.inner, 3, |ix| ix.stack_height)
+            .map(|parent| parent.program_id),
+        Some(OTHER)
+    );
+    let orphan = group(OTHER, &[(RING, 2), (POOL, 3), (OTHER, 2), (POOL, 4)]);
+    assert_eq!(
+        walk_cpi_parents(
+            &orphan.outer,
+            &orphan.inner,
+            |ix| ix.stack_height,
+            |_, _| {}
+        ),
+        Err(4)
+    );
+    assert!(cpi_parent(&orphan.outer, &orphan.inner, 3, |ix| ix.stack_height).is_none());
+}
+
 /// Only version 1 is read, a table or a loaded address would move every account index.
 #[test]
 fn a_lookup_table_transaction_is_refused() {
@@ -1682,5 +1720,84 @@ mod finalized_candidates {
             let error = verified(chain, unreadable).await.unwrap_err();
             assert_eq!(error.disposition(), crate::RowDisposition::Retry);
         }
+    }
+
+    #[tokio::test]
+    async fn finalized_rpc_origin_caches_multiple_transactions_across_calls() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let first_sig = Signature::from([11; 64]);
+        let second_sig = Signature::from([12; 64]);
+        let make_tx = |sig: Signature| {
+            transaction_with(|tx| {
+                tx["transaction"]["signatures"] = json!([sig.to_string()]);
+            })
+        };
+        let first_tx = make_tx(first_sig);
+        let second_tx = make_tx(second_sig);
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fetches);
+        let rpc = RpcClient::new_sender(
+            Chain(move |request: RpcRequest, params: &Value| match request {
+                RpcRequest::GetTransaction => {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let requested = params[0].as_str().unwrap();
+                    if requested == first_sig.to_string() {
+                        Ok(first_tx.clone())
+                    } else if requested == second_sig.to_string() {
+                        Ok(second_tx.clone())
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+                other => panic!("unexpected {other}"),
+            }),
+            Default::default(),
+        );
+        let origin = FinalizedRpcOrigin::new(&rpc);
+        let first_loc = RingEventLocation {
+            signature: first_sig,
+            slot: 7,
+            event_index: 0,
+            ring: RING,
+        };
+        let second_loc = RingEventLocation {
+            signature: second_sig,
+            slot: 7,
+            event_index: 0,
+            ring: RING,
+        };
+        assert!(
+            origin
+                .finalized_event(first_loc)
+                .await
+                .unwrap()
+                .ring_invoked
+        );
+        assert!(
+            origin
+                .finalized_event(second_loc)
+                .await
+                .unwrap()
+                .ring_invoked
+        );
+        assert!(
+            origin
+                .finalized_event(first_loc)
+                .await
+                .unwrap()
+                .ring_invoked
+        );
+        assert!(
+            origin
+                .finalized_event(second_loc)
+                .await
+                .unwrap()
+                .ring_invoked
+        );
+        assert_eq!(fetches.load(Ordering::Relaxed), 2);
     }
 }

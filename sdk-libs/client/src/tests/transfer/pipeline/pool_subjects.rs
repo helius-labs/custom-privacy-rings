@@ -37,7 +37,7 @@ fn known(list_salt: [u8; 32]) -> KnownSalts {
 
 fn gates(curated: bool) -> SourceGates {
     let registry = if curated { CURATOR } else { [0; 32] };
-    SourceGates::of(
+    SourceGates::from_sources(
         &SourceMap::new(&[(ListId::Block, [0; 32]), (ListId::PrivateBlock, registry)]).unwrap(),
     )
 }
@@ -110,7 +110,7 @@ fn the_ring_salt_opens_the_committed_tag_or_is_refused() {
 #[test]
 fn an_owner_reads_under_its_own_salt_and_the_ring_salt() {
     let ring_salt = [6; 32];
-    let key = |salt| SaltedKey::of(&OWNER, salt).unwrap();
+    let key = |salt| SaltedKey::from_member_salt(&OWNER, salt).unwrap();
     let ring = SaltedKey::ring(&OWNER, ring_salt).unwrap();
     assert_ne!(ring.key, key(ring_salt).key);
     let (own_key, ring_key) = (key(SALT).key, ring.key);
@@ -242,7 +242,7 @@ fn a_salted_row_past_a_narrow_pool_takes_the_wide_key() {
 
 #[test]
 fn output_and_settlement_subjects_fit_the_wide_record_pools() {
-    let gates = SourceGates::of(
+    let gates = SourceGates::from_sources(
         &SourceMap::new(&[
             (ListId::Block, CURATOR),
             (ListId::PrivateBlock, [0; 32]),

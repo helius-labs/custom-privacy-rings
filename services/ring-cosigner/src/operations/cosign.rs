@@ -133,14 +133,22 @@ ring_service_core::listed_refusals! {
     }
 }
 
-/// The digest of the co-signer and its serialized message, a reservation key no signer call derives.
+/// Reservation key bound to co-signer and message, no signer call derives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Ticket([u8; 32]);
+pub struct RequestDigest([u8; 32]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoSignSettlement {
-    Confirmed(Ticket),
-    Failed(Ticket),
+    Confirmed(RequestDigest),
+    Failed(RequestDigest),
+}
+
+impl CoSignSettlement {
+    pub(crate) const fn request_digest(self) -> RequestDigest {
+        match self {
+            Self::Confirmed(digest) | Self::Failed(digest) => digest,
+        }
+    }
 }
 
 impl ApproveClass {
@@ -167,8 +175,8 @@ impl CoSignerApproval {
     }
 }
 
-impl Ticket {
-    pub fn of(signer: &Address, message: &VersionedMessage) -> Self {
+impl RequestDigest {
+    pub fn compute(signer: &Address, message: &VersionedMessage) -> Self {
         Self(
             Sha256::new()
                 .chain_update(signer)

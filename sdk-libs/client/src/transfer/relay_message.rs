@@ -29,7 +29,7 @@ use zolana_ring_keys::bootstrap_slot_tag;
 use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::OutputRecord;
 use zolana_ring_policy::{ApprovalTotals, Member, OutputTotals, OwnerDebit, PublicTotals};
-use zolana_ring_transaction::{open_recipient_body, record_key};
+use zolana_ring_transaction::{decrypt_recipient_output, record_key};
 
 use crate::{
     compute_unit_limit,
@@ -37,8 +37,9 @@ use crate::{
     located_layout,
     pipeline::refused_delegate,
     rpc::{AuthorityWithdrawal, RelayId, TxViewingSecret},
-    sole_mint, AuditEnvelope, CoSignerPairs, CustomRing, CustomRingConfig, DelegateRequester,
-    OpenedAudit, PendingSignature, RequestedAuthorityTransfer, RingError, Settlement, SppExpansion,
+    sole_mint, AuditStreamCiphertext, CoSignerPairs, CustomRing, CustomRingConfig, DecryptedAudit,
+    DelegateRequester, PendingSignature, RequestedAuthorityTransfer, RingError, Settlement,
+    SppExpansion,
 };
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -97,8 +98,8 @@ pub enum MessageMismatch {
 #[derive(Clone, Debug)]
 pub(crate) enum ExpectedMessage {
     Delegate(ExpectedDelegate),
-    /// The sealing wallet hands each signer what it reads and signs nothing itself.
-    Sealed(SealedTerms),
+    /// The encrypting wallet hands each signer what it reads and signs nothing itself.
+    Encrypted(EncryptedTerms),
     PublicOwner(ExpectedPublicOwner),
     Funder(ExpectedFunder),
     CoSigner(ExpectedCoSigner),
@@ -207,7 +208,7 @@ pub struct TokenAccountCreate {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SealedTerms {
+pub(crate) struct EncryptedTerms {
     pub owners: Vec<RelayTransferTerms>,
     pub funders: Vec<RelayFunderTerms>,
     pub approval: Option<ApprovalOpening>,
@@ -369,7 +370,7 @@ pub struct VerifiedMessage {
     signer: Address,
 }
 
-struct Envelope {
+struct MessageFrame {
     ring: CustomRing,
     program: Address,
     units: u32,
@@ -387,7 +388,7 @@ impl ExpectedMessage {
     ) -> Result<VerifiedMessage, MessageMismatch> {
         match self {
             Self::Delegate(delegate) => check_message(delegate, message, signer),
-            Self::Sealed(_) => Err(MessageMismatch::Unrequested),
+            Self::Encrypted(_) => Err(MessageMismatch::Unrequested),
             Self::PublicOwner(owner) => check_message(owner, message, signer),
             Self::Funder(funder) => check_message(funder, message, signer),
             Self::CoSigner(co_signer) => check_message(co_signer, message, signer),
@@ -396,7 +397,10 @@ impl ExpectedMessage {
 
     pub fn terms_for(&self, signer: Address) -> Option<&RelayTransferTerms> {
         match self {
-            Self::Sealed(sealed) => sealed.owners.iter().find(|terms| terms.signer.0 == signer),
+            Self::Encrypted(encrypted) => encrypted
+                .owners
+                .iter()
+                .find(|terms| terms.signer.0 == signer),
             Self::PublicOwner(owner) => (owner.terms.signer.0 == signer).then_some(&owner.terms),
             Self::Delegate(_) | Self::Funder(_) | Self::CoSigner(_) => None,
         }
@@ -404,7 +408,10 @@ impl ExpectedMessage {
 
     pub fn funder_terms_for(&self, signer: Address) -> Option<&RelayFunderTerms> {
         match self {
-            Self::Sealed(sealed) => sealed.funders.iter().find(|terms| terms.signer.0 == signer),
+            Self::Encrypted(encrypted) => encrypted
+                .funders
+                .iter()
+                .find(|terms| terms.signer.0 == signer),
             Self::Funder(funder) => (funder.terms.signer.0 == signer).then_some(&funder.terms),
             _ => None,
         }
@@ -412,14 +419,14 @@ impl ExpectedMessage {
 
     pub fn approval_opening(&self) -> Option<&ApprovalOpening> {
         match self {
-            Self::Sealed(sealed) => sealed.approval.as_ref(),
+            Self::Encrypted(encrypted) => encrypted.approval.as_ref(),
             _ => None,
         }
     }
 
     pub fn charged_outflows(&self) -> &[OwnerDebit] {
         match self {
-            Self::Sealed(sealed) => &sealed.charged_outflows,
+            Self::Encrypted(encrypted) => &encrypted.charged_outflows,
             _ => &[],
         }
     }
@@ -491,8 +498,8 @@ impl<'a> DecodedTransfer<'a> {
     }
 }
 
-impl LegDirection {
-    pub(crate) fn of(transfer: InterfaceTransfer) -> Self {
+impl From<InterfaceTransfer> for LegDirection {
+    fn from(transfer: InterfaceTransfer) -> Self {
         if transfer.is_deposit() {
             Self::Deposit
         } else {
@@ -503,7 +510,7 @@ impl LegDirection {
 
 impl PublicLeg {
     /// The group SPP reads for the leg, an account group of the other direction is refused.
-    pub(crate) fn of(
+    pub(crate) fn from_settlement(
         direction: LegDirection,
         amount: u64,
         accounts: &TransactInterfaceTransferAccounts,
@@ -549,7 +556,7 @@ impl PublicLeg {
             .mint_account_position()
             .and_then(|position| group.get(position))
             .map(|meta| meta.pubkey);
-        self.direction == LegDirection::of(leg.transfer)
+        self.direction == LegDirection::from(leg.transfer)
             && self.amount == leg.transfer.amount()
             && self.mint.map(|mint| mint.0) == mint
             && self
@@ -586,11 +593,11 @@ trait ExpectedFrame {
 
     fn policy(&self) -> &RingPolicy;
 
-    fn envelope(&self, signer: Address) -> Result<Envelope, MessageMismatch>;
+    fn frame(&self, signer: Address) -> Result<MessageFrame, MessageMismatch>;
 
     fn check_frame(
         &self,
-        envelope: &Envelope,
+        frame: &MessageFrame,
         decoded: &DecodedTransfer<'_>,
     ) -> Result<(), MessageMismatch>;
 }
@@ -600,8 +607,8 @@ fn check_message<E: ExpectedFrame>(
     message: &[u8],
     signer: Address,
 ) -> Result<VerifiedMessage, MessageMismatch> {
-    let envelope = expected.envelope(signer)?;
-    let instruction = envelope.open(message)?;
+    let frame = expected.frame(signer)?;
+    let instruction = frame.decode_instruction(message)?;
     let parsed = instruction
         .data
         .split_first()
@@ -609,21 +616,21 @@ fn check_message<E: ExpectedFrame>(
         .and_then(|(_, data)| RingTransactData::parse(data, expected.rail()).ok())
         .ok_or(MessageMismatch::Data)?;
     let decoded = DecodedTransfer::decode(
-        envelope.ring,
+        frame.ring,
         expected.policy(),
         &parsed,
         &instruction.accounts,
     )?;
-    expected.check_frame(&envelope, &decoded)?;
-    Ok(envelope.verified(message))
+    expected.check_frame(&frame, &decoded)?;
+    Ok(frame.verified(message))
 }
 
 /// The proof binds each record to its slot under the key the frame publishes, a slot tag is an unproved hint.
-pub(crate) fn open_stream(
+pub(crate) fn decrypt_audit_stream(
     parsed: &ParsedTransact<'_>,
     tx_viewing_key: &TxViewingSecret,
     auditor: &X25519Pubkey,
-) -> Result<OpenedAudit, MessageMismatch> {
+) -> Result<DecryptedAudit, MessageMismatch> {
     let data = parsed.data();
     let tx_viewing_key = tx_viewing_key
         .key()
@@ -631,27 +638,27 @@ pub(crate) fn open_stream(
     if *data.tx_viewing_u != tx_viewing_key.pubkey().u() {
         return Err(MessageMismatch::TransactionKey);
     }
-    AuditEnvelope {
+    AuditStreamCiphertext {
         eph_u: *data.tx_viewing_u,
         salt: data.salt,
         ciphertext: data.envelope,
     }
-    .open_sealed(&tx_viewing_key, auditor, parsed.audit_stream())
+    .decrypt_stream(&tx_viewing_key, auditor, parsed.audit_stream())
     .map_err(|_| MessageMismatch::Data)
 }
 
-/// Each slot's record and the key it seals to, a non-exit record leads its body and an exit's sits
+/// Each slot's record and the key it encrypts to, a non-exit record leads its body and an exit's sits
 /// in the auditor message the frame rebuilds.
-fn open_records(
+fn decrypt_output_records(
     parsed: &ParsedTransact<'_>,
     tx_viewing_key: &TxViewingSecret,
-    opened: &OpenedAudit,
+    decrypted: &DecryptedAudit,
 ) -> Result<Vec<(OutputRecord, X25519Pubkey)>, MessageMismatch> {
     let data = parsed.data();
     let tx_viewing_key = tx_viewing_key
         .key()
         .map_err(|_| MessageMismatch::TransactionKey)?;
-    let keys = opened
+    let keys = decrypted
         .recipient_keys(data.recipient_keys)
         .map_err(|_| MessageMismatch::Data)?;
     let first_nullifier = data.first_nullifier().map_err(|_| MessageMismatch::Data)?;
@@ -672,7 +679,7 @@ fn open_records(
             }
             .secret()
             .map_err(|_| MessageMismatch::Data)?;
-            let record = open_recipient_body(output.record, &secret, data.record_form())
+            let record = decrypt_recipient_output(output.record, &secret, data.record_form())
                 .map_err(|_| MessageMismatch::Data)?
                 .record;
             Ok((record, key))
@@ -683,7 +690,7 @@ fn open_records(
 /// The key signs at `allowed` and is named nowhere else in the frame, any other entry carries an
 /// authority its terms never name.
 fn check_signer(
-    envelope: &Envelope,
+    frame: &MessageFrame,
     decoded: &DecodedTransfer<'_>,
     allowed: &[usize],
     writable: bool,
@@ -692,9 +699,9 @@ fn check_signer(
         .accounts
         .iter()
         .enumerate()
-        .filter(|(_, meta)| meta.pubkey == envelope.signer);
+        .filter(|(_, meta)| meta.pubkey == frame.signer);
     let valid = !allowed.is_empty()
-        && envelope.reads_only(decoded)
+        && frame.reads_only(decoded)
         && named
             .clone()
             .map(|(index, _)| index)
@@ -709,12 +716,12 @@ fn check_signer(
 
 /// One slot alone, a second entry of the key would stand for a signature the message holds once.
 fn check_sole_signer(
-    envelope: &Envelope,
+    frame: &MessageFrame,
     decoded: &DecodedTransfer<'_>,
     mut slots: impl Iterator<Item = usize>,
 ) -> Result<(), MessageMismatch> {
     match (slots.next(), slots.next()) {
-        (Some(slot), None) => check_signer(envelope, decoded, &[slot], false),
+        (Some(slot), None) => check_signer(frame, decoded, &[slot], false),
         _ => Err(MessageMismatch::Accounts),
     }
 }
@@ -757,13 +764,13 @@ impl ExpectedDelegate {
             sources: transfer
                 .sources
                 .iter()
-                .map(|source| ExpectedOwner::of(&source.0))
+                .map(|source| ExpectedOwner::try_from_address(&source.0))
                 .collect::<Result<_, RingError>>()?,
             payments: transfer
                 .payments
                 .iter()
                 .map(|payment| {
-                    let owner = ExpectedOwner::of(&payment.recipient.0)?;
+                    let owner = ExpectedOwner::try_from_address(&payment.recipient.0)?;
                     let tag = payment.tag.as_ref().map_or_else(
                         || bootstrap_slot_tag(owner.viewing_u),
                         |requested| slot_tag(requested.0),
@@ -819,16 +826,16 @@ impl ExpectedDelegate {
     ) -> Result<(), MessageMismatch> {
         let data = parsed.data();
         // 1. The stream opens under the requested keys, and the legs are the requested withdrawals.
-        let opened = open_stream(parsed, &self.tx_viewing_key, &self.auditor)?;
+        let decrypted = decrypt_audit_stream(parsed, &self.tx_viewing_key, &self.auditor)?;
         if data.has_data || data.ring_data {
             return Err(MessageMismatch::Data);
         }
         check_legs(&self.withdrawals, decoded, decoded.legs.iter())?;
         // 2. Matching outputs bind no input, every proven spend answers to the requested openings.
-        let records = open_records(parsed, &self.tx_viewing_key, &opened)?;
+        let records = decrypt_output_records(parsed, &self.tx_viewing_key, &decrypted)?;
         let mut spends = match &self.requester {
             DelegateRequester::Ring(allowed) => allowed
-                .check_spends(opened.real_inputs, data.nullifiers)
+                .check_spends(decrypted.real_inputs, data.nullifiers)
                 .map_err(|_| MessageMismatch::SpendsUnrequestedNote)?,
             DelegateRequester::Mint(mint) => {
                 if decoded.layout.mint.and_then(|index| decoded.key(index)) != Some(*mint) {
@@ -838,7 +845,7 @@ impl ExpectedDelegate {
                     expected: self,
                     mint: *mint,
                     frame: data,
-                    real_inputs: opened.real_inputs,
+                    real_inputs: decrypted.real_inputs,
                     records: &records,
                 }
                 .spends()?
@@ -918,11 +925,11 @@ impl ExpectedFrame for ExpectedDelegate {
         &self.policy
     }
 
-    fn envelope(&self, signer: Address) -> Result<Envelope, MessageMismatch> {
+    fn frame(&self, signer: Address) -> Result<MessageFrame, MessageMismatch> {
         if self.delegate != signer {
             return Err(MessageMismatch::Unrequested);
         }
-        Ok(Envelope {
+        Ok(MessageFrame {
             ring: self.ring,
             program: self.ring.program_id(),
             units: compute_unit_limit(Self::TAG),
@@ -934,11 +941,11 @@ impl ExpectedFrame for ExpectedDelegate {
 
     fn check_frame(
         &self,
-        envelope: &Envelope,
+        frame: &MessageFrame,
         decoded: &DecodedTransfer<'_>,
     ) -> Result<(), MessageMismatch> {
         self.check_moved(decoded.frame, decoded)?;
-        check_sole_signer(envelope, decoded, decoded.layout.delegate.into_iter())
+        check_sole_signer(frame, decoded, decoded.layout.delegate.into_iter())
     }
 }
 
@@ -1136,13 +1143,13 @@ impl ExpectedFrame for ExpectedPublicOwner {
     }
 
     /// Another key stays refused.
-    fn envelope(&self, signer: Address) -> Result<Envelope, MessageMismatch> {
+    fn frame(&self, signer: Address) -> Result<MessageFrame, MessageMismatch> {
         if self.terms.signer.0 != signer
             || (self.terms.slots.is_empty() && self.terms.nullifiers.is_empty())
         {
             return Err(MessageMismatch::Unrequested);
         }
-        Ok(Envelope {
+        Ok(MessageFrame {
             ring: CustomRing::new(self.terms.ring.0),
             program: self.terms.ring.0,
             units: compute_unit_limit(Self::TAG),
@@ -1154,7 +1161,7 @@ impl ExpectedFrame for ExpectedPublicOwner {
 
     fn check_frame(
         &self,
-        envelope: &Envelope,
+        frame: &MessageFrame,
         decoded: &DecodedTransfer<'_>,
     ) -> Result<(), MessageMismatch> {
         self.check_moved(decoded.frame.data(), decoded)?;
@@ -1162,8 +1169,8 @@ impl ExpectedFrame for ExpectedPublicOwner {
             .layout
             .owners
             .clone()
-            .filter(|&index| decoded.key(index) == Some(envelope.signer));
-        check_sole_signer(envelope, decoded, run)?;
+            .filter(|&index| decoded.key(index) == Some(frame.signer));
+        check_sole_signer(frame, decoded, run)?;
         decoded.check_external_data(&self.terms.external_data_hash)
     }
 }
@@ -1179,11 +1186,11 @@ impl ExpectedFrame for ExpectedFunder {
         &self.policy
     }
 
-    fn envelope(&self, signer: Address) -> Result<Envelope, MessageMismatch> {
+    fn frame(&self, signer: Address) -> Result<MessageFrame, MessageMismatch> {
         if self.terms.signer.0 != signer || self.terms.legs.is_empty() {
             return Err(MessageMismatch::Unrequested);
         }
-        Ok(Envelope {
+        Ok(MessageFrame {
             ring: CustomRing::new(self.terms.ring.0),
             program: self.terms.ring.0,
             units: compute_unit_limit(Self::TAG),
@@ -1197,7 +1204,7 @@ impl ExpectedFrame for ExpectedFunder {
     /// signs. The signature authorizes every position naming the key, so the check holds both sides.
     fn check_frame(
         &self,
-        envelope: &Envelope,
+        frame: &MessageFrame,
         decoded: &DecodedTransfer<'_>,
     ) -> Result<(), MessageMismatch> {
         let terms = &self.terms;
@@ -1225,18 +1232,18 @@ impl ExpectedFrame for ExpectedFunder {
             .iter()
             .filter(|leg| {
                 leg.funder
-                    .is_some_and(|funder| decoded.key(funder) == Some(envelope.signer))
+                    .is_some_and(|funder| decoded.key(funder) == Some(frame.signer))
             })
             .collect();
         let slots: Vec<usize> = funded.iter().filter_map(|leg| leg.funder).collect();
         let sol_funded = funded.iter().any(|leg| !leg.transfer.is_spl());
-        check_signer(envelope, decoded, &slots, sol_funded)?;
+        check_signer(frame, decoded, &slots, sol_funded)?;
         decoded.check_external_data(&terms.external_data_hash)
     }
 }
 
 impl ApprovalOpening {
-    pub fn of(totals: &ApprovalTotals, blinder: &[u8; 32]) -> Self {
+    pub fn from_totals(totals: &ApprovalTotals, blinder: &[u8; 32]) -> Self {
         Self {
             blinder: Hash(*blinder),
             outputs: totals
@@ -1383,11 +1390,11 @@ impl ExpectedFrame for ExpectedCoSigner {
         &self.policy
     }
 
-    fn envelope(&self, signer: Address) -> Result<Envelope, MessageMismatch> {
+    fn frame(&self, signer: Address) -> Result<MessageFrame, MessageMismatch> {
         if self.signer != signer {
             return Err(MessageMismatch::Unrequested);
         }
-        Ok(Envelope {
+        Ok(MessageFrame {
             ring: CustomRing::new(self.ring),
             program: self.ring,
             units: compute_unit_limit(Self::TAG),
@@ -1399,7 +1406,7 @@ impl ExpectedFrame for ExpectedCoSigner {
 
     fn check_frame(
         &self,
-        envelope: &Envelope,
+        frame: &MessageFrame,
         decoded: &DecodedTransfer<'_>,
     ) -> Result<(), MessageMismatch> {
         let data = decoded.frame.data();
@@ -1415,18 +1422,18 @@ impl ExpectedFrame for ExpectedCoSigner {
             )?,
         }
         // The key signs the pair of its own record, a slot beside another record approves for it.
-        let own = envelope.ring.co_signer_metas(envelope.signer);
+        let own = frame.ring.co_signer_metas(frame.signer);
         let slots = decoded
             .layout
             .co_signer_pairs()
             .filter(|(record, signer)| decoded.accounts.get(*record..=*signer) == Some(&own[..]))
             .map(|(_, signer)| signer);
-        check_sole_signer(envelope, decoded, slots)
+        check_sole_signer(frame, decoded, slots)
     }
 }
 
 impl ExpectedOwner {
-    fn of(address: &ShieldedAddress) -> Result<Self, RingError> {
+    fn try_from_address(address: &ShieldedAddress) -> Result<Self, RingError> {
         Ok(Self {
             owner_key: address.signing_pubkey.confidential_view_tag()?,
             nullifier_pk: address.nullifier_pubkey,
@@ -1474,7 +1481,7 @@ fn withdrawal_leg(withdrawal: &AuthorityWithdrawal) -> Result<PublicLeg, RingErr
             })
         }
     };
-    PublicLeg::of(LegDirection::Withdrawal, withdrawal.amount, &accounts)
+    PublicLeg::from_settlement(LegDirection::Withdrawal, withdrawal.amount, &accounts)
 }
 
 impl VerifiedMessage {
@@ -1490,9 +1497,9 @@ impl VerifiedMessage {
     }
 }
 
-impl Envelope {
+impl MessageFrame {
     /// One canonical v1 message the quoted fee payer pays, holding only the ring instruction.
-    fn open(&self, bytes: &[u8]) -> Result<Instruction, MessageMismatch> {
+    fn decode_instruction(&self, bytes: &[u8]) -> Result<Instruction, MessageMismatch> {
         let message = match wincode::deserialize(bytes) {
             Ok(VersionedMessage::V1(message)) => message,
             Ok(VersionedMessage::Legacy(_) | VersionedMessage::V0(_)) => {
@@ -1674,7 +1681,7 @@ mod tests {
             ComputeBudgetConfig::new(UNITS),
         )
         .unwrap();
-        Envelope {
+        MessageFrame {
             ring: CustomRing::new(RING),
             program: RING,
             units: UNITS,
@@ -1682,7 +1689,7 @@ mod tests {
             signer: SIGNER,
             setup: vec![create(7), create(8)],
         }
-        .open(&message.serialize())
+        .decode_instruction(&message.serialize())
     }
 
     #[test]
@@ -1739,7 +1746,7 @@ mod tests {
                 ComputeBudgetConfig::new(UNITS),
             )
             .unwrap();
-            Envelope {
+            MessageFrame {
                 ring: CustomRing::new(RING),
                 program: RING,
                 units: UNITS,
@@ -1747,7 +1754,7 @@ mod tests {
                 signer: SIGNER,
                 setup: vec![create(7), create(8)],
             }
-            .open(&message.serialize())
+            .decode_instruction(&message.serialize())
         };
 
         let mut writable_owner = create(7);
@@ -1797,7 +1804,7 @@ mod tests {
         }
         assert!(smuggled.validate().is_ok());
         assert_eq!(
-            Envelope {
+            MessageFrame {
                 ring: CustomRing::new(RING),
                 program: RING,
                 units: UNITS,
@@ -1805,7 +1812,7 @@ mod tests {
                 signer: SIGNER,
                 setup: vec![create(7), create(8)],
             }
-            .open(&smuggled.serialize()),
+            .decode_instruction(&smuggled.serialize()),
             Err(MessageMismatch::Accounts)
         );
     }

@@ -16,18 +16,14 @@ use solana_rpc_client::{
 use solana_signature::Signature;
 use spr_api::SprApi;
 use spr_client::{
-    rpc::ProgramAccountsFilter, AsyncRpc, AsyncSolanaRpc, AsyncSprIndexer, ClientError,
-    GetShieldedTransactionsByTagsResponse, IndexerRpcConfig, RingHistoryOptions,
+    AsyncRpc, AsyncSolanaRpc, AsyncSprIndexer, ClientError, GetShieldedTransactionsByTagsResponse,
+    IndexerRpcConfig, RingHistoryOptions,
 };
 use spr_hasher::primitives::solana_owner_identity;
 use spr_indexer_api::Hash;
-use spr_interface::{
-    pda,
-    state::{discriminator::SPL_ASSET_REGISTRY, SplAssetRegistry},
-    BPF_LOADER_UPGRADEABLE_ID, PROGRAM_ID_PUBKEY,
-};
+use spr_interface::BPF_LOADER_UPGRADEABLE_ID;
 use spr_keypair::X25519Pubkey;
-use spr_transaction::{AssetRegistry, Mint, ShieldedTransaction, SOL_MINT};
+use spr_transaction::ShieldedTransaction;
 use zolana_ring_indexer::rpc::{
     GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse,
     GetStorageMemberRecordsRequest, GetStorageMemberRecordsResponse,
@@ -35,6 +31,7 @@ use zolana_ring_indexer::rpc::{
 use zolana_ring_transaction::RingAssets;
 
 use zolana_ring_client::{
+    fetch_spl_asset_registrations_async,
     history::{HistoryCursor, HistoryPosition},
     program_data,
     rpc::{RingChainStatus, WalletEnrollment},
@@ -627,9 +624,7 @@ impl TransactionSource for ChainSource {
         };
         let data = program_data(&account)
             .ok_or_else(|| ClientError::Rpc("program data account is invalid".to_owned()))?;
-        Ok(data
-            .upgrade_authority
-            .filter(|key| *key != Address::default()))
+        Ok(data.upgrade_authority)
     }
 
     async fn slot(&self) -> Result<u64, ClientError> {
@@ -806,31 +801,7 @@ impl TransactionSource for ChainSource {
     }
 
     async fn ring_assets(&self) -> Result<RingAssets, ClientError> {
-        let filter =
-            ProgramAccountsFilter::new(SplAssetRegistry::SIZE).with_memcmp(0, [SPL_ASSET_REGISTRY]);
-        let accounts = self
-            .rpc
-            .get_program_accounts_filtered(PROGRAM_ID_PUBKEY, &filter)
-            .await?;
-        let mut assets = AssetRegistry::default();
-        let mut mints = Vec::with_capacity(accounts.len());
-        for (address, account) in accounts {
-            let invalid = || ClientError::InvalidSplAssetRegistration { address };
-            if account.owner != PROGRAM_ID_PUBKEY || !filter.matches(&account.data) {
-                return Err(invalid());
-            }
-            let registration =
-                SplAssetRegistry::from_account_bytes(&account.data).map_err(|_| invalid())?;
-            if address != pda::spl_asset_registry(&registration.mint)
-                || registration.mint == SOL_MINT
-            {
-                return Err(invalid());
-            }
-            assets
-                .insert(registration.asset_id, registration.mint)
-                .map_err(|_| invalid())?;
-            mints.push(Mint::new(registration.mint, registration.asset_id));
-        }
+        let mints = fetch_spl_asset_registrations_async(&self.rpc, None).await?;
         RingAssets::new(mints).map_err(|error| ClientError::Rpc(error.to_string()))
     }
 }

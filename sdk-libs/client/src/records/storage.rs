@@ -22,7 +22,7 @@ use custom_ring_interface::{
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_message::{Hash as Blockhash, VersionedMessage};
-use solana_sdk_ids::{ed25519_program, sysvar};
+use solana_sdk_ids::{ed25519_program, system_program, sysvar};
 use spr_client::{compile_message, AsyncRpc, ComputeBudgetConfig};
 use spr_hasher::primitives::solana_owner_identity;
 use spr_indexer_api::Hash;
@@ -49,7 +49,7 @@ use crate::{
     rpc::SubmitEnrollmentRequest,
     submission::BoundRoot,
     AsyncRingIndexer, CustomRing, EnrollmentRequestEncode, OwnerEnrollment, OwnerSignature,
-    RingError, SignatureInstruction, StorageRegistryAddress, StorageUpdateCodec, SYSTEM_PROGRAM_ID,
+    RingError, SignatureInstruction, StorageRegistryAddress, StorageUpdateCodec,
 };
 
 #[cfg(test)]
@@ -171,7 +171,7 @@ impl InitializeStorage {
                 AccountMeta::new(self.payer, true),
                 AccountMeta::new_readonly(self.creator, true),
                 AccountMeta::new(self.registry(), false),
-                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(system_program::ID, false),
             ],
             [&[tag::INITIALIZE], bytemuck::bytes_of(&data)].concat(),
         )
@@ -234,7 +234,7 @@ impl StorageApplyProof<'_> {
             asset_writes: self.asset_writes,
             tracking: RecordTracking::Public,
         })?;
-        let key = ApplyKey::of(&statement)?;
+        let key = ApplyKey::from_statement(&statement)?;
         let body = key.body(self.inputs, &statement, Vec::new())?;
         prove_apply(client, key.circuit, &statement, &body).await
     }
@@ -245,7 +245,7 @@ impl PrivateStorageWrite<'_> {
         self,
         client: &RingClient<R, I>,
     ) -> Result<ProvenPrivateWrite, RingError> {
-        let plan = self.plan(client.zolana()).await?;
+        let plan = self.plan(client.spr()).await?;
         Ok(ProvenPrivateWrite {
             apply: prove_apply(client, plan.circuit, &plan.statement, &plan.body).await?,
             tracking_revision: plan.tracking_revision,
@@ -306,7 +306,7 @@ impl PrivateStorageWrite<'_> {
                 tracking_root: tracking.root,
             },
         })?;
-        let key = ApplyKey::of(&statement)?;
+        let key = ApplyKey::from_statement(&statement)?;
         let body = key.body(self.inputs, &statement, requests)?;
         Ok(PrivateWritePlan {
             circuit: key.circuit,
@@ -401,7 +401,7 @@ struct ApplyKey {
 
 impl ApplyKey {
     /// The statement's mode picks the family, as Storage does from the classified writes.
-    fn of(statement: &ApplyRecordsStatement) -> Result<Self, RingError> {
+    fn from_statement(statement: &ApplyRecordsStatement) -> Result<Self, RingError> {
         match statement.circuit() {
             circuit @ RingCircuit::ApplyRecords { writes, .. } => Ok(Self {
                 circuit,
@@ -596,7 +596,7 @@ impl EnrollmentAccounts {
             .map(|write| Ok(entry_view(&write.entry()?)))
             .collect::<Result<Vec<_>, RingError>>()?;
         let response = client
-            .zolana()
+            .spr()
             .get_tracking_apply_proof_inputs(GetTrackingApplyProofInputsRequest {
                 registry: self.tracking_registry.into(),
                 entries,

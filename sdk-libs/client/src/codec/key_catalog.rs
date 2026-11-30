@@ -11,21 +11,21 @@ use spr_interface::shape::MAX_TRANSACTION_ADDRESSES;
 pub use crate::ring_keys::RING_KEYS;
 
 pub trait TransferKeyRow: Sized {
-    /// A stream sealed under one row opens under the other, only an entry key's class moves its first key counter.
+    /// Only an entry key's class moves the first key counter.
     #[must_use]
-    fn seals_like(self, other: Self) -> bool;
+    fn shares_cipher_offset(self, other: Self) -> bool;
 
     /// The catalog row of `circuit`, `None` outside the transfer keys.
     #[must_use]
-    fn of(circuit: RingCircuit) -> Option<Self>;
+    fn from_circuit(circuit: RingCircuit) -> Option<Self>;
 }
 
 impl TransferKeyRow for TransferShape {
-    fn seals_like(self, other: Self) -> bool {
+    fn shares_cipher_offset(self, other: Self) -> bool {
         self.audit_key().first_key_counter() == other.audit_key().first_key_counter()
     }
 
-    fn of(circuit: RingCircuit) -> Option<Self> {
+    fn from_circuit(circuit: RingCircuit) -> Option<Self> {
         TRANSFER_SHAPES
             .into_iter()
             .find(|shape| shape.circuit() == circuit)
@@ -132,7 +132,7 @@ impl KeyWidths for RingCircuit {
     }
 
     fn record_pools(self) -> Option<RecordPools> {
-        TransferShape::of(self).map(|shape| shape.pools)
+        TransferShape::from_circuit(self).map(|shape| shape.pools)
     }
 }
 
@@ -413,12 +413,12 @@ mod tests {
             (TRANSFER_SHAPES[0], TRANSFER_SHAPES[4]),
             (TRANSFER_SHAPES[2], TRANSFER_SHAPES[4]),
         ] {
-            assert!(smaller.seals_like(larger));
+            assert!(smaller.shares_cipher_offset(larger));
         }
     }
 
     #[test]
     fn entry_seals_bind_input_capacity() {
-        assert!(!TRANSFER_SHAPES[7].seals_like(TRANSFER_SHAPES[8]));
+        assert!(!TRANSFER_SHAPES[7].shares_cipher_offset(TRANSFER_SHAPES[8]));
     }
 }

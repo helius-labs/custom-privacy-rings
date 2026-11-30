@@ -11,12 +11,12 @@ use spr_client::{
     AsyncRpc, AsyncWitnessReader, OwnerAuthorization, ProofAuthority, ProofCompressed,
     RingAuthorityProver, RingTransferProver, TransferInputs,
 };
-use spr_hasher::primitives::solana_owner_identity;
 use spr_interface::instruction::{
     instruction_data::transact::Bsb22Commitment, CircuitId, TreeContext,
 };
 use spr_transaction::instructions::transact::SppProofInputs;
 
+use super::padded_owner_identities;
 use crate::{
     client::{RingClient, RingIndexerBackend},
     trees::SpendTrees,
@@ -115,7 +115,7 @@ impl SppWitness<'_> {
         }
         let commitments = inputs.input_utxo_hashes()?;
         let witnesses = AsyncWitnessReader::input_witnesses(
-            client.indexer(),
+            client.spr().indexer(),
             &commitments,
             &inputs.dummy_nullifiers(),
             None,
@@ -127,20 +127,27 @@ impl SppWitness<'_> {
             &witnesses.dummy_nullifier_proofs,
         )?;
         let shape = inputs.check_shape()?;
+        let outputs = inputs.output_utxos.clone();
+        let external_data = inputs.external_data.clone();
+        let public_transfers = inputs.public_transfers()?;
+        let ring_program_id = Some(self.ring);
         let mut complete = match self.rail {
             SppRail::Anonymous(owner) => {
                 let result = AnonymousRingEddsaProver {
                     inputs: spends,
-                    outputs: inputs.output_utxos.clone(),
+                    outputs,
                     blinding_seed: inputs.blinding_seed,
                     output_tree_id: inputs.output_tree_id,
-                    external_data: inputs.external_data.clone(),
-                    public_transfers: inputs.public_transfers()?,
+                    external_data,
+                    public_transfers,
                     // The hidden owner signs inside the proof, public co-owners lead the run.
-                    signer_pk_hashes: co_owner_hashes(self.owner_signers, shape.signer_width())?,
+                    signer_pk_hashes: padded_owner_identities(
+                        self.owner_signers,
+                        shape.signer_width(),
+                    )?,
                     allow_dummy_inputs,
                     owner,
-                    ring_program_id: Some(self.ring),
+                    ring_program_id,
                     shape,
                 }
                 .build()?;
@@ -158,14 +165,14 @@ impl SppWitness<'_> {
             SppRail::OwnerSigners => {
                 let result = RingTransferProver {
                     inputs: spends,
-                    outputs: inputs.output_utxos.clone(),
+                    outputs,
                     blinding_seed: inputs.blinding_seed,
                     output_tree_id: inputs.output_tree_id,
-                    external_data: inputs.external_data.clone(),
-                    public_transfers: inputs.public_transfers()?,
+                    external_data,
+                    public_transfers,
                     signer_pk_hashes: inputs.signer_pk_hashes(shape.signer_width())?,
                     allow_dummy_inputs,
-                    ring_program_id: Some(self.ring),
+                    ring_program_id,
                     shape,
                 }
                 .build()?;
@@ -180,14 +187,14 @@ impl SppWitness<'_> {
             SppRail::Delegate | SppRail::DelegateExit => {
                 let result = RingAuthorityProver {
                     inputs: spends,
-                    outputs: inputs.output_utxos.clone(),
+                    outputs,
                     blinding_seed: inputs.blinding_seed,
                     output_tree_id: inputs.output_tree_id,
-                    external_data: inputs.external_data.clone(),
-                    public_transfers: inputs.public_transfers()?,
+                    external_data,
+                    public_transfers,
                     payer: inputs.payer,
                     allow_dummy_inputs,
-                    ring_program_id: Some(self.ring),
+                    ring_program_id,
                     shape,
                 }
                 .build()?;
@@ -207,15 +214,6 @@ impl SppWitness<'_> {
         self.authority.complete_inputs(&mut transfer.inputs)?;
         Ok(Spp::Complete(Box::new(complete)))
     }
-}
-
-fn co_owner_hashes(owners: &[Address], width: usize) -> Result<Vec<[u8; 32]>, RingError> {
-    let mut hashes = owners
-        .iter()
-        .map(|owner| Ok(solana_owner_identity(owner.as_array())?))
-        .collect::<Result<Vec<_>, RingError>>()?;
-    hashes.resize(width, [0; 32]);
-    Ok(hashes)
 }
 
 impl Spp {

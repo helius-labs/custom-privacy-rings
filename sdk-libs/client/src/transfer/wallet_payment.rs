@@ -7,8 +7,8 @@ use zolana_ring_keys::{RingAddress, RingPaymentRequest};
 use crate::{
     client::{RingClient, RingIndexerBackend},
     pipeline::{
-        AnonymousPayment, AnonymousTransfer, CustomRingTransfer, CustomRingTransferInput, NoteData,
-        OwnerSource,
+        AnonymousPayment, AnonymousTransfer, CustomRingTransfer, CustomRingTransferInput,
+        OwnerSource, UtxoData,
     },
     submission::RingOperation,
     viewing_history::TransferTags,
@@ -148,7 +148,7 @@ impl<R, I> AnonymousRingTransfers<'_, R, I> {
                 asset: payment.asset,
                 amount: payment.amount,
                 reply: None,
-                data: NoteData::default(),
+                data: UtxoData::default(),
                 request_tag: payee.tag,
             })
     }

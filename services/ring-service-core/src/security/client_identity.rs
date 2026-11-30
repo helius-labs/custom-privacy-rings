@@ -56,7 +56,7 @@ impl FromStr for ApiKeyDigest {
 }
 
 impl ApiKeyDigest {
-    fn of(key: &[u8]) -> Self {
+    fn from_key(key: &[u8]) -> Self {
         Self(Sha256::digest(key).into())
     }
 }
@@ -92,7 +92,7 @@ impl ClientIdentityPolicy {
         request: &Request<B>,
     ) -> Result<ClientIdentity, UnknownApiKey> {
         if let Some(key) = api_key(request).filter(|_| !self.api_keys.is_empty()) {
-            let digest = ApiKeyDigest::of(key);
+            let digest = ApiKeyDigest::from_key(key);
             if !self.api_keys.contains(&digest) {
                 return Err(UnknownApiKey);
             }

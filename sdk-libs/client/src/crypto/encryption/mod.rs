@@ -16,7 +16,7 @@ type Result<T> = core::result::Result<T, AuditError>;
 
 mod merge_record;
 pub use merge_record::{
-    open_merge_record, MergeRecordSeal, SealedMergeCiphertexts, SealedMergeOpening,
+    decrypt_merge_record, EncryptedMergeCiphertexts, EncryptedMergeOpening, MergeRecordEncryptor,
 };
 
 /// The auditor key's u-coordinate, the tag the auditor scans for.
@@ -54,14 +54,14 @@ pub(crate) fn salted_stream(
     Ok(RingStream::new(&salted, label)?)
 }
 
-pub(crate) fn sealing_secret(
+pub(crate) fn encryption_secret(
     ephemeral: &X25519Keypair,
     auditor: &X25519Pubkey,
 ) -> Result<Zeroizing<[u8; 32]>> {
     shared_secret(&*ephemeral.ecdh(auditor)?, &ephemeral.pubkey(), auditor)
 }
 
-pub(crate) fn opening_secret(
+pub(crate) fn decryption_secret(
     auditor: &X25519Keypair,
     ephemeral: &X25519Pubkey,
 ) -> Result<Zeroizing<[u8; 32]>> {
@@ -71,12 +71,12 @@ pub(crate) fn opening_secret(
 /// A nullifier key and list salt sealed to the ring auditor, plaintext bytes 0 and 32 are the pads the circuit pins.
 pub struct NullifierKeyEnvelope {
     pub ephemeral_sk: Zeroizing<[u8; 32]>,
-    pub sealed: SealedNullifierKey,
+    pub sealed: EncryptedNullifierKey,
     pub nullifier_pk: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SealedNullifierKey {
+pub struct EncryptedNullifierKey {
     pub eph_pk: X25519Pubkey,
     pub ciphertext: [u8; REGISTER_KEY_CIPHERTEXT_LEN],
 }
@@ -87,10 +87,10 @@ impl NullifierKeyEnvelope {
         list_salt: &[u8; 32],
         auditor_pk: &X25519Pubkey,
     ) -> Result<Self> {
-        Self::seal(nullifier_key, list_salt, auditor_pk, X25519Keypair::new())
+        Self::encrypt(nullifier_key, list_salt, auditor_pk, X25519Keypair::new())
     }
 
-    fn seal(
+    fn encrypt(
         nullifier_key: &NullifierKey,
         list_salt: &[u8; 32],
         auditor_pk: &X25519Pubkey,
@@ -101,13 +101,13 @@ impl NullifierKeyEnvelope {
         secret.copy_from_slice(&*Zeroizing::new(right_align(&nullifier_key.secret())));
         salt.copy_from_slice(list_salt);
         symmetric_apply_audit(
-            &*sealing_secret(&ephemeral, auditor_pk)?,
+            &*encryption_secret(&ephemeral, auditor_pk)?,
             REGISTER_KEY_LABEL,
             &mut *ciphertext,
         )?;
         Ok(Self {
             ephemeral_sk: ephemeral.secret_bytes(),
-            sealed: SealedNullifierKey {
+            sealed: EncryptedNullifierKey {
                 eph_pk: ephemeral.pubkey(),
                 ciphertext: *ciphertext,
             },
@@ -116,9 +116,9 @@ impl NullifierKeyEnvelope {
     }
 }
 
-impl SealedNullifierKey {
+impl EncryptedNullifierKey {
     /// The pad alone does not authenticate the key against its registry record.
-    pub fn open(&self, auditor: &X25519Keypair) -> Result<NullifierKey> {
+    pub fn decrypt(&self, auditor: &X25519Keypair) -> Result<NullifierKey> {
         let plaintext = self.plaintext(auditor)?;
         let secret: &[u8; 31] = plaintext[1..32]
             .try_into()
@@ -126,7 +126,7 @@ impl SealedNullifierKey {
         Ok(NullifierKey::from_secret(*secret))
     }
 
-    pub fn open_list_salt(&self, auditor: &X25519Keypair) -> Result<[u8; 32]> {
+    pub fn decrypt_list_salt(&self, auditor: &X25519Keypair) -> Result<[u8; 32]> {
         let plaintext = self.plaintext(auditor)?;
         plaintext[32..]
             .try_into()
@@ -139,7 +139,7 @@ impl SealedNullifierKey {
     ) -> Result<Zeroizing<[u8; REGISTER_KEY_CIPHERTEXT_LEN]>> {
         let mut plaintext = Zeroizing::new(self.ciphertext);
         symmetric_apply_audit(
-            &*opening_secret(auditor, &self.eph_pk)?,
+            &*decryption_secret(auditor, &self.eph_pk)?,
             REGISTER_KEY_LABEL,
             &mut *plaintext,
         )?;
@@ -210,9 +210,9 @@ mod tests {
         let nullifier_key = NullifierKey::from_secret([7u8; 31]);
         let envelope = NullifierKeyEnvelope::new(&nullifier_key, &LIST_SALT, &auditor.pubkey())
             .expect("encrypt");
-        let recovered = envelope.sealed.open(&auditor).expect("decrypt");
+        let recovered = envelope.sealed.decrypt(&auditor).expect("decrypt");
         assert_eq!(
-            envelope.sealed.open_list_salt(&auditor).expect("salt"),
+            envelope.sealed.decrypt_list_salt(&auditor).expect("salt"),
             LIST_SALT
         );
         assert_eq!(
@@ -232,7 +232,7 @@ mod tests {
         let nullifier_key = NullifierKey::from_secret([9u8; 31]);
         let envelope = NullifierKeyEnvelope::new(&nullifier_key, &LIST_SALT, &auditor.pubkey())
             .expect("encrypt");
-        match envelope.sealed.open(&stranger) {
+        match envelope.sealed.decrypt(&stranger) {
             Err(AuditError::NullifierPad) => {}
             Ok(recovered) => {
                 assert_ne!(
@@ -258,16 +258,16 @@ mod tests {
         let nullifier_key = NullifierKey::from_secret(bytes(NULLIFIER_SECRET));
         let ephemeral = X25519Keypair::from_bytes(&bytes(EPHEMERAL_SK));
         let envelope =
-            NullifierKeyEnvelope::seal(&nullifier_key, &LIST_SALT, &auditor.pubkey(), ephemeral)
-                .expect("seal");
+            NullifierKeyEnvelope::encrypt(&nullifier_key, &LIST_SALT, &auditor.pubkey(), ephemeral)
+                .expect("encrypt");
         assert_eq!(envelope.nullifier_pk, bytes(NULLIFIER_PK));
         assert_eq!(envelope.sealed.eph_pk.as_bytes(), &bytes::<33>(EPH_PK));
         assert_eq!(envelope.sealed.ciphertext, bytes(CIPHERTEXT));
         assert_eq!(
             envelope
                 .sealed
-                .open(&auditor)
-                .expect("open")
+                .decrypt(&auditor)
+                .expect("decrypt")
                 .secret()
                 .as_slice(),
             &bytes::<31>(NULLIFIER_SECRET)

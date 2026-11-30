@@ -30,13 +30,16 @@ use ring_writer::record_update::MAX_LIMIT_WINDOW_SLOTS;
 use crate::{
     cosign::{
         AssetFlow, CoSignError, CoSignFlows, CoSignPolicy, CoSignRefusal, CoSignSettlement,
-        CoSignerApproval, OwnerFlow, RefusingCoSigner, Sender, Ticket,
+        CoSignerApproval, OwnerFlow, RefusingCoSigner, RequestDigest, Sender,
     },
     cosign_usage::{
         AssetScope, Measure, ReservationState, Reserve, TrackSend, UsageLedger, WalletInputs,
         WalletSend, WindowSum, MAX_USAGE_FLOWS,
     },
-    cosigner::{CoSignRule, CoSigner, FrameParties, ListRule, PartySource, StoredLists, Verdict},
+    cosigner::{
+        ApprovalDecision, CoSignRule, CoSigner, FrameParties, ListRule, Operation, PartySource,
+        StoredLists,
+    },
     error::RingCosignerError,
     transfer_debits::FrameSource,
 };
@@ -84,7 +87,7 @@ pub(crate) enum FrameRead {
 pub(crate) struct TransferRead {
     pub(crate) flows: Vec<OwnerFlow>,
     /// Clear on a frame of public legs alone.
-    pub(crate) spends_note: bool,
+    pub(crate) spends_utxo: bool,
     /// The frame's proven mask, `None` on a frame that carries none.
     pub(crate) approval_bits: Option<u8>,
     /// In run order, each covers the classes the earlier ones left.
@@ -100,10 +103,10 @@ pub(crate) struct LimitedCoSignerInit<L> {
     pub(crate) limits: L,
     pub(crate) store: Arc<Store>,
     pub(crate) approval: CoSignerApproval,
-    pub(crate) exit_caps: Vec<ExitCap>,
+    pub(crate) outflow_caps: Vec<OutflowCap>,
 }
 
-/// Signs under the asset record limits, the service's exit caps and the stored lists.
+/// Signs under the asset record limits, the service's outflow caps and the stored lists.
 #[must_use]
 pub struct CoSignPolicyInit<S> {
     /// `None` refuses every co-signature.
@@ -112,12 +115,12 @@ pub struct CoSignPolicyInit<S> {
     pub store: Option<Store>,
     pub approval: CoSignerApproval,
     /// One for each mint at most.
-    pub exit_caps: Vec<ExitCap>,
+    pub outflow_caps: Vec<OutflowCap>,
 }
 
-/// What one owner moves out of the ring of `mint` within a window, a cap of the service alone.
+/// Service outflow cap not enforced on chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExitCap {
+pub struct OutflowCap {
     pub mint: Address,
     pub cap: NonZeroU64,
     /// At most `MAX_LIMIT_WINDOW_SLOTS`.
@@ -125,14 +128,14 @@ pub struct ExitCap {
 }
 
 #[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
-pub enum ExitCapError {
-    #[error("an exit cap reads <mint>:<cap>:<window slots>")]
+pub enum OutflowCapError {
+    #[error("an outflow cap reads <mint>:<cap>:<window slots>")]
     Form,
-    #[error("the exit cap names no base58 mint address")]
+    #[error("the outflow cap names no base58 mint address")]
     Mint,
-    #[error("the exit cap is not a positive integer")]
+    #[error("the outflow cap is not a positive integer")]
     Cap,
-    #[error("the exit cap window is not 1 to {MAX_LIMIT_WINDOW_SLOTS} slots")]
+    #[error("the outflow cap window is not 1 to {MAX_LIMIT_WINDOW_SLOTS} slots")]
     Window,
 }
 
@@ -148,16 +151,16 @@ pub(crate) struct WindowRule<L> {
     limits: L,
     store: Arc<Store>,
     approval: CoSignerApproval,
-    exit_caps: BTreeMap<Address, ExitCap>,
-    /// The last ticket of the page the sweep read, `None` at the start.
-    swept: Mutex<Option<Ticket>>,
+    outflow_caps: BTreeMap<Address, OutflowCap>,
+    /// Last digest of the swept page, `None` at the start.
+    swept: Mutex<Option<RequestDigest>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AssetCheck {
     pub asset: Address,
     pub policy: MintPolicy,
-    pub exit: Option<ExitCap>,
+    pub outflow_cap: Option<OutflowCap>,
 }
 
 /// Each non-zero cap's window total before the transfer, the sender cap per owner.
@@ -201,30 +204,30 @@ struct WindowCap {
     scope: Scope,
 }
 
-impl FromStr for ExitCap {
-    type Err = ExitCapError;
+impl FromStr for OutflowCap {
+    type Err = OutflowCapError;
 
-    fn from_str(value: &str) -> Result<Self, ExitCapError> {
+    fn from_str(value: &str) -> Result<Self, OutflowCapError> {
         let [mint, cap, window] = value.split(':').collect::<Vec<_>>()[..] else {
-            return Err(ExitCapError::Form);
+            return Err(OutflowCapError::Form);
         };
         Ok(Self {
-            mint: mint.parse().map_err(|_| ExitCapError::Mint)?,
-            cap: cap.parse().map_err(|_| ExitCapError::Cap)?,
+            mint: mint.parse().map_err(|_| OutflowCapError::Mint)?,
+            cap: cap.parse().map_err(|_| OutflowCapError::Cap)?,
             window_slots: window
                 .parse()
                 .ok()
                 .filter(|window: &NonZeroU64| window.get() <= MAX_LIMIT_WINDOW_SLOTS)
-                .ok_or(ExitCapError::Window)?,
+                .ok_or(OutflowCapError::Window)?,
         })
     }
 }
 
-impl From<ExitCap> for WindowCap {
-    fn from(exit: ExitCap) -> Self {
+impl From<OutflowCap> for WindowCap {
+    fn from(outflow: OutflowCap) -> Self {
         Self {
-            cap: exit.cap.get(),
-            window_slots: exit.window_slots.get(),
+            cap: outflow.cap.get(),
+            window_slots: outflow.window_slots.get(),
             measure: Measure::Exiting,
             scope: Scope::Owner,
         }
@@ -246,7 +249,7 @@ impl<S: TransactionSource + 'static> CoSignPolicyInit<S> {
             limits: RecordLimits(self.shared),
             store,
             approval: self.approval,
-            exit_caps: self.exit_caps,
+            outflow_caps: self.outflow_caps,
         }
         .build();
         // The window rule reserves, it runs last.
@@ -261,10 +264,10 @@ impl<L: AssetLimitSource> LimitedCoSignerInit<L> {
             limits: self.limits,
             store: self.store,
             approval: self.approval,
-            exit_caps: self
-                .exit_caps
+            outflow_caps: self
+                .outflow_caps
                 .into_iter()
-                .map(|exit| (exit.mint, exit))
+                .map(|cap| (cap.mint, cap))
                 .collect(),
             swept: Mutex::new(None),
         };
@@ -274,21 +277,21 @@ impl<L: AssetLimitSource> LimitedCoSignerInit<L> {
 
 #[async_trait]
 impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
-    async fn admit(
+    async fn check_allowed(
         &self,
-        request: &crate::cosigner::Operation<'_>,
-    ) -> Result<Verdict, RingCosignerError> {
+        request: &Operation<'_>,
+    ) -> Result<ApprovalDecision, RingCosignerError> {
         let ring = request.frame.ring;
         // 1. The frame names every transfer outflow, an owner and asset appears once.
         let (flows, operation, run, inputs) = match request.flows {
             CoSignFlows::Frame => {
                 match self.limits.transfer_flows(&request.frame).await? {
                     // A delegate transfer demands no class, no limit reads it and nothing reserves.
-                    FrameRead::Delegate => return Ok(Verdict::Admitted),
+                    FrameRead::Delegate => return Ok(ApprovalDecision::Allowed),
                     FrameRead::Transfer(read) => (
                         read.flows,
-                        Operation::Transfer {
-                            spends_note: read.spends_note,
+                        TransferKind::Transfer {
+                            spends_utxo: read.spends_utxo,
                             approval_bits: read.approval_bits,
                         },
                         read.co_signers,
@@ -298,7 +301,7 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
             }
             CoSignFlows::Published(flows) => (
                 flows.clone(),
-                Operation::Published,
+                TransferKind::Published,
                 Vec::new(),
                 WalletInputs::default(),
             ),
@@ -331,7 +334,7 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
                 recorded.map(|policy| AssetCheck {
                     asset: *asset,
                     policy,
-                    exit: self.exit_caps.get(asset).copied(),
+                    outflow_cap: self.outflow_caps.get(asset).copied(),
                 })
             })
             .collect::<Option<_>>()
@@ -356,11 +359,11 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
             || share.is_empty()
             || !self.approval.scope().contains(share)
         {
-            return Ok(Verdict::Refused(CoSignRefusal::NotApproved));
+            return Ok(ApprovalDecision::Refused(CoSignRefusal::NotApproved));
         }
         // 4. One slot is read ahead of the transaction, no lock spans a network call.
         let slot = self.limits.current_slot().await?;
-        let ticket = request.ticket;
+        let request_digest = request.request_digest;
         let transaction = self.store.connection().begin().await?;
         let ledger = UsageLedger { conn: &transaction };
         let scope = AssetScope {
@@ -368,10 +371,10 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
             assets: &assets,
         };
         // 5. The admission rows serialize every decision over one of the assets.
-        ledger.admit(scope).await?;
-        match ledger.reservation_state(&ticket).await? {
+        ledger.lock_admission(scope).await?;
+        match ledger.reservation_state(&request_digest).await? {
             Some(ReservationState::Held | ReservationState::Confirmed) => {
-                return Ok(Verdict::Admitted);
+                return Ok(ApprovalDecision::Allowed);
             }
             Some(ReservationState::Released) => return Err(CoSignError::ReleasedReservation.into()),
             None => {}
@@ -386,17 +389,18 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         };
         if let Some(expiry) = expiry.as_mut() {
             for earlier in ledger.input_holders(&ring, &inputs).await? {
-                let same_transfer = ledger.send_nullifiers(&earlier.ticket).await?
+                let same_transfer = ledger.send_nullifiers(&earlier.request_digest).await?
                     == inputs.nullifiers
-                    && ledger.funding_accounts(&earlier.ticket).await? == inputs.funding_accounts
-                    && ledger.holds(&earlier.ticket, &flows).await?;
+                    && ledger.funding_accounts(&earlier.request_digest).await?
+                        == inputs.funding_accounts
+                    && ledger.holds(&earlier.request_digest, &flows).await?;
                 if !same_transfer {
                     return Err(CoSignError::InputReserved.into());
                 }
                 ledger
-                    .settle(CoSignSettlement::Failed(earlier.ticket))
+                    .settle(CoSignSettlement::Failed(earlier.request_digest))
                     .await?;
-                ledger.untrack(&earlier.ticket).await?;
+                ledger.untrack(&earlier.request_digest).await?;
                 *expiry = (*expiry).max(earlier.last_valid_block_height);
             }
         }
@@ -417,13 +421,13 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         }
         .decide();
         // A refusal commits nothing, an earlier message keeps its reservation.
-        if decision != Verdict::Admitted {
+        if decision != ApprovalDecision::Allowed {
             transaction.rollback().await?;
             return Ok(decision);
         }
         ledger
             .reserve(Reserve {
-                ticket: &ticket,
+                request_digest: &request_digest,
                 ring: &ring,
                 slot,
                 flows: &flows,
@@ -432,7 +436,7 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         if let Some(last_valid_block_height) = expiry {
             ledger
                 .track(TrackSend {
-                    ticket: &ticket,
+                    request_digest: &request_digest,
                     ring: &ring,
                     last_valid_block_height,
                     inputs: &inputs,
@@ -447,15 +451,13 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         let ledger = UsageLedger {
             conn: self.store.connection(),
         };
-        let ticket = match settlement {
-            CoSignSettlement::Confirmed(ticket) | CoSignSettlement::Failed(ticket) => ticket,
-        };
-        let Some(scope) = ledger.settlement_scope(&ticket).await? else {
+        let request_digest = settlement.request_digest();
+        let Some(scope) = ledger.settlement_scope(&request_digest).await? else {
             return Ok(());
         };
         let transaction = self.store.connection().begin().await?;
         let ledger = UsageLedger { conn: &transaction };
-        ledger.admit(scope.as_scope()).await?;
+        ledger.lock_admission(scope.as_scope()).await?;
         ledger.settle(settlement).await?;
         transaction.commit().await?;
         Ok(())
@@ -470,7 +472,7 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
         .await?;
         let full = page.len() as u64 == WALLET_SWEEP_PAGE;
         *self.swept.lock().unwrap_or_else(PoisonError::into_inner) =
-            page.last().filter(|_| full).map(|send| send.ticket);
+            page.last().filter(|_| full).map(|send| send.request_digest);
         for send in &page {
             if let Err(error) = self.end(send, tip).await {
                 warn!("co-sign reservation did not settle {}", redacted(&error));
@@ -483,30 +485,34 @@ impl<L: AssetLimitSource> CoSignRule for WindowRule<L> {
 impl<L: AssetLimitSource> WindowRule<L> {
     /// Confirms a spent input, releases only once the history covers a slot past the expiry.
     async fn end(&self, send: &WalletSend, tip: FinalizedTip) -> Result<(), RingCosignerError> {
-        let ticket = send.ticket;
+        let request_digest = send.request_digest;
         let ledger = UsageLedger {
             conn: self.store.connection(),
         };
-        let nullifiers: Vec<_> = ledger.send_nullifiers(&ticket).await?.into_iter().collect();
+        let nullifiers: Vec<_> = ledger
+            .send_nullifiers(&request_digest)
+            .await?
+            .into_iter()
+            .collect();
         let read = self.limits.spend_read(send.ring, &nullifiers).await?;
         let settlement = match send.expired_slot {
-            _ if read.spent => CoSignSettlement::Confirmed(ticket),
+            _ if read.spent => CoSignSettlement::Confirmed(request_digest),
             _ if tip.block_height <= send.last_valid_block_height => return Ok(()),
-            None => return Ok(ledger.mark_expired(&ticket, tip.slot).await?),
+            None => return Ok(ledger.mark_expired(&request_digest, tip.slot).await?),
             Some(expired) if read.history_through < expired => return Ok(()),
-            Some(_) => CoSignSettlement::Failed(ticket),
+            Some(_) => CoSignSettlement::Failed(request_digest),
         };
-        let scope = ledger.settlement_scope(&ticket).await?;
+        let scope = ledger.settlement_scope(&request_digest).await?;
         let transaction = self.store.connection().begin().await?;
         let ledger = UsageLedger { conn: &transaction };
         if let Some(scope) = &scope {
-            ledger.admit(scope.as_scope()).await?;
+            ledger.lock_admission(scope.as_scope()).await?;
         }
         // A newer message of the transfer took the reservation, its own row answers for it.
-        if !ledger.untrack(&ticket).await? {
+        if !ledger.untrack(&request_digest).await? {
             return Ok(transaction.rollback().await?);
         }
-        if ledger.reservation_state(&ticket).await? == Some(ReservationState::Held) {
+        if ledger.reservation_state(&request_digest).await? == Some(ReservationState::Held) {
             ledger.settle(settlement).await?;
         }
         Ok(transaction.commit().await?)
@@ -582,9 +588,9 @@ impl<S: TransactionSource + 'static> PartySource for RecordLimits<S> {
 }
 
 #[derive(Clone, Copy)]
-pub enum Operation {
+enum TransferKind {
     Transfer {
-        spends_note: bool,
+        spends_utxo: bool,
         approval_bits: Option<u8>,
     },
     /// A deposit's public leg, or nothing on a merge.
@@ -623,7 +629,7 @@ fn approval_mask(flows: &[OwnerFlow], checks: &[AssetCheck]) -> ApprovalMask {
     })
 }
 
-impl Operation {
+impl TransferKind {
     /// A frame's proven bits meet the thresholds the service reads, or it signs nothing.
     fn frame_holds(self, mask: ApprovalMask) -> bool {
         match self {
@@ -640,8 +646,8 @@ impl Operation {
         let moved = |legs: fn(&AssetFlow) -> u128| flows.iter().any(|flow| legs(&flow.flow) != 0);
         let when = |held: bool, scope| if held { scope } else { CoSignScope::NONE };
         let deposits = moved(|flow| flow.deposited);
-        let spends_note = match self {
-            Self::Transfer { spends_note, .. } => spends_note,
+        let spends_utxo = match self {
+            Self::Transfer { spends_utxo, .. } => spends_utxo,
             Self::Published => !deposits,
         };
         when(deposits, CoSignScope::DEPOSITS)
@@ -654,7 +660,7 @@ impl Operation {
                 mask.contains(ApprovalMask::WITHDRAWAL),
                 CoSignScope::APPROVE_WITHDRAWAL,
             )
-            | when(spends_note, CoSignScope::TRANSFERS)
+            | when(spends_utxo, CoSignScope::TRANSFERS)
     }
 }
 
@@ -721,15 +727,15 @@ impl WindowTotals {
 }
 
 impl LimitDecision<'_> {
-    pub fn decide(self) -> Verdict {
+    pub(crate) fn decide(self) -> ApprovalDecision {
         let within = self
             .assets
             .iter()
             .all(|check| window_caps(check).all(|cap| self.within(check.asset, &cap)));
         if within {
-            Verdict::Admitted
+            ApprovalDecision::Allowed
         } else {
-            Verdict::Refused(CoSignRefusal::OverLimit)
+            ApprovalDecision::Refused(CoSignRefusal::OverLimit)
         }
     }
 
@@ -747,13 +753,13 @@ impl LimitDecision<'_> {
                 fits(
                     self.held
                         .held(asset, cap, Some(*flow.owner.as_bytes()))
-                        .zip(cap.measure.of(&flow.flow))
+                        .zip(cap.measure.amount_in(&flow.flow))
                         .and_then(|(held, moved)| held.checked_add(moved)),
                 )
             }),
             Scope::Ring => fits(self.held.held(asset, cap, None).and_then(|held| {
                 of_asset()
-                    .map(|flow| cap.measure.of(&flow.flow))
+                    .map(|flow| cap.measure.amount_in(&flow.flow))
                     .try_fold(held, |total, moved| total.checked_add(moved?))
             })),
         }
@@ -793,7 +799,7 @@ fn window_caps(check: &AssetCheck) -> impl Iterator<Item = WindowCap> {
         ),
     ]
     .into_iter()
-    .chain(check.exit.map(WindowCap::from))
+    .chain(check.outflow_cap.map(WindowCap::from))
 }
 
 #[cfg(test)]
@@ -870,7 +876,7 @@ mod tests {
         [AssetCheck {
             asset: ASSET,
             policy: policy(SENDER_LIMITS),
-            exit: None,
+            outflow_cap: None,
         }]
     }
 
@@ -892,7 +898,7 @@ mod tests {
                     withdrawal_window_slots: 50,
                     ..AssetLimits::EMPTY
                 }),
-                exit: None,
+                outflow_cap: None,
             }]
         };
         let decide = |flows: &[OwnerFlow], cap: u64, held: &WindowTotals| {
@@ -905,15 +911,18 @@ mod tests {
         };
         let past_u64 = u128::from(u64::MAX) + 1;
         let idle = held(Measure::Withdrawn, None, 0);
-        assert_eq!(decide(&[withdrawal(past_u64)], 0, &idle), Verdict::Admitted);
+        assert_eq!(
+            decide(&[withdrawal(past_u64)], 0, &idle),
+            ApprovalDecision::Allowed
+        );
         assert_eq!(
             decide(&[withdrawal(past_u64)], u64::MAX, &idle),
-            Verdict::Refused(CoSignRefusal::OverLimit)
+            ApprovalDecision::Refused(CoSignRefusal::OverLimit)
         );
         let full = held(Measure::Withdrawn, None, past_u64);
         assert_eq!(
             decide(&[withdrawal(0)], u64::MAX, &full),
-            Verdict::Refused(CoSignRefusal::OverLimit)
+            ApprovalDecision::Refused(CoSignRefusal::OverLimit)
         );
     }
 
@@ -931,12 +940,12 @@ mod tests {
         };
         assert_eq!(
             decide(&[debit(7, 40), debit(8, 100)]),
-            Verdict::Admitted,
+            ApprovalDecision::Allowed,
             "each owner stays at its own cap"
         );
         assert_eq!(
             decide(&[debit(7, 41), debit(8, 1)]),
-            Verdict::Refused(CoSignRefusal::OverLimit),
+            ApprovalDecision::Refused(CoSignRefusal::OverLimit),
             "a credit of one owner never pays for another"
         );
     }
@@ -950,7 +959,7 @@ mod tests {
                 volume_window_slots: 50,
                 ..AssetLimits::EMPTY
             }),
-            exit: None,
+            outflow_cap: None,
         }];
         let usage = held(Measure::Volume, None, 0);
         let decide = |flows: &[OwnerFlow]| {
@@ -961,10 +970,13 @@ mod tests {
             }
             .decide()
         };
-        assert_eq!(decide(&[debit(7, 60), debit(8, 40)]), Verdict::Admitted);
+        assert_eq!(
+            decide(&[debit(7, 60), debit(8, 40)]),
+            ApprovalDecision::Allowed
+        );
         assert_eq!(
             decide(&[debit(7, 60), debit(8, 41)]),
-            Verdict::Refused(CoSignRefusal::OverLimit)
+            ApprovalDecision::Refused(CoSignRefusal::OverLimit)
         );
     }
 
@@ -1112,8 +1124,8 @@ mod tests {
         Keypair::new_from_array([5; 32]).pubkey()
     }
 
-    fn ticket(message: &VersionedMessage) -> Ticket {
-        Ticket::of(&Keypair::new_from_array([5; 32]).pubkey(), message)
+    fn request_digest(message: &VersionedMessage) -> RequestDigest {
+        RequestDigest::compute(&Keypair::new_from_array([5; 32]).pubkey(), message)
     }
 
     fn signer_over(store: Store, limits: FixedLimits) -> LimitedCoSigner<FixedLimits> {
@@ -1130,7 +1142,7 @@ mod tests {
             limits,
             store: Arc::new(store),
             approval,
-            exit_caps: Vec::new(),
+            outflow_caps: Vec::new(),
         }
         .build()
     }
@@ -1138,7 +1150,7 @@ mod tests {
     fn frame(flows: Vec<OwnerFlow>) -> FrameRead {
         FrameRead::Transfer(TransferRead {
             flows,
-            spends_note: true,
+            spends_utxo: true,
             approval_bits: None,
             co_signers: Vec::new(),
             inputs: WalletInputs::default(),
@@ -1250,7 +1262,7 @@ mod tests {
         let read = || {
             FrameRead::Transfer(TransferRead {
                 flows: flows.clone(),
-                spends_note: true,
+                spends_utxo: true,
                 approval_bits: None,
                 co_signers: Vec::new(),
                 inputs: WalletInputs::default(),
@@ -1291,7 +1303,7 @@ mod tests {
                         withdrawn,
                     },
                 }],
-                spends_note: false,
+                spends_utxo: false,
                 approval_bits: None,
                 co_signers: Vec::new(),
                 inputs: WalletInputs::default(),
@@ -1340,7 +1352,7 @@ mod tests {
                         withdrawn: 101,
                     },
                 }],
-                spends_note: false,
+                spends_utxo: false,
                 approval_bits: None,
                 co_signers,
                 inputs: WalletInputs::default(),
@@ -1419,7 +1431,7 @@ mod tests {
 
         for _ in 0..2 {
             co_signer
-                .settle(CoSignSettlement::Failed(ticket(&first.message)))
+                .settle(CoSignSettlement::Failed(request_digest(&first.message)))
                 .await
                 .expect("settle");
         }
@@ -1506,7 +1518,7 @@ mod tests {
             },
             store: Arc::new(store.clone()),
             approval: all_classes(),
-            exit_caps: Vec::new(),
+            outflow_caps: Vec::new(),
         }
         .build()
     }
@@ -1558,7 +1570,7 @@ mod tests {
         );
         assert_eq!(store_rows(&reader).await, 2, "a retry adds no row");
         co_signer
-            .settle(CoSignSettlement::Failed(ticket(&mixed().message)))
+            .settle(CoSignSettlement::Failed(request_digest(&mixed().message)))
             .await
             .expect("settle");
         assert_eq!(store_rows(&reader).await, 0, "every row releases together");
@@ -1580,13 +1592,13 @@ mod tests {
             co_signer.decide(&request).await.expect("decision"),
             CoSignDecision::Signed(_)
         ));
-        let ticket = ticket(&request.message);
+        let digest = request_digest(&request.message);
         co_signer
-            .settle(CoSignSettlement::Confirmed(ticket))
+            .settle(CoSignSettlement::Confirmed(digest))
             .await
             .expect("confirm");
         co_signer
-            .settle(CoSignSettlement::Failed(ticket))
+            .settle(CoSignSettlement::Failed(digest))
             .await
             .expect("late failure");
         assert_eq!(store_rows(&reader).await, 2);
@@ -1616,7 +1628,7 @@ mod tests {
         let nonzero = |value| NonZeroU64::new(value).expect("nonzero");
         assert_eq!(
             format!("{mint}:100:50").parse(),
-            Ok(ExitCap {
+            Ok(OutflowCap {
                 mint,
                 cap: nonzero(100),
                 window_slots: nonzero(50),
@@ -1624,23 +1636,23 @@ mod tests {
         );
         assert_eq!(
             format!("{mint}:1:{MAX_LIMIT_WINDOW_SLOTS}")
-                .parse::<ExitCap>()
-                .map(|exit| exit.window_slots.get()),
+                .parse::<OutflowCap>()
+                .map(|cap| cap.window_slots.get()),
             Ok(MAX_LIMIT_WINDOW_SLOTS)
         );
         for (value, refused) in [
-            (format!("{mint}:100"), ExitCapError::Form),
-            (format!("{mint}:100:50:1"), ExitCapError::Form),
-            ("mint:100:50".to_owned(), ExitCapError::Mint),
-            (format!("{mint}:0:50"), ExitCapError::Cap),
-            (format!("{mint}:-1:50"), ExitCapError::Cap),
-            (format!("{mint}:100:0"), ExitCapError::Window),
+            (format!("{mint}:100"), OutflowCapError::Form),
+            (format!("{mint}:100:50:1"), OutflowCapError::Form),
+            ("mint:100:50".to_owned(), OutflowCapError::Mint),
+            (format!("{mint}:0:50"), OutflowCapError::Cap),
+            (format!("{mint}:-1:50"), OutflowCapError::Cap),
+            (format!("{mint}:100:0"), OutflowCapError::Window),
             (
                 format!("{mint}:100:{}", MAX_LIMIT_WINDOW_SLOTS + 1),
-                ExitCapError::Window,
+                OutflowCapError::Window,
             ),
         ] {
-            assert_eq!(value.parse::<ExitCap>(), Err(refused), "{value}");
+            assert_eq!(value.parse::<OutflowCap>(), Err(refused), "{value}");
         }
     }
 

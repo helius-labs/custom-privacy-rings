@@ -1096,7 +1096,7 @@ impl ShapeRing<'_> {
         }
         coverage.assert_keys(|circuit| {
             family.column() == self.column
-                && TransferShape::of(circuit)
+                && TransferShape::from_circuit(circuit)
                     .is_some_and(|shape| family.keys(shape) && widens_legs(shape))
         });
         Ok(())
@@ -1579,7 +1579,7 @@ impl ShapeRing<'_> {
                                 asset: env.assets.mint(&asset)?,
                                 amount,
                                 reply: None,
-                                data: zolana_ring_client::NoteData::default(),
+                                data: zolana_ring_client::UtxoData::default(),
                                 request_tag: None,
                             })?;
                     }

@@ -40,13 +40,13 @@ use ring_service_core::{
 use zolana_ring_indexer::redact::redacted;
 
 use crate::{
-    enrollment_rings::EnrollmentRingBook,
+    enrollment_rings::EnrollmentRingStore,
     error::WriterError,
     storage_chain::{ring_policy, StorageChain},
 };
 
-/// Writes one ring holds ahead of its batches, a full ring refuses the next until a batch lands.
-pub(crate) const MAX_HELD_ENROLLMENTS: usize = 64;
+/// Writes one ring queues ahead of its batches, a full ring refuses the next until a batch lands.
+pub(crate) const MAX_QUEUED_ENROLLMENTS: usize = 64;
 /// Failed batches a write rides in before the writer drops it.
 pub(crate) const MAX_ENROLLMENT_ATTEMPTS: u8 = 3;
 
@@ -63,7 +63,7 @@ ring_service_core::listed_refusals! {
         #[error("the RegisterKey proof does not verify for the enrolled key")]
         RegisterKeyProof = -32183,
         #[error(
-            "the ring holds {MAX_HELD_ENROLLMENTS} enrollments, submit again after its next batch"
+            "the ring holds {MAX_QUEUED_ENROLLMENTS} enrollments, submit again after its next batch"
         )]
         Full = -32184,
         #[error("the enrollment writer's fee budget or the ring's share of it is spent, the operator raises it")]
@@ -75,7 +75,7 @@ ring_service_core::listed_refusals! {
     }
 }
 
-/// Applies the held writes of each served ring, the payer is the ring's `EnrollmentWriter`.
+/// Applies queued writes of each served ring, payer is the ring's `EnrollmentWriter`.
 pub struct EnrollmentApplier {
     vault_programs: HashSet<Address>,
     chain: Arc<dyn StorageChain>,
@@ -86,7 +86,7 @@ pub struct EnrollmentApplier {
     max_rings: usize,
     store: Store,
     budget: EnrollmentBudget,
-    held: Mutex<HashMap<Address, Arc<AsyncMutex<RingState>>>>,
+    queued_enrollments: Mutex<HashMap<Address, Arc<AsyncMutex<RingState>>>>,
 }
 
 #[must_use]
@@ -125,12 +125,12 @@ enum WriterRole {
 #[derive(Default)]
 struct RingState {
     vault: vault::VaultAttempts,
-    queued: VecDeque<HeldWrite>,
+    queued: VecDeque<QueuedEnrollment>,
     in_flight: Option<InFlight>,
 }
 
 #[derive(Clone)]
-struct HeldWrite {
+struct QueuedEnrollment {
     request: SubmitEnrollmentRequest,
     owner: [u8; 32],
     /// Computed once at submit from the verified write.
@@ -140,13 +140,13 @@ struct HeldWrite {
 
 struct InFlight {
     attempt: Attempt,
-    writes: Vec<HeldWrite>,
+    writes: Vec<QueuedEnrollment>,
 }
 
 /// The fee returns to the budget unless the batch is sent.
 #[must_use]
 struct ReservedBatch<'a> {
-    writes: Vec<HeldWrite>,
+    writes: Vec<QueuedEnrollment>,
     fee: EnrollmentFee<'a>,
 }
 
@@ -176,7 +176,7 @@ struct RingPass<'a> {
 impl EnrollmentApplierParts {
     /// Loads the registered rings from the store.
     pub async fn applier(self) -> Result<EnrollmentApplier, WriterError> {
-        let registered = EnrollmentRingBook::new(self.store.connection(), self.payer.address())
+        let registered = EnrollmentRingStore::new(self.store.connection(), self.payer.address())
             .rings()
             .await?;
         Ok(EnrollmentApplier {
@@ -192,9 +192,13 @@ impl EnrollmentApplierParts {
                 per_ring: self.ring_budget_lamports,
                 spent: Mutex::default(),
             },
-            held: Mutex::default(),
+            queued_enrollments: Mutex::default(),
         })
     }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl EnrollmentBudget {
@@ -225,7 +229,7 @@ impl EnrollmentBudget {
     }
 
     fn spent(&self) -> MutexGuard<'_, SpentFees> {
-        self.spent.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_unpoisoned(&self.spent)
     }
 }
 
@@ -311,7 +315,7 @@ impl EnrollmentApplier {
             }
             registered.insert(ring);
         }
-        if let Err(error) = self.book().insert(ring).await {
+        if let Err(error) = self.ring_store().insert(ring).await {
             self.registered().remove(&ring);
             return Err(error);
         }
@@ -325,7 +329,7 @@ impl EnrollmentApplier {
         self.complete_registration(ring).await
     }
 
-    /// Holds the write once every check storage runs on it passes.
+    /// Queues the write once every check storage runs on it passes.
     pub async fn submit(
         &self,
         request: SubmitEnrollmentRequest,
@@ -366,7 +370,7 @@ impl EnrollmentApplier {
         let entry = write.entry().map_err(|_| EnrollmentRefusal::InvalidWrite)?;
         let state = self.ring_state(ring);
         let mut state = state.lock().await;
-        let held = state.queued.len()
+        let queued_count = state.queued.len()
             + state
                 .in_flight
                 .as_ref()
@@ -374,10 +378,10 @@ impl EnrollmentApplier {
         if state.queued.iter().any(|queued| queued.request == request) {
             return Ok(SubmitEnrollmentResponse {});
         }
-        if held >= MAX_HELD_ENROLLMENTS {
+        if queued_count >= MAX_QUEUED_ENROLLMENTS {
             return Err(EnrollmentRefusal::Full.into());
         }
-        state.queued.push_back(HeldWrite {
+        state.queued.push_back(QueuedEnrollment {
             request,
             owner,
             entry,
@@ -388,15 +392,20 @@ impl EnrollmentApplier {
 
     /// Every `interval`, the first at once.
     pub async fn run(self: Arc<Self>, interval: Duration) {
-        let rings = KeyedTasks::new(MAX_CONCURRENT_KEYED_TASKS);
-        let mut ticks = tokio::time::interval(interval);
-        loop {
-            ticks.tick().await;
-            rings.spawn_idle(self.served(), |ring| {
-                let applier = self.clone();
-                async move { applier.apply_logged(ring).await }
-            });
-        }
+        let lookup = self.clone();
+        KeyedTasks::new(MAX_CONCURRENT_KEYED_TASKS)
+            .run_periodic(
+                interval,
+                move || {
+                    let rings = lookup.served();
+                    async move { rings }
+                },
+                move |ring| {
+                    let applier = self.clone();
+                    async move { applier.apply_logged(ring).await }
+                },
+            )
+            .await;
     }
 
     /// One pass over the served rings in turn, a failing ring never holds up another.
@@ -404,6 +413,10 @@ impl EnrollmentApplier {
         for ring in self.served() {
             self.apply_logged(ring).await;
         }
+    }
+
+    fn is_served(&self, ring: Address) -> bool {
+        self.named.contains(&ring) || self.registered().contains(&ring)
     }
 
     fn served(&self) -> Vec<Address> {
@@ -417,26 +430,21 @@ impl EnrollmentApplier {
     }
 
     fn registered(&self) -> MutexGuard<'_, HashSet<Address>> {
-        self.registered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock_unpoisoned(&self.registered)
     }
 
-    fn book(&self) -> EnrollmentRingBook<'_> {
-        EnrollmentRingBook::new(self.store.connection(), self.payer.address())
+    fn ring_store(&self) -> EnrollmentRingStore<'_> {
+        EnrollmentRingStore::new(self.store.connection(), self.payer.address())
     }
 
-    /// Drops a registered ring and its held writes, a failed delete drops it again after a restart.
+    /// Drops a registered ring and its queued writes, a failed delete drops it again after a restart.
     async fn unregister(&self, ring: Address) {
         if !self.registered().remove(&ring) {
             return;
         }
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&ring);
+        lock_unpoisoned(&self.queued_enrollments).remove(&ring);
         warn!("enrollment writer dropped ring {ring}, its policy names another writer");
-        if let Err(error) = self.book().remove(ring).await {
+        if let Err(error) = self.ring_store().remove(ring).await {
             warn!(
                 "enrollment writer kept the row of ring {ring} because {}",
                 redacted(&error)
@@ -471,9 +479,7 @@ impl EnrollmentApplier {
     }
 
     fn ring_state(&self, ring: Address) -> Arc<AsyncMutex<RingState>> {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock_unpoisoned(&self.queued_enrollments)
             .entry(ring)
             .or_default()
             .clone()
@@ -518,7 +524,7 @@ impl<'a> RingPass<'a> {
         let requests: Vec<_> = batch
             .writes
             .iter()
-            .map(|held| held.request.clone())
+            .map(|write| write.request.clone())
             .collect();
         // 3. Proving takes long, a batch landed meanwhile moves the root and leaves the proof unsent.
         let proven = self
@@ -553,7 +559,10 @@ impl<'a> RingPass<'a> {
     }
 
     /// The longest prefix the budget pays for, the writes past it stay queued with no attempt.
-    fn reserved(&mut self, mut writes: Vec<HeldWrite>) -> Result<ReservedBatch<'a>, WriterError> {
+    fn reserved(
+        &mut self,
+        mut writes: Vec<QueuedEnrollment>,
+    ) -> Result<ReservedBatch<'a>, WriterError> {
         let budget = self.budget;
         let ring = self.ring.program_id();
         let paid = (1..=writes.len()).rev().find_map(|count| {
@@ -610,8 +619,11 @@ impl<'a> RingPass<'a> {
     }
 
     /// The oldest writes that apply in order from the current leaves, a stale one drops as one refusal fails the batch.
-    async fn applicable(&mut self, registry: Address) -> Result<Vec<HeldWrite>, WriterError> {
-        let owners: Vec<[u8; 32]> = self.state.queued.iter().map(|held| held.owner).collect();
+    async fn applicable(
+        &mut self,
+        registry: Address,
+    ) -> Result<Vec<QueuedEnrollment>, WriterError> {
+        let owners: Vec<[u8; 32]> = self.state.queued.iter().map(|write| write.owner).collect();
         let mut current: HashMap<[u8; 32], [u8; 32]> = self
             .chain
             .tracking_leaves(registry, &owners)
@@ -621,40 +633,40 @@ impl<'a> RingPass<'a> {
             .collect();
         let mut batch = Vec::with_capacity(ENROLLMENT_BATCH);
         while batch.len() < ENROLLMENT_BATCH {
-            let Some(held) = self.state.queued.pop_front() else {
+            let Some(write) = self.state.queued.pop_front() else {
                 break;
             };
-            let applies = if held.entry.proven {
-                !current.contains_key(&held.owner)
+            let applies = if write.entry.proven {
+                !current.contains_key(&write.owner)
             } else {
-                current.get(&held.owner) == Some(&held.entry.prior_viewing_hash)
+                current.get(&write.owner) == Some(&write.entry.prior_viewing_hash)
             };
             if !applies {
                 warn!(
                     "enrollment writer dropped a stale or repeated write of {}",
-                    Address::new_from_array(held.owner)
+                    Address::new_from_array(write.owner)
                 );
                 continue;
             }
-            current.insert(held.owner, held.entry.viewing_hash);
-            batch.push(held);
+            current.insert(write.owner, write.entry.viewing_hash);
+            batch.push(write);
         }
         Ok(batch)
     }
 
     /// Back to the front in their order, no attempt is counted for a batch that was never sent.
-    fn restore(&mut self, writes: Vec<HeldWrite>) {
-        for held in writes.into_iter().rev() {
-            self.state.queued.push_front(held);
+    fn restore(&mut self, writes: Vec<QueuedEnrollment>) {
+        for write in writes.into_iter().rev() {
+            self.state.queued.push_front(write);
         }
     }
 
     /// Back to the front in their order, a write past its attempts drops so it never holds the ring.
-    fn requeue(&mut self, writes: Vec<HeldWrite>) {
-        for mut held in writes.into_iter().rev() {
-            held.attempts += 1;
-            if held.attempts < MAX_ENROLLMENT_ATTEMPTS {
-                self.state.queued.push_front(held);
+    fn requeue(&mut self, writes: Vec<QueuedEnrollment>) {
+        for mut write in writes.into_iter().rev() {
+            write.attempts += 1;
+            if write.attempts < MAX_ENROLLMENT_ATTEMPTS {
+                self.state.queued.push_front(write);
             }
         }
     }

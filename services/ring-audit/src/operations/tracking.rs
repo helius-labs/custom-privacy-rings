@@ -27,7 +27,7 @@ use spr_hasher::primitives::hash_bytes;
 use spr_keypair::{hash::owner_hash, NullifierKey, PublicKey, X25519Keypair, X25519Pubkey};
 use thiserror::Error;
 use zolana_ring_client::{
-    records::path_of, resolver::tracking_record, RingIndexerError, SealedNullifierKey,
+    records::path_of, resolver::tracking_record, EncryptedNullifierKey, RingIndexerError,
 };
 use zolana_ring_indexer::tracking::{
     GetTrackingRecordsRequest, GetTrackingRecordsResponse, RingIndexedTrackingRecordView,
@@ -174,9 +174,9 @@ impl HeldEnrollment {
         )
     }
 
-    /// Opened per use, the secrets never stay in the store.
+    /// Decrypted per use, secrets never stay in the store.
     pub fn secrets(&self, auditor: &X25519Keypair) -> Result<EnrollmentSecrets, TrackingRefusal> {
-        open_seal(
+        decrypt_enrollment_secrets(
             &self.eph_u,
             &self.ciphertext,
             &self.nullifier_pk,
@@ -401,8 +401,8 @@ impl<S: TrackingSource> TrackingScan<'_, S> {
         {
             return Err(TrackingRefusal::SealMismatch);
         }
-        // 3. The auditor opens the seal once here, its list key derives from the opened salt.
-        let secrets = open_seal(
+        // 3. The auditor decrypts the ciphertext once here, its list key derives from the decrypted salt.
+        let secrets = decrypt_enrollment_secrets(
             &eph_u,
             &ciphertext,
             &record.nullifier_pk,
@@ -450,21 +450,23 @@ fn checked_page(
     Ok(TrackingCursor(next))
 }
 
-fn open_seal(
+fn decrypt_enrollment_secrets(
     eph_u: &[u8; 32],
     ciphertext: &[u8; REGISTER_KEY_CIPHERTEXT_LEN],
     nullifier_pk: &[u8; 32],
     list_tag: &[u8; 32],
     auditor: &X25519Keypair,
 ) -> Result<EnrollmentSecrets, TrackingRefusal> {
-    let sealed = SealedNullifierKey {
+    let encrypted = EncryptedNullifierKey {
         eph_pk: X25519Pubkey::from_u(*eph_u).map_err(|_| TrackingRefusal::Sealed)?,
         ciphertext: *ciphertext,
     };
-    // The seal's pad alone binds neither value, each must match the row's public hash of it.
-    let nullifier_key = sealed.open(auditor).map_err(|_| TrackingRefusal::Sealed)?;
-    let list_salt = sealed
-        .open_list_salt(auditor)
+    // The ciphertext's pad alone binds neither value, each must match the row's public hash of it.
+    let nullifier_key = encrypted
+        .decrypt(auditor)
+        .map_err(|_| TrackingRefusal::Sealed)?;
+    let list_salt = encrypted
+        .decrypt_list_salt(auditor)
         .map_err(|_| TrackingRefusal::Sealed)?;
     if nullifier_key.pubkey().ok().as_ref() != Some(nullifier_pk)
         || domain::list_tag(&list_salt).ok().as_ref() != Some(list_tag)

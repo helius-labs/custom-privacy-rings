@@ -15,19 +15,19 @@ use spr_interface::ZERO_NULLIFIER_PUBKEY;
 /// Set in the kind byte exactly when a live record's key is `ZERO_NULLIFIER_PUBKEY`.
 pub const RECORD_ZERO_KEY_BIT: u8 = 4;
 
-pub trait SealedLayout {
+pub trait CiphertextLayout {
     /// A slot at or past `m` transmits no byte, the proof forces it empty.
     fn recipient_key(self, slot: usize) -> StreamRegion;
 
     /// `None` at any length but `keys_len`.
-    fn split_keys(self, sealed: &[u8]) -> Option<SealedKeys<'_>>;
+    fn split_keys(self, ciphertext: &[u8]) -> Option<SealedKeys<'_>>;
 
     fn layout(self) -> AuditLayout;
 
-    fn sealed_len(self) -> usize;
+    fn ciphertext_len(self) -> usize;
 }
 
-impl SealedLayout for AuditStreamLayout {
+impl CiphertextLayout for AuditStreamLayout {
     fn recipient_key(self, slot: usize) -> StreamRegion {
         StreamRegion {
             start_counter: self.first_key_counter() + (slot * SEALED_KEY_BLOCKS) as u32,
@@ -40,10 +40,10 @@ impl SealedLayout for AuditStreamLayout {
         }
     }
 
-    fn split_keys(self, sealed: &[u8]) -> Option<SealedKeys<'_>> {
+    fn split_keys(self, ciphertext: &[u8]) -> Option<SealedKeys<'_>> {
         self.layout()
-            .split_keys(sealed)
-            .filter(|_| sealed.len() == self.keys_len())
+            .split_keys(ciphertext)
+            .filter(|_| ciphertext.len() == self.keys_len())
     }
 
     fn layout(self) -> AuditLayout {
@@ -54,7 +54,7 @@ impl SealedLayout for AuditStreamLayout {
         }
     }
 
-    fn sealed_len(self) -> usize {
+    fn ciphertext_len(self) -> usize {
         self.envelope().len + self.keys_len()
     }
 }
@@ -70,16 +70,15 @@ const fn record_form(data: bool, ring_data: bool) -> RecordForm {
     RecordForm { data, ring_data }
 }
 
-pub trait RecipientBodyForms: Sized {
-    /// The forms a recipient body of `body_len` can hold, a reader without the frame tries each against the commitment.
-    fn of_recipient_body(body_len: usize) -> impl Iterator<Item = Self>;
+pub trait RecipientOutputForms: Sized {
+    fn from_output_len(output_len: usize) -> impl Iterator<Item = Self>;
 }
 
-impl RecipientBodyForms for RecordForm {
-    fn of_recipient_body(body_len: usize) -> impl Iterator<Item = Self> {
+impl RecipientOutputForms for RecordForm {
+    fn from_output_len(output_len: usize) -> impl Iterator<Item = Self> {
         RECORD_FORMS
             .into_iter()
-            .filter(move |form| form.fits_recipient_body(body_len))
+            .filter(move |form| form.fits_recipient_body(output_len))
     }
 }
 
@@ -99,7 +98,7 @@ pub enum RecordKey {
 }
 
 impl RecordKey {
-    const fn sealed_bytes(self) -> [u8; 32] {
+    const fn encoded_bytes(self) -> [u8; 32] {
         match self {
             Self::Zero => ZERO_NULLIFIER_PUBKEY,
             Self::Unpublished => [0; 32],
@@ -163,7 +162,7 @@ impl OutputRecord {
         }
         out[..RING_RECORD_LEN].copy_from_slice(&self.encode_head());
         let (first, second) = match self.kind {
-            RecordKind::Exit => (self.key.sealed_bytes(), self.data_hash),
+            RecordKind::Exit => (self.key.encoded_bytes(), self.data_hash),
             RecordKind::Dummy | RecordKind::Ring if form.data => {
                 (self.data_hash, self.ring_data_hash)
             }
@@ -215,7 +214,7 @@ impl OutputRecord {
     fn encode_head(&self) -> [u8; RING_RECORD_LEN] {
         let mut out = [0; RING_RECORD_LEN];
         out[0] = self.kind as u8
-            | (u8::from(self.key.sealed_bytes() == ZERO_NULLIFIER_PUBKEY) * RECORD_ZERO_KEY_BIT);
+            | (u8::from(self.key.encoded_bytes() == ZERO_NULLIFIER_PUBKEY) * RECORD_ZERO_KEY_BIT);
         out[1..9].copy_from_slice(&self.amount.to_be_bytes());
         out[9..41].copy_from_slice(&self.owner_key);
         out[41..73].copy_from_slice(&self.mint);
@@ -289,7 +288,7 @@ impl MergeRecord {
         let mut out = [0; MERGE_RECORD_LEN];
         if self.record.kind != RecordKind::Dummy {
             out[..RING_RECORD_LEN].copy_from_slice(&self.record.encode_head());
-            out[RING_RECORD_LEN..EXIT_RECORD_LEN].copy_from_slice(&self.record.key.sealed_bytes());
+            out[RING_RECORD_LEN..EXIT_RECORD_LEN].copy_from_slice(&self.record.key.encoded_bytes());
         }
         out[EXIT_RECORD_LEN..].copy_from_slice(&self.seed);
         out
@@ -351,6 +350,10 @@ pub struct EntryRecord {
 }
 
 impl EntryRecord {
+    pub const fn utxo_hash(&self) -> &[u8; 32] {
+        &self.input_commitment
+    }
+
     fn extend(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.owner_key);
         out.extend_from_slice(&self.nullifier_pk);
@@ -384,18 +387,18 @@ pub enum AuditEvidence {
 
 /// The auditor derives every output blinding from the sealed viewing secret, the published salt and `n0`.
 #[derive(Clone, PartialEq, Eq)]
-pub struct AuditEnvelope {
+pub struct AuditCiphertext {
     pub tx_viewing_secret: [u8; ENVELOPE_KEY_LEN],
     pub real_inputs: u8,
     pub evidence: AuditEvidence,
 }
 
-crate::redacted_debug!(AuditEnvelope {
+crate::redacted_debug!(AuditCiphertext {
     shown: [real_inputs, evidence],
     hidden: [tx_viewing_secret],
 });
 
-impl AuditEnvelope {
+impl AuditCiphertext {
     /// Writes the raw fields, use `decode` to check the counts and the zero records.
     pub fn encode(&self) -> Vec<u8> {
         let evidence_len = match &self.evidence {
@@ -486,12 +489,12 @@ pub fn decode_recipient_keys(
 /// The unproven part of a recipient body, after the record under the same stream.
 /// It takes the keystream from the slot's published record length, so no keystream byte covers two published bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecipientPayload {
+pub struct RecipientAppData {
     /// The application data, the record carries the hash the commitment reads.
     pub data: Vec<u8>,
 }
 
-impl RecipientPayload {
+impl RecipientAppData {
     /// `u16be(len) || data`, unpadded.
     pub fn encoded_len(&self) -> usize {
         RECIPIENT_PAYLOAD_LENGTH_LEN + self.data.len()

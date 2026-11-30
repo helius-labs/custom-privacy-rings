@@ -50,7 +50,7 @@ fn every_edge_error_keeps_its_code_and_message() {
     use zolana_operator_custody::CustodyError;
     use zolana_ring_client::{
         rpc::{KeyFileError, RelayProofInputsError, TokenAccountSetupError},
-        AuditError, SealRow,
+        AuditError, AuditRow,
     };
 
     const INVALID: i32 = -32600;
@@ -99,11 +99,16 @@ fn every_edge_error_keeps_its_code_and_message() {
         (RelayError::BudgetUnset, -32210),
         (
             RelayError::Reseal {
-                row: SealRow::Narrow,
+                row: AuditRow::Narrow,
             },
             -32211,
         ),
-        (RelayError::Reseal { row: SealRow::Wide }, -32212),
+        (
+            RelayError::Reseal {
+                row: AuditRow::Wide,
+            },
+            -32212,
+        ),
         (
             RelayError::Oversized {
                 reason: "too wide".to_owned(),
@@ -157,7 +162,7 @@ fn every_edge_error_keeps_its_code_and_message() {
         ),
         (
             ServiceError::from(zolana_ring_client::RingIndexerError::Refused(
-                zolana_ring_client::RingRpcError::RegistryOutOfSync,
+                zolana_ring_client::RingIndexerRpcError::RegistryOutOfSync,
             ))
             .into(),
             INTERNAL,
@@ -206,7 +211,7 @@ fn every_edge_error_keeps_its_code_and_message() {
         (
             RingAuditError::RingRequired.into(),
             INVALID,
-            "ring_program_id is required when keys are derived per ring",
+            "ringProgramId is required when keys are derived per ring",
         ),
         (
             RingAuditError::RingNotServed.into(),

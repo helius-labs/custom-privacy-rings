@@ -60,8 +60,8 @@ use zolana_ring_member_registry::{
 use zolana_ring_policy::{Member, RuleTable};
 
 use crate::{
-    client::RingClient, trees::PoolTree, AsyncRingIndexer, CustomRing, NullifierKeyEnvelope,
-    RingIndexerError, SealedNullifierKey, TrackingRegistryHost, TransferTags, ViewingHistory,
+    client::RingClient, trees::PoolTree, AsyncRingIndexer, CustomRing, EncryptedNullifierKey,
+    NullifierKeyEnvelope, RingIndexerError, TrackingRegistryHost, TransferTags, ViewingHistory,
 };
 
 pub(crate) const SLOT: u64 = 2_359_301;
@@ -735,7 +735,7 @@ pub(crate) struct ServedLeaf {
     pub list_tag: [u8; 32],
     pub viewing_u: [u8; 32],
     pub seq: u64,
-    pub seal: SealedNullifierKey,
+    pub seal: EncryptedNullifierKey,
 }
 
 impl ServedLeaf {
@@ -747,7 +747,7 @@ impl ServedLeaf {
             list_tag,
             viewing_u: address.viewing_pubkey.u(),
             seq: 0,
-            seal: SealedNullifierKey {
+            seal: EncryptedNullifierKey {
                 eph_pk: auditor().pubkey(),
                 ciphertext: [0x05; 64],
             },
@@ -908,7 +908,7 @@ impl TrackingFixture {
 
 /// `note` under the zero key, its commitment and nullifier follow.
 pub(crate) fn zero_key(mut note: WalletUtxo) -> WalletUtxo {
-    let key = NullifierKey::from_secret([0; 31]);
+    let key = zolana_ring_keys::zero_nullifier_key();
     note.nullifier_pubkey = spr_interface::ZERO_NULLIFIER_PUBKEY;
     note.utxo_hash = note
         .utxo

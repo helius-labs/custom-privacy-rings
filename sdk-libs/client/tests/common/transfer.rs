@@ -29,8 +29,8 @@ use spr_transaction::{
 };
 use zolana_ring_client::FrameEncode;
 use zolana_ring_client::{
-    AuditStreamSeal, AuditedUtxo, KnownUtxo, OutputOpening, RingOwnerTag, SealedAuditStream,
-    UtxoOwner,
+    AuditStreamEncryptor, AuditedUtxo, EncryptedAuditStream, KnownUtxo, OutputOpening,
+    RingOwnerTag, UtxoOwner,
 };
 use zolana_ring_keys::encode_ring_body_output;
 use zolana_ring_keys::ring_blinding_seed;
@@ -40,9 +40,9 @@ use zolana_ring_keys::AuditorMessageRead;
 use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::EntryRecord;
 use zolana_ring_keys::OutputRecord;
-use zolana_ring_keys::RecipientPayload;
+use zolana_ring_keys::RecipientAppData;
 use zolana_ring_keys::SlotSecret;
-use zolana_ring_transaction::{record_key, RecipientBody};
+use zolana_ring_transaction::{record_key, RecipientOutput};
 
 /// Byte `i` is `seed ^ i` under a `0x01` lead byte, the Go `ringaudit.Scalar`.
 pub fn scalar(seed: u8) -> [u8; 32] {
@@ -190,7 +190,7 @@ pub struct Disclosure {
     pub records: Vec<OutputRecord>,
     pub recipient_keys: Vec<[u8; 32]>,
     /// One per slot under the frame's data bit, no fixture note holds application data.
-    pub payloads: Option<Vec<RecipientPayload>>,
+    pub payloads: Option<Vec<RecipientAppData>>,
     /// Set with the layout's vouched flag.
     pub voucher: Option<[u8; 32]>,
 }
@@ -200,7 +200,7 @@ impl Disclosure {
     fn payload_width(&self) -> Option<usize> {
         self.payloads
             .as_ref()
-            .and_then(|payloads| payloads.iter().map(RecipientPayload::encoded_len).max())
+            .and_then(|payloads| payloads.iter().map(RecipientAppData::encoded_len).max())
     }
 }
 
@@ -366,8 +366,8 @@ impl Transfer {
     }
 
     /// The stream of `disclosure` under the fixture's viewing key.
-    pub fn seal(&self, disclosure: &Disclosure, auditor: &X25519Pubkey) -> SealedAuditStream {
-        AuditStreamSeal {
+    pub fn seal(&self, disclosure: &Disclosure, auditor: &X25519Pubkey) -> EncryptedAuditStream {
+        AuditStreamEncryptor {
             layout: disclosure.layout,
             tx_viewing_key: &self.tx_key,
             salt: &self.salt,
@@ -376,7 +376,7 @@ impl Transfer {
             recipient_keys: disclosure.recipient_keys.clone(),
             voucher: disclosure.voucher,
         }
-        .seal(auditor)
+        .encrypt(auditor)
         .unwrap()
     }
 
@@ -388,12 +388,12 @@ impl Transfer {
             .zip(disclosure.payload_width())
             .filter(|_| disclosure.records[index].kind != RecordKind::Exit)
             .map(|(payloads, width)| (&payloads[index], width));
-        RecipientBody {
+        RecipientOutput {
             record: &disclosure.records[index],
             form: disclosure.layout.records,
             payload,
         }
-        .seal(&self.delivered_secret(&disclosure.recipient_keys[index], index as u32))
+        .encrypt(&self.delivered_secret(&disclosure.recipient_keys[index], index as u32))
         .unwrap()
     }
 
@@ -467,7 +467,7 @@ impl Transfer {
     /// Sets the data bit, valid over zero hashes.
     pub fn with_data(mut disclosure: Disclosure, outputs: &[Output]) -> Disclosure {
         disclosure.layout.records.data = true;
-        disclosure.payloads = Some(vec![RecipientPayload::default(); outputs.len()]);
+        disclosure.payloads = Some(vec![RecipientAppData::default(); outputs.len()]);
         disclosure
     }
 

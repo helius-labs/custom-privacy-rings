@@ -66,7 +66,7 @@ pub async fn edit_co_sign_list<S: TransactionSource>(
         list: request.list,
         subject: Subject::named(request.kind, request.address.0)?,
     };
-    let lists = co_sign_lists_of(shared, ring, &request.auth, request.action()).await?;
+    let lists = authorize_co_sign_lists(shared, ring, &request.auth, request.action()).await?;
     match request.edit {
         CoSignListEdit::Set => lists.set(ring, entry).await?,
         CoSignListEdit::Remove => lists.remove(ring, entry).await?,
@@ -82,7 +82,7 @@ pub async fn co_sign_lists<S: TransactionSource>(
     let action = ReadCoSignLists {
         cursor: request.cursor.clone(),
     };
-    let lists = co_sign_lists_of(shared, ring, &request.auth, action).await?;
+    let lists = authorize_co_sign_lists(shared, ring, &request.auth, action).await?;
     let after = request.cursor.as_ref().map(ListEntry::from);
     let entries: Vec<CoSignListEntry> = lists
         .entries(ring, after, LIST_PAGE)
@@ -98,7 +98,7 @@ pub async fn co_sign_lists<S: TransactionSource>(
 }
 
 /// The ring policy authority alone reads and edits the ring's lists.
-async fn co_sign_lists_of<S: TransactionSource, A: PolicyAuthorityAction>(
+async fn authorize_co_sign_lists<S: TransactionSource, A: PolicyAuthorityAction>(
     shared: &Arc<Shared<S>>,
     ring: Address,
     auth: &PolicyAuthorityAuth,

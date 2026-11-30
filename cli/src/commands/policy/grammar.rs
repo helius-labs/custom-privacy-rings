@@ -213,12 +213,20 @@ impl ListName {
         self.0.name()
     }
 
-    pub fn of(list_id: ListId) -> Result<Self, PolicyError> {
+    pub fn from_list_id(list_id: ListId) -> Result<Self, PolicyError> {
         let name = list_id.name().to_owned();
         match list_id.writer() {
             Writer::Authority => Ok(Self(list_id)),
             Writer::Member => Err(PolicyError::MemberWrittenList { name }),
         }
+    }
+}
+
+impl TryFrom<ListId> for ListName {
+    type Error = PolicyError;
+
+    fn try_from(list_id: ListId) -> Result<Self, PolicyError> {
+        Self::from_list_id(list_id)
     }
 }
 
@@ -244,7 +252,7 @@ impl FromStr for ListName {
             .ok_or_else(|| PolicyError::UnknownList {
                 name: name.to_owned(),
             })?;
-        Self::of(list_id)
+        Self::from_list_id(list_id)
     }
 }
 

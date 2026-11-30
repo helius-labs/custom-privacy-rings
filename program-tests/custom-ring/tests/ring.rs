@@ -117,7 +117,7 @@ use spr_interface::{
     },
     SHIELDED_POOL_PROGRAM_ID, ZERO_NULLIFIER_PUBKEY,
 };
-use spr_keypair::{random_blinding, NullifierKey, ShieldedAddress, ShieldedKeypair, X25519Keypair};
+use spr_keypair::{random_blinding, ShieldedAddress, ShieldedKeypair, X25519Keypair};
 use spr_program::instruction::{
     AssetDeposit, Deposit as SppDeposit, DepositAsset, DepositSplAccounts,
     TransactInterfaceTransferAccounts, TransactSplWithdrawalAccounts, UpdateRingConfig,
@@ -149,8 +149,9 @@ use zolana_ring_client::{
     RingError, RingMergeOperation, RingOperation, RingRecovery, RingRegistration, RingScan,
     SourceMember, ViewingHistory,
 };
-use zolana_ring_keys::ring_body_output;
-use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest};
+use zolana_ring_keys::{
+    bootstrap_slot_tag, ring_body_output, zero_nullifier_key, RingAddress, RingPaymentRequest,
+};
 use zolana_ring_policy::{ListId, Member, Rule, RuleTable, Subject};
 use zolana_ring_rpc::{Hub, ServiceIdentity};
 
@@ -883,7 +884,7 @@ impl<'a> AnonymousPayment<'a> {
             asset: Mint::SOL,
             amount: self.amount,
             reply: None,
-            data: zolana_ring_client::NoteData::default(),
+            data: zolana_ring_client::UtxoData::default(),
             request_tag: None,
         })?
         .with_shape(shape)?)
@@ -975,7 +976,7 @@ fn expect_foreign_ring(result: Result<ProvenRingTransfer, RingError>, ring: Addr
 /// A PDA's note proven by the indexer under the zero key.
 fn pda_note(env: &TestEnv, utxo: Utxo, data_hash: Option<[u8; 32]>) -> Result<WalletUtxo> {
     let tree_id = env.tree_id(env.tree)?;
-    let zero_key = NullifierKey::from_secret([0; 31]);
+    let zero_key = zero_nullifier_key();
     let hash = utxo.hash(
         &zero_key.pubkey()?,
         &data_hash.unwrap_or_default(),
@@ -1011,7 +1012,7 @@ fn pda_keys(pda: &Address, operator: &ShieldedKeypair) -> Result<LocalShieldedKe
     Ok(LocalShieldedKeys::new(
         ShieldedAddress::for_pda(pda, ZERO_NULLIFIER_PUBKEY, operator.viewing_pubkey()),
         vec![operator.viewing_key.clone()],
-        NullifierKey::from_secret([0; 31]),
+        zero_nullifier_key(),
     )?)
 }
 
