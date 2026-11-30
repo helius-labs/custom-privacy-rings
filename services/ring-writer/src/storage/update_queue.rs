@@ -206,10 +206,7 @@ impl<'a> UpdateQueue<'a> {
             return transaction.commit().await;
         };
         // 1. Each record the update writes, the planner finds an earlier update on it by index.
-        let members = new
-            .update
-            .written_members()
-            .map_err(|refusal| DbErr::Custom(refusal.to_string()))?;
+        let members = new.update.written_members();
         for member in &members {
             let sql = "INSERT INTO records_update_members(seq,registry,member) VALUES($1,$2,$3)";
             sql::Query::new(sql, vec![seq.into(), registry.clone(), bytes(member)])
@@ -705,14 +702,16 @@ async fn finish_updates<C: ConnectionTrait>(
         .iter()
         .map(|row| row.try_get::<i64>("", "seq"))
         .collect::<Result<Vec<_>, _>>()?;
-    for chunk in seqs.chunks(sql::KEYS_PER_STATEMENT) {
-        let sql = format!(
-            "DELETE FROM records_update_members WHERE seq IN ({})",
-            placeholders(1, chunk.len())
-        );
-        let values = chunk.iter().map(|seq| Value::from(*seq)).collect();
-        sql::Query::new(&sql, values).execute(connection).await?;
-    }
+    sql::Chunks::new(&seqs)
+        .execute_all(connection, |chunk| {
+            let sql = format!(
+                "DELETE FROM records_update_members WHERE seq IN ({})",
+                placeholders(1, chunk.len())
+            );
+            let values = chunk.iter().map(|seq| Value::from(*seq)).collect();
+            Ok(sql::Query::new(sql, values))
+        })
+        .await?;
     Ok(seqs.len())
 }
 

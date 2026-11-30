@@ -2,7 +2,7 @@ use solana_signature::Signature;
 use spr_api::BlockingInsideRuntime;
 use spr_client::ClientError;
 use thiserror::Error;
-use zolana_ring_indexer::rpc::RingRpcError;
+use zolana_ring_indexer::rpc::RingIndexerError as RingIndexerRpcError;
 use zolana_ring_keys::RingKeyError;
 use zolana_ring_keys::StreamError;
 use zolana_ring_transaction::RingRailError;
@@ -94,7 +94,7 @@ pub enum AuditError {
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error(transparent)]
-    Indexer(RingRpcError),
+    Indexer(RingIndexerRpcError),
     #[error(transparent)]
     Keypair(#[from] KeypairError),
     #[error(transparent)]

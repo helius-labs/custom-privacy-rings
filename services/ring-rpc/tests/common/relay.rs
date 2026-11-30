@@ -8,7 +8,7 @@ use std::sync::{
 use async_trait::async_trait;
 use ring_relay::relay::RelayPayload;
 use ring_relay::relay_prover::{
-    DelegateSeal, ProvenRelay, RelayParties, RelayProofRequest, RelayProver,
+    EncryptedDelegate, ProvenRelay, RelayParties, RelayProofRequest, RelayProver,
 };
 use ring_relay::RingRelayError;
 use ring_service_core::landing::{ChainOutcome, ChainSubmit, LatestBlockhash};
@@ -109,9 +109,9 @@ impl RelayProver for RecordingProver {
         })
     }
 
-    async fn seal_delegate(
+    async fn encrypt_delegate(
         &self,
-        _seal: DelegateSeal<'_>,
+        _delegate: EncryptedDelegate<'_>,
         _parties: RelayParties,
     ) -> Result<RelayProofInputs, RingRelayError> {
         unreachable!("the wallet seals its own transfer")

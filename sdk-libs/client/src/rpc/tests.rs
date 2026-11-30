@@ -602,7 +602,7 @@ fn public_key_files_round_trip_and_reject_other_lengths() {
         Err(KeyFileError::PubkeyEncoding)
     ));
     let oversized = dir.join("oversized.pub");
-    std::fs::write(&oversized, "a".repeat(256)).expect("oversized");
+    std::fs::write(&oversized, "a".repeat(PUBKEY_FILE_MAX_BYTES as usize + 1)).expect("oversized");
     assert!(matches!(
         read_auditor_pubkey(&oversized),
         Err(KeyFileError::File(SecretFileError::TooLong { .. }))

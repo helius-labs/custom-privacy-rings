@@ -1,7 +1,7 @@
 /// A fieldless enum spelled by name, `ALL` in declaration order.
 macro_rules! named_enum {
     ($(#[$meta:meta])* $vis:vis enum $name:ident($kind:literal) {
-        $($(#[$doc:meta])* $variant:ident = $text:literal),+ $(,)?
+        $($(#[$doc:meta])* $variant:ident = $text:literal $(| $alias:literal)*),+ $(,)?
     }) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,13 +30,13 @@ macro_rules! named_enum {
             type Err = $crate::macros::UnknownName;
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::ALL
-                    .into_iter()
-                    .find(|named| named.as_str() == text)
-                    .ok_or_else(|| $crate::macros::UnknownName {
+                match text {
+                    $($text $(| $alias)* => Ok(Self::$variant),)+
+                    _ => Err($crate::macros::UnknownName {
                         kind: $kind,
                         name: text.to_owned(),
-                    })
+                    }),
+                }
             }
         }
 
@@ -46,7 +46,11 @@ macro_rules! named_enum {
             }
 
             fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-                Some(clap::builder::PossibleValue::new(self.as_str()))
+                match self {
+                    $(Self::$variant => Some(
+                        clap::builder::PossibleValue::new($text)$(.alias($alias))*
+                    ),)+
+                }
             }
         }
 

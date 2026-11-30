@@ -186,7 +186,7 @@ fn wallet_note_holders_print_no_blinding() {
     let history = ViewingHistory::new(owner.viewing_pubkey(), 0);
     let mut wallet = AnonymousWallet::new(history.clone());
     wallet
-        .absorb(ScanCommit {
+        .apply_scan(ScanCommit {
             recovery: RecoveryUpdate::Keep,
             starting_history: history.clone(),
             history,

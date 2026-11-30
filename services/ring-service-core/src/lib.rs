@@ -36,3 +36,4 @@ pub mod upstream;
 mod webauthn;
 
 pub use error::ServiceError;
+pub use origins::{is_loopback_host, is_loopback_url, CorsOrigins};

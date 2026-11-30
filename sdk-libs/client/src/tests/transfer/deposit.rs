@@ -266,7 +266,7 @@ async fn a_deposit_refuses_an_address_of_another_ring() {
     ));
 }
 
-/// Nine recipients pass the widest output row, four assets the public slots.
+/// More than MAX_DEPOSIT_RECIPIENTS recipients or four assets pass the frame limits.
 #[tokio::test]
 async fn a_batch_past_the_frame_is_refused_before_any_read() {
     let payer = keypair(9);
@@ -294,7 +294,7 @@ async fn a_batch_past_the_frame_is_refused_before_any_read() {
         tags: None,
     };
     for outputs in [
-        vec![output(DepositAsset::Sol); 9],
+        vec![output(DepositAsset::Sol); crate::MAX_DEPOSIT_RECIPIENTS + 1],
         vec![
             output(DepositAsset::Sol),
             output(spl(0x10)),

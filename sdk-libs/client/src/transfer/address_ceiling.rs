@@ -99,7 +99,7 @@ impl<'a> FitSigners<'a> {
 
 impl<'a> TransactionFit<'a> {
     /// Refuses an operation past any ceiling of one v1 transaction.
-    pub fn of(
+    pub fn check(
         instruction: &'a Instruction,
         signers: FitSigners<'a>,
         budget: ComputeBudgetConfig,
@@ -141,14 +141,14 @@ impl<'a> TransactionFit<'a> {
             .chain(core::iter::once(self.instruction))
             .cloned()
             .collect();
-        Compiled::of(&self.payer, &instructions, self.budget)
+        Compiled::from_instructions(&self.payer, &instructions, self.budget)
     }
 
     fn setup_effect(&self, with: Compiled) -> Result<SetupEffect, ClientError> {
         if self.setup.is_empty() {
             return Ok(SetupEffect::default());
         }
-        let alone = Compiled::of(
+        let alone = Compiled::from_instructions(
             &self.payer,
             core::slice::from_ref(self.instruction),
             self.budget,
@@ -172,7 +172,7 @@ struct Compiled {
 }
 
 impl Compiled {
-    fn of(
+    fn from_instructions(
         payer: &Address,
         instructions: &[Instruction],
         budget: ComputeBudgetConfig,
@@ -292,7 +292,7 @@ pub struct SpentInput {
 
 impl SpentInput {
     /// `tree` holds the input.
-    pub fn of(input: &SppProofInputUtxo, tree: &Address) -> Self {
+    pub fn from_proof_input(input: &SppProofInputUtxo, tree: &Address) -> Self {
         Self {
             owner: input.utxo.owner,
             asset: input.utxo.asset.asset,
@@ -369,7 +369,7 @@ impl AddressCeiling<'_> {
     pub fn decide(self) -> Result<CeilingDecision, AddressCeilingError> {
         let limit = usize::from(v1::MAX_ADDRESSES);
         let signers = FitSigners::new(self.payer);
-        match TransactionFit::of(self.instruction, signers, self.budget) {
+        match TransactionFit::check(self.instruction, signers, self.budget) {
             Ok(fit) => {
                 return Ok(CeilingDecision::Inline(TransactionSize {
                     bytes: fit.bytes,

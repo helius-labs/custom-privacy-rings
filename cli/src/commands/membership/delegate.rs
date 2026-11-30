@@ -66,7 +66,7 @@ pub fn run_move(ctx: &Context, args: DelegateMoveArgs) -> Result<()> {
             RecoveryStep::Paused(progress) => recovery = start().with_progress(progress),
         }
     };
-    resolved.check_notes(&recovered.utxos)?;
+    resolved.check_utxos(&recovered.utxos)?;
     if !recovered.unopened.is_empty() {
         line("unopened notes", recovered.unopened.len());
     }

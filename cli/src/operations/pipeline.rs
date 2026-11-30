@@ -36,7 +36,7 @@ pub fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
     transact::run(
         ctx,
         TransactArgs {
-            enrol_allow: ctx.config.target == Target::Localnet,
+            enroll_allow: ctx.config.target == Target::Localnet,
             ..defaults()?
         },
     )

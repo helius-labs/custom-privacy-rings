@@ -144,15 +144,15 @@ impl AnonymousWalletStore {
 
 impl WalletScan<'_> {
     pub fn fetch(self, ctx: &Context) -> Result<SpendableDecryptionResult> {
-        Ok(self.fetch_notes(ctx)?.spendable)
+        Ok(self.fetch_utxos(ctx)?.spendable)
     }
 
-    pub fn fetch_notes(self, ctx: &Context) -> Result<RingWalletNotes> {
+    pub fn fetch_utxos(self, ctx: &Context) -> Result<RingWalletNotes> {
         self.scan(ctx, None)
     }
 
-    /// Also opens every body of the ring's history under each held key, it finds a note no listed tag names.
-    pub fn recover_notes(self, ctx: &Context) -> Result<RingWalletNotes> {
+    /// Decrypts every body of the ring history under each held key.
+    pub fn recover_utxos(self, ctx: &Context) -> Result<RingWalletNotes> {
         self.scan(ctx, Some(ctx.ring.program_id()))
     }
 
@@ -205,7 +205,7 @@ impl ScanAt<'_> {
             zolana.block_on(async { Ok(scanned.sync(wallet).await?) })
         })?;
         match synced {
-            RingWalletSynced::Notes(notes) => Ok(notes),
+            RingWalletSynced::Notes(utxos) => Ok(utxos),
             RingWalletSynced::Paused => Err(AnonymousError::SyncIncomplete.into()),
         }
     }

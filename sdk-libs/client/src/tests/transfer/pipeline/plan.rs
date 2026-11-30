@@ -152,7 +152,7 @@ fn a_read_keeps_a_seal_of_one_stream_and_refuses_another() {
                 "reuse"
             }
             Err(RingError::ResealRequired { row }) => {
-                assert_eq!(row, SealRow::Wide, "{}", case.name);
+                assert_eq!(row, AuditRow::Wide, "{}", case.name);
                 let resealed = case.plan(TransferSpend {
                     wide: row.wide(),
                     ..case.subjects()

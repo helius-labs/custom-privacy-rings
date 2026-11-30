@@ -12,9 +12,8 @@ use ring_service_core::sql::{bytes, integer, read_bytes, read_integer};
 
 use super::TrackingStore;
 
-/// The owner and the sealed secrets of the write that inserted a leaf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LeafSeal {
+pub(crate) struct EncryptedLeafKey {
     pub owner: [u8; 32],
     pub eph_u: [u8; 32],
     pub ciphertext: [u8; REGISTER_KEY_CIPHERTEXT_LEN],
@@ -24,24 +23,26 @@ pub(crate) struct LeafSeal {
 pub(crate) struct LeafKey {
     pub viewing_u: [u8; 32],
     pub seq: u64,
-    pub seal: LeafSeal,
+    pub encrypted: EncryptedLeafKey,
 }
 
-/// What one applied write left on its owner's leaf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LeafStamp {
+pub(crate) struct LeafEncryptionMeta {
     pub member: [u8; 32],
     pub viewing_u: [u8; 32],
     pub seq: u64,
-    /// Set on the insert alone, an update keeps the inserting write's.
-    pub seal: Option<LeafSeal>,
+    /// Set on insert alone, updates preserve the original ciphertext.
+    pub encrypted: Option<EncryptedLeafKey>,
 }
 
 const KEY_COLUMNS: [&str; 5] = ["viewing_u", "seq", "owner", "eph_u", "ciphertext"];
 
 impl<C: ConnectionTrait> TrackingStore<'_, C> {
-    /// Every leaf version saved at `revision` takes its predecessor's key and seal, then each stamp overrides its owner's.
-    pub async fn stamp_leaves(&self, revision: u64, stamps: &[LeafStamp]) -> Result<()> {
+    pub async fn encrypt_leaves(
+        &self,
+        revision: u64,
+        entries: &[LeafEncryptionMeta],
+    ) -> Result<()> {
         let carried = KEY_COLUMNS
             .iter()
             .map(|column| {
@@ -55,15 +56,15 @@ impl<C: ConnectionTrait> TrackingStore<'_, C> {
             .join(", ");
         let sql = format!("UPDATE tracking_records SET {carried} WHERE program=$1 AND applied=$2");
         self.tree.exec(&sql, vec![integer(revision)?]).await?;
-        for stamp in stamps {
-            let (sql, mut values) = match &stamp.seal {
-                Some(seal) => (
+        for entry in entries {
+            let (sql, mut values) = match &entry.encrypted {
+                Some(encrypted) => (
                     "UPDATE tracking_records SET viewing_u=$4, seq=$5, owner=$6, eph_u=$7, ciphertext=$8 \
                      WHERE program=$1 AND applied=$2 AND member=$3",
                     vec![
-                        bytes(&seal.owner),
-                        bytes(&seal.eph_u),
-                        bytes(&seal.ciphertext),
+                        bytes(&encrypted.owner),
+                        bytes(&encrypted.eph_u),
+                        bytes(&encrypted.ciphertext),
                     ],
                 ),
                 None => (
@@ -76,9 +77,9 @@ impl<C: ConnectionTrait> TrackingStore<'_, C> {
                 0..0,
                 [
                     integer(revision)?,
-                    bytes(&stamp.member),
-                    bytes(&stamp.viewing_u),
-                    integer(stamp.seq)?,
+                    bytes(&entry.member),
+                    bytes(&entry.viewing_u),
+                    integer(entry.seq)?,
                 ],
             );
             self.tree.exec(sql, values).await?;
@@ -86,7 +87,6 @@ impl<C: ConnectionTrait> TrackingStore<'_, C> {
         Ok(())
     }
 
-    /// The key and seal of `member`'s newest leaf version at or below `version`.
     pub async fn leaf_key(&self, member: &[u8; 32], version: u64) -> Result<Option<LeafKey>> {
         let sql = "SELECT viewing_u, seq, owner, eph_u, ciphertext FROM tracking_records \
                    WHERE program=$1 AND member=$2 AND applied<=$3 ORDER BY applied DESC LIMIT 1";
@@ -102,7 +102,7 @@ fn leaf_key(row: &QueryResult) -> Result<LeafKey> {
     Ok(LeafKey {
         viewing_u: read_bytes(row, "viewing_u")?,
         seq: read_integer(row, "seq")?,
-        seal: LeafSeal {
+        encrypted: EncryptedLeafKey {
             owner: read_bytes(row, "owner")?,
             eph_u: read_bytes(row, "eph_u")?,
             ciphertext: read_bytes(row, "ciphertext")?,

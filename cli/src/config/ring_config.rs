@@ -154,11 +154,17 @@ zolana_ring_keys::redacted_debug!(Urls {
 });
 
 impl ModeName {
-    pub const fn of(mode: RingMode) -> Self {
+    pub const fn from_mode(mode: RingMode) -> Self {
         match mode {
             RingMode::Confidential => Self::Confidential,
             RingMode::Anonymous => Self::Anonymous,
         }
+    }
+}
+
+impl From<RingMode> for ModeName {
+    fn from(mode: RingMode) -> Self {
+        Self::from_mode(mode)
     }
 }
 
@@ -332,7 +338,11 @@ impl Urls {
         {
             return Some(std::net::Ipv4Addr::LOCALHOST.into());
         }
-        host.trim_matches(['[', ']']).parse().ok()
+        let addr = host
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(host);
+        addr.parse().ok()
     }
 
     pub fn ring_rpc_is_local(&self) -> bool {
@@ -638,7 +648,7 @@ ring_rpc = "http://127.0.0.1:8785"
     fn an_anonymous_ring_records_its_mode() {
         let text = format!("mode = \"anonymous\"\n{EXAMPLE}");
         let config: RingConfig = toml::from_str(&text).expect("parse");
-        assert_eq!(config.mode, ModeName::of(RingMode::Anonymous));
+        assert_eq!(config.mode, ModeName::from_mode(RingMode::Anonymous));
         let rendered = config.render().expect("render");
         assert!(rendered.contains("mode = \"anonymous\""));
         assert_eq!(

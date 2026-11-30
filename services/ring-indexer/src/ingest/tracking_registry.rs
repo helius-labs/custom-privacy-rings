@@ -23,8 +23,8 @@ use zolana_ring_indexer::tree::{TrackingRecord, TrackingWriteProofInput};
 use crate::{
     block::Instruction,
     indexer::{fault, from_storage, ApplyError, Projection, RegistryCall, RegistryInstruction},
-    member_registry::{plant_tree, AppliedBatch},
-    storage::{LeafSeal, LeafStamp, StorageRoot, TrackingState, TrackingStore},
+    member_registry::AppliedBatch,
+    storage::{EncryptedLeafKey, LeafEncryptionMeta, StorageRoot, TrackingState},
 };
 
 pub(crate) enum TrackingCall<'a> {
@@ -89,17 +89,6 @@ impl RegistryCall<TrackingRegistry> for TrackingCall<'_> {
         })
     }
 
-    async fn create<C: ConnectionTrait>(
-        store: &TrackingStore<'_, C>,
-        state: &TrackingState,
-    ) -> anyhow::Result<()> {
-        plant_tree(store.tree()).await?;
-        store
-            .save_root(&StorageRoot::current(&*state.account))
-            .await?;
-        store.save_state(state).await
-    }
-
     /// A refusal of the program's own checks means the projection drifted.
     async fn project<C: ConnectionTrait>(
         self,
@@ -152,9 +141,8 @@ impl<C: ConnectionTrait> Projection<'_, '_, C, TrackingRegistry> {
         }
         .save(self.store.tree())
         .await?;
-        // 4. Each written leaf version keeps the key its `viewing_hash` commits to and its seal.
         self.store
-            .stamp_leaves(revision, &leaf_stamps(&writes, &inputs.writes)?)
+            .encrypt_leaves(revision, &leaf_encryption_meta(&writes, &inputs.writes)?)
             .await
             .map_err(from_storage)?;
         *self.state.account = rotated;
@@ -165,20 +153,20 @@ impl<C: ConnectionTrait> Projection<'_, '_, C, TrackingRegistry> {
     }
 }
 
-/// In write order, a Rotate of an absent owner leaves no leaf, an Enroll of a present one only its key.
-fn leaf_stamps(
+/// Rotate of an absent owner writes nothing, Enroll of a present one updates viewing key only.
+fn leaf_encryption_meta(
     writes: &[EnrollmentWrite<'_>],
     proofs: &[TrackingWriteProofInput],
-) -> Result<Vec<LeafStamp>, ApplyError> {
+) -> Result<Vec<LeafEncryptionMeta>, ApplyError> {
     writes
         .iter()
         .zip(proofs)
         .filter_map(|(write, proof)| {
-            let (viewing_u, seq, seal) = match write.change {
+            let (viewing_u, seq, encrypted) = match write.change {
                 EnrollmentChange::Enroll { ix, .. } => (
                     ix.viewing_u,
                     0,
-                    (!proof.present).then_some(LeafSeal {
+                    (!proof.present).then_some(EncryptedLeafKey {
                         owner: write.owner.to_bytes(),
                         eph_u: ix.eph_u,
                         ciphertext: ix.ciphertext,
@@ -196,11 +184,11 @@ fn leaf_stamps(
                     (*viewing_u, seq, None)
                 }
             };
-            Some(Ok(LeafStamp {
+            Some(Ok(LeafEncryptionMeta {
                 member: proof.entry.member,
                 viewing_u,
                 seq,
-                seal,
+                encrypted,
             }))
         })
         .collect()

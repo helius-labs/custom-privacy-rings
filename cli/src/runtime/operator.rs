@@ -183,7 +183,7 @@ mod tests {
             config_path: PathBuf::from("ring.toml"),
             config,
             ask: Box::new(Defaults),
-            catalogue: None,
+            catalog: None,
             prover_tee_policy: None,
             fee_payer_keypair: None,
         }

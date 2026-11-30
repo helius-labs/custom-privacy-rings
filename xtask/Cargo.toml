@@ -15,6 +15,7 @@ serde_json = { workspace = true }
 solana-address = { workspace = true }
 solana-instruction = { workspace = true }
 solana-message = { workspace = true }
+solana-sdk-ids = { workspace = true }
 spr-client = { workspace = true }
 spr-interface = { workspace = true }
 spr-program = { workspace = true }

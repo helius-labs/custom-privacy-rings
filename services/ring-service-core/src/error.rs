@@ -3,7 +3,7 @@ use log::error;
 use spr_client::ClientError;
 use thiserror::Error;
 use zolana_ring_client::{
-    rpc::KeyFileError, AuditError, RingIndexerError, RingRpcError as RingRefusal,
+    rpc::KeyFileError, AuditError, RingIndexerError, RingIndexerRpcError as RingRefusal,
 };
 
 use crate::authorize::Unauthorized;

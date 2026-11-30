@@ -1,6 +1,6 @@
 use jsonrpsee::types::{error::ErrorCode, ErrorObjectOwned};
 use thiserror::Error;
-use zolana_ring_indexer::{redact::redacted, rpc::RingRpcError};
+use zolana_ring_indexer::{redact::redacted, rpc::RingIndexerError};
 
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
 pub enum RingApiError {
@@ -25,9 +25,9 @@ impl From<sea_orm::DbErr> for RingApiError {
 impl From<RingApiError> for ErrorObjectOwned {
     fn from(error: RingApiError) -> Self {
         let refusal = match &error {
-            RingApiError::OutOfSync(_) => RingRpcError::RegistryOutOfSync,
-            RingApiError::RootChanged => RingRpcError::RegistryRootChanged,
-            RingApiError::PageGap => RingRpcError::RegistryPageGap,
+            RingApiError::OutOfSync(_) => RingIndexerError::RegistryOutOfSync,
+            RingApiError::RootChanged => RingIndexerError::RegistryRootChanged,
+            RingApiError::PageGap => RingIndexerError::RegistryPageGap,
             RingApiError::InvalidRequest(_) => {
                 return Self::owned(
                     ErrorCode::InvalidRequest.code(),

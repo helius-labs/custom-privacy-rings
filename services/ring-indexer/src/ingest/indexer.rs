@@ -16,13 +16,15 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, Transact
 use solana_address::Address;
 use solana_transaction_status_client_types::TransactionDetails;
 use thiserror::Error;
+use zolana_ring_client::cpi_parent;
 
 use crate::{
     block::{BlockInfo, BlockMetadata, Instruction, InstructionGroup},
+    member_registry::plant_tree,
     rpc::{RpcError, SolanaRpc},
     storage::{
         self, BlockJournal, BlockUndo, ProjectedAccount, ProjectedStore, RegistryState,
-        RegistryUndo, RingCursor,
+        RegistryUndo, RingCursor, StorageRoot,
     },
     storage_registry, tracking_registry,
 };
@@ -331,7 +333,15 @@ pub(crate) trait RegistryCall<A: ProjectedAccount>: Send + Sized {
     fn create<C: ConnectionTrait>(
         store: &ProjectedStore<'_, C, A>,
         state: &RegistryState<A>,
-    ) -> impl Future<Output = Result<()>> + Send;
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            plant_tree(store.tree()).await?;
+            store
+                .save_root(&StorageRoot::current(&*state.account))
+                .await?;
+            store.save_state(state).await
+        }
+    }
 
     fn project<C: ConnectionTrait>(
         self,
@@ -353,31 +363,46 @@ struct BlockWork<'a> {
 impl BlockWork<'_> {
     async fn run(self) -> Result<BlockUndo> {
         let mut undo = BlockUndo::default();
-        let block = self.block;
-        for transaction in block.transactions.iter().filter(|tx| tx.error.is_none()) {
+        for transaction in self
+            .block
+            .transactions
+            .iter()
+            .filter(|tx| tx.error.is_none())
+        {
             for group in &transaction.instruction_groups {
-                let group = flattened(group);
-                for (position, instruction) in group.iter().enumerate() {
-                    if instruction.program_id != STORAGE_PROGRAM_ID {
-                        continue;
-                    }
-                    if instruction.data.first() == Some(&tag::EMIT_EVENT) {
-                        let decoded =
-                            applying_parent(&group[..position], instruction).and_then(|parent| {
-                                tracking_registry::decode_event(parent, instruction)
-                            });
-                        if let Some(decoded) = decoded {
-                            self.project(decoded, &mut undo.tracking).await?;
-                        }
-                    } else if let Some(decoded) = tracking_registry::decode(instruction) {
-                        self.project(decoded, &mut undo.tracking).await?;
-                    } else if let Some(decoded) = storage_registry::decode(instruction) {
-                        self.project(decoded, &mut undo.storage).await?;
-                    }
+                self.project_instruction(&group.outer_instruction, None, &mut undo)
+                    .await?;
+                for (index, instruction) in group.inner_instructions.iter().enumerate() {
+                    self.project_instruction(instruction, Some((group, index)), &mut undo)
+                        .await?;
                 }
             }
         }
         Ok(undo)
+    }
+
+    async fn project_instruction(
+        &self,
+        instruction: &Instruction,
+        inner: Option<(&InstructionGroup, usize)>,
+        undo: &mut BlockUndo,
+    ) -> Result<()> {
+        if instruction.program_id != STORAGE_PROGRAM_ID {
+            return Ok(());
+        }
+        if instruction.data.first() == Some(&tag::EMIT_EVENT) {
+            let decoded = inner
+                .and_then(|(group, index)| applying_parent(group, index))
+                .and_then(|parent| tracking_registry::decode_event(parent, instruction));
+            if let Some(decoded) = decoded {
+                self.project(decoded, &mut undo.tracking).await?;
+            }
+        } else if let Some(decoded) = tracking_registry::decode(instruction) {
+            self.project(decoded, &mut undo.tracking).await?;
+        } else if let Some(decoded) = storage_registry::decode(instruction) {
+            self.project(decoded, &mut undo.storage).await?;
+        }
+        Ok(())
     }
 
     /// A refused change stops only its registry.
@@ -432,27 +457,18 @@ impl BlockWork<'_> {
     }
 }
 
-/// Collected, an iterator held across an await leaves the block future not `Send`.
-fn flattened(group: &InstructionGroup) -> Vec<&Instruction> {
-    std::iter::once(&group.outer_instruction)
-        .chain(group.inner_instructions.iter())
-        .collect()
-}
-
 /// The event's direct caller, trusted only as a storage `ApplyEnrollments` the transaction ran.
-fn applying_parent<'a>(
-    earlier: &[&'a Instruction],
-    event: &Instruction,
-) -> Option<&'a Instruction> {
-    let height = |instruction: &Instruction| instruction.stack_height.unwrap_or(1);
-    let parent = *earlier
-        .iter()
-        .rev()
-        .find(|instruction| height(instruction) < height(event))?;
-    (height(parent) + 1 == height(event)
-        && parent.program_id == STORAGE_PROGRAM_ID
-        && parent.data.first() == Some(&tag::APPLY_ENROLLMENTS))
-    .then_some(parent)
+fn applying_parent(group: &InstructionGroup, index: usize) -> Option<&Instruction> {
+    cpi_parent(
+        &group.outer_instruction,
+        &group.inner_instructions,
+        index,
+        |instruction| instruction.stack_height.unwrap_or(1),
+    )
+    .filter(|parent| {
+        parent.program_id == STORAGE_PROGRAM_ID
+            && parent.data.first() == Some(&tag::APPLY_ENROLLMENTS)
+    })
 }
 
 pub(crate) struct BlockBatch {

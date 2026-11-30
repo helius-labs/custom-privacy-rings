@@ -5,9 +5,7 @@ use core::future::Future;
 use solana_address::Address;
 use solana_signature::Signature;
 use spr_event::{tag, GeneralEvent};
-use spr_event_parser::{
-    event_parent, reconstruct_general_event, InstructionGroup, ParsedInstruction,
-};
+use spr_event_parser::{reconstruct_general_event, InstructionGroup, ParsedInstruction};
 use spr_interface::{
     instruction::{settlement_accounts, InterfaceTransfer, TransactIxDataRef},
     SHIELDED_POOL_CPI_AUTHORITY, SHIELDED_POOL_PROGRAM_ID, SOL_INTERFACE,
@@ -386,6 +384,45 @@ fn confirmed_merge_disclosure(
     })
 }
 
+/// `Err` holds the orphan stack height.
+pub fn walk_cpi_parents<'a, T>(
+    outer: &'a T,
+    inner: &'a [T],
+    stack_height: impl Fn(&T) -> u32,
+    mut visit: impl FnMut(&'a T, &'a T),
+) -> Result<(), u32> {
+    let mut callers = vec![outer];
+    for instruction in inner {
+        let height = stack_height(instruction);
+        let parent_depth = usize::try_from(height)
+            .ok()
+            .and_then(|depth| depth.checked_sub(2))
+            .filter(|depth| *depth < callers.len())
+            .ok_or(height)?;
+        visit(callers[parent_depth], instruction);
+        callers.truncate(parent_depth + 1);
+        callers.push(instruction);
+    }
+    Ok(())
+}
+
+pub fn cpi_parent<'a, T>(
+    outer: &'a T,
+    inner: &'a [T],
+    index: usize,
+    stack_height: impl Fn(&T) -> u32,
+) -> Option<&'a T> {
+    let child_height = stack_height(inner.get(index)?);
+    let expected_parent = child_height.checked_sub(1)?;
+    let parent = inner
+        .get(..index)?
+        .iter()
+        .rev()
+        .find(|instruction| stack_height(instruction) < child_height)
+        .unwrap_or(outer);
+    (stack_height(parent) == expected_parent).then_some(parent)
+}
+
 fn direct_caller<'a>(
     groups: &'a [InstructionGroup],
     source: &ParsedInstruction,
@@ -395,7 +432,9 @@ fn direct_caller<'a>(
             .inner
             .iter()
             .position(|inner| core::ptr::eq(inner, source))?;
-        event_parent(group, index)
+        cpi_parent(&group.outer, &group.inner, index, |instruction| {
+            instruction.stack_height
+        })
     })
 }
 
@@ -407,20 +446,17 @@ fn ring_instructions_in(
     let pool = Address::new_from_array(SHIELDED_POOL_PROGRAM_ID);
     let mut found = Vec::new();
     for group in groups {
-        let mut callers = vec![group.outer.program_id];
-        for inner in &group.inner {
-            let height = inner.stack_height;
-            let parent_depth = usize::try_from(height)
-                .ok()
-                .and_then(|height| height.checked_sub(2))
-                .filter(|depth| *depth < callers.len())
-                .ok_or(AuditError::InvalidStackHeight(height))?;
-            if inner.program_id == pool && callers[parent_depth] == ring {
-                found.push(inner);
-            }
-            callers.truncate(parent_depth + 1);
-            callers.push(inner.program_id);
-        }
+        walk_cpi_parents(
+            &group.outer,
+            &group.inner,
+            |instruction| instruction.stack_height,
+            |parent, inner| {
+                if inner.program_id == pool && parent.program_id == ring {
+                    found.push(inner);
+                }
+            },
+        )
+        .map_err(AuditError::InvalidStackHeight)?;
     }
     Ok(found)
 }
@@ -440,7 +476,7 @@ fn trusted_event_sources(
                 {
                     return None;
                 }
-                let parent = event_parent(group, index)?;
+                let parent = cpi_parent(&group.outer, &group.inner, index, |ix| ix.stack_height)?;
                 (parent.program_id == pool
                     && parent.data.first().is_some_and(|tag| {
                         matches!(
@@ -522,7 +558,10 @@ pub use rpc::{ConfirmedRingOrigins, FinalizedRpcOrigin, ORIGIN_TRANSACTION_CONFI
 
 #[cfg(feature = "solana-rpc")]
 mod rpc {
-    use std::collections::{BTreeMap, HashSet};
+    use std::{
+        collections::{BTreeMap, HashMap, HashSet, VecDeque},
+        hash::Hash,
+    };
 
     use solana_address::Address;
     use solana_commitment_config::CommitmentConfig;
@@ -701,15 +740,44 @@ mod rpc {
         }
     }
 
-    struct CachedOrigins {
-        signature: Signature,
-        ring: Address,
-        events: BTreeMap<u16, RingOrigin>,
+    const ORIGIN_CACHE_CAPACITY: usize = 256;
+    const BLOCK_CACHE_CAPACITY: usize = 64;
+
+    struct BoundedCache<K, V> {
+        entries: HashMap<K, V>,
+        order: VecDeque<K>,
+        capacity: usize,
     }
 
-    struct FinalizedBlockSignatures {
-        slot: u64,
-        signatures: HashSet<Signature>,
+    impl<K: Copy + Eq + Hash, V> BoundedCache<K, V> {
+        fn new(capacity: usize) -> Self {
+            Self {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                capacity,
+            }
+        }
+
+        fn get(&self, key: &K) -> Option<&V> {
+            self.entries.get(key)
+        }
+
+        fn insert(&mut self, key: K, value: V) {
+            if self.capacity == 0 {
+                return;
+            }
+            if let Some(existing) = self.entries.get_mut(&key) {
+                *existing = value;
+                return;
+            }
+            if self.entries.len() >= self.capacity {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                }
+            }
+            self.entries.insert(key, value);
+            self.order.push_back(key);
+        }
     }
 
     enum OriginClient<'a> {
@@ -737,8 +805,8 @@ mod rpc {
 
     pub struct FinalizedRpcOrigin<'a> {
         client: OriginClient<'a>,
-        cached: tokio::sync::Mutex<Option<CachedOrigins>>,
-        block: tokio::sync::Mutex<Option<FinalizedBlockSignatures>>,
+        cached: tokio::sync::Mutex<BoundedCache<(Signature, Address), BTreeMap<u16, RingOrigin>>>,
+        blocks: tokio::sync::Mutex<BoundedCache<u64, HashSet<Signature>>>,
     }
 
     impl<'a> FinalizedRpcOrigin<'a> {
@@ -753,8 +821,8 @@ mod rpc {
         fn with_client(client: OriginClient<'a>) -> Self {
             Self {
                 client,
-                cached: Default::default(),
-                block: Default::default(),
+                cached: tokio::sync::Mutex::new(BoundedCache::new(ORIGIN_CACHE_CAPACITY)),
+                blocks: tokio::sync::Mutex::new(BoundedCache::new(BLOCK_CACHE_CAPACITY)),
             }
         }
 
@@ -773,7 +841,7 @@ mod rpc {
 
         async fn missing_transaction(&self, location: super::RingEventLocation) -> AuditError {
             let signature = location.signature;
-            let block = self.block.lock().await;
+            let blocks = self.blocks.lock().await;
             let missing = |signatures: &HashSet<Signature>| {
                 if signatures.contains(&signature) {
                     unavailable(signature, "finalized transaction body unavailable")
@@ -781,19 +849,16 @@ mod rpc {
                     AuditError::ConfirmedEventMismatch
                 }
             };
-            if let Some(cached) = block.as_ref().filter(|block| block.slot == location.slot) {
-                return missing(&cached.signatures);
+            if let Some(signatures) = blocks.get(&location.slot) {
+                return missing(signatures);
             }
-            drop(block);
+            drop(blocks);
             let signatures = match self.block_signatures(location.slot).await {
                 Ok(signatures) => signatures,
                 Err(message) => return unavailable(signature, message),
             };
             let result = missing(&signatures);
-            *self.block.lock().await = Some(FinalizedBlockSignatures {
-                slot: location.slot,
-                signatures,
-            });
+            self.blocks.lock().await.insert(location.slot, signatures);
             result
         }
 
@@ -801,7 +866,7 @@ mod rpc {
         async fn block_signatures(&self, slot: u64) -> Result<HashSet<Signature>, String> {
             let block = match self.block(slot, TransactionDetails::Signatures).await {
                 Ok(block) => block,
-                Err(refusal) if names_no_block(&refusal) => {
+                Err(refusal) if is_block_not_found(&refusal) => {
                     return match self.skipped(slot).await {
                         Ok(true) => Ok(HashSet::new()),
                         Ok(false) => Err(refusal.to_string()),
@@ -853,7 +918,7 @@ mod rpc {
     }
 
     /// Agave answers both codes for a skipped slot and for a slot its ledger lacks.
-    fn names_no_block(error: &RpcClientError) -> bool {
+    fn is_block_not_found(error: &RpcClientError) -> bool {
         matches!(
             error.kind(),
             ErrorKind::RpcError(RpcError::RpcResponseError {
@@ -887,15 +952,8 @@ mod rpc {
                 ring,
                 ..
             } = location;
-            if let Some(cached) = self
-                .cached
-                .lock()
-                .await
-                .as_ref()
-                .filter(|cached| cached.signature == signature && cached.ring == ring)
-            {
-                return cached
-                    .events
+            if let Some(events) = self.cached.lock().await.get(&(signature, ring)) {
+                return events
                     .get(&event_index)
                     .filter(|origin| origin.event.slot == Some(location.slot))
                     .cloned()
@@ -929,11 +987,7 @@ mod rpc {
                 .get(&event_index)
                 .cloned()
                 .ok_or(AuditError::ConfirmedEventMismatch)?;
-            *self.cached.lock().await = Some(CachedOrigins {
-                signature,
-                ring,
-                events,
-            });
+            self.cached.lock().await.insert((signature, ring), events);
             Ok(event)
         }
     }
@@ -945,6 +999,12 @@ mod rpc {
             event_index: u16,
             ring: Address,
         ) -> Result<RingOrigin, AuditError> {
+            if let Some(events) = self.cached.lock().await.get(&(signature, ring)) {
+                return events
+                    .get(&event_index)
+                    .cloned()
+                    .ok_or(AuditError::InvalidEventIndex(event_index));
+            }
             let transaction = self
                 .transaction(signature)
                 .await?

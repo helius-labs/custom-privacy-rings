@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::history::RecoveryWindow;
+use crate::scan::wallet_scan::validate_page_events;
 use crate::tags::TAGS_PER_REQUEST;
 
 const DIAGNOSTIC_SAMPLES: usize = 64;
@@ -185,8 +186,8 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         wallet: &AnonymousWallet,
     ) -> Result<AnonymousScan, AnonymousError> {
         let full_scan = self.full_ring;
+        let held = held_history_entries(self.keys, wallet.history())?;
         let mut scan = self.scan(sources, wallet.history())?;
-        let held = scan.held_entries();
         let mut keys: Vec<_> = self
             .keys
             .viewing_public_keys()
@@ -213,7 +214,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
             if let Some(ring) = full_scan {
                 tasks.push_back(DiscoveryTask::Ring {
                     ring,
-                    entries: held.clone(),
+                    entries: held,
                     window: RecoveryWindow::default(),
                 });
             } else {
@@ -240,12 +241,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
                 diagnostics: AuditorRecovery::default(),
             }
         };
-        scan.minimum_slot = wallet
-            .notes()
-            .iter()
-            .chain(wallet.pending_notes().iter().map(PendingNote::opening))
-            .map(|note| note.slot)
-            .max();
+        scan.minimum_slot = wallet.all_notes().map(|note| note.slot).max();
         match session.target_slot {
             Some(target) if scan.minimum_slot.is_some_and(|slot| slot > target) => {
                 return Err(AnonymousError::RecoveryScopeChanged);
@@ -268,26 +264,9 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
                 session.set_target(sources.slot);
             }
         }
-        scan.resolved_assets.extend(
-            wallet
-                .notes()
-                .iter()
-                .filter(|note| note.utxo.asset.asset_id != 0)
-                .map(|note| (note.utxo.asset.asset_id, note.utxo.asset)),
-        );
-        scan.owned_nullifiers
-            .extend(wallet.notes().iter().map(|note| note.nullifier));
-        scan.owned_nullifiers
-            .extend(wallet.pending_notes().iter().map(PendingNote::nullifier));
-        scan.found_hashes
-            .extend(wallet.notes().iter().map(|note| note.utxo_hash));
-        scan.found_hashes
-            .extend(wallet.pending_notes().iter().map(PendingNote::utxo_hash));
-        for note in wallet
-            .notes()
-            .iter()
-            .chain(wallet.pending_notes().iter().map(PendingNote::opening))
-        {
+        for note in wallet.all_notes() {
+            scan.owned_nullifiers.insert(note.nullifier);
+            scan.found_hashes.insert(note.utxo_hash);
             if !wallet.is_spent(&note.nullifier) {
                 session.enqueue(note.nullifier);
             }
@@ -322,12 +301,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         let target_slot = session.target_slot;
         let mut result = scan.finish(self.keys)?;
         result.expected_revision = Some(wallet.revision());
-        result.retried = wallet
-            .merge_retries()
-            .iter()
-            .filter(|nullifier| result.decrypted.spent_nullifiers.contains(*nullifier))
-            .copied()
-            .collect();
+        result.retried = wallet.retried_merges(&result.decrypted.spent_nullifiers);
         result.recovery = if complete {
             RecoveryUpdate::Complete
         } else {
@@ -403,12 +377,7 @@ impl<
             .window
             .advance(&page, PAGE_LIMIT)
             .map_err(|_| AnonymousError::InvalidHistoryPage)?;
-        if page.data.iter().any(|row| {
-            row.validate_events(|tx| (tx.slot, tx.tx_signature, tx.event_index))
-                .is_err()
-        }) {
-            return Err(AnonymousError::InvalidHistoryPage);
-        }
+        validate_page_events(&page)?;
         let queried: HashSet<_> = active.nullifiers.iter().copied().collect();
         if page.data.iter().any(|transaction| {
             !transaction
@@ -464,12 +433,7 @@ impl<
                 let done = next
                     .advance(&page, limit)
                     .map_err(|_| AnonymousError::InvalidHistoryPage)?;
-                if page.data.iter().any(|row| {
-                    row.validate_events(|tx| (tx.slot, tx.tx_signature, tx.event_index))
-                        .is_err()
-                }) {
-                    return Err(AnonymousError::InvalidHistoryPage);
-                }
+                validate_page_events(&page)?;
                 let rows: Vec<_> = page.data.into_iter().flat_map(|item| item.events).collect();
                 if rows
                     .iter()

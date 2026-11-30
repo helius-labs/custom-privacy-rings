@@ -12,8 +12,8 @@ async fn the_status_carries_the_pinned_policy() {
     })
     .with_registry(Registry::new(&[(&member, 1)]), &super::pipeline_rules())
     .client();
-    let status = ring().status(client.zolana()).await.unwrap();
-    let pinned = PinnedPolicy::of(status.config.account()).unwrap();
+    let status = ring().status(client.spr()).await.unwrap();
+    let pinned = PinnedPolicy::from_policy(status.config.account()).unwrap();
     assert_eq!(pinned.table, super::pipeline_rules());
 }
 

@@ -199,7 +199,7 @@ fn surfpool_fixture(_rpc_url: &str) -> Result<BlockHeaders> {
 
 #[cfg(feature = "surfpool-fixture")]
 fn surfpool_fixture(rpc_url: &str) -> Result<BlockHeaders> {
-    if !ring_service_core::origins::loopback_url(rpc_url) {
+    if !ring_service_core::origins::is_loopback_url(rpc_url) {
         bail!("the Surfpool fixture accepts loopback RPC only");
     }
     Ok(BlockHeaders::SurfpoolFixture)

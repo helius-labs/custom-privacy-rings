@@ -37,7 +37,7 @@ fn an_sdk_batch_deposit_settles_through_a_transfer() -> Result<()> {
             cosigner: None,
             tags: None,
         };
-        let prepared = env.run(batch.prepare(client.zolana()))?;
+        let prepared = env.run(batch.prepare(client.spr()))?;
         let instruction = env.run(prepared.prove(client))?;
         let (frame_tag, frame) = instruction
             .data

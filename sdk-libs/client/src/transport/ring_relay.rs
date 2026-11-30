@@ -121,26 +121,31 @@ impl PreparedRelay {
     /// Repeatable after a lost answer, Ring RPC keys every stored relay by its id.
     pub async fn send<R: RingRelay + ?Sized>(&self, relay: &R) -> Result<RelaySent, RingError> {
         let relay_id = self.relay_id()?;
-        // 1. A retry reconciles by the relay id first, a relay Ring RPC sent never prepares again.
         if self.sent.swap(true, Ordering::AcqRel) {
-            match relay
-                .get_relay_status(GetRelayStatusRequest {
-                    relay_id: relay_id.clone(),
-                })
-                .await
-            {
-                Ok(RelayStatus::Sent { .. } | RelayStatus::Confirmed { .. }) => {
-                    return Ok(RelaySent::Submitted(relay_id))
-                }
-                Ok(RelayStatus::Failed { reason }) => {
-                    return Err(RingError::RelayFailed { reason })
-                }
-                // 2. Ring RPC answers a stored relay from its store, an unknown one proves once.
-                Ok(RelayStatus::AwaitingSignature) | Err(_) => {}
+            if let Some(submitted) = reconcile_sent_relay(relay, &relay_id).await? {
+                return Ok(submitted);
             }
         }
         let step = relay.prepare_relay(self.request.clone()).await?;
         Ok(RelaySent::accepted(step, &relay_id)?.expecting(self.expected.clone()))
+    }
+}
+
+async fn reconcile_sent_relay<R: RingRelay + ?Sized>(
+    relay: &R,
+    relay_id: &RelayId,
+) -> Result<Option<RelaySent>, RingError> {
+    match relay
+        .get_relay_status(GetRelayStatusRequest {
+            relay_id: relay_id.clone(),
+        })
+        .await
+    {
+        Ok(RelayStatus::Sent { .. } | RelayStatus::Confirmed { .. }) => {
+            Ok(Some(RelaySent::Submitted(relay_id.clone())))
+        }
+        Ok(RelayStatus::Failed { reason }) => Err(RingError::RelayFailed { reason }),
+        Ok(RelayStatus::AwaitingSignature) | Err(_) => Ok(None),
     }
 }
 

@@ -111,7 +111,6 @@ pub enum RefusalReason {
 }
 
 pub(crate) struct UpdateContext<'a> {
-    pub genesis_hash: &'a [u8; 32],
     pub config: &'a RingConfiguration,
     pub policy: &'a RingPolicy,
     pub registry: &'a StorageRegistry,
@@ -122,6 +121,7 @@ pub(crate) struct UpdateContext<'a> {
 
 #[must_use]
 pub(crate) struct RecordUpdateCheck<'a> {
+    pub id: RecordUpdateId,
     pub request: &'a SubmitRecordUpdateRequest,
     pub context: UpdateContext<'a>,
 }
@@ -240,21 +240,37 @@ impl RecordUpdateRefusal {
     }
 }
 
+pub(crate) fn verify_submit_request(
+    request: &SubmitRecordUpdateRequest,
+    genesis_hash: &[u8; 32],
+) -> Result<RecordUpdateId, RecordUpdateRefusal> {
+    let entries = &request.update.entries;
+    if !(1..=APPLY_BATCH).contains(&entries.len()) {
+        return Err(RecordUpdateRefusal::EntryCount);
+    }
+    if request.unregistered_owners.len() > entries.len() {
+        return Err(RecordUpdateRefusal::UnregisteredOwnerUnmatched);
+    }
+    if !entries.iter().all(limits_within_bounds) {
+        return Err(RecordUpdateRefusal::InvalidLimits);
+    }
+    if request.update.genesis_hash.0 != *genesis_hash {
+        return Err(RecordUpdateRefusal::WrongCluster);
+    }
+    request.verify().map_err(|error| match error {
+        RecordUpdateError::Signature => RecordUpdateRefusal::Signature,
+        other => invalid_entry(other),
+    })
+}
+
 impl RecordUpdateCheck<'_> {
     pub fn check(self) -> Result<CheckedUpdate, RecordUpdateRefusal> {
-        let Self { request, context } = self;
+        let Self {
+            id,
+            request,
+            context,
+        } = self;
         let entries = &request.update.entries;
-        if !(1..=APPLY_BATCH).contains(&entries.len()) {
-            return Err(RecordUpdateRefusal::EntryCount);
-        }
-        if request.update.genesis_hash.0 != *context.genesis_hash {
-            return Err(RecordUpdateRefusal::WrongCluster);
-        }
-        // 1. The signed text names the hash over the cluster, the ring, the registry, the ordered entries and the awaited lists.
-        let id = request.verify().map_err(|error| match error {
-            RecordUpdateError::Signature => RecordUpdateRefusal::Signature,
-            other => invalid_entry(other),
-        })?;
         let signer = request.signer.0;
         if context.slot > request.update.valid_until_slot {
             return Err(RecordUpdateRefusal::Expired);
@@ -266,7 +282,7 @@ impl RecordUpdateCheck<'_> {
             return Err(RecordUpdateRefusal::RegistryNotServed);
         }
         // 3. Every entry is the signer's to write.
-        let update_signer = UpdateSigner::of(request)?;
+        let update_signer = UpdateSigner::try_from(request)?;
         if !update_signer.holds_role(context.config.roles().policy) {
             return Err(RecordUpdateRefusal::Unauthorized);
         }
@@ -318,14 +334,14 @@ impl RecordUpdateCheck<'_> {
 
 impl CheckedUpdate {
     /// Each member once, in write order.
-    pub(crate) fn written_members(&self) -> Result<Vec<[u8; 32]>, RecordUpdateRefusal> {
+    pub(crate) fn written_members(&self) -> Vec<[u8; 32]> {
         let mut members = Vec::new();
         for write in &self.writes {
             if !members.contains(&write.member) {
                 members.push(write.member);
             }
         }
-        Ok(members)
+        members
     }
 
     pub(crate) fn approval_grants(&self) -> Result<Vec<ApprovalGrant>, RecordUpdateRefusal> {
@@ -348,9 +364,8 @@ impl CheckedUpdate {
             .collect())
     }
 
-    pub(crate) fn limited_assets(&self) -> Result<Vec<[u8; 32]>, RecordUpdateRefusal> {
-        Ok(self
-            .entries
+    pub(crate) fn limited_assets(&self) -> Vec<[u8; 32]> {
+        self.entries
             .iter()
             .filter(|entry| {
                 entry
@@ -358,13 +373,15 @@ impl CheckedUpdate {
                     .is_some_and(|policy| policy.limits != AssetLimits::EMPTY)
             })
             .map(|entry| entry.member)
-            .collect())
+            .collect()
     }
 }
 
-impl UpdateSigner {
+impl TryFrom<&SubmitRecordUpdateRequest> for UpdateSigner {
+    type Error = RecordUpdateRefusal;
+
     /// `Unauthorized` for an entry that is neither the signer's wallet write nor an authority write.
-    pub fn of(request: &SubmitRecordUpdateRequest) -> Result<Self, RecordUpdateRefusal> {
+    fn try_from(request: &SubmitRecordUpdateRequest) -> Result<Self, Self::Error> {
         let signer = request.signer.0;
         let wallet = WalletKeys {
             identity: Member::owner_tag(signer.as_array()).map_err(invalid_entry)?,
@@ -384,7 +401,9 @@ impl UpdateSigner {
                 }
             })
     }
+}
 
+impl UpdateSigner {
     pub const fn address(self) -> Address {
         let (Self::Wallet(signer) | Self::PolicyAuthority(signer)) = self;
         signer
@@ -508,7 +527,7 @@ impl ApplyInputsCheck<'_> {
 }
 
 /// Each cap pairs with its window, and no window exceeds `MAX_LIMIT_WINDOW_SLOTS`.
-pub(crate) fn limits_within_bounds(entry: &RecordUpdateEntry) -> bool {
+fn limits_within_bounds(entry: &RecordUpdateEntry) -> bool {
     let RecordUpdateEntry::Write(RingListWriteView {
         mint_policy: Some(policy),
         ..

@@ -8,18 +8,20 @@ use spr_interface::instruction::instruction_data::OwnerTag;
 use spr_keypair::{NullifierKey, PublicKey, SigningKey};
 use spr_program::instruction::CreateAssociatedTokenAccount;
 use spr_transaction::instructions::transact::SppProofOutputUtxo;
-use zolana_ring_transaction::{published_outputs, ClassifiedInput, RingDelivery};
+use zolana_ring_transaction::{
+    published_outputs, AnonymousPlan, ClassifiedInput, RingDelivery, RingOutputRail,
+};
 
 use zolana_ring_policy::OwnerDebit;
 
 use super::{
-    approval_totals_of, charged_outflows_of, owner::deposit_funder, Anonymous, Delegated, Owner,
-    OwnerExposure, OwnerKey, Planned, Rail, RingTransfer, Sealed,
+    approval_totals_of, charged_outflows_of, owner::deposit_funder, Anonymous, Delegated,
+    EncryptedTransfer, Owner, OwnerExposure, OwnerKey, Planned, Rail, RingTransfer, Staged,
 };
 use crate::{
     relay_message::{
-        ApprovalOpening, ExpectedMessage, LegDirection, PublicLeg, RelayFunderTerms,
-        RelayTransferTerms, SealedTerms, SlotCommitment, SlotOpening, TokenAccountCreate,
+        ApprovalOpening, EncryptedTerms, ExpectedMessage, LegDirection, PublicLeg,
+        RelayFunderTerms, RelayTransferTerms, SlotCommitment, SlotOpening, TokenAccountCreate,
     },
     rpc::{
         PrepareRelayRequest, ProofInputBytes, RelayCoOwner, RelayIntent, RelayProofInputs,
@@ -37,7 +39,7 @@ pub struct UnsignedRelay<'t> {
     ring: SerializablePubkey,
     quote: RelayQuote,
     co_signers: Vec<SerializablePubkey>,
-    expected: SealedTerms,
+    expected: EncryptedTerms,
 }
 
 enum UnsignedIntent {
@@ -76,7 +78,7 @@ impl UnsignedRelay<'_> {
             intent,
             co_signers: self.co_signers,
         })
-        .expecting(ExpectedMessage::Sealed(self.expected)))
+        .expecting(ExpectedMessage::Encrypted(self.expected)))
     }
 }
 
@@ -146,37 +148,32 @@ impl<'t, R: Rail> WalletRelay<'t, R> {
                 fee_payer: quote.fee_payer.0,
             });
         }
-        let sealed = self.transfer.seal_unread(client).await?;
-        let staged = &sealed.pipeline.staged;
+        let encrypted = self.transfer.encrypt_unread(client).await?;
+        let staged = &encrypted.pipeline.staged;
         let inputs = &staged.proof_inputs;
-        let nullifier_key = staged
-            .authority
-            .owner
-            .and_then(OwnerKey::held)
-            .cloned()
-            .ok_or(RingError::MissingAnonymousSigner)?;
+        let nullifier_key = held_owner_key(staged, RingError::MissingAnonymousSigner)?;
         let token_account_setup = self.owner.token_account_setup.clone();
         // The relay refuses a setup naming no withdrawal, only an owner's terms read it here.
         let setup = if staged.owner_signers.is_empty() {
             Vec::new()
         } else {
-            sealed
+            encrypted
                 .relay_proof_inputs(RelayRail::Confidential, nullifier_key.clone())
                 .token_account_setup(payer, &token_account_setup)?
         };
-        let signed = sealed.signer_frame(payer, &setup)?;
-        let terms = sealed.transfer_terms(&signed);
-        let funders = sealed.funder_terms(&signed)?;
-        let approval = sealed
+        let signed = encrypted.signer_frame(payer, &setup)?;
+        let terms = encrypted.transfer_terms(&signed);
+        let funders = encrypted.funder_terms(&signed)?;
+        let approval = encrypted
             .pipeline
             .approval_blinder
             .map(|blinder| {
-                let totals = approval_totals_of(inputs, sealed.policy.plan().stream.capacity)?;
-                Ok::<_, RingError>(ApprovalOpening::of(&totals, &blinder))
+                let totals = approval_totals_of(inputs, encrypted.policy.plan().stream.capacity)?;
+                Ok::<_, RingError>(ApprovalOpening::from_totals(&totals, &blinder))
             })
             .transpose()?;
         let encode = |rail| {
-            sealed
+            encrypted
                 .relay_proof_inputs(rail, nullifier_key)
                 .encode()
                 .map(ProofInputBytes::new)
@@ -208,7 +205,7 @@ impl<'t, R: Rail> WalletRelay<'t, R> {
                 .copied()
                 .map(SerializablePubkey)
                 .collect(),
-            expected: SealedTerms {
+            expected: EncryptedTerms {
                 owners: terms,
                 funders,
                 approval,
@@ -224,28 +221,20 @@ impl<R: Rail> RingTransfer<R> {
     pub(crate) async fn deposit_relay<C: AsyncRpc + ?Sized>(
         &self,
         client: &C,
-    ) -> Result<(RelayProofInputs, SealedTerms), RingError> {
-        let sealed = self.seal_unread(client).await?;
-        let staged = &sealed.pipeline.staged;
+    ) -> Result<(RelayProofInputs, EncryptedTerms), RingError> {
+        let encrypted = self.encrypt_unread(client).await?;
+        let staged = &encrypted.pipeline.staged;
         let inputs = &staged.proof_inputs;
-        let plan = match staged.rail.delivery() {
-            RingDelivery::Anonymous(plan) => Some(plan.clone()),
-            RingDelivery::Delivered => None,
-        };
-        let nullifier_key = staged
-            .authority
-            .owner
-            .and_then(OwnerKey::held)
-            .cloned()
-            .ok_or(RingError::NullifierKeyMismatch)?;
-        let terms = SealedTerms {
+        let plan = anonymous_plan(&staged.rail);
+        let nullifier_key = held_owner_key(staged, RingError::NullifierKeyMismatch)?;
+        let terms = EncryptedTerms {
             owners: Vec::new(),
-            funders: sealed.funder_terms(&sealed.signer_frame(inputs.payer, &[])?)?,
+            funders: encrypted.funder_terms(&encrypted.signer_frame(inputs.payer, &[])?)?,
             approval: None,
             charged_outflows: charged_outflows_of(inputs)?,
         };
         Ok((
-            sealed.relay_proof_inputs(RelayRail::Deposit { plan }, nullifier_key),
+            encrypted.relay_proof_inputs(RelayRail::Deposit { plan }, nullifier_key),
             terms,
         ))
     }
@@ -257,12 +246,9 @@ impl RingTransfer<Delegated<'_>> {
         &self,
         client: &C,
     ) -> Result<RelayProofInputs, RingError> {
-        let sealed = self.seal_unread(client).await?;
-        let plan = match sealed.pipeline.staged.rail.delivery() {
-            RingDelivery::Anonymous(plan) => Some(plan.clone()),
-            RingDelivery::Delivered => None,
-        };
-        Ok(sealed.relay_proof_inputs(
+        let encrypted = self.encrypt_unread(client).await?;
+        let plan = anonymous_plan(&encrypted.pipeline.staged.rail);
+        Ok(encrypted.relay_proof_inputs(
             RelayRail::Delegate {
                 delegate: self.rail.delegate,
                 plan,
@@ -272,7 +258,23 @@ impl RingTransfer<Delegated<'_>> {
     }
 }
 
-impl<P: Planned> Sealed<'_, P> {
+fn anonymous_plan(rail: &RingOutputRail) -> Option<Box<AnonymousPlan>> {
+    match rail.delivery() {
+        RingDelivery::Anonymous(plan) => Some(plan.clone()),
+        RingDelivery::Delivered => None,
+    }
+}
+
+fn held_owner_key(staged: &Staged<'_>, missing: RingError) -> Result<NullifierKey, RingError> {
+    staged
+        .authority
+        .owner
+        .and_then(OwnerKey::held)
+        .cloned()
+        .ok_or(missing)
+}
+
+impl<P: Planned> EncryptedTransfer<'_, P> {
     /// Each staged leg with its settlement group, in frame order.
     fn public_legs(&self) -> Result<Vec<PublicLeg>, RingError> {
         let staged = &self.pipeline.staged;
@@ -284,12 +286,16 @@ impl<P: Planned> Sealed<'_, P> {
             .zip(&staged.interface_transfer_accounts)
             .map(|(transfer, accounts)| {
                 let transfer = transfer.interface_transfer();
-                PublicLeg::of(LegDirection::of(transfer), transfer.amount(), accounts)
+                PublicLeg::from_settlement(
+                    LegDirection::from(transfer),
+                    transfer.amount(),
+                    accounts,
+                )
             })
             .collect()
     }
 
-    fn sealed_slots(&self) -> Result<Vec<SealedSlot>, RingError> {
+    fn encrypted_slots(&self) -> Result<Vec<EncryptedSlot>, RingError> {
         let inputs = &self.pipeline.staged.proof_inputs;
         published_outputs(&inputs.output_utxos)
             .iter()
@@ -300,7 +306,7 @@ impl<P: Planned> Sealed<'_, P> {
                     OwnerTag::Inline(tag) => Some(Hash(tag)),
                     OwnerTag::Account(_) => None,
                 };
-                Ok(SealedSlot {
+                Ok(EncryptedSlot {
                     opening: SlotOpening {
                         tag: tag.clone(),
                         ..slot_opening(output, slot, inputs.output_tree_id)?
@@ -322,7 +328,7 @@ impl<P: Planned> Sealed<'_, P> {
         Ok(SignerFrame {
             fee_payer,
             external_data_hash: Hash(self.pipeline.staged.proof_inputs.external_data.hash()?),
-            slots: self.sealed_slots()?,
+            slots: self.encrypted_slots()?,
             legs: self.public_legs()?,
             setup: token_account_creates(setup),
         })
@@ -386,7 +392,7 @@ impl<P: Planned> Sealed<'_, P> {
                     nullifiers: inputs
                         .input_utxos
                         .iter()
-                        .filter(|input| input.is_note() && input.utxo.owner == key)
+                        .filter(|input| input.is_utxo() && input.utxo.owner == key)
                         .map(|input| Hash(input.nullifier()))
                         .collect(),
                     legs: frame.legs.clone(),
@@ -430,12 +436,12 @@ impl<P: Planned> Sealed<'_, P> {
 struct SignerFrame {
     fee_payer: Address,
     external_data_hash: Hash,
-    slots: Vec<SealedSlot>,
+    slots: Vec<EncryptedSlot>,
     legs: Vec<PublicLeg>,
     setup: Vec<TokenAccountCreate>,
 }
 
-struct SealedSlot {
+struct EncryptedSlot {
     opening: SlotOpening,
     published: SlotCommitment,
 }

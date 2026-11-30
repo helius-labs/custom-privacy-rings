@@ -10,7 +10,7 @@ use spr_interface::{MAX_INPUT_TREES, ZERO_NULLIFIER_PUBKEY};
 use spr_transaction::{instructions::merge::MAX_MERGE_INPUTS, TransactionError, WalletUtxo};
 
 pub(crate) struct BoundedSpendCandidates {
-    notes: Vec<WalletUtxo>,
+    utxos: Vec<WalletUtxo>,
     available: Option<u64>,
     capacity: usize,
 }
@@ -22,7 +22,7 @@ pub(crate) struct SpendRequest {
 }
 
 struct SpendDecision<'a> {
-    notes: Vec<&'a WalletUtxo>,
+    utxos: Vec<&'a WalletUtxo>,
     available: Option<u64>,
     request: SpendRequest,
 }
@@ -30,31 +30,31 @@ struct SpendDecision<'a> {
 impl BoundedSpendCandidates {
     pub fn new(capacity: usize) -> Self {
         Self {
-            notes: Vec::with_capacity(capacity),
+            utxos: Vec::with_capacity(capacity),
             available: Some(0),
             capacity,
         }
     }
 
-    pub fn observe(&mut self, note: &WalletUtxo) {
-        if note.utxo.amount == 0 {
+    pub fn observe(&mut self, utxo: &WalletUtxo) {
+        if utxo.utxo.amount == 0 {
             return;
         }
         self.available = self
             .available
-            .and_then(|available| available.checked_add(note.utxo.amount));
+            .and_then(|available| available.checked_add(utxo.utxo.amount));
         let position = self
-            .notes
-            .partition_point(|held| held.utxo.amount >= note.utxo.amount);
+            .utxos
+            .partition_point(|held| held.utxo.amount >= utxo.utxo.amount);
         if position < self.capacity {
-            self.notes.insert(position, note.clone());
-            self.notes.truncate(self.capacity);
+            self.utxos.insert(position, utxo.clone());
+            self.utxos.truncate(self.capacity);
         }
     }
 
     pub fn select(self, request: SpendRequest) -> Result<Vec<WalletUtxo>, TransactionError> {
         SpendDecision {
-            notes: self.notes.iter().collect(),
+            utxos: self.utxos.iter().collect(),
             available: self.available,
             request,
         }
@@ -127,12 +127,12 @@ fn candidates<'a>(
 }
 
 impl SpendRequest {
-    fn select(self, notes: Vec<&WalletUtxo>) -> Result<Vec<WalletUtxo>, TransactionError> {
-        let available = notes
+    fn select(self, utxos: Vec<&WalletUtxo>) -> Result<Vec<WalletUtxo>, TransactionError> {
+        let available = utxos
             .iter()
-            .try_fold(0u64, |total, note| total.checked_add(note.utxo.amount));
+            .try_fold(0u64, |total, utxo| total.checked_add(utxo.utxo.amount));
         SpendDecision {
-            notes,
+            utxos,
             available,
             request: self,
         }
@@ -162,12 +162,12 @@ impl SpendDecision<'_> {
                 available,
             });
         }
-        self.notes.sort_by_key(|utxo| Reverse(utxo.utxo.amount));
+        self.utxos.sort_by_key(|utxo| Reverse(utxo.utxo.amount));
         let mut selected = Vec::new();
         let mut covered = 0u64;
-        for note in self.notes.into_iter().take(max_inputs) {
-            covered += note.utxo.amount;
-            selected.push(note.clone());
+        for utxo in self.utxos.into_iter().take(max_inputs) {
+            covered += utxo.utxo.amount;
+            selected.push(utxo.clone());
             if covered >= amount {
                 let mut trees: Vec<u16> = selected.iter().map(WalletUtxo::tree_id).collect();
                 trees.sort_unstable();
@@ -201,18 +201,18 @@ mod bounded_tests {
 
     #[test]
     fn retained_openings_follow_capacity_and_stable_ties() {
-        let mut note = ring_utxo(&keypair(7), Mint::SOL, 10, 0);
+        let mut utxo = ring_utxo(&keypair(7), Mint::SOL, 10, 0);
         let mut candidates = BoundedSpendCandidates::new(4);
         for rank in 0..100 {
-            note.leaf_index = rank;
-            candidates.observe(&note);
-            assert!(candidates.notes.len() <= 4);
+            utxo.leaf_index = rank;
+            candidates.observe(&utxo);
+            assert!(candidates.utxos.len() <= 4);
         }
         let selected = candidates.select(request(30, 4)).unwrap();
         assert_eq!(
             selected
                 .iter()
-                .map(|note| note.leaf_index)
+                .map(|utxo| utxo.leaf_index)
                 .collect::<Vec<_>>(),
             [0, 1, 2]
         );
@@ -220,11 +220,11 @@ mod bounded_tests {
 
     #[test]
     fn full_totals_preserve_merge_and_balance_refusals() {
-        let note = ring_utxo(&keypair(7), Mint::SOL, 1, 0);
+        let utxo = ring_utxo(&keypair(7), Mint::SOL, 1, 0);
         for target in [6, 8] {
             let mut candidates = BoundedSpendCandidates::new(4);
             for _ in 0..7 {
-                candidates.observe(&note);
+                candidates.observe(&utxo);
             }
             let refusal = candidates.select(request(target, 4)).unwrap_err();
             match target {
@@ -245,10 +245,10 @@ mod bounded_tests {
             }
         }
         let mut candidates = BoundedSpendCandidates::new(4);
-        let mut overflow = note.clone();
+        let mut overflow = utxo.clone();
         overflow.utxo.amount = u64::MAX;
         candidates.observe(&overflow);
-        candidates.observe(&note);
+        candidates.observe(&utxo);
         assert!(matches!(
             candidates.select(request(1, 4)),
             Err(TransactionError::SelectedBalanceOverflow)
@@ -257,12 +257,12 @@ mod bounded_tests {
 
     #[test]
     fn bounded_selection_keeps_the_greedy_tree_refusal() {
-        let mut note = ring_utxo(&keypair(7), Mint::SOL, 1, 0);
+        let mut utxo = ring_utxo(&keypair(7), Mint::SOL, 1, 0);
         let mut candidates = BoundedSpendCandidates::new(4);
         for (tree, amount) in [(0, 100), (1, 99), (2, 98), (3, 97), (0, 80), (1, 79)] {
-            note.tree_id = tree;
-            note.utxo.amount = amount;
-            candidates.observe(&note);
+            utxo.tree_id = tree;
+            utxo.utxo.amount = amount;
+            candidates.observe(&utxo);
         }
         assert!(matches!(
             candidates.select(request(350, 4)),

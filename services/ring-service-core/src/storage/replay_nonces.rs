@@ -4,11 +4,11 @@ use sea_orm::{ConnectionTrait, DbErr};
 
 use crate::{authorize::AUTH_SKEW, replay::ReplayCheck, sql};
 
-pub(crate) struct NonceBook<'a, C> {
+pub(crate) struct NonceStore<'a, C> {
     pub conn: &'a C,
 }
 
-impl<C: ConnectionTrait> NonceBook<'_, C> {
+impl<C: ConnectionTrait> NonceStore<'_, C> {
     /// False when any process sharing the store already spent the nonce.
     pub(crate) async fn spend(
         &self,
@@ -78,13 +78,13 @@ mod tests {
     #[tokio::test]
     async fn expired_nonce_pruning_runs_at_most_once_per_skew_window() {
         let store = Store::in_memory().await.expect("store");
-        let book = NonceBook {
+        let nonces = NonceStore {
             conn: store.connection(),
         };
         let last_pruned = AtomicU64::new(0);
         let skew = AUTH_SKEW.as_secs();
 
-        assert!(book
+        assert!(nonces
             .spend(&check(1, 1_000, 1_000), &last_pruned)
             .await
             .expect("first"));
@@ -103,7 +103,7 @@ mod tests {
         .await
         .expect("stale");
 
-        assert!(book
+        assert!(nonces
             .spend(&check(2, within, within), &last_pruned)
             .await
             .expect("within"));
@@ -121,7 +121,7 @@ mod tests {
         assert_eq!(count_within, 1, "prune must be throttled inside AUTH_SKEW");
 
         let after = stale_at + skew;
-        assert!(book
+        assert!(nonces
             .spend(&check(3, after, after), &last_pruned)
             .await
             .expect("after"));

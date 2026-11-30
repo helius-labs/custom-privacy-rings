@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use solana_address::Address;
 use spr_client::{AsyncRpc, ClientError};
-use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{
     KeypairError, NullifierKey, ShieldedAddress, X25519Keypair, SHIELDED_ADDRESS_LEN,
 };
 use spr_transaction::{TransactionError, WalletUtxo};
 use thiserror::Error;
+use zolana_ring_keys::resolve_nullifier_key;
 
 use crate::{
     pipeline::same_owner, AsyncRingIndexer, AuditError, MessageMismatch, RegisteredKeys,
@@ -106,62 +106,60 @@ impl ResolvedSource {
         address: ShieldedAddress,
         enrollment: &E,
     ) -> Result<Self, E::Error> {
-        // 1. The zero key's secret is public, its notes need no escrow.
-        let nullifier_key = if address.nullifier_pubkey == ZERO_NULLIFIER_PUBKEY {
-            NullifierKey::from_secret([0; 31])
-        } else {
-            enrollment
-                .escrowed_key(&address)
-                .await?
-                .ok_or(DelegateSourceError::Unenrolled)?
+        let nullifier_key = match resolve_nullifier_key(Some(&address.nullifier_pubkey), None) {
+            Some(key) => key.into_owned(),
+            None => {
+                let enrolled = enrollment
+                    .escrowed_key(&address)
+                    .await?
+                    .ok_or(DelegateSourceError::Unenrolled)?;
+                resolve_nullifier_key(Some(&address.nullifier_pubkey), Some(&enrolled))
+                    .ok_or(DelegateSourceError::KeyMismatch)?
+                    .into_owned()
+            }
         };
-        // 2. An enrollment under another key would spend notes the named address does not hold.
-        let derived = nullifier_key.pubkey().map_err(DelegateSourceError::from)?;
-        if derived != address.nullifier_pubkey {
-            return Err(DelegateSourceError::KeyMismatch.into());
-        }
         Ok(Self {
             address,
             nullifier_key,
         })
     }
 
-    /// Refuses the first note another owner holds or another key nullifies.
-    pub fn check_notes(&self, notes: &[WalletUtxo]) -> Result<(), DelegateSourceError> {
-        self.nullifiers(notes).map(drop)
+    /// Refuses the first UTXO another owner holds or another key nullifies.
+    pub fn check_utxos(&self, utxos: &[WalletUtxo]) -> Result<(), DelegateSourceError> {
+        self.nullifiers(utxos).map(drop)
     }
 
-    fn nullifiers(&self, notes: &[WalletUtxo]) -> Result<Vec<[u8; 32]>, DelegateSourceError> {
-        notes
+    fn nullifiers(&self, utxos: &[WalletUtxo]) -> Result<Vec<[u8; 32]>, DelegateSourceError> {
+        utxos
             .iter()
             .enumerate()
-            .map(|(index, note)| self.nullifier_of(index, note))
+            .map(|(index, utxo)| self.compute_nullifier(index, utxo))
             .collect()
     }
 
-    fn nullifier_of(
+    fn compute_nullifier(
         &self,
         index: usize,
-        note: &WalletUtxo,
+        utxo: &WalletUtxo,
     ) -> Result<[u8; 32], DelegateSourceError> {
         // 1. Owner and key are opening fields the rebuilt hash commits, so a match binds the note.
-        if !same_owner(&note.utxo.owner, &self.address.signing_pubkey)
-            || note.nullifier_pubkey != self.address.nullifier_pubkey
+        if !same_owner(&utxo.utxo.owner, &self.address.signing_pubkey)
+            || utxo.nullifier_pubkey != self.address.nullifier_pubkey
         {
             return Err(DelegateSourceError::ForeignNote { index });
         }
         // 2. Rebuilt, not read, any carried hash yields its live nullifier under the shared zero key.
-        let rebuilt = note.utxo.hash(
-            &note.nullifier_pubkey,
-            &note.data_hash.unwrap_or_default(),
-            &note.ring_data_hash.unwrap_or_default(),
-            note.tree_id,
+        let rebuilt = utxo.utxo.hash(
+            &utxo.nullifier_pubkey,
+            &utxo.data_hash.unwrap_or_default(),
+            &utxo.ring_data_hash.unwrap_or_default(),
+            utxo.tree_id,
         )?;
         let nullifier = self
             .nullifier_key
-            .nullifier(&rebuilt, &note.utxo.blinding)?;
+            .nullifier(&rebuilt, &utxo.utxo.blinding)?;
         // 3. Selection and the prover read the carried values, they must be the rebuilt ones.
-        if rebuilt != note.utxo_hash || nullifier != note.nullifier {
+        if rebuilt != utxo.utxo_hash || nullifier != utxo.nullifier {
             return Err(DelegateSourceError::UnboundOpening { index });
         }
         Ok(nullifier)
@@ -302,13 +300,13 @@ impl AllowedNullifiers {
     pub fn admit(
         &mut self,
         source: &ResolvedSource,
-        notes: &[WalletUtxo],
+        utxos: &[WalletUtxo],
     ) -> Result<(), DelegateSourceError> {
         let admitted = source
-            .nullifiers(notes)?
+            .nullifiers(utxos)?
             .into_iter()
-            .zip(notes)
-            .map(|(nullifier, note)| Ok((nullifier, AllowedNote::of(note)?)))
+            .zip(utxos)
+            .map(|(nullifier, utxo)| Ok((nullifier, AllowedNote::try_from_utxo(utxo)?)))
             .collect::<Result<Vec<_>, DelegateSourceError>>()?;
         self.sources.insert(source.address.to_bytes());
         self.notes.extend(admitted);
@@ -346,8 +344,8 @@ impl AllowedNullifiers {
             });
         }
         let mut spends = SourceSpends::default();
-        for note in admitted {
-            spends.credit(note.held, note.amount);
+        for utxo in admitted {
+            spends.credit(utxo.held, utxo.amount);
         }
         Ok(spends)
     }
@@ -355,14 +353,14 @@ impl AllowedNullifiers {
 
 impl AllowedNote {
     /// Read only after the opening rebuilds the hash and nullifier these fields commit.
-    fn of(note: &WalletUtxo) -> Result<Self, DelegateSourceError> {
+    fn try_from_utxo(utxo: &WalletUtxo) -> Result<Self, DelegateSourceError> {
         Ok(Self {
             held: SourceMint {
-                owner_key: note.utxo.owner.confidential_view_tag()?,
-                nullifier_pk: note.nullifier_pubkey,
-                mint: note.utxo.asset.asset.to_bytes(),
+                owner_key: utxo.utxo.owner.confidential_view_tag()?,
+                nullifier_pk: utxo.nullifier_pubkey,
+                mint: utxo.utxo.asset.asset.to_bytes(),
             },
-            amount: note.utxo.amount,
+            amount: utxo.utxo.amount,
         })
     }
 }

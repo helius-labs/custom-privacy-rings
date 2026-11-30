@@ -36,7 +36,7 @@ pub(super) struct Voucher<'a> {
 }
 
 impl<'a> Voucher<'a> {
-    pub fn of(signer: &'a dyn VouchSigner) -> Result<Self, RingError> {
+    pub fn from_signer(signer: &'a dyn VouchSigner) -> Result<Self, RingError> {
         let public_key = signer.public_key();
         Ok(Self {
             signer,
@@ -73,7 +73,7 @@ impl Vouch<'_> {
         let digest = self.message.digest()?;
         match self.voucher {
             Some(voucher) => voucher.sign(&digest),
-            None => Voucher::of(&SigningKey::new_ed25519())?.sign(&digest),
+            None => Voucher::from_signer(&SigningKey::new_ed25519())?.sign(&digest),
         }
     }
 }

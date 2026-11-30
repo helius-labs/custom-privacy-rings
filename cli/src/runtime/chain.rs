@@ -44,15 +44,15 @@ impl<R, I> ZolanaServices<R, I> {
 
 impl<R, I> Zolana<R, I> {
     pub fn rpc(&self) -> &R {
-        self.chain.zolana().rpc().inner()
+        self.chain.spr().rpc().inner()
     }
 
     pub fn indexer(&self) -> &I {
-        self.chain.zolana().indexer().inner()
+        self.chain.spr().indexer().inner()
     }
 
     pub fn as_async(&self) -> &Chain<R, I> {
-        self.chain.zolana()
+        self.chain.spr()
     }
 
     pub fn ring_client(&self) -> &RingClient<Blocking<R>, Blocking<I>> {

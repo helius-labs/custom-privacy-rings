@@ -13,8 +13,8 @@ pub struct Context {
     pub config: RingConfig,
     pub ring: CustomRing,
     pub zolana: Zolana,
-    /// The `--catalogue` override, `None` for the bundled file.
-    pub catalogue: Option<String>,
+    /// The `--catalog` override, `None` for the bundled file.
+    pub catalog: Option<String>,
     ask: RefCell<Box<dyn Ask>>,
     pub(crate) custody: Custody,
     fee_payer_keypair: Option<PathBuf>,
@@ -26,7 +26,7 @@ pub struct ContextSetup {
     pub config_path: PathBuf,
     pub config: RingConfig,
     pub ask: Box<dyn Ask>,
-    pub catalogue: Option<String>,
+    pub catalog: Option<String>,
     pub prover_tee_policy: Option<TeePolicy>,
     pub fee_payer_keypair: Option<PathBuf>,
 }
@@ -43,7 +43,7 @@ impl ContextSetup {
             config_path,
             config,
             ask,
-            catalogue,
+            catalog,
             prover_tee_policy,
             fee_payer_keypair,
         } = self;
@@ -64,7 +64,7 @@ impl ContextSetup {
             root,
             config,
             zolana,
-            catalogue,
+            catalog,
             ask: RefCell::new(ask),
             custody: Custody::default(),
             fee_payer_keypair,
@@ -337,7 +337,7 @@ pub(crate) mod tests {
             config_path: PathBuf::from("ring.toml"),
             config,
             ask: Box::new(Defaults),
-            catalogue: None,
+            catalog: None,
             prover_tee_policy: None,
             fee_payer_keypair: None,
         }

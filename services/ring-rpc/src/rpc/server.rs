@@ -59,7 +59,7 @@ use zolana_ring_client::rpc::{
 use ring_service_core::{
     client_identity::PeerAddress,
     limits::Lane,
-    origins::{OriginError, Origins},
+    origins::{CorsOrigins, OriginError},
     upstream::TransactionSource,
 };
 
@@ -79,7 +79,7 @@ use ring_relay::{
     RingRelayError,
 };
 
-const MAX_REQUEST_BODY_SIZE: u32 = 64 * 1024;
+const MAX_REQUEST_BODY_SIZE: u32 = 1024 * 1024;
 const MAX_RESPONSE_BODY_SIZE: u32 = 16 * 1024 * 1024;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const IDLE_TIMEOUTS: IdleTimeouts = IdleTimeouts {
@@ -275,7 +275,7 @@ async fn run_server_with_idle_timeouts<S: TransactionSource + 'static>(
     Ok(ServedRpc { address, handle })
 }
 
-fn cors(origins: &Origins) -> Result<CorsLayer, OriginError> {
+fn cors(origins: &CorsOrigins) -> Result<CorsLayer, OriginError> {
     if origins.is_empty() {
         return Ok(CorsLayer::new());
     }
@@ -924,7 +924,7 @@ mod tests {
         }
     }
 
-    async fn hub(mut source: TestSource, origins: Origins) -> Arc<Hub<TestSource>> {
+    async fn hub(mut source: TestSource, origins: CorsOrigins) -> Arc<Hub<TestSource>> {
         let auditor = X25519Keypair::new();
         source.config = Some(RingConfiguration {
             auditor_pubkey: auditor.pubkey(),
@@ -1012,7 +1012,7 @@ mod tests {
         let registry_url = format!("http://{}", server.local_addr().expect("address"));
         let registry = server.start(registry);
 
-        let hub = hub(source(), Origins::default()).await;
+        let hub = hub(source(), CorsOrigins::default()).await;
         let served = rpc_module(hub.clone()).expect("module");
         let ServedRpc { handle, .. } = run_server(
             hub.clone(),
@@ -1052,7 +1052,7 @@ mod tests {
     /// A server granting each client a burst of two signed writes.
     async fn write_limited_server(identity: ClientIdentityPolicy) -> ServedRpc {
         run_server(
-            hub(source(), Origins::default()).await,
+            hub(source(), CorsOrigins::default()).await,
             ServerOptions {
                 client_limits: ClientLimits {
                     rates: ClientRates {
@@ -1251,7 +1251,7 @@ mod tests {
     #[tokio::test]
     async fn a_path_runs_only_the_method_it_names() {
         let ServedRpc { address, handle } =
-            run_server(hub(source(), Origins::default()).await, options())
+            run_server(hub(source(), CorsOrigins::default()).await, options())
                 .await
                 .expect("server");
         let url = format!("http://{address}");
@@ -1320,7 +1320,7 @@ mod tests {
     #[tokio::test]
     async fn server_refuses_a_websocket_upgrade() {
         let ServedRpc { address, handle } =
-            run_server(hub(source(), Origins::default()).await, options())
+            run_server(hub(source(), CorsOrigins::default()).await, options())
                 .await
                 .expect("server");
         let upgrade = reqwest::Client::new()
@@ -1340,7 +1340,7 @@ mod tests {
     #[tokio::test]
     async fn server_rejects_public_bind_and_failed_readiness() {
         let public = run_server(
-            hub(source(), Origins::default()).await,
+            hub(source(), CorsOrigins::default()).await,
             ServerOptions {
                 bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 bind_policy: BindPolicy::LoopbackOnly,
@@ -1354,7 +1354,7 @@ mod tests {
         .await;
         assert!(matches!(public, Err(ServerError::PublicBind)));
         let insecure = run_server(
-            hub(source(), Origins::default()).await,
+            hub(source(), CorsOrigins::default()).await,
             ServerOptions {
                 bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 bind_policy: BindPolicy::InsecurePublic,
@@ -1375,7 +1375,7 @@ mod tests {
                     healthy: false,
                     ..source()
                 },
-                Origins::default(),
+                CorsOrigins::default(),
             )
             .await,
             options(),
@@ -1396,7 +1396,7 @@ mod tests {
                     delay: Duration::from_secs(3_600),
                     ..source()
                 },
-                Origins::default(),
+                CorsOrigins::default(),
             )
             .await,
             ServerOptions {
@@ -1415,7 +1415,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_and_status_answer_the_served_ring() {
-        let module = rpc_module(hub(source(), Origins::default()).await).expect("module");
+        let module = rpc_module(hub(source(), CorsOrigins::default()).await).expect("module");
         let health: HealthResponse = module.call(HEALTH, [(); 0]).await.expect("health");
         assert_eq!(health.mode, KeyMode::Local);
         let status: RingStatusResponse = module
@@ -1434,7 +1434,7 @@ mod tests {
     async fn readiness_probes_share_a_cached_result() {
         let source = source();
         let calls = source.health_calls.clone();
-        let hub = hub(source, Origins::default()).await;
+        let hub = hub(source, CorsOrigins::default()).await;
         // Paused after the store opens, sqlx waits on the real clock.
         tokio::time::pause();
 
@@ -1454,7 +1454,7 @@ mod tests {
             ..source()
         };
         let calls = source.health_calls.clone();
-        let hub = hub(source, Origins::default()).await;
+        let hub = hub(source, CorsOrigins::default()).await;
         tokio::time::pause();
         let waiter = tokio::spawn({
             let hub = hub.clone();
@@ -1473,7 +1473,7 @@ mod tests {
     /// refuses the next reader rather than queueing it behind them.
     #[tokio::test]
     async fn concurrent_reads_are_capped_and_refused_rather_than_queued() {
-        let hub = hub(source(), Origins::default()).await;
+        let hub = hub(source(), CorsOrigins::default()).await;
         let held = (0..MAX_CONCURRENT_READS)
             .map(|_| hub.admit(Lane::Read).expect("read slot"))
             .collect::<Vec<_>>();
@@ -1488,7 +1488,7 @@ mod tests {
 
     #[tokio::test]
     async fn authentication_attempts_do_not_consume_audit_capacity() {
-        let hub = hub(source(), Origins::default()).await;
+        let hub = hub(source(), CorsOrigins::default()).await;
         for _ in 0..MAX_REQUEST_UNITS_PER_SECOND {
             let _ = hub.admit(Lane::Authentication).expect("authentication");
         }
@@ -1501,7 +1501,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_authentication_attempts_are_capped() {
-        let hub = hub(source(), Origins::default()).await;
+        let hub = hub(source(), CorsOrigins::default()).await;
         let held = (0..MAX_CONCURRENT_AUTHENTICATIONS)
             .map(|_| {
                 hub.admit(Lane::Authentication)
@@ -1605,7 +1605,7 @@ mod tests {
         let ServedRpc {
             address: addr,
             handle,
-        } = run_server(hub(source(), Origins::default()).await, opts)
+        } = run_server(hub(source(), CorsOrigins::default()).await, opts)
             .await
             .expect("server");
 
@@ -1643,9 +1643,13 @@ mod tests {
         let ServedRpc {
             address: addr,
             handle,
-        } = run_server_with_idle_timeouts(hub(source(), Origins::default()).await, opts, timeouts)
-            .await
-            .expect("server");
+        } = run_server_with_idle_timeouts(
+            hub(source(), CorsOrigins::default()).await,
+            opts,
+            timeouts,
+        )
+        .await
+        .expect("server");
 
         let mut keep_alive = tokio::net::TcpStream::connect(addr).await.expect("connect");
         keep_alive.write_all(GET_HEALTH).await.expect("request");
@@ -1771,7 +1775,7 @@ mod tests {
         let call = |method| {
             let request =
                 jsonrpsee::types::Request::borrowed(method, None, jsonrpsee::types::Id::Number(1));
-            RatedCall::of(&request)
+            RatedCall::from_request(&request)
         };
         for (method, class) in classes {
             assert_ne!(call(method), RatedCall::Unregistered, "{method}");
@@ -1802,7 +1806,7 @@ mod tests {
                 Some(&params),
                 jsonrpsee::types::Id::Number(1),
             );
-            RatedCall::of(&request)
+            RatedCall::from_request(&request)
         };
         let target = ReadTarget {
             cluster: TEST_GENESIS,

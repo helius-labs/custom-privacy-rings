@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use solana_address::Address;
 use solana_hash::Hash;
+use solana_message::VersionedMessage;
 use solana_signature::Signature;
 use spr_indexer_api::SerializableSignature;
 use zolana_ring_client::{
@@ -42,15 +43,28 @@ impl EnrollmentApplier {
         request: &VaultEnrollmentRequest,
     ) -> Result<RingTracking, WriterError> {
         let ring = request.ring.0;
-        if !self.vault_programs.contains(&request.program.0)
-            || !(self.named.contains(&ring) || self.registered().contains(&ring))
-        {
+        if !self.vault_programs.contains(&request.program.0) || !self.is_served(ring) {
             return Err(EnrollmentRefusal::NotServed.into());
         }
         ring_tracking(self.chain.as_ref(), ring)
             .await?
             .filter(|tracking| tracking.writer == self.payer())
             .ok_or_else(|| EnrollmentRefusal::RingMissing.into())
+    }
+
+    fn compile_vault_message(
+        &self,
+        request: &VaultEnrollmentRequest,
+        registry: Address,
+        block: &VaultEnrollmentBlock,
+    ) -> Result<VersionedMessage, EnrollmentRefusal> {
+        VaultEnrollmentMessage {
+            request,
+            writer: self.payer(),
+            registry,
+        }
+        .compile(block)
+        .map_err(|_| EnrollmentRefusal::InvalidWrite)
     }
 
     pub async fn prepare_vault(
@@ -67,13 +81,7 @@ impl EnrollmentApplier {
             blockhash: spr_indexer_api::Hash(latest.blockhash.to_bytes()),
             last_valid_block_height: latest.last_valid_block_height,
         };
-        VaultEnrollmentMessage {
-            request: &request,
-            writer: self.payer(),
-            registry: tracking.registry,
-        }
-        .compile(&block)
-        .map_err(|_| EnrollmentRefusal::InvalidWrite)?;
+        self.compile_vault_message(&request, tracking.registry, &block)?;
         let height = self.chain.submit().block_height().await?;
         let state = self.ring_state(ring);
         let mut state = state.lock().await;
@@ -92,13 +100,7 @@ impl EnrollmentApplier {
         let request = &signed.enrollment;
         let tracking = self.vault_tracking(request).await?;
         let ring = request.ring.0;
-        let message = VaultEnrollmentMessage {
-            request,
-            writer: self.payer(),
-            registry: tracking.registry,
-        }
-        .compile(&signed.block)
-        .map_err(|_| EnrollmentRefusal::InvalidWrite)?;
+        let message = self.compile_vault_message(request, tracking.registry, &signed.block)?;
         let bytes = message.serialize();
         let signature = signed.signature.0;
         if !signature.verify(request.manager.0.as_ref(), &bytes) {

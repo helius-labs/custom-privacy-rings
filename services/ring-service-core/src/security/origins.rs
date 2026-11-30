@@ -1,11 +1,11 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use hyper::header::HeaderValue;
 use thiserror::Error;
 
 /// ASCII serialized origins, the form a browser sends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Origins {
+pub struct CorsOrigins {
     allowed: Vec<String>,
     relying_party_id: Option<String>,
     any: bool,
@@ -60,16 +60,16 @@ impl OriginPolicy {
         self
     }
 
-    pub fn build(self) -> Result<Origins, OriginError> {
+    pub fn build(self) -> Result<CorsOrigins, OriginError> {
         let transport = self.transport;
         // `*` opens CORS to every page, only the insecure test transport may ask for it.
         if self.origins.iter().any(|origin| origin == "*") {
             if transport != OriginTransport::InsecureHttp || self.origins.len() != 1 {
                 return Err(OriginError::InvalidOrigin);
             }
-            return Ok(Origins {
+            return Ok(CorsOrigins {
                 any: true,
-                ..Origins::default()
+                ..CorsOrigins::default()
             });
         }
         let parsed = self
@@ -78,7 +78,7 @@ impl OriginPolicy {
             .map(|origin| parse_origin(origin, transport))
             .collect::<Result<Vec<_>, _>>()?;
         if parsed.is_empty() {
-            return Ok(Origins::default());
+            return Ok(CorsOrigins::default());
         }
         let relying_party_id = self
             .relying_party_id
@@ -92,7 +92,7 @@ impl OriginPolicy {
         if !parsed.iter().all(|origin| covered(&origin.host)) {
             return Err(OriginError::RelyingPartyMismatch);
         }
-        Ok(Origins {
+        Ok(CorsOrigins {
             allowed: parsed.into_iter().map(|origin| origin.serialized).collect(),
             relying_party_id: Some(relying_party_id),
             any: false,
@@ -100,7 +100,7 @@ impl OriginPolicy {
     }
 }
 
-impl Origins {
+impl CorsOrigins {
     pub fn is_empty(&self) -> bool {
         self.allowed.is_empty() && !self.any
     }
@@ -141,12 +141,13 @@ fn parse_origin(value: &str, transport: OriginTransport) -> Result<AllowedOrigin
     {
         return Err(OriginError::InvalidOrigin);
     }
-    let host = url
-        .host_str()
-        .ok_or(OriginError::InvalidOrigin)?
-        .trim_matches(['[', ']'])
+    let raw_host = url.host_str().ok_or(OriginError::InvalidOrigin)?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(raw_host)
         .to_owned();
-    let plain_allowed = loopback_host(&host) || transport == OriginTransport::InsecureHttp;
+    let plain_allowed = is_loopback_host(raw_host) || transport == OriginTransport::InsecureHttp;
     if url.scheme() != "https" && !(url.scheme() == "http" && plain_allowed) {
         return Err(OriginError::InsecureOrigin);
     }
@@ -156,18 +157,26 @@ fn parse_origin(value: &str, transport: OriginTransport) -> Result<AllowedOrigin
     })
 }
 
-pub fn loopback_url(url: &str) -> bool {
+pub fn is_loopback_url(url: &str) -> bool {
     reqwest::Url::parse(url)
         .ok()
-        .is_some_and(|url| url.host_str().is_some_and(loopback_host))
+        .is_some_and(|url| url.host_str().is_some_and(is_loopback_host))
 }
 
-fn loopback_host(host: &str) -> bool {
-    host == "localhost"
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+pub fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return ipv6
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|address| address.is_loopback());
+    }
+    host.parse::<IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 /// Hosts a relying party ID covers only when equal, never through a subdomain.
@@ -273,7 +282,28 @@ mod tests {
             ("localhost", false),
             ("", false),
         ] {
-            assert_eq!(loopback_url(url), loopback, "{url}");
+            assert_eq!(is_loopback_url(url), loopback, "{url}");
+        }
+    }
+
+    #[test]
+    fn loopback_host_handles_ipv6_brackets_and_rejects_malformed_brackets() {
+        for (host, loopback) in [
+            ("localhost", true),
+            ("LOCALHOST", true),
+            ("127.0.0.1", true),
+            ("127.8.0.1", true),
+            ("::1", true),
+            ("[::1]", true),
+            ("[::2]", false),
+            ("[127.0.0.1]", false),
+            ("[::1", false),
+            ("::1]", false),
+            ("[[::1]]", false),
+            ("example.com", false),
+            ("", false),
+        ] {
+            assert_eq!(is_loopback_host(host), loopback, "{host}");
         }
     }
 }

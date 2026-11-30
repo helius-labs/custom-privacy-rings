@@ -44,8 +44,8 @@ use zk_ring_program::{
 };
 use zolana_ring_client::{
     AnonymousPayment, ApplicationData, AsyncRingIndexer, CustomRing, CustomRingTransfer,
-    CustomRingTransferInput, NoteData, ProgramCommitment, ProgramPlan, PublicOwnerTransfer,
-    RingClient, RingError,
+    CustomRingTransferInput, ProgramCommitment, ProgramPlan, PublicOwnerTransfer, RingClient,
+    RingError, UtxoData,
 };
 use zolana_ring_keys::RingAddress;
 
@@ -292,7 +292,7 @@ impl Case {
             asset: self.mint,
             amount,
             reply: None,
-            data: NoteData {
+            data: UtxoData {
                 ring_data_hash: None,
                 application: output.data_hash.map(|hash| ApplicationData {
                     hash,

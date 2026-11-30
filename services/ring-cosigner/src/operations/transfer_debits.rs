@@ -47,7 +47,7 @@ pub(crate) struct FrameSource<'a> {
     message: &'a VersionedMessage,
     approved_transfer: Option<&'a ApprovedCall>,
     sender: Sender,
-    opening: OnceCell<Option<OpenedFrame>>,
+    decoded: OnceCell<Option<DecodedFrame>>,
 }
 
 impl<'a> From<&'a CoSignRequest> for FrameSource<'a> {
@@ -57,7 +57,7 @@ impl<'a> From<&'a CoSignRequest> for FrameSource<'a> {
             message: &request.message,
             approved_transfer: request.approved_transfer.as_ref(),
             sender: request.sender,
-            opening: OnceCell::new(),
+            decoded: OnceCell::new(),
         }
     }
 }
@@ -80,16 +80,16 @@ struct Approver {
     signer: Address,
 }
 
-/// An instruction able to reach the ring or SPP, a CPI target sits in the invoking accounts.
-struct Reaching<'m> {
+/// CPI targets appear in the invoking instruction accounts.
+struct ResolvedInstruction<'m> {
     position: usize,
     program: Address,
     accounts: Vec<Address>,
     data: &'m [u8],
 }
 
-enum Carried<'m> {
-    Instruction(Reaching<'m>),
+enum DecodedRingCall<'m> {
+    Instruction(ResolvedInstruction<'m>),
     /// The program at the approved position calls it.
     Approved {
         approval: TransferApproval,
@@ -97,8 +97,7 @@ enum Carried<'m> {
     },
 }
 
-impl<'m> Carried<'m> {
-    /// Refuses a second reaching instruction beside the transfer or the approved caller.
+impl<'m> DecodedRingCall<'m> {
     fn decode(message: &'m VersionedMessage, ring: Address) -> Result<Self, RingCosignerError> {
         // Version 1 carries no lookup table, one could hide the ring from the check.
         let VersionedMessage::V1(_) = message else {
@@ -110,7 +109,7 @@ impl<'m> Carried<'m> {
         let mut approvals: Vec<(TransferApproval, Approver)> = Vec::new();
         let mut holding = None;
         for (position, instruction) in message.instructions().iter().enumerate() {
-            let reaching = Reaching {
+            let resolved = ResolvedInstruction {
                 position,
                 program: key(instruction.program_id_index)?,
                 accounts: instruction
@@ -120,15 +119,15 @@ impl<'m> Carried<'m> {
                     .collect::<Result<_, _>>()?,
                 data: &instruction.data,
             };
-            if !reaching.names(ring) && !reaching.names(PROGRAM_ID_PUBKEY) {
+            if !resolved.contains_address(ring) && !resolved.contains_address(PROGRAM_ID_PUBKEY) {
                 continue;
             }
-            let approval = (reaching.program == ring)
-                .then(|| TransferApproval::parse(reaching.data))
+            let approval = (resolved.program == ring)
+                .then(|| TransferApproval::parse(resolved.data))
                 .flatten();
             match approval {
                 Some(approval) => {
-                    let [named, record, signer] = reaching.accounts[..] else {
+                    let [named, record, signer] = resolved.accounts[..] else {
                         return Err(scope());
                     };
                     if named != policy {
@@ -136,7 +135,7 @@ impl<'m> Carried<'m> {
                     }
                     approvals.push((approval, Approver { record, signer }));
                 }
-                None if holding.replace(reaching).is_some() => return Err(scope()),
+                None if holding.replace(resolved).is_some() => return Err(scope()),
                 None => {}
             }
         }
@@ -164,8 +163,8 @@ impl<'m> Carried<'m> {
     }
 }
 
-impl Reaching<'_> {
-    fn names(&self, address: Address) -> bool {
+impl ResolvedInstruction<'_> {
+    fn contains_address(&self, address: Address) -> bool {
         self.program == address || self.accounts.contains(&address)
     }
 }
@@ -193,8 +192,8 @@ impl FrameSource<'_> {
         &self,
         shared: &Arc<Shared<S>>,
     ) -> Result<FrameRead, RingCosignerError> {
-        match self.opened(shared).await? {
-            Some(opened) => Ok(FrameRead::Transfer(opened.flows()?)),
+        match self.decoded_frame(shared).await? {
+            Some(decoded) => Ok(FrameRead::Transfer(decoded.flows()?)),
             None => Ok(FrameRead::Delegate),
         }
     }
@@ -203,28 +202,28 @@ impl FrameSource<'_> {
         &self,
         shared: &Arc<Shared<S>>,
     ) -> Result<FrameParties, RingCosignerError> {
-        match self.opened(shared).await? {
-            Some(opened) => Ok(FrameParties::Transfer(opened.parties()?)),
+        match self.decoded_frame(shared).await? {
+            Some(decoded) => Ok(FrameParties::Transfer(decoded.parties()?)),
             None => Ok(FrameParties::Delegate),
         }
     }
 
-    async fn opened<S: TransactionSource + 'static>(
+    async fn decoded_frame<S: TransactionSource + 'static>(
         &self,
         shared: &Arc<Shared<S>>,
-    ) -> Result<Option<&OpenedFrame>, RingCosignerError> {
+    ) -> Result<Option<&DecodedFrame>, RingCosignerError> {
         Ok(self
-            .opening
-            .get_or_try_init(|| self.open(shared))
+            .decoded
+            .get_or_try_init(|| self.decode_frame(shared))
             .await?
             .as_ref())
     }
 
-    async fn open<S: TransactionSource + 'static>(
+    async fn decode_frame<S: TransactionSource + 'static>(
         &self,
         shared: &Arc<Shared<S>>,
-    ) -> Result<Option<OpenedFrame>, RingCosignerError> {
-        let frame = RingFrame::of(self)?;
+    ) -> Result<Option<DecodedFrame>, RingCosignerError> {
+        let frame = RingFrame::from_source(self)?;
         let service = shared.service(Some(self.ring))?;
         let config = service.served_config().await?.ok_or_else(unavailable)?;
         if frame.tag == tag::AUTHORITY_TRANSFER {
@@ -260,7 +259,7 @@ impl FrameSource<'_> {
         let mints = settlement_mints(transfers, frame.window(layout.settlement.clone())?)
             .map(|mint| mint.map(|mint| mint.copied()).map_err(|_| unavailable()))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(OpenedFrame {
+        Ok(Some(DecodedFrame {
             ring: self.ring,
             co_signers: frame.co_signers(self.ring, &layout)?,
             owner_signers: frame
@@ -272,16 +271,16 @@ impl FrameSource<'_> {
             public: fold_public_flows(transfers.iter().copied().zip(mints))?,
             approval_bits: data.approval.bits(),
             hidden_sender: data.authorization != RailAuthorization::ConfidentialSigner,
-            notes: real_input_notes(&shared.store(self.ring), &audited).await?,
+            input_utxos: load_input_utxos(&shared.store(self.ring), &audited).await?,
             assets: shared.cached_assets().await,
             audited,
         }))
     }
 }
 
-struct OpenedFrame {
+struct DecodedFrame {
     ring: Address,
-    notes: InputNotes,
+    input_utxos: InputUtxos,
     assets: RingAssets,
     audited: AuditedTransaction,
     /// In pair order.
@@ -294,11 +293,11 @@ struct OpenedFrame {
     hidden_sender: bool,
 }
 
-impl OpenedFrame {
+impl DecodedFrame {
     fn frame_flows(&self) -> FrameFlows<'_> {
         FrameFlows {
             audited: &self.audited,
-            notes: &self.notes,
+            input_utxos: &self.input_utxos,
             owner_signers: &self.owner_signers,
             public: &self.public,
             assets: &self.assets,
@@ -361,14 +360,14 @@ struct PublicAccounts {
 
 impl<'m> RingFrame<'m> {
     /// The signature covers the whole message, debits derive from all of it or it refuses.
-    fn of(source: &FrameSource<'m>) -> Result<Self, RingCosignerError> {
+    fn from_source(source: &FrameSource<'m>) -> Result<Self, RingCosignerError> {
         let ring = source.ring;
         let beside = |frame_instructions: usize| {
             matches!(source.sender, Sender::Wallet { .. })
                 && source.message.instructions().len() != frame_instructions
         };
-        match Carried::decode(source.message, ring)? {
-            Carried::Instruction(transfer) => {
+        match DecodedRingCall::decode(source.message, ring)? {
+            DecodedRingCall::Instruction(transfer) => {
                 let (tag, data) = transfer.data.split_first().ok_or_else(scope)?;
                 if source.approved_transfer.is_some()
                     || transfer.program != ring
@@ -384,7 +383,7 @@ impl<'m> RingFrame<'m> {
                     funded_outside: beside(1),
                 })
             }
-            Carried::Approved {
+            DecodedRingCall::Approved {
                 approval,
                 approvers,
             } => {
@@ -666,21 +665,19 @@ impl OwnerFlows<'_> {
     }
 }
 
-/// The note of each published nullifier the index holds, the rest spend no note it opened.
-type InputNotes = HashMap<[u8; 32], ([u8; 32], StoredUtxo)>;
+type InputUtxos = HashMap<[u8; 32], ([u8; 32], StoredUtxo)>;
 
-/// Read before the flow math, a note the cache evicted answers from storage.
-async fn real_input_notes(
+async fn load_input_utxos(
     store: &AuditStore,
     audited: &AuditedTransaction,
-) -> Result<InputNotes, RingCosignerError> {
-    Ok(store.notes_of_nullifiers(&audited.nullifiers).await?)
+) -> Result<InputUtxos, RingCosignerError> {
+    Ok(store.utxos_by_nullifiers(&audited.nullifiers).await?)
 }
 
 struct FrameFlows<'a> {
     audited: &'a AuditedTransaction,
-    notes: &'a InputNotes,
-    /// The public run a public-funded transfer screens, it spends no note.
+    input_utxos: &'a InputUtxos,
+    /// Public signers screened on a transfer with no UTXO spend.
     owner_signers: &'a [[u8; 32]],
     public: &'a [PublicFlow],
     assets: &'a RingAssets,
@@ -699,24 +696,23 @@ impl FrameFlows<'_> {
         };
         Ok(TransferRead {
             flows: moved.rows(|asset| self.mint_of(asset))?,
-            spends_note: !inputs.is_empty(),
+            spends_utxo: !inputs.is_empty(),
             approval_bits: Some(approval_bits),
             co_signers: Vec::new(),
             inputs: WalletInputs::default(),
         })
     }
 
-    /// The proof's `R` must equal the notes the index names plus the entry records, one note the
-    /// index cannot name refuses the read.
+    /// Proof `R` must match resolved UTXOs plus entry records.
     fn inputs(&self) -> Result<Vec<DebitInput>, RingCosignerError> {
         let audited = self.audited;
         let mut inputs = Vec::new();
         for nullifier in &audited.nullifiers {
-            if let Some((_, note)) = self.notes.get(nullifier) {
+            if let Some((_, stored)) = self.input_utxos.get(nullifier) {
                 inputs.push(DebitInput {
-                    owner: identity(&note.utxo.owner_key)?,
-                    asset: note.utxo.asset,
-                    amount: note.utxo.amount,
+                    owner: identity(&stored.utxo.owner_key)?,
+                    asset: stored.utxo.asset,
+                    amount: stored.utxo.amount,
                 });
             }
         }
@@ -827,13 +823,13 @@ mod tests {
             sender: Sender::Wallet {
                 last_valid_block_height: 0,
             },
-            opening: OnceCell::new(),
+            decoded: OnceCell::new(),
         }
     }
 
     fn refuses_scope(instructions: &[Instruction]) {
         assert!(matches!(
-            RingFrame::of(&direct(&message(instructions))).err(),
+            RingFrame::from_source(&direct(&message(instructions))).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }
@@ -1205,7 +1201,7 @@ mod tests {
                 sender,
                 ..direct(&message)
             };
-            let frame = RingFrame::of(&source)?;
+            let frame = RingFrame::from_source(&source)?;
             let layout = frame.layout(RING, &case.policy, parsed.data())?;
             frame
                 .settlements(&layout, &parsed.data().interface_transfers)
@@ -1241,7 +1237,7 @@ mod tests {
             vec![transfer.clone(), unrelated],
         ] {
             let message = message(&instructions);
-            let frame = RingFrame::of(&direct(&message)).expect("one transfer");
+            let frame = RingFrame::from_source(&direct(&message)).expect("one transfer");
             assert_eq!(frame.tag, tag::TRANSFER);
             assert_eq!(frame.data, [1, 2]);
         }
@@ -1319,14 +1315,14 @@ mod tests {
             approved_transfer,
             ..direct(message)
         };
-        RingFrame::of(&source)
+        RingFrame::from_source(&source)
     }
 
     #[test]
     fn an_approved_call_reads_as_the_frame_of_its_direct_form() {
         let signed = co_signed_transfer(AccountMeta::new_readonly(CO_SIGNER, true));
         let signed_message = message(std::slice::from_ref(&signed));
-        let direct_frame = RingFrame::of(&direct(&signed_message)).expect("direct");
+        let direct_frame = RingFrame::from_source(&direct(&signed_message)).expect("direct");
 
         let transfer = called_transfer();
         let call = approved(1, &transfer);
@@ -1466,7 +1462,7 @@ mod tests {
     fn a_message_that_can_hide_an_account_refuses() {
         for hidden_slot in [0, 1] {
             assert!(matches!(
-                RingFrame::of(&direct(&v0_with_a_table(hidden_slot))).err(),
+                RingFrame::from_source(&direct(&v0_with_a_table(hidden_slot))).err(),
                 Some(RingCosignerError::CoSign(CoSignError::MessageScope))
             ));
         }
@@ -1475,7 +1471,7 @@ mod tests {
             Some(&PAYER),
         ));
         assert!(matches!(
-            RingFrame::of(&direct(&legacy)).err(),
+            RingFrame::from_source(&direct(&legacy)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }
@@ -1493,7 +1489,7 @@ mod tests {
         };
         held.instructions[1].accounts.push(200);
         assert!(matches!(
-            RingFrame::of(&direct(&wrapper_account)).err(),
+            RingFrame::from_source(&direct(&wrapper_account)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
         let mut wrapper_program = message(&[ring_instruction(tag::TRANSFER), unrelated]);
@@ -1502,7 +1498,7 @@ mod tests {
         };
         held.instructions[1].program_id_index = 200;
         assert!(matches!(
-            RingFrame::of(&direct(&wrapper_program)).err(),
+            RingFrame::from_source(&direct(&wrapper_program)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }

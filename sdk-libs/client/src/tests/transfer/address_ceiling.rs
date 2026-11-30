@@ -366,7 +366,7 @@ fn budget() -> ComputeBudgetConfig {
 }
 
 fn fit(instruction: &Instruction) -> Result<Fit, FitError> {
-    TransactionFit::of(instruction, FitSigners::new(address(1)), budget())
+    TransactionFit::check(instruction, FitSigners::new(address(1)), budget())
 }
 
 fn decide_transfer(instruction: &Instruction) -> Result<CeilingDecision, AddressCeilingError> {
@@ -506,7 +506,7 @@ fn setup_joins_the_count_and_can_refuse() {
     let small = anonymous_transfer(2, 2, None);
     let alone = fit(&small).unwrap();
     let setup = core::slice::from_ref(&create);
-    let joined = TransactionFit::of(&small, signers(setup), budget()).unwrap();
+    let joined = TransactionFit::check(&small, signers(setup), budget()).unwrap();
     assert_eq!(joined.setup.instructions, 1);
     assert_eq!(joined.setup.signatures, 1);
     assert_eq!(joined.setup.addresses, 3);
@@ -519,7 +519,7 @@ fn setup_joins_the_count_and_can_refuse() {
     };
     let setup = core::slice::from_ref(&filler);
     assert!(matches!(
-        TransactionFit::of(&small, signers(setup), budget()),
+        TransactionFit::check(&small, signers(setup), budget()),
         Err(FitError::Bytes { .. })
     ));
 
@@ -535,7 +535,7 @@ fn setup_joins_the_count_and_can_refuse() {
         usize::from(v1::MAX_ADDRESSES)
     );
     assert!(matches!(
-        TransactionFit::of(&at_ceiling, signers(core::slice::from_ref(&create)), budget()),
+        TransactionFit::check(&at_ceiling, signers(core::slice::from_ref(&create)), budget()),
         Err(FitError::Addresses { addresses, limit: 64 })
             if addresses == usize::from(v1::MAX_ADDRESSES) + 3
     ));

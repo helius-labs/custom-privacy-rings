@@ -14,16 +14,19 @@ use spr_transaction::{
     instructions::merge::{merge_circuit_width, merge_output_blinding, merge_output_key},
     Data, OutputContext, ShieldedTransaction, TransactionError, Utxo, WalletUtxo,
 };
+use zolana_ring_keys::resolve_nullifier_key;
 use zolana_ring_transaction::RingAssets;
 
 use crate::{
-    anonymous::{MergeKeys, MergeOutput},
     confirmed_merge,
     decrypt::TransactionAudit,
     history::HistoryCursor,
     merge_audit::RingMergeBody,
     origin::{ConfirmedEventKind, RingOrigin, TransactionOrigin},
-    scan::{RingHistory, SkippedRow, RING_HISTORY_MAX_PAGES, RING_HISTORY_PAGE_SIZE},
+    scan::{
+        wallet_scan::{MergeKeys, MergeOutput},
+        RingHistory, SkippedRow, RING_HISTORY_MAX_PAGES, RING_HISTORY_PAGE_SIZE,
+    },
     types::{AuditedUtxo, KnownUtxo, OutputOpening, UtxoOwner},
     AuditError, MergeLedger,
 };
@@ -171,13 +174,8 @@ impl SourceMember<'_> {
         commitment: &[u8; 32],
         blinding: &[u8; 32],
     ) -> Result<[u8; 32], AuditError> {
-        let zero_key;
-        let key = if *nullifier_pk == ZERO_NULLIFIER_PUBKEY {
-            zero_key = NullifierKey::from_secret([0; 31]);
-            &zero_key
-        } else {
-            self.nullifier_key
-        };
+        let key = resolve_nullifier_key(Some(nullifier_pk), Some(self.nullifier_key))
+            .ok_or(AuditError::NullifierKeyMismatch)?;
         Ok(key.nullifier(commitment, blinding)?)
     }
 
@@ -236,7 +234,7 @@ struct FrameSpends {
 
 /// Notes found so far, by the commitments already claimed.
 #[derive(Clone, Default)]
-struct Found {
+struct RecoveryAccumulation {
     candidates: Vec<WalletUtxo>,
     /// Commitments without a verified opening, with their nullifiers.
     unresolved: Vec<([u8; 32], [u8; 32])>,
@@ -248,7 +246,7 @@ struct Found {
 
 #[derive(Clone, Default)]
 struct RecoveryState {
-    found: Found,
+    found: RecoveryAccumulation,
     unseen_inputs: Vec<[u8; 32]>,
     unseen_input_count: u64,
     unopened_merges: Vec<[u8; 32]>,
@@ -292,7 +290,7 @@ impl RecoveryState {
     }
 }
 
-impl Found {
+impl RecoveryAccumulation {
     fn nullifiers(&self) -> HashSet<[u8; 32]> {
         self.candidates
             .iter()
@@ -455,7 +453,7 @@ impl<'a> MemberRecovery<'a> {
         &self,
         (transaction, origin): &HistoryRow,
         assets: &RingAssets,
-        found: &mut Found,
+        found: &mut RecoveryAccumulation,
     ) -> Result<(), AuditError> {
         let frame = origin.audit_frame(self.recovery.mode)?;
         let audited = TransactionAudit::new(transaction, frame).run(self.recovery.auditor)?;
@@ -546,7 +544,7 @@ struct MergeRecovery<'a, 'h> {
     history: &'h [HistoryRow],
     ledger: &'a MergeLedger,
     assets: &'a RingAssets,
-    found: &'a mut Found,
+    found: &'a mut RecoveryAccumulation,
 }
 
 impl<'h> MergeRecovery<'_, 'h> {
@@ -677,7 +675,7 @@ fn merge_successor(
     let Some(slot) = transaction.output_slots.first() else {
         return Ok(None);
     };
-    let Some(body) = RingMergeBody::of(slot) else {
+    let Some(body) = RingMergeBody::from_output_slot(slot) else {
         return Ok(None);
     };
     let output = MergeOutput {

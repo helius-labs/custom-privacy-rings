@@ -15,7 +15,7 @@ use solana_address::Address;
 use spr_client::SolanaRpc;
 use zolana_cli_common::{
     config_dir,
-    process::{answers, process_scope, spawn_owned, stop_owned_listener, wait_until},
+    process::{is_tcp_listening, process_scope, spawn_owned, stop_owned_listener, wait_until},
     release::{host_platform, make_executable, Asset},
 };
 use zolana_operator_custody::{KmsEndpoint, RpcCustody};
@@ -97,7 +97,7 @@ fn bring_up(config: &RingConfig, root: &Path, replace: bool) -> Result<()> {
     let urls = config.urls();
     let [rpc, photon, prover, ring_rpc] = ports(urls)?;
     let release = RingRelease::from_lock()?;
-    if answers(local(rpc)) {
+    if is_tcp_listening(local(rpc)) {
         line(
             "validator",
             format_args!("{} answers", redact_url(&urls.rpc)),
@@ -117,7 +117,7 @@ fn bring_up(config: &RingConfig, root: &Path, replace: bool) -> Result<()> {
         };
         ZOLANA.named("zolana dev start").run(&mut start.command())?;
     }
-    if !replace && answers(local(ring_rpc)) {
+    if !replace && is_tcp_listening(local(ring_rpc)) {
         line(
             "ring rpc",
             format_args!("{} answers", redact_url(&urls.ring_rpc)),
@@ -160,9 +160,12 @@ fn bring_up_workspace(
         return answering(ports.into_iter().zip(services));
     }
     let addr = local(ring_rpc);
-    ensure!(!answers(addr), "{addr} stays busy, stop the listener on it");
+    ensure!(
+        !is_tcp_listening(addr),
+        "{addr} stays busy, stop the listener on it"
+    );
     let photon = workspace.photon_port(indexer)?;
-    let fresh_chain = !answers(local(rpc));
+    let fresh_chain = !is_tcp_listening(local(rpc));
     if fresh_chain {
         let snapshots = workspace.account_snapshots()?;
         let mut command = workspace.command()?;
@@ -195,7 +198,7 @@ fn bring_up_workspace(
         fresh_chain,
     }
     .start()?;
-    if !answers(local(prover)) {
+    if !is_tcp_listening(local(prover)) {
         let mut command = workspace.command()?;
         command
             .args(["dev", "prover", "start"])
@@ -282,7 +285,7 @@ fn answering<'a>(services: impl IntoIterator<Item = (u16, &'a String)>) -> Resul
     for (port, url) in services {
         let next = "run `zolana-ring localnet` first";
         ensure!(
-            answers(local(port)),
+            is_tcp_listening(local(port)),
             "local workspace service is unavailable at {}, {next}",
             redact_url(url)
         );
@@ -478,7 +481,7 @@ fn start_ring_rpc(
     command.stdin(Stdio::null()).stdout(open()?).stderr(open()?);
     spawn_owned(scope, "ring-rpc", &mut command)?;
     let addr = local(port);
-    let ready = wait_until(READY_TIMEOUT, POLL, || answers(addr));
+    let ready = wait_until(READY_TIMEOUT, POLL, || is_tcp_listening(addr));
     ensure!(
         ready,
         "the ring rpc did not answer on {addr} within {READY_TIMEOUT:?}, see {shown}"

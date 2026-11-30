@@ -31,7 +31,7 @@ use zolana_ring_client::{
         RelayRequestAttestation, RelayStatus, RelayStep, ServiceTarget, SubmitRelayRequest,
         TokenAccountSetupError,
     },
-    FitError, FitSigners, RingError, SealRow, TransactionFit,
+    AuditRow, FitError, FitSigners, RingError, TransactionFit,
 };
 use zolana_ring_transaction::ClassifiedInput;
 
@@ -48,22 +48,22 @@ use crate::{
     error::{RingAuditError, RingRelayError, ServiceError},
     managed_merge::OwnerMerge,
     merge_inputs::{HoldInputs, MergeInputs},
-    relay_prover::{DelegateSeal, ProvenRelay, RelayParties, RelayProofRequest, RelayProver},
+    relay_prover::{EncryptedDelegate, ProvenRelay, RelayParties, RelayProofRequest, RelayProver},
     relay_reservations::{
         Admission, Admit, AttemptEnd, Bind, Claim, ClaimCleanup, Fund, FundOutcome, Lease,
         RelayBudget, RelayReservations, Release, Reservation, SpendCheck, LEASE_SLOTS,
     },
     relays::{
-        Awaiting, Closing, Committed, PendingCoSign, PendingStatus, RelayEvent, RelayRecord,
-        RelayRevision, RelayRow, RelayState, RelayStore, SignerAdmission, Transition,
-        TransitionError, PENDING_PAGE_LEN,
+        Committed, FinalizingRelay, PendingCoSign, PendingSignatureRelay, PendingStatus,
+        RelayEvent, RelayRecord, RelayRevision, RelayRow, RelayState, RelayStore, SignerAdmission,
+        Transition, TransitionError, PENDING_PAGE_LEN,
     },
 };
 use ring_audit::shared::Shared;
 pub use ring_cosigner::{
     cosign::{
         CoSignDecision, CoSignError, CoSignFlows, CoSignPolicy, CoSignRefusal, CoSignRequest,
-        CoSignSettlement, RefusingCoSigner, Sender, Ticket,
+        CoSignSettlement, RefusingCoSigner, RequestDigest, Sender,
     },
     cosigner::DirectCoSign,
     transfer_debits::deposit_flows,
@@ -132,7 +132,7 @@ pub enum RelayError {
     BudgetUnset,
     /// One code per row, a client reads the row from the code alone.
     #[error("the sealed auditor stream does not open under the key the records select, seal under the {row:?} row and sign again")]
-    Reseal { row: SealRow },
+    Reseal { row: AuditRow },
     #[error("the message does not fit one v1 transaction because {reason}")]
     Oversized { reason: String },
 }
@@ -200,7 +200,7 @@ struct Checked {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReservationAfterWrite {
     Keep,
-    Free(Ticket),
+    Free(RequestDigest),
 }
 
 enum WriteError {
@@ -219,7 +219,7 @@ enum UnstoredWrite<'a> {
 #[must_use]
 struct FailedWrite<'a> {
     write: UnstoredWrite<'a>,
-    ticket: Option<Ticket>,
+    request_digest: Option<RequestDigest>,
     stored: Result<Option<&'a RelayRecord>, &'a DbErr>,
 }
 
@@ -275,8 +275,8 @@ impl RelayError {
         LiveAttempt: Self::LiveAttempt => -32208,
         DepositorSignature: Self::DepositorSignature => -32209,
         BudgetUnset: Self::BudgetUnset => -32210,
-        ResealNarrow: Self::Reseal { row: SealRow::Narrow } => -32211,
-        ResealWide: Self::Reseal { row: SealRow::Wide } => -32212,
+        ResealNarrow: Self::Reseal { row: AuditRow::Narrow } => -32211,
+        ResealWide: Self::Reseal { row: AuditRow::Wide } => -32212,
         Oversized: Self::Oversized { .. } => -32216,
     }
 
@@ -580,16 +580,16 @@ impl Relay {
     pub(crate) async fn prepare_delegated(
         &self,
         relay_id: RelayId,
-        seal: DelegateSeal<'_>,
+        delegate_input: EncryptedDelegate<'_>,
     ) -> Result<RelayStep, RingRelayError> {
-        let ring = seal.ring;
-        let delegate = seal.delegate;
-        let allowed = seal.allowed;
+        let ring = delegate_input.ring;
+        let delegate = delegate_input.delegate;
+        let allowed = delegate_input.allowed;
         self.rings.check(ring).await?;
         let parties = self.parties(&[]);
         let claim = self
             .admit(Admit {
-                key: delegate_key(&relay_id),
+                key: domain_hash(DELEGATE_KEY_DOMAIN, &relay_id.0 .0),
                 relay_id: &relay_id,
                 signer: delegate,
                 slot: self.chain.slot().await?,
@@ -602,15 +602,18 @@ impl Relay {
                     .proofs
                     .try_acquire()
                     .map_err(|_| RingRelayError::RelayProverBusy)?;
-                let sealed = self.prover.seal_delegate(seal, parties.clone()).await?;
-                // Sealed notes answer to the resolved openings before proving.
-                let notes = sealed.inputs.iter().filter(|input| input.is_note());
+                let encrypted = self
+                    .prover
+                    .encrypt_delegate(delegate_input, parties.clone())
+                    .await?;
+                // Encrypted UTXOs must match resolved inputs before proving.
+                let utxos = encrypted.inputs.iter().filter(|input| input.is_utxo());
                 allowed.check_spends(
-                    u8::try_from(notes.clone().count())
+                    u8::try_from(utxos.clone().count())
                         .map_err(|_| AuthorityTransferError::UnrequestedInput)?,
-                    notes.map(|input| &input.nullifier),
+                    utxos.map(|input| &input.nullifier),
                 )?;
-                let payload = RelayPayload::Transfer(sealed);
+                let payload = RelayPayload::Transfer(encrypted);
                 let proven = self
                     .prover
                     .prove(RelayProofRequest {
@@ -652,7 +655,7 @@ impl Relay {
             rent: setup_rent,
         } = self.missing_setup(&setup).await?;
         let fee_payer = self.fee_payer();
-        TransactionFit::of(
+        TransactionFit::check(
             &proven.instruction,
             FitSigners::new(fee_payer).with_setup(&instructions),
             proven.budget,
@@ -668,7 +671,7 @@ impl Relay {
         // 2. Every lamport the message can cost is held before the send, landed rent stays charged.
         self.hold(lease, &message, setup_rent.saturating_add(proven.tree_fees))
             .await?;
-        let awaiting = CoSignStep {
+        let pending = CoSignStep {
             payload: &payload,
             proven,
             named: &parties.co_signers,
@@ -677,7 +680,7 @@ impl Relay {
         // The decoded secrets zeroize before the store and send awaits.
         drop(payload);
         let record = RelayRecord {
-            state: self.open(&message, awaiting).await?,
+            state: self.initial_state(&message, pending).await?,
             message,
             last_valid_block_height,
         };
@@ -699,13 +702,9 @@ impl Relay {
         };
         // A kept reservation resumes on a retry, the sweep releases it otherwise.
         if let Some(write) = write {
-            let read = self.relays().get(&relay_id).await;
-            self.free_unless_stored(FailedWrite {
-                write,
-                ticket: record.ticket(),
-                stored: stored_record(&read),
-            })
-            .await?;
+            let read = self
+                .reconcile_failed_write(&relay_id, write, record.request_digest())
+                .await?;
             if let AttemptWrite::Refused(refused) = stored? {
                 return Err(refused);
             }
@@ -717,12 +716,7 @@ impl Relay {
             ));
         }
         // 4. A crash past the commit leaves `Sent` for the tracker, the same signature resends.
-        let row = RelayRow {
-            revision: RelayRevision::FIRST,
-            record,
-        };
-        let row = self.first_send(&relay_id, row).await?;
-        self.release_failed(&relay_id, &row.record.state).await?;
+        let row = self.dispatch_initial(&relay_id, record).await?;
         Ok(step(relay_id, &row.record))
     }
 
@@ -961,21 +955,13 @@ impl Relay {
             blockhash,
             proven.budget,
         )?;
-        let relay_id = RelayId(
-            <[u8; 32]>::from(
-                Sha256::new()
-                    .chain_update(MANAGED_MERGE_DOMAIN)
-                    .chain_update(message.serialize())
-                    .finalize(),
-            )
-            .into(),
-        );
+        let relay_id = RelayId(domain_hash(MANAGED_MERGE_DOMAIN, &message.serialize()).into());
         if self.relays().get(&relay_id).await?.is_some() {
             return Ok(relay_id);
         }
         let claim = self
             .admit(Admit {
-                key: merge_key(&relay_id),
+                key: domain_hash(MERGE_KEY_DOMAIN, &relay_id.0 .0),
                 relay_id: &relay_id,
                 signer: owner,
                 slot: self.chain.slot().await?,
@@ -985,17 +971,17 @@ impl Relay {
         let staged = async {
             self.hold(lease, &message, proven.tree_fees).await?;
             // A merge awaits no wallet signer and demands no co-signer.
-            let closing = Closing {
+            let finalizing = FinalizingRelay {
                 co_signature: None,
                 fee_payer: self.fee_payer_signature(&message).await?,
             };
-            let unsigned = Awaiting {
+            let unsigned = PendingSignatureRelay {
                 signatures: Vec::new(),
                 awaiting: Vec::new(),
                 co_sign: None,
             };
             let record = RelayRecord {
-                state: RelayState::open(unsigned, Some(closing))?,
+                state: RelayState::from_pending(unsigned, Some(finalizing))?,
                 message,
                 last_valid_block_height,
             };
@@ -1015,22 +1001,17 @@ impl Relay {
                 Ok(AttemptWrite::Existing) => return Ok(relay_id),
                 Ok(AttemptWrite::Refused(refused)) => return Err(refused),
                 Err(error) => {
-                    let stored = self.relays().get(&relay_id).await;
-                    self.free_unless_stored(FailedWrite {
-                        write: UnstoredWrite::Failed(&error),
-                        ticket: record.ticket(),
-                        stored: stored_record(&stored),
-                    })
-                    .await?;
+                    let _ = self
+                        .reconcile_failed_write(
+                            &relay_id,
+                            UnstoredWrite::Failed(&error),
+                            record.request_digest(),
+                        )
+                        .await?;
                     return Err(error.into());
                 }
             }
-            let row = RelayRow {
-                revision: RelayRevision::FIRST,
-                record,
-            };
-            let row = self.first_send(&relay_id, row).await?;
-            self.release_failed(&relay_id, &row.record.state).await?;
+            self.dispatch_initial(&relay_id, record).await?;
             Ok(relay_id)
         };
         self.under_lease(lease, staged).await
@@ -1054,8 +1035,8 @@ impl Relay {
         };
         let mut row = self.row(relay_id).await?;
         // 1. Each round reads one revision, a relay moves once per signer and once to its end.
-        while let RelayState::AwaitingSignature(awaiting) = &row.record.state {
-            let last = match awaiting.admit(signature.signer)? {
+        while let RelayState::AwaitingSignature(pending) = &row.record.state {
+            let last = match pending.check_signer(signature.signer)? {
                 SignerAdmission::Collected => break,
                 SignerAdmission::Awaited { last } => last,
             };
@@ -1065,10 +1046,10 @@ impl Relay {
             {
                 return Err(RelayError::SignerSignature.into());
             }
-            // 2. The last signature closes the relay, the co-signer reserves its allowance before the write.
-            let closing = if last {
+            // 2. The last signature finalizes the relay, the co-signer reserves its allowance before the write.
+            let finalizing = if last {
                 Some(
-                    self.closing(&row.record.message, awaiting.co_sign.as_ref())
+                    self.finalize_signatures(&row.record.message, pending.co_sign.as_ref())
                         .await?,
                 )
             } else {
@@ -1076,7 +1057,7 @@ impl Relay {
             };
             let event = RelayEvent::Signed {
                 signature,
-                closing: closing.map(Box::new),
+                finalizing: finalizing.map(Box::new),
             };
             row = match self.transition(relay_id, row, event).await? {
                 Applied::Written(written) => {
@@ -1091,8 +1072,7 @@ impl Relay {
             };
         }
         // 3. A stored failure frees the allowance an overtaken round decided again.
-        let row = self.advance(relay_id, row).await?;
-        self.release_failed(relay_id, &row.record.state).await?;
+        let row = self.advance_and_release(relay_id, row).await?;
         Ok(relay_status(&row.record.state))
     }
 
@@ -1101,10 +1081,32 @@ impl Relay {
         request: &GetRelayStatusRequest,
     ) -> Result<RelayStatus, RingRelayError> {
         let row = self.row(&request.relay_id).await?;
-        let row = self.advance(&request.relay_id, row).await?;
-        self.release_failed(&request.relay_id, &row.record.state)
-            .await?;
+        let row = self.advance_and_release(&request.relay_id, row).await?;
         Ok(relay_status(&row.record.state))
+    }
+
+    async fn dispatch_initial(
+        &self,
+        relay_id: &RelayId,
+        record: RelayRecord,
+    ) -> Result<RelayRow, RingRelayError> {
+        let row = RelayRow {
+            revision: RelayRevision::FIRST,
+            record,
+        };
+        let row = self.first_send(relay_id, row).await?;
+        self.release_failed(relay_id, &row.record.state).await?;
+        Ok(row)
+    }
+
+    async fn advance_and_release(
+        &self,
+        relay_id: &RelayId,
+        row: RelayRow,
+    ) -> Result<RelayRow, RingRelayError> {
+        let row = self.advance(relay_id, row).await?;
+        self.release_failed(relay_id, &row.record.state).await?;
+        Ok(row)
     }
 
     /// A failed release stays for the next sweep.
@@ -1186,32 +1188,35 @@ impl Relay {
             .ok_or_else(|| RelayError::UnknownRelay.into())
     }
 
-    /// A relay awaiting no wallet signer closes before it is stored.
-    async fn open(
+    /// A relay awaiting no wallet signer finalizes before storage.
+    async fn initial_state(
         &self,
         message: &VersionedMessage,
-        awaiting: Awaiting,
+        pending: PendingSignatureRelay,
     ) -> Result<RelayState, RingRelayError> {
-        let closing = if awaiting.awaiting.is_empty() {
-            Some(self.closing(message, awaiting.co_sign.as_ref()).await?)
+        let finalizing = if pending.awaiting.is_empty() {
+            Some(
+                self.finalize_signatures(message, pending.co_sign.as_ref())
+                    .await?,
+            )
         } else {
             None
         };
-        Ok(RelayState::open(awaiting, closing)?)
+        Ok(RelayState::from_pending(pending, finalizing)?)
     }
 
     /// The fee payer signs first, its failure leaves the co-signer allowance unspent, every later send repeats both signatures.
-    async fn closing(
+    async fn finalize_signatures(
         &self,
         message: &VersionedMessage,
         co_sign: Option<&PendingCoSign>,
-    ) -> Result<Closing, RingRelayError> {
+    ) -> Result<FinalizingRelay, RingRelayError> {
         let fee_payer = self.fee_payer_signature(message).await?;
         let co_signature = match co_sign {
             Some(pending) => Some(self.co_sign(message, pending).await?),
             None => None,
         };
-        Ok(Closing {
+        Ok(FinalizingRelay {
             co_signature,
             fee_payer,
         })
@@ -1321,7 +1326,7 @@ impl Relay {
             }
             // A failed settlement retries here, freeing twice frees nothing more.
             RelayState::Failed { .. } => {
-                self.settle(row.record.ticket(), CoSignSettlement::Failed)
+                self.settle(row.record.request_digest(), CoSignSettlement::Failed)
                     .await?;
                 return Ok(row);
             }
@@ -1347,10 +1352,10 @@ impl Relay {
         };
         // An admitted co-sign whose signature failed holds its reservation up to the expiry.
         let unsigned = match &row.record.state {
-            RelayState::AwaitingSignature(Awaiting {
+            RelayState::AwaitingSignature(PendingSignatureRelay {
                 co_sign: Some(pending),
                 ..
-            }) => Some(Ticket::of(&pending.signer, &row.record.message)),
+            }) => Some(RequestDigest::compute(&pending.signer, &row.record.message)),
             _ => None,
         };
         let closes = matches!(row.record.state, RelayState::AwaitingSignature(_));
@@ -1359,10 +1364,10 @@ impl Relay {
             ..row.record
         };
         // 2. A lost closing write frees its co-sign unless the stored relay holds the same message.
-        let reserved = closes.then(|| record.ticket()).flatten();
+        let reserved = closes.then(|| record.request_digest()).flatten();
         // 3. Confirmed usage settles before the write, a crash between them settles again from `Sent`.
         if let RelayState::Confirmed { .. } = &record.state {
-            self.settle(record.ticket(), CoSignSettlement::Confirmed)
+            self.settle(record.request_digest(), CoSignSettlement::Confirmed)
                 .await?;
         }
         let written = self
@@ -1376,24 +1381,16 @@ impl Relay {
         let revision = match written {
             Ok(Committed::Written(revision)) => revision,
             Ok(Committed::Stale) => {
-                let stored = self.relays().get(relay_id).await;
-                self.free_unless_stored(FailedWrite {
-                    write: UnstoredWrite::Existing,
-                    ticket: reserved,
-                    stored: stored_record(&stored),
-                })
-                .await?;
+                let stored = self
+                    .reconcile_failed_write(relay_id, UnstoredWrite::Existing, reserved)
+                    .await?;
                 let newer = stored?.ok_or(RelayError::UnknownRelay)?;
                 return Ok(Applied::Overtaken(newer));
             }
             Err(error) => {
-                let stored = self.relays().get(relay_id).await;
-                self.free_unless_stored(FailedWrite {
-                    write: UnstoredWrite::Failed(&error),
-                    ticket: reserved,
-                    stored: stored_record(&stored),
-                })
-                .await?;
+                let _ = self
+                    .reconcile_failed_write(relay_id, UnstoredWrite::Failed(&error), reserved)
+                    .await?;
                 return Err(error.into());
             }
         };
@@ -1405,8 +1402,11 @@ impl Relay {
                 }
             }
             RelayState::Failed { .. } => {
-                self.settle(record.ticket().or(unsigned), CoSignSettlement::Failed)
-                    .await?;
+                self.settle(
+                    record.request_digest().or(unsigned),
+                    CoSignSettlement::Failed,
+                )
+                .await?;
             }
             RelayState::AwaitingSignature(_) | RelayState::Sent(_) => {}
         }
@@ -1457,23 +1457,33 @@ impl Relay {
         Ok(staged)
     }
 
-    async fn free_unless_stored(&self, failed: FailedWrite<'_>) -> Result<(), RingRelayError> {
-        match failed.reservation() {
-            ReservationAfterWrite::Free(ticket) => Ok(self
-                .co_signer
-                .settle(CoSignSettlement::Failed(ticket))
-                .await?),
-            ReservationAfterWrite::Keep => Ok(()),
+    async fn reconcile_failed_write(
+        &self,
+        relay_id: &RelayId,
+        write: UnstoredWrite<'_>,
+        request_digest: Option<RequestDigest>,
+    ) -> Result<Result<Option<RelayRow>, DbErr>, RingRelayError> {
+        let read = self.relays().get(relay_id).await;
+        let failed = FailedWrite {
+            write,
+            request_digest,
+            stored: stored_record(&read),
+        };
+        if let ReservationAfterWrite::Free(digest) = failed.reservation() {
+            self.co_signer
+                .settle(CoSignSettlement::Failed(digest))
+                .await?;
         }
+        Ok(read)
     }
 
     async fn settle(
         &self,
-        ticket: Option<Ticket>,
-        settlement: fn(Ticket) -> CoSignSettlement,
+        request_digest: Option<RequestDigest>,
+        settlement: fn(RequestDigest) -> CoSignSettlement,
     ) -> Result<(), RingRelayError> {
-        match ticket {
-            Some(ticket) => Ok(self.co_signer.settle(settlement(ticket)).await?),
+        match request_digest {
+            Some(digest) => Ok(self.co_signer.settle(settlement(digest)).await?),
             None => Ok(()),
         }
     }
@@ -1526,7 +1536,7 @@ struct CommitRelay<'a> {
 
 impl CoSignStep<'_> {
     /// The service signs its own place in the run, each other approver signs the message.
-    fn plan(self, co_signer: &dyn CoSignPolicy) -> Result<Awaiting, RingRelayError> {
+    fn plan(self, co_signer: &dyn CoSignPolicy) -> Result<PendingSignatureRelay, RingRelayError> {
         let Self {
             payload,
             proven,
@@ -1555,7 +1565,7 @@ impl CoSignStep<'_> {
             .co_signers
             .into_iter()
             .filter(|signer| Some(*signer) != own);
-        Ok(Awaiting {
+        Ok(PendingSignatureRelay {
             signatures: Vec::new(),
             awaiting: proven.signers.into_iter().chain(others).collect(),
             co_sign,
@@ -1566,7 +1576,7 @@ impl CoSignStep<'_> {
 impl FailedWrite<'_> {
     /// An unknown commit outcome or an unreadable store keeps the reservation, a stored relay can still land.
     fn reservation(self) -> ReservationAfterWrite {
-        let Some(ticket) = self.ticket else {
+        let Some(request_digest) = self.request_digest else {
             return ReservationAfterWrite::Keep;
         };
         if let UnstoredWrite::Failed(WriteError::Committing(error)) = self.write {
@@ -1575,8 +1585,10 @@ impl FailedWrite<'_> {
             }
         }
         match self.stored {
-            Ok(Some(record)) if record.ticket() == Some(ticket) => ReservationAfterWrite::Keep,
-            Ok(_) => ReservationAfterWrite::Free(ticket),
+            Ok(Some(record)) if record.request_digest() == Some(request_digest) => {
+                ReservationAfterWrite::Keep
+            }
+            Ok(_) => ReservationAfterWrite::Free(request_digest),
             Err(_) => ReservationAfterWrite::Keep,
         }
     }
@@ -1594,7 +1606,7 @@ impl From<TransitionError> for RingRelayError {
     fn from(error: TransitionError) -> Self {
         match error {
             TransitionError::UnexpectedSigner => RelayError::UnexpectedSigner.into(),
-            TransitionError::Closing | TransitionError::Unsent => {
+            TransitionError::Finalizing | TransitionError::Unsent => {
                 ServiceError::StateUnavailable.into()
             }
         }
@@ -1812,45 +1824,26 @@ fn token_2022_account_len(mint: &[u8]) -> Result<usize, RingRelayError> {
         .map_err(|_| RingRelayError::Service(ServiceError::StateUnavailable))
 }
 
+fn domain_hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(domain)
+        .chain_update(data)
+        .finalize()
+        .into()
+}
+
 /// Every part of the request but the quote, a fresh quote still finds the row its old message holds.
 fn attempt_key(request: &PrepareRelayRequest) -> Result<[u8; 32], RingRelayError> {
     let unquoted = serde_json::to_vec(&(&request.ring, &request.intent, &request.co_signers))
         .map(Zeroizing::new)
         .map_err(|_| RingRelayError::Service(ServiceError::StateUnavailable))?;
-    Ok(Sha256::new()
-        .chain_update(ATTEMPT_KEY_DOMAIN)
-        .chain_update(&*unquoted)
-        .finalize()
-        .into())
-}
-
-/// The delegate signed a nonce and a timestamp, its relay id already names one signed request.
-fn delegate_key(relay_id: &RelayId) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(DELEGATE_KEY_DOMAIN)
-        .chain_update(relay_id.0 .0)
-        .finalize()
-        .into()
-}
-
-fn merge_key(relay_id: &RelayId) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(MERGE_KEY_DOMAIN)
-        .chain_update(relay_id.0 .0)
-        .finalize()
-        .into()
+    Ok(domain_hash(ATTEMPT_KEY_DOMAIN, &unquoted))
 }
 
 fn signer_address(pubkey: &spr_keypair::PublicKey) -> Address {
     match pubkey.confidential_view_tag() {
         Ok(bytes) => Address::new_from_array(bytes),
-        Err(_) => Address::new_from_array(
-            Sha256::new()
-                .chain_update(SIGNER_KEY_DOMAIN)
-                .chain_update(pubkey.as_bytes())
-                .finalize()
-                .into(),
-        ),
+        Err(_) => Address::new_from_array(domain_hash(SIGNER_KEY_DOMAIN, pubkey.as_bytes())),
     }
 }
 
@@ -1926,8 +1919,8 @@ mod tests {
             RingRelayError::Relay(refused) => ErrorObjectOwned::from(&refused).code(),
             other => panic!("a relay refusal, not {other}"),
         };
-        assert_eq!(code(SealRow::Narrow), -32211);
-        assert_eq!(code(SealRow::Wide), -32212);
+        assert_eq!(code(AuditRow::Narrow), -32211);
+        assert_eq!(code(AuditRow::Wide), -32212);
         let other = RelayError::proof(RingError::RelayAuditorMessage);
         assert!(matches!(other, RingRelayError::Relay(RelayError::Proof(_))));
     }
@@ -1940,7 +1933,7 @@ mod tests {
 
         let reservation = FailedWrite {
             write: UnstoredWrite::Failed(&lost),
-            ticket: Some(Ticket::of(
+            request_digest: Some(RequestDigest::compute(
                 &Address::default(),
                 &VersionedMessage::default(),
             )),
@@ -2122,7 +2115,7 @@ mod tests {
             let record = RelayRecord {
                 message: message.clone(),
                 last_valid_block_height: 100,
-                state: RelayState::AwaitingSignature(Awaiting {
+                state: RelayState::AwaitingSignature(PendingSignatureRelay {
                     signatures: Vec::new(),
                     awaiting: vec![awaited_signer],
                     co_sign: None,
@@ -2140,7 +2133,7 @@ mod tests {
                 &RelayRecord {
                     message: message.clone(),
                     last_valid_block_height: 100,
-                    state: RelayState::AwaitingSignature(Awaiting {
+                    state: RelayState::AwaitingSignature(PendingSignatureRelay {
                         signatures: Vec::new(),
                         awaiting: vec![awaited_signer],
                         co_sign: None,
@@ -2152,13 +2145,13 @@ mod tests {
 
         let high_sent = RelayId([0xff; 32].into());
         let signature = fee_payer.sign_message(&message.serialize());
-        let sent_state = RelayState::open(
-            Awaiting {
+        let sent_state = RelayState::from_pending(
+            PendingSignatureRelay {
                 signatures: Vec::new(),
                 awaiting: Vec::new(),
                 co_sign: None,
             },
-            Some(Closing {
+            Some(FinalizingRelay {
                 co_signature: None,
                 fee_payer: CollectedSignature {
                     signer: fee_payer.pubkey(),

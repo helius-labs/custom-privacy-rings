@@ -40,7 +40,7 @@ impl RotateViewingKey<'_> {
         let owner = self.owner;
         let tracking_registry = self
             .ring
-            .require_config(client.zolana())
+            .require_config(client.spr())
             .await?
             .account()
             .tracking;
@@ -48,7 +48,7 @@ impl RotateViewingKey<'_> {
             tracking_registry,
             owner,
         }
-        .read(client.zolana())
+        .read(client.spr())
         .await?
         .ok_or(RingError::RotationUnenrolled { owner })?;
         if enrolled.ix.nullifier_pk != address.nullifier_pubkey {

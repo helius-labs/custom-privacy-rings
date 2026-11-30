@@ -44,16 +44,17 @@ use ring_writer::record_writer::SaltedOwner;
 
 use crate::{
     error::{GrantRefusal, RingAuditError, ServiceError},
-    frame_repairs::RepairBook,
+    frame_repairs::RepairQueueStore,
     grant_rows::GrantRow,
     grants::{GrantQuery, Grants, ReadScope},
     projection_lease::{LeaseClaim, ProjectionLease},
     projection_reads::EnrollmentKey,
     shared::Shared,
     spend_machine::{InputRead, Observation},
-    spent_index::{LoadSpends, LoadedProjection, NoteSeal, ProjectionWriter},
+    spent_index::{LoadSpends, LoadedProjection, ProjectionCipher, ProjectionWriter},
     tracking::{
-        HeldEnrollment, OwnerEnrollment, ScanEnd, TrackingCursor, TrackingScan, TrackingSource,
+        EnrollmentSecrets, HeldEnrollment, OwnerEnrollment, ScanEnd, TrackingCursor, TrackingScan,
+        TrackingSource,
     },
     utxos::{
         AuditStore, Backfill, CreatedIn, PageDelta, PageWork, WalletCursor, WalletStatusQuery,
@@ -62,7 +63,7 @@ use crate::{
     wallet_snapshots::WalletSnapshotRelease,
 };
 
-pub const WALLET_NOTE_PAGE_LIMIT: usize = 100;
+pub const WALLET_UTXO_PAGE_LIMIT: usize = 100;
 pub(crate) const ASSET_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The attested limit is what the reader signed, absent for the default page.
@@ -275,8 +276,8 @@ impl<S: TransactionSource> AuditService<S> {
         let scanned = {
             let mut guard = store.backfill.lock().await;
             let backfill = &mut *guard;
-            let seal = self.note_seal()?;
-            match self.projection(&store, backfill, &seal).await? {
+            let cipher = self.projection_cipher()?;
+            match self.projection(&store, backfill, &cipher).await? {
                 Projection::Writer(writer) => {
                     self.refresh_enrollments(&store, &mut backfill.tracking_cursor, &writer)
                         .await?
@@ -303,14 +304,23 @@ impl<S: TransactionSource> AuditService<S> {
         })
     }
 
+    async fn scanned_secrets(
+        &self,
+        owner_key: &[u8; 32],
+    ) -> Result<Option<EnrollmentSecrets>, RingAuditError> {
+        let enrollment = self.scanned_enrollment(owner_key).await?.known()?;
+        Ok(enrollment
+            .map(|enrollment| enrollment.secrets(&self.auditor))
+            .transpose()?)
+    }
+
     pub async fn enrolled_list_salt(
         &self,
         owner_key: &[u8; 32],
     ) -> Result<Option<[u8; 32]>, RingAuditError> {
-        let held = self.scanned_enrollment(owner_key).await?.known()?;
-        Ok(held
-            .map(|held| held.secrets(&self.auditor))
-            .transpose()?
+        Ok(self
+            .scanned_secrets(owner_key)
+            .await?
             .map(|secrets| secrets.list_salt))
     }
 
@@ -318,10 +328,9 @@ impl<S: TransactionSource> AuditService<S> {
         &self,
         owner_key: &[u8; 32],
     ) -> Result<Option<NullifierKey>, RingAuditError> {
-        let held = self.scanned_enrollment(owner_key).await?.known()?;
-        Ok(held
-            .map(|held| held.secrets(&self.auditor))
-            .transpose()?
+        Ok(self
+            .scanned_secrets(owner_key)
+            .await?
             .map(|secrets| secrets.nullifier_key))
     }
 
@@ -418,7 +427,7 @@ impl<S: TransactionSource> AuditService<S> {
                 wallet,
                 ring: self.ring,
                 after: cursor,
-                limit: WALLET_NOTE_PAGE_LIMIT,
+                limit: WALLET_UTXO_PAGE_LIMIT,
             })
             .await
     }
@@ -717,8 +726,8 @@ impl<S: TransactionSource> AuditService<S> {
         }
         let mut guard = store.backfill.lock().await;
         let backfill = &mut *guard;
-        let seal = self.note_seal()?;
-        match self.projection(&store, backfill, &seal).await? {
+        let cipher = self.projection_cipher()?;
+        match self.projection(&store, backfill, &cipher).await? {
             Projection::Writer(writer) => {
                 self.read_history(&store, backfill, &writer, config.mode)
                     .await
@@ -732,7 +741,7 @@ impl<S: TransactionSource> AuditService<S> {
         &'a self,
         store: &AuditStore,
         backfill: &mut Backfill,
-        seal: &'a NoteSeal,
+        cipher: &'a ProjectionCipher,
     ) -> Result<Projection<'a>, RingAuditError> {
         let database = self.shared.database.store();
         let lease = LeaseClaim {
@@ -747,7 +756,7 @@ impl<S: TransactionSource> AuditService<S> {
             self.reload(store, backfill).await?;
         }
         backfill.writer = lease;
-        Ok(match self.writer(lease, seal) {
+        Ok(match self.writer(lease, cipher) {
             Some(writer) => Projection::Writer(writer),
             None => Projection::Follower,
         })
@@ -756,12 +765,12 @@ impl<S: TransactionSource> AuditService<S> {
     fn writer<'a>(
         &'a self,
         lease: Option<ProjectionLease>,
-        seal: &'a NoteSeal,
+        cipher: &'a ProjectionCipher,
     ) -> Option<ProjectionWriter<'a>> {
         lease.map(|lease| ProjectionWriter {
             db: self.shared.database.store().connection(),
             ring: self.ring,
-            seal,
+            cipher,
             lease,
             clock: self.shared.clock,
         })
@@ -786,12 +795,12 @@ impl<S: TransactionSource> AuditService<S> {
         backfill.history = Some(spends.checkpoint.position);
         store.refresh(spends, revision);
         backfill.tracking_cursor = tracking_cursor;
-        backfill.repairs = RepairBook::default();
+        backfill.repairs = RepairQueueStore::default();
         Ok(())
     }
 
-    fn note_seal(&self) -> Result<NoteSeal, RingAuditError> {
-        Ok(NoteSeal::derive(&self.auditor, self.ring)?)
+    fn projection_cipher(&self) -> Result<ProjectionCipher, RingAuditError> {
+        Ok(ProjectionCipher::derive(&self.auditor, self.ring)?)
     }
 
     /// The transaction commits before the mirror moves, a crash replays the page idempotently.
@@ -806,11 +815,12 @@ impl<S: TransactionSource> AuditService<S> {
         Ok(())
     }
 
-    /// An unreadable secret reads as absent, the note stays `Unknown` until it opens.
-    fn open_enrollment(&self, held: &HeldEnrollment) -> Option<NullifierKey> {
-        held.secrets(&self.auditor)
+    /// An unreadable secret reads as absent, the UTXO stays `Unknown` until it decrypts.
+    fn decrypt_enrollment_key(&self, enrollment: &HeldEnrollment) -> Option<NullifierKey> {
+        enrollment
+            .secrets(&self.auditor)
             .inspect_err(|error| {
-                log::warn!("a held key failed to open because {error}");
+                log::warn!("an enrollment key failed to decrypt because {error}");
             })
             .ok()
             .map(|secrets| secrets.nullifier_key)
@@ -836,7 +846,7 @@ impl<S: TransactionSource> AuditService<S> {
         // Read before the repairs, a frame unread for want of a key opens once its enrollment is held.
         self.refresh_or_warn(store, tracking_cursor, writer).await;
         self.repair_frames(store, repairs, writer, mode).await;
-        let opener = |held: &HeldEnrollment| self.open_enrollment(held);
+        let decryptor = |enrollment: &HeldEnrollment| self.decrypt_enrollment_key(enrollment);
         for _ in 0..MAX_BACKFILL_PAGES {
             let response = source
                 .ring_history(RingHistoryPage {
@@ -850,9 +860,9 @@ impl<S: TransactionSource> AuditService<S> {
                 .advance(&response, limit.get())
                 .map_err(|_| RingAuditError::Service(ServiceError::InvalidIndexerResponse))?;
             self.validate_indexer_response(&response)?;
-            // Read after the page, an enrollment finalized before a note on it is held unless the refresh stops early.
+            // Read after the page, an enrollment finalized before a UTXO on it is held unless the refresh stops early.
             self.refresh_or_warn(store, tracking_cursor, writer).await;
-            let mut work = PageWork::new(store, &opener);
+            let mut work = PageWork::new(store, &decryptor);
             work.late_keys();
             let rows = self.audit_rows(response, mode, &mut work, None).await?;
             if let Some(error) = rows.unfinished {
@@ -877,7 +887,7 @@ impl<S: TransactionSource> AuditService<S> {
     async fn repair_frames(
         &self,
         store: &AuditStore,
-        repairs: &mut RepairBook,
+        repairs: &mut RepairQueueStore,
         writer: &ProjectionWriter<'_>,
         mode: RingMode,
     ) {
@@ -961,8 +971,8 @@ impl<S: TransactionSource> AuditService<S> {
             pagination_token: None,
         };
         self.validate_indexer_response(&response)?;
-        let opener = |held: &HeldEnrollment| self.open_enrollment(held);
-        let mut work = PageWork::new(store, &opener);
+        let decryptor = |enrollment: &HeldEnrollment| self.decrypt_enrollment_key(enrollment);
+        let mut work = PageWork::new(store, &decryptor);
         work.late_keys();
         let rows = self
             .audit_rows(response, mode, &mut work, Some(frame))
@@ -1053,8 +1063,8 @@ impl<S: TransactionSource> AuditService<S> {
         let context = response.context;
         let cursor = query.next_cursor(&position).map(Into::into);
         let store = self.shared.store(self.ring);
-        let opener = |held: &HeldEnrollment| self.open_enrollment(held);
-        let mut work = PageWork::new(&store, &opener);
+        let decryptor = |enrollment: &HeldEnrollment| self.decrypt_enrollment_key(enrollment);
+        let mut work = PageWork::new(&store, &decryptor);
         let rows = self.audit_rows(response, mode, &mut work, None).await?;
         Ok(GetDecryptedTransactionsResponse {
             context,
@@ -1117,10 +1127,10 @@ impl<S: TransactionSource> AuditService<S> {
                 InputRead::Padding
             }
         });
-        let note = merge.output().and_then(|output| output.created_utxo()).ok();
-        match note {
-            Some(note) => {
-                work.open(created_in, [note]);
+        let utxo = merge.output().and_then(|output| output.created_utxo()).ok();
+        match utxo {
+            Some(utxo) => {
+                work.record_utxos(created_in, [utxo]);
                 work.mark_read(created_in);
             }
             None => work.mark_unread(created_in),
@@ -1238,7 +1248,7 @@ impl<S: TransactionSource> AuditService<S> {
                 }
                 continue;
             }
-            let opened = bound.and_then(|()| {
+            let decrypted = bound.and_then(|()| {
                 self.audit(
                     BoundTransaction {
                         transaction: &tx,
@@ -1248,16 +1258,16 @@ impl<S: TransactionSource> AuditService<S> {
                     work.store(),
                 )
             });
-            if let Ok(opened) = &opened {
-                work.open(created_in, opened.utxos());
+            if let Ok(decrypted) = &decrypted {
+                work.record_utxos(created_in, decrypted.utxos());
                 observe_all(work, &tx, created_in, |_| InputRead::Spend);
                 work.mark_read(created_in);
             }
-            let result = opened.and_then(|opened| Ok((opened, origin.spenders(mode)?)));
+            let result = decrypted.and_then(|decrypted| Ok((decrypted, origin.spenders(mode)?)));
             match result {
-                Ok((opened, spenders)) => items.push(
+                Ok((decrypted, spenders)) => items.push(
                     ConfirmedAudit {
-                        audited: opened,
+                        audited: decrypted,
                         event_index,
                         nullifiers: tx.nullifiers,
                         spenders,

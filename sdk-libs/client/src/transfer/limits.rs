@@ -21,10 +21,13 @@ pub(crate) struct Outflows<'a> {
 }
 
 impl Outflows<'_> {
-    fn debit_inputs(&self) -> Result<Vec<DebitInput>, RingError> {
+    fn collect_debit_inputs(
+        &self,
+        include: impl Fn(&SppProofInputUtxo) -> bool,
+    ) -> Result<Vec<DebitInput>, RingError> {
         self.inputs
             .iter()
-            .filter(|input| input.is_note())
+            .filter(|input| input.is_utxo() && include(input))
             .map(|input| {
                 Ok(DebitInput {
                     owner: input.utxo.owner.owner_proof_input_hash()?,
@@ -35,19 +38,13 @@ impl Outflows<'_> {
             .collect()
     }
 
+    fn debit_inputs(&self) -> Result<Vec<DebitInput>, RingError> {
+        self.collect_debit_inputs(|_| true)
+    }
+
     /// Default-ring notes stay out, entry funding is a receipt.
     pub fn ring_inputs(&self) -> Result<Vec<DebitInput>, RingError> {
-        self.inputs
-            .iter()
-            .filter(|input| input.is_note() && input.utxo.ring_program_id.is_some())
-            .map(|input| {
-                Ok(DebitInput {
-                    owner: input.utxo.owner.owner_proof_input_hash()?,
-                    asset: *Member::asset(&input.utxo.asset.asset)?.as_bytes(),
-                    amount: input.utxo.amount,
-                })
-            })
-            .collect()
+        self.collect_debit_inputs(|input| input.utxo.ring_program_id.is_some())
     }
 
     /// An exit reads no ring output, so it counts as leaving.

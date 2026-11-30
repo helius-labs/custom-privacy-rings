@@ -113,7 +113,7 @@ mod sealed {
                 history,
                 decrypted,
                 pending,
-                claims: claims.iter().map(PendingClaim::of).collect(),
+                claims: claims.iter().map(PendingClaim::from).collect(),
                 retried,
                 unresolved: BTreeSet::new(),
             })
@@ -169,10 +169,6 @@ impl PendingNote {
         &self.0
     }
 
-    pub(crate) fn nullifier(&self) -> [u8; 32] {
-        self.0.nullifier
-    }
-
     fn into_registered(self, asset: Mint) -> WalletUtxo {
         let mut note = self.0;
         note.utxo.asset = asset;
@@ -189,8 +185,8 @@ pub struct PendingClaim {
     pub claimed_nullifier_pk: [u8; 32],
 }
 
-impl PendingClaim {
-    pub(crate) fn of(claim: &SenderClaim) -> Self {
+impl From<&SenderClaim> for PendingClaim {
+    fn from(claim: &SenderClaim) -> Self {
         let reply = claim.claim.claimed();
         Self {
             utxo_hash: claim.utxo_hash,
@@ -275,12 +271,26 @@ impl AnonymousWallet {
         &self.notes
     }
 
+    pub(crate) fn all_notes(&self) -> impl Iterator<Item = &WalletUtxo> {
+        self.notes
+            .iter()
+            .chain(self.pending.iter().map(PendingNote::opening))
+    }
+
     pub(crate) fn is_spent(&self, nullifier: &[u8; 32]) -> bool {
         self.spent_nullifiers.contains(nullifier)
     }
 
     pub(crate) fn merge_retries(&self) -> &BTreeSet<[u8; 32]> {
         &self.merge_retries
+    }
+
+    pub(crate) fn retried_merges(&self, spent: &HashSet<[u8; 32]>) -> BTreeSet<[u8; 32]> {
+        self.merge_retries
+            .iter()
+            .filter(|nullifier| spent.contains(*nullifier))
+            .copied()
+            .collect()
     }
 
     pub fn note_state(&self, note: &WalletUtxo) -> NoteState {
@@ -344,7 +354,7 @@ impl AnonymousWallet {
     }
 
     /// Rejects a scan if the wallet history changed.
-    pub fn absorb(&mut self, scan: impl LedgerScan) -> Result<(), AnonymousError> {
+    pub fn apply_scan(&mut self, scan: impl LedgerScan) -> Result<(), AnonymousError> {
         let scan = scan
             .commit_on(self)
             .ok_or(AnonymousError::ScanHistoryChanged)?;

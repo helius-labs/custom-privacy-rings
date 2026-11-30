@@ -21,9 +21,9 @@ use zolana_operator_custody::{
 
 use crate::{client_rate::ClientLimitArgs, server::BindPolicy};
 use ring_audit::wallet_snapshots::WalletSnapshotLimits;
-use ring_cosigner::{cosign::ApproveClass, cosign_limits::ExitCap};
+use ring_cosigner::{cosign::ApproveClass, cosign_limits::OutflowCap};
 use ring_service_core::{
-    database::is_memory_url,
+    database::{default_max_connections, is_memory_url},
     keys::KeySource,
     keys::{GrantRowsSecret, RootSecret},
     kms::{KmsArgs, KmsNetwork, MissingRegion, RemoteCluster},
@@ -93,7 +93,7 @@ pub struct ServeArgs {
         env = "RING_RPC_CO_SIGNER_EXIT_CAPS",
         value_delimiter = ','
     )]
-    pub co_signer_exit_caps: Vec<ExitCap>,
+    pub co_signer_exit_caps: Vec<OutflowCap>,
     #[arg(
         long = "allow-origin",
         env = "RING_RPC_ALLOW_ORIGINS",
@@ -132,6 +132,8 @@ pub struct ServeArgs {
     /// `postgres://` or `sqlite://` URL of the service store, also turns the record writer on.
     #[arg(long, env = "RING_RPC_STORE_URL", requires = "prover_url")]
     pub store_url: Option<String>,
+    #[arg(long, env = "RING_RPC_MAX_DB_CONNECTIONS", requires = "store_url")]
+    pub max_db_connections: Option<NonZeroU32>,
     /// Stable per deployed replica and unique among live ones, a restart then writes at once.
     #[arg(long, env = "RING_RPC_REPLICA_ID", requires = "store_url")]
     pub replica_id: Option<String>,
@@ -333,6 +335,12 @@ impl ServeArgs {
 
     pub fn upstream_timeout(&self) -> Duration {
         Duration::from_secs(self.upstream_timeout_secs.get())
+    }
+
+    pub fn store_max_connections(&self, store_url: &str) -> u32 {
+        self.max_db_connections
+            .map(NonZeroU32::get)
+            .unwrap_or_else(|| default_max_connections(store_url))
     }
 
     /// KMS opens each secret and pins each signer of a manifest the arguments accept.
@@ -985,5 +993,48 @@ mod tests {
             ],
             addresses.map(Some)
         );
+    }
+
+    #[test]
+    fn max_db_connections_defaults_by_backend_and_accepts_override() {
+        use ring_service_core::database::{
+            POSTGRES_DEFAULT_CONNECTIONS, SQLITE_DEFAULT_CONNECTIONS,
+        };
+
+        let manifest = custody(&[("storage_authority", 2)]);
+        let default_args = serve(&[&AWS_KMS[..], &STORE[..]].concat(), &manifest).expect("flags");
+        assert_eq!(
+            default_args.store_max_connections("sqlite://ring-rpc.sqlite"),
+            SQLITE_DEFAULT_CONNECTIONS
+        );
+        assert_eq!(
+            default_args.store_max_connections("postgres://localhost/ring"),
+            POSTGRES_DEFAULT_CONNECTIONS
+        );
+
+        let override_args = serve(
+            &[&AWS_KMS[..], &STORE[..], &["--max-db-connections", "16"]].concat(),
+            &manifest,
+        )
+        .expect("override flags");
+        assert_eq!(
+            override_args.store_max_connections("sqlite://ring-rpc.sqlite"),
+            16
+        );
+        assert_eq!(
+            override_args.store_max_connections("postgres://localhost/ring"),
+            16
+        );
+
+        assert!(serve(
+            &[&AWS_KMS[..], &STORE[..], &["--max-db-connections", "0"]].concat(),
+            &manifest,
+        )
+        .is_err());
+        assert!(serve(
+            &[&AWS_KMS[..], &["--max-db-connections", "8"]].concat(),
+            &custody(&[]),
+        )
+        .is_err());
     }
 }

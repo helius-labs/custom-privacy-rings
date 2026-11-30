@@ -164,7 +164,7 @@ fn fixed_width(shape: TransferShape) -> bool {
 pub(super) fn key_reaches(reaches: &[Reach]) -> Result<Vec<(RingKey, Option<KeyReach>)>> {
     let mut keyed = Vec::new();
     for key in RING_KEYS {
-        let Some(shape) = TransferShape::of(key.circuit) else {
+        let Some(shape) = TransferShape::from_circuit(key.circuit) else {
             continue;
         };
         let held: Vec<Reach> = reaches
@@ -277,7 +277,7 @@ pub fn run() -> Result<()> {
                 .and_then(|shape| {
                     RING_KEYS
                         .iter()
-                        .find(|key| TransferShape::of(key.circuit) == Some(shape))
+                        .find(|key| TransferShape::from_circuit(key.circuit) == Some(shape))
                 })
                 .map_or("none", |key| key.name);
             match least.measure()? {
@@ -332,7 +332,7 @@ mod tests {
     fn every_standard_key_holds_its_inline_reach() {
         let reaches = reaches().unwrap();
         for (key, reach) in key_reaches(&reaches).unwrap() {
-            let shape = TransferShape::of(key.circuit).unwrap();
+            let shape = TransferShape::from_circuit(key.circuit).unwrap();
             let reach =
                 reach.unwrap_or_else(|| panic!("{} serves no inline transaction", key.name));
             assert_eq!(

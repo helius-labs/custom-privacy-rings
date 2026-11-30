@@ -87,18 +87,18 @@ pub(crate) fn pinned(ctx: &Context) -> Result<Pinned> {
 /// `None` on an audit-only ring and before `init` pins the table.
 pub(crate) fn pinned_if_any(ctx: &Context) -> Result<Option<Pinned>> {
     match ctx.block(ctx.ring.policy(ctx.chain()))? {
-        Some(account) => Pinned::of(account),
+        Some(account) => Pinned::from_account(account),
         None => Ok(None),
     }
 }
 
 impl Pinned {
     /// `None` before the first policy write.
-    pub(crate) fn of(account: Box<RingPolicy>) -> Result<Option<Self>> {
+    pub(crate) fn from_account(account: Box<RingPolicy>) -> Result<Option<Self>> {
         if account.policy_hash().is_err() {
             return Ok(None);
         }
-        let policy = PinnedPolicy::of(&account)?;
+        let policy = PinnedPolicy::from_policy(&account)?;
         Ok(Some(Self { account, policy }))
     }
 }
@@ -229,7 +229,7 @@ fn set(ctx: &Context, yes: bool) -> Result<()> {
         }),
     }
     .instruction()?;
-    ctx.send_operator(Operators::solo(authority.as_ref()), &[replace])?;
+    ctx.send_operator(Operators::payer_only(authority.as_ref()), &[replace])?;
     crate::records::write_mint_policies(ctx, &mint_changes)?;
     let (before, after) = (
         current.account.generation(),

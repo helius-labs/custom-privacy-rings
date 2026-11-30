@@ -15,7 +15,7 @@ use ring_service_core::{
     clock::Clock,
     database::ServiceStore,
     keys::{AuditorKeyDerivation, GrantRowsSecret, KeySource},
-    origins::Origins,
+    origins::CorsOrigins,
     replay::ReplayGuard,
     upstream::TransactionSource,
 };
@@ -27,7 +27,7 @@ use crate::{
     error::RingAuditError,
     grant_rows::{GrantRowKey, GrantRows},
     grants::{GrantQuery, Grants, ReadScope, TreeGrants},
-    spent_index::NoteSeal,
+    spent_index::ProjectionCipher,
     utxos::{AuditStore, Backing, MAX_CACHED_ENTRIES},
     wallet_snapshots::{WalletSnapshotCleanup, WalletSnapshotLimits},
 };
@@ -40,7 +40,7 @@ pub struct Shared<S> {
     keys: KeySource,
     pub clock: Clock,
     assets: AssetCache,
-    pub origins: Origins,
+    pub origins: CorsOrigins,
     pub replay: ReplayGuard,
     pub(crate) active_readers: Mutex<HashSet<(Address, ReaderKey)>>,
     /// One per ring an authorized read or the backfill opened.
@@ -58,7 +58,7 @@ pub struct SharedInit<S> {
     pub keys: KeySource,
     pub clock: Clock,
     pub assets: Option<RingAssets>,
-    pub origins: Origins,
+    pub origins: CorsOrigins,
     pub store: ServiceStore,
     pub snapshot_limits: WalletSnapshotLimits,
     pub reader_grants: ReaderGrantStore,
@@ -126,8 +126,12 @@ impl<S> Shared<S> {
         &self.keys
     }
 
+    fn lock_stores(&self) -> std::sync::MutexGuard<'_, HashMap<Address, Arc<AuditStore>>> {
+        self.stores.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn store(&self, ring: Address) -> Arc<AuditStore> {
-        let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stores = self.lock_stores();
         stores
             .entry(ring)
             .or_insert_with(|| {
@@ -140,14 +144,14 @@ impl<S> Shared<S> {
     }
 
     fn backing(&self, ring: Address) -> Backing {
-        let seal = self
+        let cipher = self
             .auditor(Some(ring))
-            .and_then(|(ring, auditor)| Ok(NoteSeal::derive(&auditor, ring)?));
-        match seal {
-            Ok(seal) => Backing::Database {
+            .and_then(|(ring, auditor)| Ok(ProjectionCipher::derive(&auditor, ring)?));
+        match cipher {
+            Ok(cipher) => Backing::Database {
                 store: self.database.store().clone(),
                 ring,
-                seal: Box::new(seal),
+                cipher: Box::new(cipher),
                 capacity: MAX_CACHED_ENTRIES,
             },
             Err(error) => {
@@ -161,8 +165,7 @@ impl<S> Shared<S> {
     }
 
     pub fn store_rings(&self) -> Vec<Address> {
-        let stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
-        stores.keys().copied().collect()
+        self.lock_stores().keys().copied().collect()
     }
 
     pub fn service(
@@ -347,7 +350,7 @@ mod tests {
             },
             clock: Clock::Fixed(1_000),
             assets: None,
-            origins: Origins::default(),
+            origins: CorsOrigins::default(),
             store: ServiceStore::internal().await.expect("store"),
             snapshot_limits: WalletSnapshotLimits::default(),
             reader_grants: ReaderGrantStore::Tree,
@@ -359,7 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ring_whose_seal_does_not_derive_answers_state_unavailable() {
+    async fn a_ring_whose_cipher_does_not_derive_answers_state_unavailable() {
         let other = Address::new_from_array([9; 32]);
         let shared = shared().await;
         let owner = Address::new_from_array([7; 32]);

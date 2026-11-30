@@ -1,6 +1,8 @@
 //! Sends a ring operation and proves it again when the chain moved under its proof.
 
+use core::future::Future;
 use std::time::Duration;
+use tokio::time::Instant;
 
 use custom_ring_interface::{
     storage::{Revision, StorageRegistry},
@@ -11,7 +13,7 @@ use solana_address::Address;
 use solana_commitment_config::CommitmentLevel;
 use solana_instruction::Instruction;
 use solana_instruction_error::InstructionError;
-use solana_message::VersionedMessage;
+use solana_message::{Hash, VersionedMessage};
 use solana_signature::Signature;
 use solana_signer::{Signer, SignerError};
 use solana_transaction::versioned::VersionedTransaction;
@@ -50,13 +52,14 @@ pub(crate) fn check_transaction_size(
     instruction: &Instruction,
     budget: ComputeBudgetConfig,
 ) -> Result<(), RingError> {
-    TransactionFit::of(instruction, FitSigners::new(*payer), budget)
+    TransactionFit::check(instruction, FitSigners::new(*payer), budget)
         .map(drop)
         .map_err(RingError::from)
 }
 
 const MAX_ATTEMPTS: u8 = 3;
 pub(crate) const PENDING_POLL: Duration = Duration::from_millis(500);
+const MAX_PREFETCHED_BLOCKHASH_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
@@ -130,7 +133,7 @@ impl BoundRoot {
         policy: &RingPolicy,
         rpc: &(impl AsyncRpc + ?Sized),
     ) -> Result<Self, RingError> {
-        Self::newest_of(policy.records, rpc).await
+        Self::from_storage_registry(policy.records, rpc).await
     }
 
     /// The newest root of the curator registry, `None` without a curator source.
@@ -139,7 +142,7 @@ impl BoundRoot {
         rpc: &(impl AsyncRpc + ?Sized),
     ) -> Result<Option<Self>, RingError> {
         match policy.curator() {
-            Some(curator) => Ok(Some(Self::newest_of(curator, rpc).await?)),
+            Some(curator) => Ok(Some(Self::from_storage_registry(curator, rpc).await?)),
             None => Ok(None),
         }
     }
@@ -151,7 +154,7 @@ impl BoundRoot {
         Self::own(&*ring.require_policy(rpc).await?, rpc).await
     }
 
-    pub(crate) async fn newest_of(
+    pub(crate) async fn from_storage_registry(
         registry: Address,
         rpc: &(impl AsyncRpc + ?Sized),
     ) -> Result<Self, RingError> {
@@ -347,11 +350,102 @@ impl SubmissionSigners for LocalSigners<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PrefetchedBlockhash {
+    blockhash: Hash,
+    last_valid_block_height: u64,
+    fetched_at: Instant,
+}
+
+impl PrefetchedBlockhash {
+    fn is_fresh(self) -> bool {
+        self.fetched_at.elapsed() <= MAX_PREFETCHED_BLOCKHASH_AGE
+    }
+}
+
+struct ProvedWithBlockhash<T> {
+    value: T,
+    blockhash: Option<PrefetchedBlockhash>,
+}
+
+struct PreparedAttempt {
+    attempt: Attempt,
+    prefetched_blockhash: Option<PrefetchedBlockhash>,
+}
+
+async fn prove_with_blockhash<R: AsyncRpc + ?Sized, T>(
+    rpc: &R,
+    proving: impl Future<Output = Result<T, RingError>>,
+) -> Result<ProvedWithBlockhash<T>, RingError> {
+    let fetched_at = Instant::now();
+    let prefetch = rpc.get_latest_blockhash();
+    tokio::pin!(proving, prefetch);
+    let (value, prefetched) = tokio::select! {
+        biased;
+        blockhash = &mut prefetch => (proving.await?, blockhash.ok()),
+        proved = &mut proving => (proved?, None),
+    };
+    let blockhash = prefetched
+        .filter(|_| fetched_at.elapsed() <= MAX_PREFETCHED_BLOCKHASH_AGE)
+        .map(|(blockhash, last_valid_block_height)| PrefetchedBlockhash {
+            blockhash,
+            last_valid_block_height,
+            fetched_at,
+        });
+    Ok(ProvedWithBlockhash { value, blockhash })
+}
+
+struct UnsignedAttempt<'a> {
+    payer: Address,
+    proved: &'a Proved,
+    prefetched: Option<PrefetchedBlockhash>,
+}
+
+impl UnsignedAttempt<'_> {
+    async fn sign<R: AsyncRpc + ?Sized>(
+        self,
+        rpc: &R,
+        signers: &impl SubmissionSigners,
+    ) -> Result<Sent, RingError> {
+        let (blockhash, last_valid_block_height) =
+            match self.prefetched.filter(|blockhash| blockhash.is_fresh()) {
+                Some(prefetched) => (prefetched.blockhash, prefetched.last_valid_block_height),
+                None => rpc.get_latest_blockhash().await?,
+            };
+        let message = compile_message(
+            &self.payer,
+            core::slice::from_ref(&self.proved.instruction),
+            blockhash,
+            self.proved.budget,
+        )?;
+        let signatures = signers.sign(&message).await?;
+        let transaction = VersionedTransaction {
+            signatures,
+            message,
+        };
+        // An unverified signature would broadcast and hold the inputs until expiry.
+        if transaction.sanitize().is_err()
+            || !transaction
+                .verify_with_results()
+                .into_iter()
+                .all(|verified| verified)
+        {
+            return Err(RingError::SubmissionSignatures);
+        }
+        Ok(Sent {
+            transaction,
+            last_valid_block_height,
+            refused: None,
+        })
+    }
+}
+
 #[must_use]
 pub struct RingSubmission<'a> {
     operation: RingOperation<'a>,
     priority_fee: Option<u64>,
     pending: Option<Attempt>,
+    prefetched_blockhash: Option<PrefetchedBlockhash>,
     attempts: u8,
     terminal: Option<SubmissionStatus>,
 }
@@ -362,6 +456,7 @@ impl<'a> RingSubmission<'a> {
             operation: operation.into(),
             priority_fee: None,
             pending: None,
+            prefetched_blockhash: None,
             attempts: 0,
             terminal: None,
         }
@@ -408,8 +503,9 @@ impl<'a> RingSubmission<'a> {
         signers: &impl SubmissionSigners,
     ) -> Result<&[OwnerDebit], RingError> {
         if self.pending.is_none() && self.terminal.is_none() {
-            let attempt = boxed(|| self.prepare(client, signers)).await?;
-            self.pending = Some(attempt);
+            let prepared = boxed(|| self.prepare(client, signers)).await?;
+            self.pending = Some(prepared.attempt);
+            self.prefetched_blockhash = prepared.prefetched_blockhash;
         }
         Ok(self.charges())
     }
@@ -449,7 +545,11 @@ impl<'a> RingSubmission<'a> {
             let attempt = match self.pending.take() {
                 Some(attempt) => attempt,
                 None if self.attempts == 0 => return Err(RingError::SubmissionUnproved),
-                None => boxed(|| self.prepare(client, signers)).await?,
+                None => {
+                    let prepared = boxed(|| self.prepare(client, signers)).await?;
+                    self.prefetched_blockhash = prepared.prefetched_blockhash;
+                    prepared.attempt
+                }
             };
             let attempt = self.pending.insert(attempt);
             // 2. The signature enters the held state ahead of the bytes, a broadcast whose future
@@ -458,38 +558,20 @@ impl<'a> RingSubmission<'a> {
             let sent = match &mut attempt.sent {
                 Some(sent) => sent,
                 unsent => {
-                    let (blockhash, last_valid_block_height) =
-                        client.get_latest_blockhash().await?;
-                    let message = compile_message(
-                        &attempt.payer,
-                        core::slice::from_ref(&attempt.proved.instruction),
-                        blockhash,
-                        attempt.proved.budget,
-                    )?;
-                    let signatures = signers.sign(&message).await?;
-                    let transaction = VersionedTransaction {
-                        signatures,
-                        message,
-                    };
-                    // An unverified signature would broadcast and hold the inputs until expiry.
-                    if transaction.sanitize().is_err()
-                        || !transaction
-                            .verify_with_results()
-                            .into_iter()
-                            .all(|verified| verified)
-                    {
-                        return Err(RingError::SubmissionSignatures);
+                    let built = UnsignedAttempt {
+                        payer: attempt.payer,
+                        proved: &attempt.proved,
+                        prefetched: self.prefetched_blockhash.take(),
                     }
-                    let sent = unsent.insert(Sent {
-                        transaction,
-                        last_valid_block_height,
-                        refused: None,
-                    });
+                    .sign(client.spr(), signers)
+                    .await?;
+                    let sent = unsent.insert(built);
                     let config = RpcSendTransactionConfig {
                         preflight_commitment: Some(CommitmentLevel::Confirmed),
                         ..RpcSendTransactionConfig::default()
                     };
                     sent.refused = client
+                        .spr()
                         .send_transaction_with_config(&sent.transaction, config)
                         .await
                         .err()
@@ -502,7 +584,7 @@ impl<'a> RingSubmission<'a> {
             // 3. An unknown status returns as pending below, with nothing released.
             let observed = match sent.refused.clone() {
                 Some(error) => Outcome::Failed(error),
-                None => outcome(client.zolana(), signature, last_valid_block_height).await?,
+                None => outcome(client.spr(), signature, last_valid_block_height).await?,
             };
             // 4. Failed or expired is final, the transaction can no longer land.
             let observed = match observed {
@@ -510,7 +592,7 @@ impl<'a> RingSubmission<'a> {
                     if attempt
                         .proved
                         .bound
-                        .reproof_fixes(&error, client.zolana())
+                        .reproof_fixes(&error, client.spr())
                         .await?
                     {
                         Outcome::Stale(error)
@@ -581,6 +663,7 @@ impl<'a> RingSubmission<'a> {
             operation: RingOperation::Instruction(attempt.proved.instruction.clone()),
             priority_fee: self.priority_fee,
             pending: Some(attempt),
+            prefetched_blockhash: self.prefetched_blockhash,
             attempts: self.attempts,
             terminal: self.terminal,
         })
@@ -591,16 +674,23 @@ impl<'a> RingSubmission<'a> {
         &mut self,
         client: &RingClient<R, I>,
         signers: &impl SubmissionSigners,
-    ) -> Result<Attempt, RingError> {
+    ) -> Result<PreparedAttempt, RingError> {
         self.operation.refresh_for_retry()?;
         let payer = signers.payer();
         let public: Vec<_> = core::iter::once(payer)
             .chain(signers.additional())
             .collect();
         self.operation
-            .check_public_signers(client.zolana(), &public)
+            .check_public_signers(client.spr(), &public)
             .await?;
-        let proved = boxed(|| self.operation.prove(client, payer, self.priority_fee)).await?;
+        let ProvedWithBlockhash {
+            value: proved,
+            blockhash: prefetched_blockhash,
+        } = prove_with_blockhash(
+            client.spr(),
+            boxed(|| self.operation.prove(client, payer, self.priority_fee)),
+        )
+        .await?;
         if proved
             .instruction
             .accounts
@@ -611,10 +701,13 @@ impl<'a> RingSubmission<'a> {
         }
         check_transaction_size(&payer, &proved.instruction, proved.budget)?;
         self.attempts += 1;
-        Ok(Attempt {
-            payer,
-            proved,
-            sent: None,
+        Ok(PreparedAttempt {
+            attempt: Attempt {
+                payer,
+                proved,
+                sent: None,
+            },
+            prefetched_blockhash,
         })
     }
 
@@ -622,22 +715,19 @@ impl<'a> RingSubmission<'a> {
     fn settle(&mut self, signature: Signature, outcome: Outcome) -> Option<SubmissionStatus> {
         let settled = match outcome {
             Outcome::Unknown => return Some(SubmissionStatus::Pending { signature }),
-            Outcome::Confirmed { slot } => {
-                self.pending = None;
-                SettledSubmission::Confirmed { signature, slot }
-            }
-            Outcome::Failed(error) => {
-                self.pending = None;
-                SettledSubmission::Failed { signature, error }
-            }
+            Outcome::Confirmed { slot } => SettledSubmission::Confirmed { signature, slot },
+            Outcome::Failed(error) => SettledSubmission::Failed { signature, error },
             Outcome::Stale(error) => {
-                self.pending = None;
                 if self.attempts < MAX_ATTEMPTS {
+                    self.pending = None;
+                    self.prefetched_blockhash = None;
                     return None;
                 }
                 SettledSubmission::Failed { signature, error }
             }
         };
+        self.pending = None;
+        self.prefetched_blockhash = None;
         let terminal = SubmissionStatus::Settled(settled);
         self.terminal = Some(terminal.clone());
         Some(terminal)

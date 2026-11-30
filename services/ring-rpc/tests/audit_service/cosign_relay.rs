@@ -5,7 +5,7 @@ use jsonrpsee::RpcModule;
 use ring_cosigner::cosign::CoSignError;
 use ring_relay::relay::{RelayError, RelayParts, RelayPayload};
 use ring_relay::relay_prover::{
-    DelegateSeal, ProvenRelay, RelayParties, RelayProofRequest, RelayProver,
+    EncryptedDelegate, ProvenRelay, RelayParties, RelayProofRequest, RelayProver,
 };
 use ring_relay::RingRelayError;
 use ring_service_core::landing::ChainOutcome;
@@ -146,12 +146,12 @@ impl RelayProver for FramedProver {
         Ok(proven)
     }
 
-    async fn seal_delegate(
+    async fn encrypt_delegate(
         &self,
-        seal: DelegateSeal<'_>,
+        delegate: EncryptedDelegate<'_>,
         parties: RelayParties,
     ) -> Result<RelayProofInputs, RingRelayError> {
-        self.inner.seal_delegate(seal, parties).await
+        self.inner.encrypt_delegate(delegate, parties).await
     }
 }
 

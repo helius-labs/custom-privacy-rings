@@ -50,7 +50,7 @@ impl<C: ConnectionTrait> MergeInputs<'_, C> {
                 let status: String = row.try_get("", "status")?;
                 Ok(HeldInput {
                     nullifier: sql::read_bytes(row, "nullifier")?,
-                    phase: RelayPhase::of_status(&status)?,
+                    phase: RelayPhase::from_status(&status)?,
                 })
             })
             .collect()

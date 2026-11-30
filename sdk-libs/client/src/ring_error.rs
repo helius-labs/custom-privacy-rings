@@ -1,6 +1,6 @@
 use crate::{
     rpc::{EnrollmentRequestError, RecordUpdateError},
-    AnonymousError, AnonymousExitRefusal, RingIndexerError, RingRpcError,
+    AnonymousError, AnonymousExitRefusal, RingIndexerError, RingIndexerRpcError,
 };
 use custom_ring_interface::{
     key_catalog::RingCircuit, storage::StorageError, CustomRingError, PublicSlotError, RingRail,
@@ -28,7 +28,7 @@ pub enum RingError {
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error(transparent)]
-    Indexer(RingRpcError),
+    Indexer(RingIndexerRpcError),
     #[error(transparent)]
     Stream(#[from] StreamError),
     #[error(transparent)]
@@ -191,7 +191,10 @@ pub enum RingError {
     IncompleteProofSet,
     #[error("the catalog has no {rail} key for the transfer")]
     ShapeUnkeyed { rail: RingRail },
-    #[error("a deposit takes one to eight recipients and at most one leg per public slot")]
+    #[error(
+        "a deposit takes one to {max} recipients and at most one leg per public slot",
+        max = crate::MAX_DEPOSIT_RECIPIENTS
+    )]
     DepositUnkeyed,
     #[error("a salted list reads enrolled owner {member:?} and no list salt is known")]
     ListSaltUnknown { member: [u8; 32] },
@@ -331,7 +334,7 @@ pub enum RingError {
     #[error("the relayed external data does not close with the ring auditor's message")]
     RelayAuditorMessage,
     #[error("the sealed auditor stream does not open under the {row:?} row the records select, seal under that row and sign again")]
-    ResealRequired { row: crate::SealRow },
+    ResealRequired { row: crate::AuditRow },
     #[error("the transfer pays from {payer}, the relay quote names {fee_payer}")]
     RelayPayerMismatch { payer: Address, fee_payer: Address },
     #[error("ring rpc names another relay than the request hashes to")]
@@ -414,7 +417,8 @@ impl RingError {
             self,
             Self::Client(ClientError::IndexerProofDataNotReady)
                 | Self::Indexer(
-                    RingRpcError::RegistryOutOfSync | RingRpcError::RegistryRootChanged
+                    RingIndexerRpcError::RegistryOutOfSync
+                        | RingIndexerRpcError::RegistryRootChanged
                 )
         )
     }

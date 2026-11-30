@@ -79,7 +79,7 @@ impl Opening {
     }
 
     pub fn input(input: &SppProofInputUtxo) -> Result<Self, RingError> {
-        let real = input.is_note();
+        let real = input.is_utxo();
         Ok(Self::with_owner(
             ProofInputUtxo::try_from(input)?,
             if real {

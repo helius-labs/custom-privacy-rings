@@ -37,14 +37,17 @@ fn owner(seed: u8) -> Member {
 
 /// A rule the service does not know, as an operator adds one.
 struct Recorded {
-    verdict: Verdict,
+    decision: ApprovalDecision,
     settled: Arc<Mutex<Vec<CoSignSettlement>>>,
 }
 
 #[async_trait]
 impl CoSignRule for Recorded {
-    async fn admit(&self, _operation: &Operation<'_>) -> Result<Verdict, RingCosignerError> {
-        Ok(self.verdict)
+    async fn check_allowed(
+        &self,
+        _operation: &Operation<'_>,
+    ) -> Result<ApprovalDecision, RingCosignerError> {
+        Ok(self.decision)
     }
 
     async fn settle(&self, settlement: CoSignSettlement) -> Result<(), RingCosignerError> {
@@ -53,10 +56,10 @@ impl CoSignRule for Recorded {
     }
 }
 
-fn recorded(verdict: Verdict) -> (Recorded, Arc<Mutex<Vec<CoSignSettlement>>>) {
+fn recorded(decision: ApprovalDecision) -> (Recorded, Arc<Mutex<Vec<CoSignSettlement>>>) {
     let settled = Arc::new(Mutex::new(Vec::new()));
     let rule = Recorded {
-        verdict,
+        decision,
         settled: settled.clone(),
     };
     (rule, settled)
@@ -139,7 +142,7 @@ fn entry(list: List, subject: Subject) -> ListEntry {
 async fn an_admitted_message_carries_the_signers_signature() {
     let signer = Keypair::new_from_array([5; 32]);
     let key = signer.pubkey();
-    let (rule, _) = recorded(Verdict::Admitted);
+    let (rule, _) = recorded(ApprovalDecision::Allowed);
     let co_signer = CoSigner::new(Arc::new(signer), rule);
     let request = request();
     let CoSignDecision::Signed(signature) = co_signer.decide(&request).await.expect("decision")
@@ -151,8 +154,8 @@ async fn an_admitted_message_carries_the_signers_signature() {
 
 #[tokio::test]
 async fn a_later_refusal_releases_the_earlier_rule_and_signs_nothing() {
-    let (reserving, released) = recorded(Verdict::Admitted);
-    let (refusing, _) = recorded(Verdict::Refused(CoSignRefusal::Frozen));
+    let (reserving, released) = recorded(ApprovalDecision::Allowed);
+    let (refusing, _) = recorded(ApprovalDecision::Refused(CoSignRefusal::Frozen));
     let signer = Counting::new(false);
     let request = request();
     let decision = CoSigner::new(signer.clone(), reserving.then(refusing))
@@ -162,7 +165,7 @@ async fn a_later_refusal_releases_the_earlier_rule_and_signs_nothing() {
     assert_eq!(decision, CoSignDecision::Refused(CoSignRefusal::Frozen));
     assert_eq!(
         *released.lock().expect("released"),
-        vec![CoSignSettlement::Failed(Ticket::of(
+        vec![CoSignSettlement::Failed(RequestDigest::compute(
             &signer.address(),
             &request.message
         ))]
@@ -173,19 +176,19 @@ async fn a_later_refusal_releases_the_earlier_rule_and_signs_nothing() {
 #[tokio::test]
 async fn only_an_admitted_message_reaches_the_signer() {
     let request = request();
-    for (verdict, calls) in [
-        (Verdict::Refused(CoSignRefusal::OverLimit), 0),
-        (Verdict::Admitted, 1),
+    for (expected, calls) in [
+        (ApprovalDecision::Refused(CoSignRefusal::OverLimit), 0),
+        (ApprovalDecision::Allowed, 1),
     ] {
         let signer = Counting::new(false);
-        let (rule, _) = recorded(verdict);
+        let (rule, _) = recorded(expected);
         let decision = CoSigner::new(signer.clone(), rule)
             .decide(&request)
             .await
             .expect("decision");
         assert_eq!(
             matches!(decision, CoSignDecision::Signed(_)),
-            verdict == Verdict::Admitted
+            expected == ApprovalDecision::Allowed
         );
         assert_eq!(signer.calls(), calls);
     }
@@ -193,7 +196,7 @@ async fn only_an_admitted_message_reaches_the_signer() {
 
 #[tokio::test]
 async fn a_failed_signature_keeps_the_reservation_for_the_repeat() {
-    let (reserving, settled) = recorded(Verdict::Admitted);
+    let (reserving, settled) = recorded(ApprovalDecision::Allowed);
     let signer = Counting::new(true);
     let failed = CoSigner::new(signer.clone(), reserving)
         .decide(&request())
@@ -210,8 +213,8 @@ async fn a_failed_signature_keeps_the_reservation_for_the_repeat() {
 
 #[tokio::test]
 async fn an_earlier_refusal_stops_the_chain() {
-    let (refusing, _) = recorded(Verdict::Refused(CoSignRefusal::Frozen));
-    let (later, settled) = recorded(Verdict::Refused(CoSignRefusal::OverLimit));
+    let (refusing, _) = recorded(ApprovalDecision::Refused(CoSignRefusal::Frozen));
+    let (later, settled) = recorded(ApprovalDecision::Refused(CoSignRefusal::OverLimit));
     let decision = CoSigner::new(Arc::new(Keypair::new()), refusing.then(later))
         .decide(&request())
         .await
@@ -222,16 +225,16 @@ async fn an_earlier_refusal_stops_the_chain() {
 
 #[tokio::test]
 async fn a_settlement_reaches_every_rule() {
-    let (first, first_settled) = recorded(Verdict::Admitted);
-    let (last, last_settled) = recorded(Verdict::Admitted);
+    let (first, first_settled) = recorded(ApprovalDecision::Allowed);
+    let (last, last_settled) = recorded(ApprovalDecision::Allowed);
     let signer = Keypair::new();
-    let ticket = Ticket::of(&signer.pubkey(), &request().message);
+    let digest = RequestDigest::compute(&signer.pubkey(), &request().message);
     let co_signer = CoSigner::new(Arc::new(signer), first.then(last));
     assert!(matches!(
         co_signer.decide(&request()).await.expect("decision"),
         CoSignDecision::Signed(_)
     ));
-    let confirmed = CoSignSettlement::Confirmed(ticket);
+    let confirmed = CoSignSettlement::Confirmed(digest);
     co_signer.settle(confirmed).await.expect("settle");
     for settled in [first_settled, last_settled] {
         assert_eq!(*settled.lock().expect("settled"), vec![confirmed]);
@@ -327,14 +330,23 @@ async fn the_entries_page_in_order_after_a_cursor() {
 }
 
 #[test]
-fn a_ticket_binds_its_signer_and_its_message() {
+fn a_request_digest_binds_its_signer_and_its_message() {
     let [first, second] = [5, 6].map(|seed| Keypair::new_from_array([seed; 32]).pubkey());
     let message = request().message;
     let later = VersionedMessage::Legacy(Message {
         recent_blockhash: solana_hash::Hash::new_from_array([1; 32]),
         ..Message::default()
     });
-    assert_eq!(Ticket::of(&first, &message), Ticket::of(&first, &message));
-    assert_ne!(Ticket::of(&first, &message), Ticket::of(&second, &message));
-    assert_ne!(Ticket::of(&first, &message), Ticket::of(&first, &later));
+    assert_eq!(
+        RequestDigest::compute(&first, &message),
+        RequestDigest::compute(&first, &message)
+    );
+    assert_ne!(
+        RequestDigest::compute(&first, &message),
+        RequestDigest::compute(&second, &message)
+    );
+    assert_ne!(
+        RequestDigest::compute(&first, &message),
+        RequestDigest::compute(&first, &later)
+    );
 }

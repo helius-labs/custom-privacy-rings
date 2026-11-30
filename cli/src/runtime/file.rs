@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 use zolana_ring_client::secret_json_body;
 use zolana_secret_file::{create_new, read_private, Access, Visibility};
 
-const MAX_KEYPAIR_FILE_BYTES: u64 = 4096;
+const MAX_KEYPAIR_FILE_BYTES: u64 = 64 * 1024;
 
 pub fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))

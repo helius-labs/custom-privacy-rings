@@ -8,6 +8,7 @@ use std::{
     future::Future,
     hash::Hash,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use tokio::sync::Semaphore;
@@ -74,6 +75,25 @@ impl<K: Copy + Eq + Hash + Send + 'static> KeyedTasks<K> {
             });
         }
     }
+
+    pub async fn run_periodic<I, Keys, KeysFut, Work, WorkFut>(
+        self,
+        interval: Duration,
+        mut next_keys: Keys,
+        work: Work,
+    ) where
+        I: IntoIterator<Item = K>,
+        Keys: FnMut() -> KeysFut,
+        KeysFut: Future<Output = I>,
+        Work: Fn(K) -> WorkFut,
+        WorkFut: Future<Output = ()> + Send + 'static,
+    {
+        let mut ticks = tokio::time::interval(interval);
+        loop {
+            ticks.tick().await;
+            self.spawn_idle(next_keys().await, &work);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -134,5 +154,41 @@ mod tests {
             2,
             "a finished key runs again"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_periodic_ticks_immediately_and_skips_running_keys() {
+        let stall = Arc::new(Notify::new());
+        let started = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let work_stall = stall.clone();
+        let work_started = started.clone();
+        let handle = tokio::spawn(KeyedTasks::new(2).run_periodic(
+            Duration::from_secs(10),
+            || async { [0usize, 1] },
+            move |key| {
+                let (stall, started) = (work_stall.clone(), work_started.clone());
+                async move {
+                    started[key].fetch_add(1, Ordering::SeqCst);
+                    if key == 0 {
+                        stall.notified().await;
+                    }
+                }
+            },
+        ));
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(started[0].load(Ordering::SeqCst), 1);
+        assert_eq!(started[1].load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(started[0].load(Ordering::SeqCst), 1);
+        assert_eq!(started[1].load(Ordering::SeqCst), 2);
+
+        handle.abort();
+        stall.notify_one();
     }
 }

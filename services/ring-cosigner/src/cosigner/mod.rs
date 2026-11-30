@@ -7,11 +7,14 @@
 //!
 //! #[async_trait]
 //! impl CoSignRule for BusinessHours {
-//!     async fn admit(&self, operation: &Operation<'_>) -> Result<Verdict, RingCosignerError> {
+//!     async fn check_allowed(
+//!         &self,
+//!         operation: &Operation<'_>,
+//!     ) -> Result<ApprovalDecision, RingCosignerError> {
 //!         Ok(if open_now() {
-//!             Verdict::Admitted
+//!             ApprovalDecision::Allowed
 //!         } else {
-//!             Verdict::Refused(CoSignRefusal::NotApproved)
+//!             ApprovalDecision::Refused(CoSignRefusal::NotApproved)
 //!         })
 //!     }
 //! }
@@ -19,10 +22,7 @@
 //! CoSigner::new(key, ListRule::new(parties, lists).then(BusinessHours).then(window));
 //! ```
 //!
-//! A rule reads what it needs from the `Operation` and owns its sources. A rule that reserves
-//! state keys it by `Operation::ticket` and frees it in `settle`. The relay settles its own send,
-//! the rule settles a `Sender::Wallet` reservation in `sweep`. Put a rule that reserves last, a
-//! refusal after it releases the reservation.
+//! A reserving rule keys state by `Operation::request_digest` and runs last.
 
 mod direct;
 mod lists;
@@ -40,12 +40,12 @@ pub use self::{
 };
 pub(crate) use self::{
     lists::{FrameParties, ListRule, Parties, PartySource, StoredLists},
-    rule::{Chain, CoSignRule, Operation, Verdict},
+    rule::{ApprovalDecision, Chain, CoSignRule, Operation},
 };
 use ring_service_core::landing::FinalizedTip;
 
 use crate::{
-    cosign::{CoSignDecision, CoSignPolicy, CoSignRequest, CoSignSettlement, Ticket},
+    cosign::{CoSignDecision, CoSignPolicy, CoSignRequest, CoSignSettlement, RequestDigest},
     error::RingCosignerError,
 };
 
@@ -77,21 +77,21 @@ impl<R: CoSignRule> CoSignPolicy for CoSigner<R> {
     }
 
     async fn decide(&self, request: &CoSignRequest) -> Result<CoSignDecision, RingCosignerError> {
-        let verdict = self
+        let decision = self
             .rule
-            .admit(&Operation {
+            .check_allowed(&Operation {
                 frame: request.into(),
                 flows: &request.flows,
                 sender: request.sender,
-                ticket: Ticket::of(&self.signer.address(), &request.message),
+                request_digest: RequestDigest::compute(&self.signer.address(), &request.message),
             })
             .await?;
-        Ok(match verdict {
+        Ok(match decision {
             // A failed signature keeps the reservation, a repeat of the message signs under it.
-            Verdict::Admitted => {
+            ApprovalDecision::Allowed => {
                 CoSignDecision::Signed(self.signer.sign(&request.message.serialize()).await?)
             }
-            Verdict::Refused(refusal) => CoSignDecision::Refused(refusal),
+            ApprovalDecision::Refused(refusal) => CoSignDecision::Refused(refusal),
         })
     }
 

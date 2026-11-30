@@ -8,16 +8,14 @@ use custom_ring_interface::{
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
+use solana_sdk_ids::system_program;
 use spr_client::ComputeBudgetConfig;
 use spr_interface::pda;
 use spr_keypair::X25519Pubkey;
 use wincode::{config::DefaultConfig, SchemaWrite};
 use zolana_ring_policy::{ListId, ListSet, Rule, RuleTable, SourceMap};
 
-use crate::{
-    compute_unit_limit, submission::check_transaction_size, CustomRing, RingError,
-    SYSTEM_PROGRAM_ID,
-};
+use crate::{compute_unit_limit, submission::check_transaction_size, CustomRing, RingError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceOwner {
@@ -134,7 +132,7 @@ impl Initialize<'_> {
             AccountMeta::new(self.payer, true),
             AccountMeta::new_readonly(self.authority, true),
             AccountMeta::new(ring.policy_pda(), false),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(system_program::ID, false),
         ];
         accounts.extend(ring.upgrade_metas());
         accounts.extend([
@@ -199,7 +197,7 @@ impl SetCoSigner {
             AccountMeta::new_readonly(self.authority, true),
             AccountMeta::new(ring.policy_pda(), false),
             AccountMeta::new(ring.co_signer_pda(&self.signer), false),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(system_program::ID, false),
         ];
         Ok(ring.ix(accounts, tagged(tag::SET_CO_SIGNER, &body)?))
     }

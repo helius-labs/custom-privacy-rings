@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, future::Future, sync::Arc};
 
 use async_trait::async_trait;
 use custom_ring_interface::{InstructionTag, RingRail, RingTransactData};
 use jsonrpsee::types::ErrorObjectOwned;
 use solana_address::Address;
 use solana_message::VersionedMessage;
-use spr_indexer_api::Hash;
+use spr_indexer_api::{Base64String, Hash, SerializableSignature};
 use spr_keypair::{NullifierKey, PublicKey, ShieldedAddress};
 use spr_transaction::{Mint, WalletUtxo};
 use thiserror::Error;
@@ -22,24 +22,22 @@ use zolana_ring_client::{
 
 use ring_service_core::{
     authorize::{PendingNonce, WalletCheck},
-    upstream::TransactionSource,
+    upstream::{RingConfiguration, TransactionSource},
 };
 use zolana_ring_indexer::redact::redacted;
 
 use ring_writer::record_update::RecordUpdateRefusal;
 
-use std::sync::Arc;
-
 use crate::{
     error::{RingAuditError, RingRelayError, ServiceError},
     relay::Relay,
-    relay_prover::{DelegateSeal, SealedSource},
+    relay_prover::{EncryptedDelegate, EncryptedSource},
 };
 use ring_audit::shared::Shared;
 pub use ring_audit::{
-    audit::{AuditService, WALLET_NOTE_PAGE_LIMIT},
+    audit::{AuditService, WALLET_UTXO_PAGE_LIMIT},
     tracking::TrackingRefusal,
-    utxos::{SpendableNotes, WalletCursor, WalletStatusQuery},
+    utxos::{SpendableUtxos, WalletCursor, WalletStatusQuery},
     wallet_snapshots::WalletSnapshotRelease,
 };
 
@@ -174,7 +172,7 @@ pub async fn delegate_notes<S: TransactionSource>(
                 wallet: owner,
                 ring,
                 after: cursor,
-                limit: WALLET_NOTE_PAGE_LIMIT,
+                limit: WALLET_UTXO_PAGE_LIMIT,
             })
             .await?,
     })
@@ -214,42 +212,82 @@ pub async fn release_delegate_snapshot<S: TransactionSource>(
     Ok(true)
 }
 
+#[must_use]
+pub(crate) struct WalletAuthorization<'a, A> {
+    pub ring: Address,
+    pub wallet: Address,
+    pub signature: &'a SerializableSignature,
+    pub timestamp: u64,
+    pub nonce: &'a Base64String,
+    pub attestation: &'a A,
+}
+
+impl<A: Attestation> WalletAuthorization<'_, A> {
+    pub(crate) fn verify_nonce<S: TransactionSource>(
+        self,
+        shared: &Shared<S>,
+    ) -> Result<PendingNonce, RingRelayError> {
+        let now = shared.clock.now()?;
+        let nonce = WalletCheck {
+            wallet: self.wallet,
+            signature: self.signature,
+            timestamp: self.timestamp,
+            nonce: self.nonce,
+            attestation: self.attestation,
+            now,
+        }
+        .decide()?;
+        Ok(PendingNonce {
+            ring: self.ring,
+            nonce,
+            timestamp: self.timestamp,
+        })
+    }
+
+    pub(crate) async fn authorize_once<S: TransactionSource, T>(
+        self,
+        shared: &Shared<S>,
+        check: impl Future<Output = Result<T, RingRelayError>>,
+    ) -> Result<T, RingRelayError> {
+        let pending = self.verify_nonce(shared)?;
+        shared.replay.authorize_once(pending, check).await
+    }
+}
+
+fn require_served_auditor<S: TransactionSource>(
+    config: &RingConfiguration,
+    service: &AuditService<S>,
+) -> Result<(), RingRelayError> {
+    if config.auditor_pubkey != service.auditor_pubkey() {
+        return Err(AuthorityTransferError::ForeignAuditor.into());
+    }
+    Ok(())
+}
+
 async fn authorize_delegate_read<S: TransactionSource>(
     shared: &Arc<Shared<S>>,
     request: &GetDelegateNotesRequest,
     attestation: &impl Attestation,
 ) -> Result<(), RingRelayError> {
     let (ring, delegate) = (request.ring.0, request.delegate.0);
-    let now = shared.clock.now()?;
-    let nonce = WalletCheck {
+    WalletAuthorization {
+        ring,
         wallet: delegate,
         signature: &request.signature,
         timestamp: request.timestamp,
         nonce: &request.nonce,
         attestation,
-        now,
     }
-    .decide()?;
-    let pending = PendingNonce {
-        ring,
-        nonce,
-        timestamp: request.timestamp,
-    };
-    shared
-        .replay
-        .authorize_once(pending, async {
-            let config = shared
-                .source
-                .ring_config(ring)
-                .await?
-                .filter(|config| config.delegate() == Some(delegate))
-                .ok_or(AuthorityTransferError::NotDelegate)?;
-            if config.auditor_pubkey != shared.service(Some(ring))?.auditor_pubkey() {
-                return Err(AuthorityTransferError::ForeignAuditor.into());
-            }
-            Ok::<_, RingRelayError>(())
-        })
-        .await
+    .authorize_once(shared, async {
+        let config = shared
+            .source
+            .ring_config(ring)
+            .await?
+            .filter(|config| config.delegate() == Some(delegate))
+            .ok_or(AuthorityTransferError::NotDelegate)?;
+        require_served_auditor(&config, &shared.service(Some(ring))?)
+    })
+    .await
 }
 
 /// An owner dodging a block need not hand over an address.
@@ -259,9 +297,9 @@ pub async fn list_salt<S: TransactionSource>(
 ) -> Result<GetListSaltResponse, RingRelayError> {
     let (ring, writer, owner) = (request.ring.0, request.writer.0, request.owner.0);
     let service = shared.service(Some(ring))?;
-    let now = shared.clock.now()?;
-    // 1. The named key signed the read for the service and ring.
-    let nonce = WalletCheck {
+    // 1. Named key signed the read and holds a writer role under the served auditor key.
+    let config = WalletAuthorization {
+        ring,
         wallet: writer,
         signature: &request.signature,
         timestamp: request.timestamp,
@@ -271,38 +309,26 @@ pub async fn list_salt<S: TransactionSource>(
             writer,
             owner,
         },
-        now,
     }
-    .decide()?;
-    // 2. The policy authority or the authority of a salted list's registry, under the auditor key held here.
-    let pending = PendingNonce {
-        ring,
-        nonce,
-        timestamp: request.timestamp,
-    };
-    let config = shared
-        .replay
-        .authorize_once(pending, async {
-            let config = shared
+    .authorize_once(shared, async {
+        let config = shared
+            .source
+            .ring_config(ring)
+            .await?
+            .ok_or(AuthorityTransferError::NotListWriter)?;
+        let writes = config.roles().policy == writer
+            || shared
                 .source
-                .ring_config(ring)
+                .salted_list_writers(ring)
                 .await?
-                .ok_or(AuthorityTransferError::NotListWriter)?;
-            let writes = config.roles().policy == writer
-                || shared
-                    .source
-                    .salted_list_writers(ring)
-                    .await?
-                    .contains(&writer);
-            if !writes {
-                return Err(AuthorityTransferError::NotListWriter.into());
-            }
-            if config.auditor_pubkey != service.auditor_pubkey() {
-                return Err(AuthorityTransferError::ForeignAuditor.into());
-            }
-            Ok::<_, RingRelayError>(config)
-        })
-        .await?;
+                .contains(&writer);
+        if !writes {
+            return Err(AuthorityTransferError::NotListWriter.into());
+        }
+        require_served_auditor(&config, &service)?;
+        Ok(config)
+    })
+    .await?;
     let list_salt = service.enrolled_list_salt(&owner.to_bytes()).await?;
     let ring_salt = match (list_salt.is_some(), *config.ring_list_tag() == [0; 32]) {
         (true, true) => None,
@@ -328,9 +354,9 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
     let (ring, delegate) = (request.ring.0, request.delegate.0);
     let transfer = &request.transfer;
     let service = shared.service(Some(ring))?;
-    let now = shared.clock.now()?;
     // 1. The named key signed the transfer for the service and ring.
-    let nonce = WalletCheck {
+    let pending = WalletAuthorization {
+        ring,
         wallet: delegate,
         signature: &request.signature,
         timestamp: request.timestamp,
@@ -340,9 +366,8 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
             delegate,
             transfer: transfer.clone(),
         },
-        now,
     }
-    .decide()?;
+    .verify_nonce(shared)?;
     let tx_viewing_key = request
         .tx_viewing_key
         .key()
@@ -353,11 +378,6 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
     let stored = relay.stored(&relay_id).await?;
     // 2. The config names the key its delegate and the auditor key held here, any other key is
     //    the live permanent delegate of the one mint every leg names.
-    let pending = PendingNonce {
-        ring,
-        nonce,
-        timestamp: request.timestamp,
-    };
     let authorize = async {
         let config = shared
             .source
@@ -373,9 +393,7 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
             }
             Some(mint)
         };
-        if config.auditor_pubkey != service.auditor_pubkey() {
-            return Err(AuthorityTransferError::ForeignAuditor.into());
-        }
+        require_served_auditor(&config, &service)?;
         transfer
             .check_ring_outputs()
             .map_err(crate::relay::RelayError::proof)?;
@@ -450,15 +468,15 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
         let resolved = ResolvedSource::resolve(address, &enrollment).await?;
         shared
             .store(ring)
-            .visit_spendable_notes(
-                SpendableNotes {
+            .visit_spendable_utxos(
+                SpendableUtxos {
                     ring,
                     owner_key,
                     nullifier_key: resolved.nullifier_key(),
                     mints: &mints,
                     held: &unheld,
                 },
-                |note| candidates.observe(&note),
+                |utxo| candidates.observe(&utxo),
             )
             .await?;
         resolved_sources.push(DelegateSourceScan {
@@ -474,16 +492,16 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
     let mut sources = Vec::with_capacity(resolved_sources.len());
     for source in resolved_sources {
         let owner = PublicKey::from_ed25519(&source.owner_key);
-        let notes: Vec<WalletUtxo> = selected
-            .extract_if(.., |note| {
-                note.utxo.owner == owner && note.nullifier_pubkey == source.address.nullifier_pubkey
+        let utxos: Vec<WalletUtxo> = selected
+            .extract_if(.., |utxo| {
+                utxo.utxo.owner == owner && utxo.nullifier_pubkey == source.address.nullifier_pubkey
             })
             .collect();
-        allowed.admit(&source.resolved, &notes)?;
-        sources.push(SealedSource {
+        allowed.admit(&source.resolved, &utxos)?;
+        sources.push(EncryptedSource {
             address: source.address,
             nullifier_key: source.resolved.into_nullifier_key(),
-            notes,
+            utxos,
         });
     }
     if !selected.is_empty() {
@@ -492,7 +510,7 @@ pub async fn prepare_authority_transfer<S: TransactionSource>(
     let step = relay
         .prepare_delegated(
             relay_id,
-            DelegateSeal {
+            EncryptedDelegate {
                 ring,
                 delegate,
                 sources: &sources,
@@ -545,11 +563,11 @@ impl MintSourceRecords<'_> {
             RingRail::of(InstructionTag::AuthorityTransfer, self.mode).map_err(|_| refused)?;
         let parsed = RingTransactData::parse(bytes, rail).map_err(|_| refused)?;
         let nullifiers = parsed.data().nullifiers;
-        let notes = store.notes_of_nullifiers(nullifiers).await?;
+        let utxos = store.utxos_by_nullifiers(nullifiers).await?;
         let input_openings = nullifiers
             .iter()
-            .filter_map(|nullifier| notes.get(nullifier))
-            .map(|(_, note)| self.opening(&note.utxo))
+            .filter_map(|nullifier| utxos.get(nullifier))
+            .map(|(_, stored)| self.opening(&stored.utxo))
             .collect::<Result<Vec<_>, _>>()?;
         if input_openings.is_empty() {
             return Err(refused.into());
@@ -563,10 +581,10 @@ impl MintSourceRecords<'_> {
 
     fn opening(
         &self,
-        note: &zolana_ring_client::KnownUtxo,
+        utxo: &zolana_ring_client::KnownUtxo,
     ) -> Result<MintInputOpening, AuthorityTransferError> {
         let refused = AuthorityTransferError::SourceNote;
-        let zolana_ring_client::UtxoOwner::Keyed { nullifier_pk } = note.owner else {
+        let zolana_ring_client::UtxoOwner::Keyed { nullifier_pk } = utxo.owner else {
             return Err(refused);
         };
         let source_index = self
@@ -579,18 +597,18 @@ impl MintSourceRecords<'_> {
                     && source
                         .0
                         .solana_address()
-                        .is_ok_and(|owner| owner.to_bytes() == note.owner_key)
+                        .is_ok_and(|owner| owner.to_bytes() == utxo.owner_key)
             })
             .ok_or(refused)?;
-        if note.mint != Some(self.mint) || note.data_hash != Some([0; 32]) {
+        if utxo.mint != Some(self.mint) || utxo.data_hash != Some([0; 32]) {
             return Err(refused);
         }
-        let ring_data_hash = note.ring_data_hash.ok_or(refused)?;
+        let ring_data_hash = utxo.ring_data_hash.ok_or(refused)?;
         Ok(MintInputOpening {
             source_index: u16::try_from(source_index).map_err(|_| refused)?,
-            tree_id: note.tree_id,
-            amount: note.amount,
-            blinding: Hash(note.blinding),
+            tree_id: utxo.tree_id,
+            amount: utxo.amount,
+            blinding: Hash(utxo.blinding),
             ring_data_hash: (ring_data_hash != [0; 32]).then_some(Hash(ring_data_hash)),
         })
     }
@@ -624,20 +642,22 @@ mod tests {
             MINT, RING,
         },
         relay::{RelayParts, RelayPayload},
-        relay_prover::{DelegateSeal, ProvenRelay, RelayParties, RelayProofRequest, RelayProver},
+        relay_prover::{
+            EncryptedDelegate, ProvenRelay, RelayParties, RelayProofRequest, RelayProver,
+        },
         relay_reservations::RelayReservations,
     };
 
     #[derive(Default)]
-    struct SealingProver {
-        sealed: Mutex<Vec<Sealed>>,
+    struct EncryptingProver {
+        encrypted: Mutex<Vec<EncryptedTransfer>>,
         proven: Mutex<Vec<(Address, [u8; 31])>>,
         frame: Mutex<Option<Vec<u8>>>,
-        /// An input the sealer adds at a position among the sources' notes.
+        /// An input the encryptor adds at a position among the sources' UTXOs.
         inserted: Mutex<Option<(usize, SppProofInputUtxo)>>,
     }
 
-    struct Sealed {
+    struct EncryptedTransfer {
         delegate: Address,
         /// One per source, in the request's order.
         secrets: Vec<[u8; 31]>,
@@ -679,7 +699,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl RelayProver for SealingProver {
+    impl RelayProver for EncryptingProver {
         async fn prove(
             &self,
             request: RelayProofRequest<'_>,
@@ -721,44 +741,47 @@ mod tests {
             })
         }
 
-        async fn seal_delegate(
+        async fn encrypt_delegate(
             &self,
-            seal: DelegateSeal<'_>,
+            delegate: EncryptedDelegate<'_>,
             _parties: RelayParties,
         ) -> Result<RelayProofInputs, RingRelayError> {
-            self.sealed.lock().expect("sealed").push(Sealed {
-                delegate: seal.delegate,
-                payments: seal.payments.clone(),
-                exits: seal.exits.clone(),
-                withdrawals: seal.withdrawals.clone(),
-                secrets: seal
-                    .sources
-                    .iter()
-                    .map(|source| *source.nullifier_key.secret())
-                    .collect(),
-                nullifiers: seal
-                    .sources
-                    .iter()
-                    .flat_map(|source| source.notes.iter().map(|note| note.nullifier))
-                    .collect(),
-            });
-            let mut inputs: Vec<SppProofInputUtxo> = seal
+            self.encrypted
+                .lock()
+                .expect("encrypted")
+                .push(EncryptedTransfer {
+                    delegate: delegate.delegate,
+                    payments: delegate.payments.clone(),
+                    exits: delegate.exits.clone(),
+                    withdrawals: delegate.withdrawals.clone(),
+                    secrets: delegate
+                        .sources
+                        .iter()
+                        .map(|source| *source.nullifier_key.secret())
+                        .collect(),
+                    nullifiers: delegate
+                        .sources
+                        .iter()
+                        .flat_map(|source| source.utxos.iter().map(|utxo| utxo.nullifier))
+                        .collect(),
+                });
+            let mut inputs: Vec<SppProofInputUtxo> = delegate
                 .sources
                 .iter()
-                .flat_map(|source| source.notes.iter().map(SppProofInputUtxo::from))
+                .flat_map(|source| source.utxos.iter().map(SppProofInputUtxo::from))
                 .collect();
             if let Some((position, input)) = self.inserted.lock().expect("inserted").take() {
                 inputs.insert(position, input);
             }
-            let tx_viewing_key = seal.tx_viewing_key;
+            let tx_viewing_key = delegate.tx_viewing_key;
             Ok(RelayProofInputs {
                 rail: RelayRail::Delegate {
-                    delegate: seal.delegate,
+                    delegate: delegate.delegate,
                     plan: None,
                 },
-                ring_program_id: seal.ring,
-                sender: seal.sources[0].address,
-                nullifier_key: seal.sources[0].nullifier_key.clone(),
+                ring_program_id: delegate.ring,
+                sender: delegate.sources[0].address,
+                nullifier_key: delegate.sources[0].nullifier_key.clone(),
                 co_owners: Vec::new(),
                 approval_blinder: None,
                 external_data: ExternalData::new(
@@ -780,8 +803,8 @@ mod tests {
         }
     }
 
-    async fn served(delegate: Address) -> (Fixture, Arc<SealingProver>) {
-        let prover = Arc::new(SealingProver::default());
+    async fn served(delegate: Address) -> (Fixture, Arc<EncryptingProver>) {
+        let prover = Arc::new(EncryptingProver::default());
         let relay = RelayParts {
             store: Store::in_memory().await.expect("store"),
             prover: prover.clone(),
@@ -846,7 +869,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let escrowed = fixture.escrow_notes(&wallet, 2).await;
+        let escrowed = fixture.escrow_utxos(&wallet, 2).await;
         let mut transfer = request(&fixture, &delegate, address(&wallet, &escrowed)).transfer;
         transfer.payments[0].amount = 3;
         let bootstrap = transfer.payments[0].recipient.0.viewing_pubkey.u();
@@ -895,11 +918,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(prover.sealed.lock().unwrap().is_empty());
+        assert!(prover.encrypted.lock().unwrap().is_empty());
         prepare_authority_transfer(&fixture.shared, fixture.relay.as_ref(), &signed)
             .await
             .unwrap();
-        let sealed = prover.sealed.lock().unwrap();
+        let sealed = prover.encrypted.lock().unwrap();
         assert_eq!(
             sealed[0].payments,
             transfer
@@ -924,7 +947,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let key = fixture.escrow_notes(&wallet, 100).await;
+        let key = fixture.escrow_utxos(&wallet, 100).await;
         prepare_authority_transfer(
             &fixture.shared,
             fixture.relay.as_ref(),
@@ -932,7 +955,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let sealed = prover.sealed.lock().unwrap();
+        let sealed = prover.encrypted.lock().unwrap();
         assert_eq!(sealed[0].nullifiers.len(), 2);
     }
 
@@ -941,7 +964,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let escrowed = fixture.escrow_notes(&wallet, 2).await;
+        let escrowed = fixture.escrow_utxos(&wallet, 2).await;
 
         let step = prepare_authority_transfer(
             &fixture.shared,
@@ -956,7 +979,7 @@ mod tests {
         };
         let message: VersionedMessage = wincode::deserialize(&message.0).expect("message");
         assert!(message.static_account_keys().contains(&delegate.pubkey()));
-        let [sealed] = std::mem::take(&mut *prover.sealed.lock().expect("sealed"))
+        let [sealed] = std::mem::take(&mut *prover.encrypted.lock().expect("sealed"))
             .try_into()
             .unwrap_or_else(|_| panic!("one seal"));
         assert_eq!(
@@ -990,7 +1013,7 @@ mod tests {
         .await
         .expect("prepared transfer");
 
-        let [sealed] = std::mem::take(&mut *prover.sealed.lock().expect("sealed"))
+        let [sealed] = std::mem::take(&mut *prover.encrypted.lock().expect("sealed"))
             .try_into()
             .unwrap_or_else(|_| panic!("one seal"));
         assert_eq!(sealed.secrets, [*own.secret(), *other.secret()]);
@@ -1011,7 +1034,7 @@ mod tests {
     #[tokio::test]
     async fn a_delegate_frame_reserves_under_the_delegate_alone() {
         let delegate = Keypair::new_from_array([21; 32]);
-        let prover = Arc::new(SealingProver::default());
+        let prover = Arc::new(EncryptingProver::default());
         let chain = Arc::new(ScriptedChain::default());
         *chain.outcome.lock().expect("outcome") =
             Some(ring_service_core::landing::ChainOutcome::Confirmed { slot: 1 });
@@ -1024,7 +1047,7 @@ mod tests {
         };
         let fixture = Fixture::serving(Some(delegate.pubkey()), Some(relay)).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let escrowed = fixture.escrow_notes(&wallet, 2).await;
+        let escrowed = fixture.escrow_utxos(&wallet, 2).await;
         let reservations = RelayReservations::new(store.connection());
 
         let stranger = Keypair::new_from_array([22; 32]);
@@ -1081,7 +1104,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, _prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let escrowed = fixture.escrow_notes(&wallet, 2).await;
+        let escrowed = fixture.escrow_utxos(&wallet, 2).await;
         let read = delegate_notes(
             &fixture.shared,
             &notes_request(&fixture, &delegate, wallet.pubkey()),
@@ -1107,7 +1130,7 @@ mod tests {
         let (fixture, prover) = served(Keypair::new_from_array([21; 32]).pubkey()).await;
         let issuer = mint_delegate();
         let wallet = Keypair::new_from_array([11; 32]);
-        let source = address(&wallet, &fixture.escrow_notes(&wallet, 2).await);
+        let source = address(&wallet, &fixture.escrow_utxos(&wallet, 2).await);
         let refused =
             |error: RingRelayError| assert_eq!(ErrorObjectOwned::from(error).code(), -32220);
         let own = request(&fixture, &issuer, source);
@@ -1159,7 +1182,7 @@ mod tests {
             .await
             .expect_err("a secret links every mint of the owner"),
         );
-        assert!(prover.sealed.lock().unwrap().is_empty());
+        assert!(prover.encrypted.lock().unwrap().is_empty());
         let step = prepare_authority_transfer(&fixture.shared, fixture.relay.as_ref(), &own)
             .await
             .unwrap();
@@ -1182,7 +1205,10 @@ mod tests {
                 .await
                 .expect_err("revoked mint delegate"),
         );
-        assert_eq!(prover.sealed.lock().unwrap()[0].delegate, issuer.pubkey());
+        assert_eq!(
+            prover.encrypted.lock().unwrap()[0].delegate,
+            issuer.pubkey()
+        );
     }
 
     fn salt_request(fixture: &Fixture, signer: &Keypair, owner: Address) -> GetListSaltRequest {
@@ -1289,7 +1315,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, _prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_notes(&wallet, 2).await;
+        fixture.escrow_utxos(&wallet, 2).await;
         let impostor = Keypair::new_from_array([22; 32]);
         let refused = notes_request(&fixture, &impostor, wallet.pubkey());
         assert!(delegate_notes(&fixture.shared, &refused).await.is_err());
@@ -1322,7 +1348,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, _prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let escrowed = fixture.escrow_notes(&wallet, 2).await;
+        let escrowed = fixture.escrow_utxos(&wallet, 2).await;
         let stranger = Keypair::new_from_array([22; 32]);
         let refused = request(&fixture, &stranger, address(&wallet, &escrowed));
         assert!(
@@ -1372,7 +1398,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let escrowed = fixture.escrow_notes(&wallet, 2).await;
+        let escrowed = fixture.escrow_utxos(&wallet, 2).await;
         let mut victim = SppProofInputUtxo::dummy(0).expect("dummy");
         victim.utxo.owner = PublicKey::from_ed25519(&[12; 32]);
         victim.nullifier = [12; 32];
@@ -1396,7 +1422,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let escrowed = fixture.escrow_notes(&wallet, 2).await;
+        let escrowed = fixture.escrow_utxos(&wallet, 2).await;
         let address_input =
             SppProofInputUtxo::new_address(PublicKey::from_ed25519(&[4; 32]), [5; 32], 0)
                 .expect("address input");
@@ -1419,7 +1445,7 @@ mod tests {
         let delegate = Keypair::new_from_array([21; 32]);
         let (fixture, prover) = served(delegate.pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let escrowed = fixture.escrow_notes(&wallet, 2).await;
+        let escrowed = fixture.escrow_utxos(&wallet, 2).await;
         let impostor = Keypair::new_from_array([22; 32]);
 
         let refused = prepare_authority_transfer(
@@ -1431,6 +1457,6 @@ mod tests {
         .expect_err("a key other than the delegate is refused");
 
         assert_eq!(ErrorObjectOwned::from(refused).code(), -32220);
-        assert!(prover.sealed.lock().expect("sealed").is_empty());
+        assert!(prover.encrypted.lock().expect("sealed").is_empty());
     }
 }

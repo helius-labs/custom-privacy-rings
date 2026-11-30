@@ -16,14 +16,15 @@ use zolana_ring_keys::ring_blinding_seed;
 use zolana_ring_keys::ring_body_output;
 use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::OutputRecord;
-use zolana_ring_keys::RecipientPayload;
+use zolana_ring_keys::RecipientAppData;
 use zolana_ring_keys::RecordKey;
 use zolana_ring_keys::SlotSecret;
 use zolana_ring_transaction::{
-    open_recipient_body, open_reply, record_key, seal_no_reply, seal_reply, AnonymousOutput,
-    AnonymousPlan, AnonymousSlot, BodyForm, OpenedBody, OpenedNote, OpenedRecipientBody,
-    OutputBlindings, PayloadRead, PublishedSlot, RecipientBody, ReplyMetadata, RingAssets,
-    RingDelivery, RingOutputRail, RingRailError as E, ShapedSeal,
+    decrypt_recipient_output, decrypt_sender_memo, encrypt_empty_sender_memo, encrypt_sender_memo,
+    record_key, AnonymousOutput, AnonymousPlan, AnonymousSlot, AppDataRead, BodyForm,
+    DecryptedOutput, DecryptedRecipientOutput, DecryptedUtxo, OutputBlindings, OutputEncryptor,
+    PublishedSlot, RecipientOutput, RingAssets, RingDelivery, RingOutputRail, RingRailError as E,
+    SenderMemo,
 };
 
 const RING: Address = Address::new_from_array([42; 32]);
@@ -146,12 +147,12 @@ fn try_decrypt(
     proof: &SppProofInputs,
     slot: &PublishedSlot<'_>,
     position: u32,
-) -> Option<OpenedRecipientBody> {
+) -> Option<DecryptedRecipientOutput> {
     let SlotBody::Recipient(body) = slot.body else {
         panic!("recipient slot expected")
     };
-    let form = BodyForm::of(&proof.output_utxos).unwrap().records;
-    open_recipient_body(body, &delivered_secret(reader, proof, rail, position), form).ok()
+    let form = BodyForm::from_outputs(&proof.output_utxos).unwrap().records;
+    decrypt_recipient_output(body, &delivered_secret(reader, proof, rail, position), form).ok()
 }
 
 fn decrypt(
@@ -160,13 +161,13 @@ fn decrypt(
     proof: &SppProofInputs,
     slot: &PublishedSlot<'_>,
     position: u32,
-) -> OpenedRecipientBody {
+) -> DecryptedRecipientOutput {
     try_decrypt(reader, rail, proof, slot, position).unwrap()
 }
 
-fn payload(body: &OpenedRecipientBody) -> RecipientPayload {
+fn payload(body: &DecryptedRecipientOutput) -> RecipientAppData {
     match &body.payload {
-        PayloadRead::Opened(payload) => payload.clone(),
+        AppDataRead::Opened(payload) => payload.clone(),
         other => panic!("an opened payload, got {other:?}"),
     }
 }
@@ -198,15 +199,15 @@ fn change_at(
     );
     note(
         reader(&address(sender), assets, proof, slot)
-            .open_body(&body)
+            .decrypt_output(&body)
             .unwrap(),
     )
 }
 
 /// The note a body opens to, panicking on a miss or an unknown mint.
-fn note(opened: Option<OpenedBody>) -> Utxo {
+fn note(opened: Option<DecryptedOutput>) -> Utxo {
     match opened {
-        Some(OpenedBody::Note(opened)) => opened.utxo,
+        Some(DecryptedOutput::Note(opened)) => opened.utxo,
         other => panic!("a note expected, got {other:?}"),
     }
 }
@@ -260,7 +261,7 @@ fn pay(sender: &ShieldedKeypair, output: SppProofOutputUtxo, delivery: RingDeliv
 }
 
 impl PaidFrame {
-    fn body(&self, sender: &ShieldedKeypair, reader: &ViewingKey) -> OpenedRecipientBody {
+    fn body(&self, sender: &ShieldedKeypair, reader: &ViewingKey) -> DecryptedRecipientOutput {
         let published = self
             .rail
             .published_slots(&self.proof, &address(sender))
@@ -325,7 +326,7 @@ fn a_delivered_output_opens_only_for_the_key_its_owner_tag_names() {
     let body = decrypt(&receiver.viewing_key, &rail, &proof, &published[1], 1);
     let opened = note(
         reader(&recipient, &assets, &proof, 1)
-            .open_body(&body)
+            .decrypt_output(&body)
             .unwrap(),
     );
     assert_eq!(
@@ -336,7 +337,7 @@ fn a_delivered_output_opens_only_for_the_key_its_owner_tag_names() {
     let stranger = try_decrypt(&keypair(3).viewing_key, &rail, &proof, &published[1], 1);
     assert!(stranger
         .and_then(|body| reader(&recipient, &assets, &proof, 1)
-            .open_body(&body)
+            .decrypt_output(&body)
             .unwrap())
         .is_none());
 }
@@ -354,7 +355,7 @@ fn a_published_slot_and_its_opened_note_print_no_blinding() {
     let body = decrypt(&receiver.viewing_key, &rail, &proof, &published[1], 1);
     let assets = RingAssets::new([]).unwrap();
     let opened = reader(&recipient, &assets, &proof, 1)
-        .open_body(&body)
+        .decrypt_output(&body)
         .unwrap();
     assert!(opened.is_some());
     let blinding = proof.output_utxos[1].blinding;
@@ -424,7 +425,7 @@ fn a_delivered_transfer_leads_with_its_change_the_spl_ahead_of_the_sol() {
     let body = decrypt(&receiver.viewing_key, &rail, &proof, &published[2], 2);
     let paid = note(
         reader(&recipient, &assets, &proof, 2)
-            .open_body(&body)
+            .decrypt_output(&body)
             .unwrap(),
     );
     assert_eq!((paid.asset, paid.amount), (USDC, 4));
@@ -438,7 +439,7 @@ fn a_delivered_transfer_leads_with_its_change_the_spl_ahead_of_the_sol() {
         );
         let kept = note(
             reader(&address(&sender), &assets, &proof, slot)
-                .open_body(&body)
+                .decrypt_output(&body)
                 .unwrap(),
         );
         assert_eq!((kept.asset, kept.amount), change);
@@ -504,7 +505,7 @@ fn an_anonymous_transfer_seals_each_payment_at_its_position() {
     assert_eq!(body.record.mint, Mint::SOL.asset.to_bytes());
     let utxo = note(
         reader(&recipient, &assets, &proof, 1)
-            .open_body(&body)
+            .decrypt_output(&body)
             .unwrap(),
     );
     assert_eq!(
@@ -513,7 +514,7 @@ fn an_anonymous_transfer_seals_each_payment_at_its_position() {
     );
     assert_eq!(
         reader(&recipient, &assets, &proof, 0)
-            .open_body(&body)
+            .decrypt_output(&body)
             .unwrap(),
         None,
         "a body rebuilds only the hash published at its own output"
@@ -522,7 +523,7 @@ fn an_anonymous_transfer_seals_each_payment_at_its_position() {
     assert!(
         stranger
             .and_then(|body| reader(&recipient, &assets, &proof, 1)
-                .open_body(&body)
+                .decrypt_output(&body)
                 .unwrap())
             .is_none(),
         "another viewing key reads other bytes"
@@ -602,12 +603,12 @@ fn a_reader_opens_under_its_own_key_or_the_zero_key_alone() {
     let owner = address(&keypair(2));
     let blinding = [5; 32];
     let assets = RingAssets::new([USDC]).unwrap();
-    let body = |key: RecordKey| OpenedRecipientBody {
+    let body = |key: RecordKey| DecryptedRecipientOutput {
         record: OutputRecord {
             key,
             ..record(&owner, USDC.asset, 9, blinding)
         },
-        payload: PayloadRead::Absent,
+        payload: AppDataRead::Absent,
     };
     let hash_under = |nullifier_pk: &[u8; 32]| {
         Utxo {
@@ -621,7 +622,7 @@ fn a_reader_opens_under_its_own_key_or_the_zero_key_alone() {
         .hash(nullifier_pk, &[0; 32], &[0; 32], TREE)
         .unwrap()
     };
-    let open = |hash: &[u8; 32], body: &OpenedRecipientBody| {
+    let open = |hash: &[u8; 32], body: &DecryptedRecipientOutput| {
         AnonymousOutput {
             owner: &owner,
             assets: &assets,
@@ -629,7 +630,7 @@ fn a_reader_opens_under_its_own_key_or_the_zero_key_alone() {
             tree_id: TREE,
             utxo_hash: hash,
         }
-        .open_body(body)
+        .decrypt_output(body)
         .unwrap()
     };
     for (key, published) in [
@@ -638,7 +639,7 @@ fn a_reader_opens_under_its_own_key_or_the_zero_key_alone() {
     ] {
         assert!(matches!(
             open(&hash_under(&key), &body(published)),
-            Some(OpenedBody::Note(OpenedNote { nullifier_pk, .. })) if nullifier_pk == key
+            Some(DecryptedOutput::Note(DecryptedUtxo { nullifier_pk, .. })) if nullifier_pk == key
         ));
     }
     assert_eq!(
@@ -668,10 +669,10 @@ fn a_reader_opens_under_its_own_key_or_the_zero_key_alone() {
                 delivery.clone(),
             );
             let opened = reader(&owner, &assets, &frame.proof, frame.position)
-                .open_body(&frame.body(&sender, &receiver.viewing_key))
+                .decrypt_output(&frame.body(&sender, &receiver.viewing_key))
                 .unwrap();
             let rebuilt = opened.map(|opened| match opened {
-                OpenedBody::Note(note) => note.nullifier_pk,
+                DecryptedOutput::Note(note) => note.nullifier_pk,
                 other => panic!("a note expected, got {other:?}"),
             });
             assert_eq!(rebuilt, (key != [0x11; 32]).then_some(key));
@@ -692,9 +693,9 @@ fn a_data_note_seals_on_both_rails_and_its_reader_rebuilds_the_commitment() {
         assert_eq!(body.record.ring_data_hash, RING_DATA_HASH);
         assert_eq!(payload(&body).data, APP_DATA);
         let opened = reader(&recipient, &assets, &frame.proof, frame.position)
-            .open_body(&body)
+            .decrypt_output(&body)
             .unwrap();
-        let Some(OpenedBody::Note(opened)) = opened else {
+        let Some(DecryptedOutput::Note(opened)) = opened else {
             panic!("a note expected, got {opened:?}")
         };
         let output = &frame.proof.output_utxos[frame.position];
@@ -720,12 +721,12 @@ fn a_data_note_rebuilds_from_its_record_with_the_payload_dropped() {
         let frame = pay(&sender, data_note(recipient), delivery);
         let body = frame.body(&sender, &receiver.viewing_key);
         let output = reader(&recipient, &assets, &frame.proof, frame.position);
-        let opens = |body: OpenedRecipientBody| output.open_body(&body).unwrap();
-        let dropped = opens(OpenedRecipientBody {
-            payload: PayloadRead::Malformed,
+        let opens = |body: DecryptedRecipientOutput| output.decrypt_output(&body).unwrap();
+        let dropped = opens(DecryptedRecipientOutput {
+            payload: AppDataRead::Malformed,
             ..body.clone()
         });
-        let Some(OpenedBody::Note(note)) = dropped else {
+        let Some(DecryptedOutput::Note(note)) = dropped else {
             panic!("a note expected, got {dropped:?}")
         };
         assert_eq!(note.data_hash, Some(DATA_HASH));
@@ -747,7 +748,7 @@ fn a_data_note_rebuilds_from_its_record_with_the_payload_dropped() {
             },
         ] {
             assert_eq!(
-                opens(OpenedRecipientBody {
+                opens(DecryptedRecipientOutput {
                     record,
                     ..body.clone()
                 }),
@@ -798,9 +799,9 @@ fn a_reader_without_the_frame_opens_every_form_from_the_body() {
                 frame.position as u32,
             );
             let opened = reader(&recipient, &assets, &frame.proof, frame.position)
-                .open(ciphertext, &secret)
+                .decrypt(ciphertext, &secret)
                 .unwrap();
-            let Some(OpenedBody::Note(note)) = opened else {
+            let Some(DecryptedOutput::Note(note)) = opened else {
                 panic!("a note expected, got {opened:?}")
             };
             let sealed = &frame.proof.output_utxos[frame.position];
@@ -819,7 +820,7 @@ fn an_exit_under_a_ring_data_hash_is_refused() {
         ..SppProofOutputUtxo::new(Mint::SOL, 3, address(&keypair(2))).unwrap()
     };
     assert!(matches!(
-        BodyForm::of(std::slice::from_ref(&exit)),
+        BodyForm::from_outputs(std::slice::from_ref(&exit)),
         Err(E::ExitRingData { slot_index: 0 })
     ));
     let sender = keypair(1);
@@ -854,14 +855,14 @@ fn a_rebuilt_body_of_an_unregistered_mint_names_the_mint() {
         tree_id: TREE,
         utxo_hash: &hash,
     }
-    .open_body(&OpenedRecipientBody {
+    .decrypt_output(&DecryptedRecipientOutput {
         record: record(&owner, mint, 9, [5; 32]),
-        payload: PayloadRead::Absent,
+        payload: AppDataRead::Absent,
     })
     .unwrap();
     assert!(matches!(
         opened,
-        Some(OpenedBody::UnknownMint(OpenedNote { utxo, .. })) if utxo.asset.asset == mint && utxo.amount == 9
+        Some(DecryptedOutput::UnknownMint(DecryptedUtxo { utxo, .. })) if utxo.asset.asset == mint && utxo.amount == 9
     ));
 }
 
@@ -875,7 +876,7 @@ fn a_dummy_publishes_a_random_tag_and_a_recipient_length_body() {
         tx_key.clone(),
         AnonymousPlan::new().with_payment(payment(&recipient)),
     );
-    let proof = ShapedSeal {
+    let proof = OutputEncryptor {
         rail: &rail,
         shape: Shape::IN1_OUT4,
         sender: &address(&sender),
@@ -1016,7 +1017,7 @@ fn compact_padding_omits_a_suffix_and_keeps_every_index() {
         tx_key,
         AnonymousPlan::new().with_payment(payment(&recipient)),
     );
-    let proof = ShapedSeal {
+    let proof = OutputEncryptor {
         rail: &rail,
         shape: Shape::IN1_OUT4,
         sender: &address(&sender),
@@ -1031,7 +1032,7 @@ fn compact_padding_omits_a_suffix_and_keeps_every_index() {
     assert_eq!(body.record.blinding, proof.output_utxos[1].blinding);
     let assets = RingAssets::new([]).unwrap();
     assert!(reader(&recipient, &assets, &proof, 1)
-        .open_body(&body)
+        .decrypt_output(&body)
         .unwrap()
         .is_some());
 }
@@ -1050,7 +1051,7 @@ fn both_rails_refuse_a_published_note_after_compact_padding() {
             AnonymousPlan::new().with_payment(recipient.viewing_pubkey),
         ),
     ] {
-        let result = ShapedSeal {
+        let result = OutputEncryptor {
             rail: &rail,
             shape: Shape::IN1_OUT4,
             sender: &address(&owner),
@@ -1073,7 +1074,7 @@ fn both_rails_refuse_a_sender_note_declared_after_compact_padding() {
     tx.add_empty_output_utxo().unwrap();
     tx.transfer_sol(&sender, 10).unwrap();
     for rail in [delivered(key.clone()), anonymous(key, AnonymousPlan::new())] {
-        let result = ShapedSeal {
+        let result = OutputEncryptor {
             rail: &rail,
             shape: Shape::IN1_OUT4,
             sender: &sender,
@@ -1122,7 +1123,7 @@ fn moving_change_keeps_dummy_tags_at_their_sealing_positions() {
     tx.transfer_sol(&address(&keypair(2)), 3).unwrap();
     tx.add_empty_output_utxo().unwrap();
     let rail = delivered(tx_key);
-    let proof = ShapedSeal {
+    let proof = OutputEncryptor {
         rail: &rail,
         shape: Shape::IN1_OUT4,
         sender: &address(&owner),
@@ -1153,7 +1154,7 @@ fn a_delivered_rail_omits_compact_padding_from_the_frame() {
         .with_blinding_seed(rail.blinding_seed().unwrap())
         .unwrap();
     tx.transfer_sol(&recipient, 3).unwrap();
-    let proof = ShapedSeal {
+    let proof = OutputEncryptor {
         rail: &rail,
         shape: Shape::IN1_OUT4,
         sender: &address(&sender),
@@ -1169,8 +1170,8 @@ fn a_delivered_rail_omits_compact_padding_from_the_frame() {
     );
 }
 
-fn reply_of(sender: &ShieldedAddress) -> ReplyMetadata {
-    ReplyMetadata {
+fn sender_memo_for(sender: &ShieldedAddress) -> SenderMemo {
+    SenderMemo {
         viewing_key: sender.viewing_pubkey,
         owner_key: sender.signing_pubkey.as_ed25519().unwrap(),
         nullifier_pk: sender.nullifier_pubkey,
@@ -1208,10 +1209,10 @@ fn a_reply_frame_gives_every_body_one_length() {
         tx_key,
         AnonymousPlan::new()
             .with_payment(payment(&recipient))
-            .with_reply(reply_of(&address(&sender)))
+            .with_sender_memo(sender_memo_for(&address(&sender)))
             .with_payment(payment(&other)),
     );
-    let proof = ShapedSeal {
+    let proof = OutputEncryptor {
         rail: &rail,
         shape: Shape::IN1_OUT4,
         sender: &address(&sender),
@@ -1226,15 +1227,17 @@ fn a_reply_frame_gives_every_body_one_length() {
     for (slot, owner) in [(0u32, &sender), (2, &unanswered)] {
         let secret = delivered_secret(&owner.viewing_key, &proof, &rail, slot);
         let reply = &published[slot as usize].reply;
-        let empty = seal_no_reply(MIN_REPLY_LEN, &secret).unwrap();
+        let empty = encrypt_empty_sender_memo(MIN_REPLY_LEN, &secret).unwrap();
         assert_eq!(*reply, empty.as_slice());
-        assert!(open_reply(reply, &secret).unwrap().is_none());
+        assert!(decrypt_sender_memo(reply, &secret).unwrap().is_none());
     }
     let data = proof.external_data.outputs[1].data.as_ref().unwrap();
     let (_, reply) = ring_body_output(data).unwrap();
     let secret = delivered_secret(&receiver.viewing_key, &proof, &rail, 1);
-    let claim = open_reply(reply, &secret).unwrap().expect("a reply opens");
-    assert_eq!(claim.claimed(), &reply_of(&address(&sender)));
+    let claim = decrypt_sender_memo(reply, &secret)
+        .unwrap()
+        .expect("a reply opens");
+    assert_eq!(claim.claimed(), &sender_memo_for(&address(&sender)));
 }
 
 #[test]
@@ -1242,28 +1245,29 @@ fn a_reply_longer_than_its_length_is_refused_and_padding_is_checked() {
     let sender = address(&keypair(1));
     let secret = SlotSecret::new([3; 32]).unwrap();
     assert!(matches!(
-        seal_reply(&reply_of(&sender), MIN_REPLY_LEN - 1, &secret),
+        encrypt_sender_memo(&sender_memo_for(&sender), MIN_REPLY_LEN - 1, &secret),
         Err(E::ReplyMetadataLength { .. })
     ));
-    let sealed = seal_reply(&reply_of(&sender), MIN_REPLY_LEN + 8, &secret).unwrap();
-    assert!(open_reply(&sealed, &secret).unwrap().is_some());
+    let sealed =
+        encrypt_sender_memo(&sender_memo_for(&sender), MIN_REPLY_LEN + 8, &secret).unwrap();
+    assert!(decrypt_sender_memo(&sealed, &secret).unwrap().is_some());
     let mut tampered = sealed;
     *tampered.last_mut().unwrap() ^= 1;
-    assert!(open_reply(&tampered, &secret).unwrap().is_none());
+    assert!(decrypt_sender_memo(&tampered, &secret).unwrap().is_none());
 }
 
 #[test]
-fn a_reply_of_a_zero_or_non_canonical_viewing_key_opens_nothing() {
-    let reply = reply_of(&address(&keypair(1)));
+fn a_sender_memo_for_a_zero_or_non_canonical_viewing_key_opens_nothing() {
+    let reply = sender_memo_for(&address(&keypair(1)));
     let secret = SlotSecret::new([3; 32]).unwrap();
-    let sealed = seal_reply(&reply, MIN_REPLY_LEN, &secret).unwrap();
+    let sealed = encrypt_sender_memo(&reply, MIN_REPLY_LEN, &secret).unwrap();
     let held = reply.viewing_key.u();
     let claimed = |viewing_u: [u8; 32]| {
         let mut forged = sealed.clone();
         for (byte, (held, claimed)) in forged.iter_mut().zip(held.iter().zip(viewing_u)) {
             *byte ^= held ^ claimed;
         }
-        open_reply(&forged, &secret).unwrap()
+        decrypt_sender_memo(&forged, &secret).unwrap()
     };
     assert!(claimed(held).is_some());
     assert!(claimed([0; 32]).is_none());
@@ -1278,15 +1282,15 @@ fn a_reply_of_a_zero_or_non_canonical_viewing_key_opens_nothing() {
 fn a_body_and_a_reply_under_one_secret_read_different_keystreams() {
     let sender = address(&keypair(1));
     let secret = SlotSecret::new([3; 32]).unwrap();
-    let body = RecipientBody {
+    let body = RecipientOutput {
         record: &OutputRecord::default(),
         form: RecordForm::default(),
         payload: None,
     }
-    .seal(&secret)
+    .encrypt(&secret)
     .unwrap();
-    let reply = seal_reply(&reply_of(&sender), MIN_REPLY_LEN, &secret).unwrap();
-    let head = reply_of(&sender);
+    let reply = encrypt_sender_memo(&sender_memo_for(&sender), MIN_REPLY_LEN, &secret).unwrap();
+    let head = sender_memo_for(&sender);
     let keystream = |index: usize, plain: u8| reply[index] ^ plain;
     assert_ne!(
         (0..32)
@@ -1395,7 +1399,7 @@ fn a_dataless_delivered_slot_takes_the_plain_body_length() {
         .with_blinding_seed(rail.blinding_seed().unwrap())
         .unwrap();
     tx.transfer_sol(&recipient, 3).unwrap();
-    let proof = ShapedSeal {
+    let proof = OutputEncryptor {
         rail: &rail,
         shape: Shape::IN1_OUT4,
         sender: &address(&sender),
@@ -1493,13 +1497,13 @@ fn a_body_with_data_under_a_zero_hash_opens_without_the_data() {
         tree_id: TREE,
         utxo_hash: &hash,
     };
-    let body = OpenedRecipientBody {
+    let body = DecryptedRecipientOutput {
         record: record(&owner_address, Mint::SOL.asset, 5, [7; 32]),
-        payload: PayloadRead::Opened(RecipientPayload {
+        payload: AppDataRead::Opened(RecipientAppData {
             data: b"unbound".to_vec(),
         }),
     };
-    assert_eq!(note(output.open_body(&body).unwrap()), utxo);
+    assert_eq!(note(output.decrypt_output(&body).unwrap()), utxo);
 }
 
 #[test]
@@ -1551,7 +1555,7 @@ fn data_padding_hides_real_ring_body_lengths_on_both_rails() {
             .add_output_utxo(data_note(address(&receiver)))
             .unwrap();
         let rail = RingOutputRail::new(tx_key, auditor(), delivery);
-        let proof = ShapedSeal {
+        let proof = OutputEncryptor {
             rail: &rail,
             shape: Shape::new(1, 8),
             sender: &address(&sender),

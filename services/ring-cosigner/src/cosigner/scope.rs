@@ -15,7 +15,7 @@ pub(crate) struct SignerScope {
     pub approved_transfer: Option<ApprovedTransfer>,
 }
 
-/// Only `SignerScope::admit` builds one.
+/// Only `SignerScope::check_allowed` builds one.
 #[must_use]
 pub(crate) struct ScopedMessage {
     ring: Address,
@@ -39,7 +39,7 @@ enum CoSigned {
 
 impl SignerScope {
     /// The signature covers every instruction, the key signs read-only in one co-signer slot or one approval alone.
-    pub fn admit(self, message: VersionedMessage) -> Result<ScopedMessage, CoSignError> {
+    pub fn check_allowed(self, message: VersionedMessage) -> Result<ScopedMessage, CoSignError> {
         let VersionedMessage::V1(_) = message else {
             return Err(CoSignError::MessageScope);
         };
@@ -65,14 +65,14 @@ impl SignerScope {
             record: place(ring.co_signer_pda(&self.signer)),
             signer,
         };
-        let names = |instruction: &&CompiledInstruction| {
+        let references_signer = |instruction: &&CompiledInstruction| {
             usize::from(instruction.program_id_index) == signer
                 || instruction
                     .accounts
                     .iter()
                     .any(|account| usize::from(*account) == signer)
         };
-        let mut naming = message.instructions().iter().filter(names);
+        let mut naming = message.instructions().iter().filter(references_signer);
         let co_signed = match (naming.next(), naming.next()) {
             (Some(instruction), None)
                 if keys.get(usize::from(instruction.program_id_index)) == Some(&self.ring) =>
@@ -261,7 +261,7 @@ mod tests {
             signer: SIGNER,
             approved_transfer,
         }
-        .admit(message)
+        .check_allowed(message)
         .is_ok()
     }
 
@@ -414,7 +414,7 @@ mod tests {
                     signer: SIGNER,
                     approved_transfer: None,
                 }
-                .admit(message)
+                .check_allowed(message)
                 .err(),
                 Some(CoSignError::MessageScope)
             );
@@ -468,7 +468,7 @@ mod tests {
                     signer: SIGNER,
                     approved_transfer: None,
                 }
-                .admit(VersionedMessage::V1(v1))
+                .check_allowed(VersionedMessage::V1(v1))
                 .err(),
                 Some(CoSignError::MessageScope)
             );

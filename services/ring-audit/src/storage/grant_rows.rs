@@ -73,10 +73,10 @@ impl GrantRowKey {
             .ok_or(RingAuditError::InvalidGrantRow)
     }
 
-    fn open(&self, scope: &[u8; 32], sealed: &[u8]) -> Result<GrantRow, RingAuditError> {
+    fn decrypt(&self, scope: &[u8; 32], ciphertext: &[u8]) -> Result<GrantRow, RingAuditError> {
         let bytes = self
             .cipher
-            .open(scope, sealed)
+            .decrypt(scope, ciphertext)
             .map_err(|_| RingAuditError::InvalidGrantRow)?;
         GrantRow::decode(&bytes)
     }
@@ -148,9 +148,9 @@ impl GrantRows {
         let mut granted = false;
         for row in rows {
             let stored = sql::read_bytes(&row, "scope")?;
-            let sealed: Vec<u8> = row.try_get("", "sealed")?;
+            let ciphertext: Vec<u8> = row.try_get("", "sealed")?;
             let queried = GrantRowKey::queried([scope, ring], &stored)?;
-            granted |= self.key.open(&queried, &sealed)?.action == ReaderGrantAction::Grant;
+            granted |= self.key.decrypt(&queried, &ciphertext)?.action == ReaderGrantAction::Grant;
         }
         Ok(granted)
     }
@@ -161,25 +161,25 @@ impl GrantRows {
         grant: ScopedGrant,
     ) -> Result<ReaderGrantAction, RingAuditError> {
         let ScopedGrant { scope, row } = grant;
-        let sealed = self
+        let ciphertext = self
             .key
             .cipher
-            .seal(&scope, &row.encode())
+            .encrypt(&scope, &row.encode())
             .map_err(|_| RingAuditError::InvalidGrantRow)?;
         // The scope lock orders writes with equal signed timestamps.
-        let held = sql::Query::new(
+        let stored = sql::Query::new(
             "INSERT INTO grants(scope, sealed) VALUES($1, $2) ON CONFLICT(scope) DO UPDATE SET sealed=grants.sealed RETURNING sealed",
-            vec![sql::bytes(&scope), sql::bytes(&sealed)],
+            vec![sql::bytes(&scope), sql::bytes(&ciphertext)],
         ).one(tx).await?.ok_or(RingAuditError::InvalidGrantRow)?;
         let current = self
             .key
-            .open(&scope, &held.try_get::<Vec<u8>>("", "sealed")?)?;
+            .decrypt(&scope, &stored.try_get::<Vec<u8>>("", "sealed")?)?;
         if current.timestamp > row.timestamp || current == row {
             return Ok(current.action);
         }
         sql::Query::new(
             "UPDATE grants SET sealed=$1 WHERE scope=$2",
-            vec![sealed.into(), sql::bytes(&scope)],
+            vec![ciphertext.into(), sql::bytes(&scope)],
         )
         .execute(tx)
         .await?;
@@ -201,11 +201,11 @@ impl GrantRows {
         for row in batch {
             let id = sql::read_integer(&row, "id")?;
             let reader = sql::read_bytes::<32>(&row, "reader")?;
-            let sealed: Vec<u8> = row.try_get("", "sealed")?;
+            let ciphertext: Vec<u8> = row.try_get("", "sealed")?;
             let body = self
                 .key
                 .cipher
-                .open(&reader, &sealed)
+                .decrypt(&reader, &ciphertext)
                 .map_err(|_| RingAuditError::InvalidGrantRow)?;
             let (scope, value) = body
                 .split_last_chunk::<ACTION_AND_TIMESTAMP_LEN>()
@@ -236,12 +236,12 @@ mod tests {
     use zolana_ring_client::ReaderKey;
 
     use super::*;
-    use crate::spent_index::NoteSeal;
+    use crate::spent_index::ProjectionCipher;
 
     const SECRET: [u8; 32] = [0x41; 32];
     const RING: Address = Address::new_from_array([8; 32]);
     /// A stored ring-wide grant of `reader(1)` at second 7 under `SECRET`.
-    const SEALED_GRANT: [u8; 69] = [
+    const ENCRYPTED_GRANT: [u8; 69] = [
         99, 17, 137, 154, 200, 43, 165, 11, 161, 109, 15, 108, 93, 215, 26, 145, 73, 131, 167, 0,
         172, 201, 153, 97, 195, 217, 174, 0, 195, 110, 216, 29, 66, 129, 111, 177, 3, 204, 98, 151,
         68, 193, 128, 38, 225, 222, 146, 106, 3, 73, 198, 102, 70, 84, 63, 14, 88, 61, 21, 27, 114,
@@ -275,10 +275,10 @@ mod tests {
         }
     }
 
-    async fn legacy(store: &Store, tag: [u8; 32], sealed: &[u8]) {
+    async fn legacy(store: &Store, tag: [u8; 32], ciphertext: &[u8]) {
         sql::Query::new(
             "INSERT INTO legacy_grants(reader, sealed) VALUES ($1, $2)",
-            vec![sql::bytes(&tag), sql::bytes(sealed)],
+            vec![sql::bytes(&tag), sql::bytes(ciphertext)],
         )
         .execute(store.connection())
         .await
@@ -293,8 +293,8 @@ mod tests {
     async fn a_corrupt_legacy_batch_refuses_startup_and_keeps_its_rows() {
         let store = Store::in_memory().await.expect("store");
         let tag = key().tag(&[&reader(1).to_bytes()]).expect("tag");
-        legacy(&store, tag, &SEALED_GRANT).await;
-        for corrupt in [&SEALED_GRANT[..], &SEALED_GRANT[..11]] {
+        legacy(&store, tag, &ENCRYPTED_GRANT).await;
+        for corrupt in [&ENCRYPTED_GRANT[..], &ENCRYPTED_GRANT[..11]] {
             let other = key().tag(&[&reader(2).to_bytes()]).expect("other reader");
             legacy(&store, other, corrupt).await;
             assert!(matches!(
@@ -345,15 +345,15 @@ mod tests {
             &grant(8).encode(),
         ]
         .concat();
-        let wallet_sealed = key()
+        let wallet_ciphertext = key()
             .cipher
-            .seal(&tag, &wallet_body)
+            .encrypt(&tag, &wallet_body)
             .expect("legacy wallet");
         let page = first.connection().begin().await.expect("transaction");
         for _ in 0..sql::KEYS_PER_STATEMENT {
             sql::Query::new(
                 "INSERT INTO legacy_grants(reader, sealed) VALUES($1, $2)",
-                vec![sql::bytes(&tag), sql::bytes(&SEALED_GRANT)],
+                vec![sql::bytes(&tag), sql::bytes(&ENCRYPTED_GRANT)],
             )
             .execute(&page)
             .await
@@ -364,10 +364,10 @@ mod tests {
         legacy(
             &first,
             tag,
-            &key().cipher.seal(&tag, &later).expect("same timestamp"),
+            &key().cipher.encrypt(&tag, &later).expect("same timestamp"),
         )
         .await;
-        legacy(&first, tag, &wallet_sealed).await;
+        legacy(&first, tag, &wallet_ciphertext).await;
         let (a, b) = tokio::join!(
             GrantRows::open(first.clone(), key()),
             GrantRows::open(second, key())
@@ -451,9 +451,9 @@ mod tests {
             ..query()
         };
         let [queried, foreign] = [query(), other].map(|query| key.scope(query).expect("scope"));
-        let sealed = key
+        let ciphertext = key
             .cipher
-            .seal(&foreign, &grant(7).encode())
+            .encrypt(&foreign, &grant(7).encode())
             .expect("other ring grant");
 
         assert!(matches!(
@@ -461,7 +461,7 @@ mod tests {
             Err(RingAuditError::InvalidGrantRow)
         ));
         let scope = GrantRowKey::queried([queried, foreign], &foreign).expect("queried scope");
-        assert_eq!(key.open(&scope, &sealed).expect("row"), grant(7));
+        assert_eq!(key.decrypt(&scope, &ciphertext).expect("row"), grant(7));
     }
 
     #[test]
@@ -478,14 +478,18 @@ mod tests {
     }
 
     #[test]
-    fn grant_and_note_keys_differ_under_one_secret() {
+    fn grant_and_utxo_keys_differ_under_one_secret() {
         let grants = GrantRowKey::derive(&SECRET).expect("key");
-        let notes = NoteSeal::derive(&X25519Keypair::from_bytes(&SECRET), RING).expect("seal");
+        let cipher =
+            ProjectionCipher::derive(&X25519Keypair::from_bytes(&SECRET), RING).expect("cipher");
         let row_key = [0x22; 32];
-        let sealed = notes.seal(&row_key, b"row").expect("sealed");
+        let ciphertext = cipher.encrypt(&row_key, b"row").expect("encrypted");
         let aad = [RING.as_ref(), &row_key].concat();
 
-        assert_eq!(notes.open(&row_key, &sealed).expect("opens"), b"row");
-        assert!(grants.cipher.open(&aad, &sealed).is_err());
+        assert_eq!(
+            cipher.decrypt(&row_key, &ciphertext).expect("decrypts"),
+            b"row"
+        );
+        assert!(grants.cipher.decrypt(&aad, &ciphertext).is_err());
     }
 }

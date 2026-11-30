@@ -6,6 +6,7 @@ use custom_ring_interface::{
     RING_TRANSACT_RING_CONFIG_INDEX, SOL_ASSET_ADDRESS, TRANSACT_PAYER_INDEX,
 };
 use solana_address::Address;
+use solana_sdk_ids::system_program;
 use spr_hasher::primitives::{hash_bytes, right_align};
 use spr_instruction::instruction::{DepositAsset, MergeRing, RingTransact};
 use spr_interface::{
@@ -16,7 +17,6 @@ use spr_interface::{
     pda, N_PUBLIC_SLOTS, SOL_ASSET_FIELD,
 };
 use spr_transaction::instructions::transact::signed_magnitude_to_field;
-use zolana_ring_client::SYSTEM_PROGRAM_ID;
 
 const PAYER: Address = Address::new_from_array([1; 32]);
 const RING: Address = Address::new_from_array([2; 32]);
@@ -107,7 +107,7 @@ fn merge_accounts_put_the_payer_and_the_ring_config_where_the_ring_reads_them() 
 fn sol_and_the_system_program_keep_their_zero_addresses() {
     assert_eq!(SOL_ASSET_ADDRESS, DepositAsset::Sol.mint().to_bytes());
     assert_eq!(
-        SYSTEM_PROGRAM_ID,
+        system_program::ID,
         solana_address::address!("11111111111111111111111111111111")
     );
 }

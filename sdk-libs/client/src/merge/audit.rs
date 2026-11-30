@@ -22,7 +22,7 @@ use zolana_ring_keys::MergeRecord;
 use zolana_ring_transaction::{published_nullifier_pk, MergeSeed};
 
 use crate::{
-    encryption::{open_merge_record, SealedMergeCiphertexts},
+    encryption::{decrypt_merge_record, EncryptedMergeCiphertexts},
     history::{HistoryCursor, HistoryPosition, HistoryQuery, HistoryStream, PageEnd},
     merge_ledger::{ConfirmedMerge, MergeRecordOutput},
     origin::{ConfirmedEventKind, ConfirmedMergeDisclosure, RingOrigin, TransactionOrigin},
@@ -59,7 +59,7 @@ pub(crate) struct MergeOutput {
 }
 
 #[derive(Default)]
-struct OpenedPage {
+struct DecryptedPage {
     merges: Vec<ConfirmedMerge>,
 }
 
@@ -107,7 +107,7 @@ impl<'a> MergeAudit<'a> {
         for _ in 0..self.max_pages.get() {
             let (response, end) = self.read_history_page(indexer, &mut position).await?;
             let page = self
-                .open_transactions(rows(response), origin, &mut seen)
+                .decrypt_transactions(rows(response), origin, &mut seen)
                 .await?;
             merges.extend(page.merges);
             if let PageEnd::Terminal(_) = end {
@@ -129,7 +129,7 @@ impl<'a> MergeAudit<'a> {
         let context = response.context;
         let mut seen = HashSet::new();
         let page = self
-            .open_transactions(rows(response), origin, &mut seen)
+            .decrypt_transactions(rows(response), origin, &mut seen)
             .await?;
         Ok(MergeAuditPage {
             context,
@@ -167,13 +167,13 @@ impl<'a> MergeAudit<'a> {
         Ok((response, end))
     }
 
-    async fn open_transactions<O: TransactionOrigin>(
+    async fn decrypt_transactions<O: TransactionOrigin>(
         &self,
         transactions: Vec<ShieldedTransaction>,
         origin: &O,
         seen: &mut HashSet<(Signature, u16)>,
-    ) -> Result<OpenedPage, AuditError> {
-        let mut page = OpenedPage::default();
+    ) -> Result<DecryptedPage, AuditError> {
+        let mut page = DecryptedPage::default();
         for mut tx in transactions {
             if tx.ring_program_id != Some(self.ring) {
                 continue;
@@ -212,7 +212,7 @@ pub fn confirmed_merge(
     let Some(disclosure) = &origin.merge_disclosure else {
         return Ok(None);
     };
-    let output = MergeOutput::of(transaction)?;
+    let output = MergeOutput::from_transaction(transaction)?;
     let disclosed = output.disclose(auditor, disclosure, transaction)?;
     Ok(Some(ConfirmedMerge {
         slot: transaction.slot,
@@ -233,7 +233,7 @@ pub(crate) struct RingMergeBody {
 }
 
 impl RingMergeBody {
-    pub(crate) fn of(slot: &OutputSlot) -> Option<Self> {
+    pub(crate) fn from_output_slot(slot: &OutputSlot) -> Option<Self> {
         let (OutputDataEncoding::Encrypted(blob) | OutputDataEncoding::VerifiablyEncrypted(blob)) =
             slot.output_data()?
         else {
@@ -254,13 +254,13 @@ impl RingMergeBody {
 
 impl MergeOutput {
     /// A malformed confirmed field is an audit error.
-    pub(crate) fn of(tx: &ShieldedTransaction) -> Result<Self, AuditError> {
+    pub(crate) fn from_transaction(tx: &ShieldedTransaction) -> Result<Self, AuditError> {
         let [slot] = tx.output_slots.as_slice() else {
             return Err(invalid_merge());
         };
         let first_nullifier = *tx.nullifiers.first().ok_or_else(invalid_merge)?;
         merge_circuit_width(tx.nullifiers.len()).ok_or_else(invalid_merge)?;
-        let body = RingMergeBody::of(slot).ok_or_else(invalid_merge)?;
+        let body = RingMergeBody::from_output_slot(slot).ok_or_else(invalid_merge)?;
         let commitment = slot.output_context.hash;
         if body.encrypted.len() != MERGE_OUTPUT_BODY_LEN {
             return Err(invalid_merge());
@@ -291,9 +291,9 @@ impl MergeOutput {
             envelope,
             record,
         } = disclosure;
-        let record = open_merge_record(
+        let record = decrypt_merge_record(
             auditor,
-            &SealedMergeCiphertexts {
+            &EncryptedMergeCiphertexts {
                 eph_pk: &X25519Pubkey::from_bytes(*eph_pk)?,
                 envelope,
                 record,
@@ -309,14 +309,14 @@ impl MergeOutput {
     /// Accepted only when the record and its seed's blinding hash to the published output.
     fn rebuild(
         &self,
-        opened: MergeRecord,
+        decrypted: MergeRecord,
         ring: Address,
         nullifiers: &[[u8; 32]],
     ) -> Result<MergeRecordOutput, AuditError> {
         let MergeRecord {
             record,
             seed: secret,
-        } = opened;
+        } = decrypted;
         // A merge record carries its key.
         let nullifier_pk = published_nullifier_pk(&record)
             .filter(|key| record.kind == RecordKind::Ring && is_canonical_bn254_scalar_be(key))
@@ -380,7 +380,7 @@ mod tests {
     use zolana_ring_keys::RecordKey;
 
     use super::*;
-    use crate::{encryption::MergeRecordSeal, origin::RingOrigin};
+    use crate::{encryption::MergeRecordEncryptor, origin::RingOrigin};
 
     const RING: Address = Address::new_from_array([9; 32]);
     const FIRST: [u8; 32] = [4; 32];
@@ -421,7 +421,7 @@ mod tests {
         }
     }
 
-    fn merged_note(nullifier_pk: [u8; 32], seed: [u8; 32]) -> (MergeRecord, [u8; 32]) {
+    fn merged_utxo(nullifier_pk: [u8; 32], seed: [u8; 32]) -> (MergeRecord, [u8; 32]) {
         let blinding = MergeSeed::from_bytes(seed)
             .unwrap()
             .output_blinding(&FIRST)
@@ -455,13 +455,13 @@ mod tests {
         (record, commitment)
     }
 
-    fn sealed(auditor: &X25519Keypair, record: MergeRecord) -> RingOrigin {
-        let opening = MergeRecordSeal {
+    fn encrypted_origin(auditor: &X25519Keypair, record: MergeRecord) -> RingOrigin {
+        let opening = MergeRecordEncryptor {
             record,
             recipient: X25519Keypair::new().pubkey(),
             first_nullifier: FIRST,
         }
-        .seal(&auditor.pubkey())
+        .encrypt(&auditor.pubkey())
         .unwrap();
         origin_with(ConfirmedMergeDisclosure {
             eph_pk: *opening.eph_pk.as_bytes(),
@@ -505,7 +505,7 @@ mod tests {
     fn a_record_rebuilds_its_output_and_its_seed_classifies_the_padding_in_both_modes() {
         let auditor = X25519Keypair::new();
         for nullifier_pk in [[0x07; 32], ZERO_NULLIFIER_PUBKEY] {
-            let (record, commitment) = merged_note(nullifier_pk, SEED);
+            let (record, commitment) = merged_utxo(nullifier_pk, SEED);
             let derived = MergeSeed::from_bytes(SEED).unwrap();
             let nullifiers = vec![
                 FIRST,
@@ -518,7 +518,7 @@ mod tests {
                 [0; 32],
             ];
             let row = merge_row(commitment, nullifiers);
-            let merge = confirmed_merge(&row, 0, &sealed(&auditor, record), &auditor)
+            let merge = confirmed_merge(&row, 0, &encrypted_origin(&auditor, record), &auditor)
                 .unwrap()
                 .unwrap();
             let output = merge.disclosed;
@@ -536,37 +536,41 @@ mod tests {
     #[test]
     fn each_record_field_changed_fails_the_rebuild() {
         let auditor = X25519Keypair::new();
-        let (record, commitment) = merged_note([0x07; 32], SEED);
+        let (record, commitment) = merged_utxo([0x07; 32], SEED);
         let row = merge_row(commitment, vec![FIRST; 8]);
-        let opens =
-            |spoiled: MergeRecord| confirmed_merge(&row, 0, &sealed(&auditor, spoiled), &auditor);
-        assert!(opens(record).is_ok());
+        let decrypts = |spoiled: MergeRecord| {
+            confirmed_merge(&row, 0, &encrypted_origin(&auditor, spoiled), &auditor)
+        };
+        assert!(decrypts(record).is_ok());
         type Spoil = fn(&mut MergeRecord);
         let spoils: [Spoil; 5] = [
-            |opened| opened.record.amount += 1,
-            |opened| opened.record.owner_key[0] ^= 1,
-            |opened| opened.record.mint[0] ^= 1,
-            |opened| {
-                if let RecordKey::Carried(key) = &mut opened.record.key {
+            |decrypted| decrypted.record.amount += 1,
+            |decrypted| decrypted.record.owner_key[0] ^= 1,
+            |decrypted| decrypted.record.mint[0] ^= 1,
+            |decrypted| {
+                if let RecordKey::Carried(key) = &mut decrypted.record.key {
                     key[31] ^= 1;
                 }
             },
-            |opened| opened.seed[31] ^= 1,
+            |decrypted| decrypted.seed[31] ^= 1,
         ];
         for spoil in spoils {
             let mut spoiled = record;
             spoil(&mut spoiled);
             assert!(matches!(
-                opens(spoiled),
+                decrypts(spoiled),
                 Err(AuditError::MergeDisclosureMismatch)
             ));
         }
         let mut exit = record;
         exit.record.kind = RecordKind::Exit;
-        assert!(matches!(opens(exit), Err(AuditError::DisclosureField)));
+        assert!(matches!(decrypts(exit), Err(AuditError::DisclosureField)));
         let mut unseeded = record;
         unseeded.seed = [0; 32];
-        assert!(matches!(opens(unseeded), Err(AuditError::DisclosureField)));
+        assert!(matches!(
+            decrypts(unseeded),
+            Err(AuditError::DisclosureField)
+        ));
     }
 
     struct History {
@@ -691,7 +695,7 @@ mod tests {
             ring_program_id: None,
         };
         let page = MergeAudit::new(ring, &auditor)
-            .open_transactions(vec![outsider], &UnreadOrigin, &mut HashSet::new())
+            .decrypt_transactions(vec![outsider], &UnreadOrigin, &mut HashSet::new())
             .await
             .unwrap();
         assert!(page.merges.is_empty());

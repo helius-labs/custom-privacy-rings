@@ -18,13 +18,13 @@ use crate::{FittedSpend, RingError};
 
 /// One of the two rows a transfer's counts select between, the frame header's wide flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SealRow {
+pub enum AuditRow {
     Narrow,
     Wide,
 }
 
-impl SealRow {
-    pub const fn of(wide: bool) -> Self {
+impl AuditRow {
+    pub const fn from_wide(wide: bool) -> Self {
         if wide {
             Self::Wide
         } else {
@@ -55,7 +55,7 @@ impl PlannedTransfer {
             Ok(read)
         } else {
             Err(RingError::ResealRequired {
-                row: SealRow::of(read.key.wide),
+                row: AuditRow::from_wide(read.key.wide),
             })
         }
     }
@@ -85,7 +85,7 @@ impl TransferPlanner<'_> {
     }
 
     /// The key of `row` whatever the reads.
-    pub fn plan_at(&self, row: SealRow) -> Result<PlannedTransfer, RingError> {
+    pub fn plan_at(&self, row: AuditRow) -> Result<PlannedTransfer, RingError> {
         self.keyed(TransferSpend {
             wide: row.wide(),
             ..self.subjects

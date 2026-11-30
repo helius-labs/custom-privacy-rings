@@ -135,7 +135,7 @@ fn print_chain(ctx: &Context) -> Result<()> {
         None => line("delegate", "none"),
     }
     print_roots(ctx, config.account())?;
-    let pinned = Pinned::of(Box::new(*config.account()))?;
+    let pinned = Pinned::from_account(Box::new(*config.account()))?;
     if !config.has_policy {
         line("policy", "none (audit-only ring)");
     } else if let Some(pinned) = pinned {

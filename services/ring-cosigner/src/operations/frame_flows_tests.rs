@@ -83,7 +83,7 @@ async fn store_with(notes: &[CreatedUtxo]) -> AuditStore {
     store.admit_enrollments(admission);
     let opener = |held: &HeldEnrollment| Some(key_of(&held.owner_key));
     let mut work = PageWork::new(&store, &opener);
-    work.open(frame(), notes.iter().copied());
+    work.record_utxos(frame(), notes.iter().copied());
     store.commit(work.finish().await.expect("page"));
     store
 }
@@ -192,10 +192,10 @@ async fn read(
     audited: &AuditedTransaction,
     public: Vec<PublicFlow>,
 ) -> Result<TransferRead, RingCosignerError> {
-    let notes = real_input_notes(store, audited).await?;
+    let input_utxos = load_input_utxos(store, audited).await?;
     FrameFlows {
         audited,
-        notes: &notes,
+        input_utxos: &input_utxos,
         owner_signers: &[],
         public: &public,
         assets: &assets(),
@@ -252,7 +252,7 @@ async fn change_returns_to_its_owner_and_a_credit_never_moves() {
     .await
     .expect("rows");
     assert_eq!(outflows(&read.flows), [(owner_identity(&ALICE), 25)]);
-    assert!(read.spends_note);
+    assert!(read.spends_utxo);
 }
 
 #[tokio::test]
@@ -336,12 +336,12 @@ async fn a_deposit_funded_exit_and_an_exit_of_nothing_need_no_registry_mint() {
             slot(1, OutputOpening::Exit(of_no_mint)),
         ],
     );
-    let notes = real_input_notes(&store_with(&[]).await, &transaction)
+    let input_utxos = load_input_utxos(&store_with(&[]).await, &transaction)
         .await
-        .expect("notes");
+        .expect("utxos");
     let read = FrameFlows {
         audited: &transaction,
-        notes: &notes,
+        input_utxos: &input_utxos,
         owner_signers: &[],
         public: &[public(0, 15)],
         assets: &no_mints,
@@ -366,7 +366,7 @@ async fn a_dummy_input_and_a_dummy_slot_answer_for_nothing() {
     .await
     .expect("rows");
     assert!(read.flows.is_empty());
-    assert!(!read.spends_note);
+    assert!(!read.spends_utxo);
 }
 
 /// A real input the index cannot name refuses until its note opens.
@@ -395,7 +395,7 @@ async fn an_external_input_answers_under_its_own_evidence() {
         .await
         .expect("rows");
     assert_eq!(outflows(&read.flows), [(owner_identity(&ALICE), 30)]);
-    assert!(read.spends_note);
+    assert!(read.spends_utxo);
 }
 
 /// One frame's `R` exceeds the notes the index and the entries name, the read refuses.
@@ -445,11 +445,11 @@ async fn an_unread_slot_or_an_unknown_mint_refuses_the_whole_read() {
     assert!(refused(read(&store, &transaction, Vec::new()).await));
     let no_mints = RingAssets::new([]).expect("assets");
     let transaction = audited(vec![spend(&alice)], vec![ring_slot(0, BOB, 30)]);
-    let notes = real_input_notes(&store, &transaction).await.expect("notes");
+    let input_utxos = load_input_utxos(&store, &transaction).await.expect("utxos");
     assert!(refused(
         FrameFlows {
             audited: &transaction,
-            notes: &notes,
+            input_utxos: &input_utxos,
             owner_signers: &[],
             public: &[],
             assets: &no_mints,
@@ -469,7 +469,7 @@ async fn a_public_funded_transfer_with_no_sender_reads_as_no_spend() {
     )
     .await
     .expect("no spend");
-    assert!(!read.spends_note);
+    assert!(!read.spends_utxo);
     let [row] = read.flows.as_slice() else {
         panic!("one public row, {:?}", read.flows);
     };

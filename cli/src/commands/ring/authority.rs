@@ -118,7 +118,7 @@ fn set_upgrade_authority(ctx: &Context, new_authority: Option<&dyn OperatorSigne
         }
         None => {
             let renounce = loader::set_upgrade_authority(&program, &authority.address(), None);
-            ctx.send_operator(Operators::solo(authority.as_ref()), &[renounce])?;
+            ctx.send_operator(Operators::payer_only(authority.as_ref()), &[renounce])?;
         }
     }
     Ok(())

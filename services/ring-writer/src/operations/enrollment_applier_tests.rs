@@ -20,7 +20,7 @@ use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use spr_keypair::X25519Keypair;
 use zolana_operator_custody::CustodyError;
-use zolana_ring_client::{OwnedChange, OwnerEnrollment, SealedNullifierKey, TrackingLeaf};
+use zolana_ring_client::{EncryptedNullifierKey, OwnedChange, OwnerEnrollment, TrackingLeaf};
 use zolana_ring_indexer::rpc::{
     GetStorageApplyProofInputsRequest, GetStorageApplyProofInputsResponse,
     GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse,
@@ -260,7 +260,7 @@ impl StorageChain for StubChain {
                     owner: Address::new_from_array(*owner),
                     viewing_u: [0; 32],
                     seq: 0,
-                    seal: SealedNullifierKey {
+                    seal: EncryptedNullifierKey {
                         eph_pk: X25519Keypair::from_bytes(&[1; 32]).pubkey(),
                         ciphertext: [0; 64],
                     },
@@ -585,11 +585,11 @@ async fn a_full_ring_refuses_and_a_resubmission_is_held_once() {
     let applier = applier(&chain).await;
     applier.submit(rotation(0)).await.expect("held");
     applier.submit(rotation(0)).await.expect("held once");
-    for seed in 1..MAX_HELD_ENROLLMENTS as u8 {
+    for seed in 1..MAX_QUEUED_ENROLLMENTS as u8 {
         applier.submit(rotation(seed)).await.expect("held");
     }
     assert_eq!(
-        refusal(applier.submit(rotation(MAX_HELD_ENROLLMENTS as u8)).await),
+        refusal(applier.submit(rotation(MAX_QUEUED_ENROLLMENTS as u8)).await),
         EnrollmentRefusal::Full
     );
 }

@@ -124,7 +124,7 @@ impl StorageChain for LiveStorageChain {
     }
 
     async fn account(&self, address: Address) -> Result<Option<Account>, WriterError> {
-        Ok(self.client.get_account(address).await?)
+        Ok(self.client.spr().get_account(address).await?)
     }
 
     async fn ring_config(&self, ring: Address) -> Result<Option<RingConfiguration>, WriterError> {
@@ -179,7 +179,7 @@ impl StorageChain for LiveStorageChain {
         registry: Address,
         owners: &[[u8; 32]],
     ) -> Result<HashMap<[u8; 32], TrackingLeaf>, WriterError> {
-        let client = self.client.zolana();
+        let client = self.client.spr();
         RegisteredKeys { registry, owners }
             .leaves(client, client)
             .await

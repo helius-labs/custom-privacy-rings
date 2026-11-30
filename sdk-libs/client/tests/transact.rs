@@ -8,7 +8,7 @@ use ring_policy::config;
 use zolana_ring_client::FrameEncode;
 use zolana_ring_client::SppExpansion;
 use zolana_ring_keys::AuditorMessageRead;
-use zolana_ring_keys::SealedLayout;
+use zolana_ring_keys::CiphertextLayout;
 
 use custom_ring_interface::{
     cosign::ApprovalMask, input_flag, key_catalog::RingCircuit, output_flag, shape_flag,
@@ -1398,7 +1398,7 @@ fn a_truncated_or_appended_ciphertext_is_refused() {
             .windows(envelope)
             .position(|window| window == data.envelope)
             .unwrap();
-        let end = start + stream.sealed_len();
+        let end = start + stream.ciphertext_len();
         assert_eq!(compact[start..start + envelope], *data.envelope, "{name}");
         assert_eq!(&compact[end..end + 32], data.private_tx_hash, "{name}");
         // A byte fewer or more shifts every later section.

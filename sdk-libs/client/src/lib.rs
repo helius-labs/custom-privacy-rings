@@ -186,7 +186,7 @@ pub use crate::storage_data::{
 };
 pub use crate::transfer_accounts::{
     located_layout, AnonymousExitDestination, AnonymousExitRefusal, ApprovalEncode, CoSignerPairs,
-    KnownPrefix, ListRegistry, PolicySources, WithdrawalLeg, SYSTEM_PROGRAM_ID,
+    KnownPrefix, ListRegistry, PolicySources, WithdrawalLeg,
 };
 pub use crate::viewing_history::{
     AdvancedTag, HistoryUpdate, TransferTags, ViewingHistory, ViewingKeyEntry, TAG_WINDOW,
@@ -195,10 +195,12 @@ pub use crate::vouch::VouchMessage;
 pub use crate::{
     confidential::{RingConfidentialNotes, RingConfidentialScan, RingFullScan},
     decrypt::{FramedRow, TransactionAudit},
-    disclosure::{AuditEnvelope, AuditStreamSeal, OpenedAudit, SealedAuditStream},
+    disclosure::{
+        AuditStreamCiphertext, AuditStreamEncryptor, DecryptedAudit, EncryptedAuditStream,
+    },
     encryption::{
-        auditor_view_tag, MergeRecordSeal, NullifierKeyEnvelope, SealedMergeOpening,
-        SealedNullifierKey,
+        auditor_view_tag, decrypt_merge_record, EncryptedMergeCiphertexts, EncryptedMergeOpening,
+        EncryptedNullifierKey, MergeRecordEncryptor, NullifierKeyEnvelope,
     },
     error::{AnonymousError, AuditError, AuditFailureKind, RowDisposition},
     exposed_notes::{
@@ -208,9 +210,9 @@ pub use crate::{
     merge_audit::{confirmed_merge, MergeAudit, MergeAuditPage},
     merge_ledger::{AuditedMergeOutput, ConfirmedMerge, MergeLedger, MergeRecordOutput},
     origin::{
-        ring_event_origin_in, ConfirmedEvent, ConfirmedEventKind, ConfirmedMergeDisclosure,
-        FinalizedTransactionOrigin, RingEventLocation, RingOrigin, RingWithdrawal,
-        TransactionOrigin,
+        cpi_parent, ring_event_origin_in, walk_cpi_parents, ConfirmedEvent, ConfirmedEventKind,
+        ConfirmedMergeDisclosure, FinalizedTransactionOrigin, RingEventLocation, RingOrigin,
+        RingWithdrawal, TransactionOrigin,
     },
     reader::{Ed25519ReaderKey, P256ReaderKey, ReaderKey, ReaderKeyError},
     records::{
@@ -232,7 +234,7 @@ pub use viewing_rotation::ViewingRotation;
 pub use wallet_sync::{
     RingWalletNotes, RingWalletScanned, RingWalletSources, RingWalletSync, RingWalletSynced,
 };
-pub use zolana_ring_indexer::rpc::RingRpcError;
+pub use zolana_ring_indexer::rpc::RingIndexerError as RingIndexerRpcError;
 
 #[cfg(feature = "operations")]
 pub use custom_ring_interface::{
@@ -260,14 +262,15 @@ pub use crate::{
         ClearCoSigner, InitialPolicy, Initialize, PolicyTable, PolicyUpdate, SetCoSigner,
         SetDelegate, SourceOwner, UpdateAuthority, UpdatePolicy,
     },
-    client::{RingClient, RingIndexerBackend},
+    client::{RingClient, RingIndexerBackend, RingProver},
     delegate_source::{
         AllowedNullifiers, DelegateSourceError, ResolvedSource, SourceEnrollment, SourceSpends,
         TrackingEnrollment,
     },
     deposit::{
-        DepositOutput, DepositRecipient, PreparedRingDeposit, RingDeposit, RingDepositBatch,
-        RingDepositBatchReceipt, RingDepositReceipt,
+        fetch_spl_asset_registrations_async, DepositOutput, DepositRecipient, PreparedRingDeposit,
+        ProvenRingDeposit, RingDeposit, RingDepositBatch, RingDepositBatchReceipt,
+        RingDepositReceipt, MAX_DEPOSIT_RECIPIENTS,
     },
     enrollment::{
         Enroll, EnrolledLeaf, EnrollmentRead, EnrollmentService, OwnedChange, OwnerEnrollment,
@@ -279,14 +282,14 @@ pub use crate::{
     },
     pipeline::{
         entry_shape_keyed, shape_keyed, sole_mint, transfer_key, Anonymous, AnonymousMove,
-        AnonymousPayment, AnonymousTransfer, ApplicationData, CachedNote, CoOwner,
+        AnonymousPayment, AnonymousTransfer, ApplicationData, AuditRow, CachedUtxo, CoOwner,
         CustomRingTransfer, CustomRingTransferInput, DelegateCandidates, DelegateFunding,
         DelegateMint, DelegateMintAccount, DelegateMove, DelegateOutput, DelegatePayment,
         DelegateSource, DelegateTransfer, DelegateTransferInput, DelegateWithdrawal, Delegated,
-        EntrySpend, NoteData, Owner, OwnerExposure, ProgramCommitment, ProgramPlan,
-        ProvenRingTransfer, PublicOwnerTransfer, PublicOwners, Rail, RailKind, ReadCache, Relayed,
-        RelayedTransferInput, RingPayment, RingSender, RingTransfer, SealRow, TransferKey,
-        UnsignedRelay, VouchSigner,
+        EntrySpend, Owner, OwnerExposure, ProgramCommitment, ProgramPlan, ProvenRingTransfer,
+        PublicOwnerTransfer, PublicOwners, Rail, RailKind, ReadCache, Relayed,
+        RelayedTransferInput, RingPayment, RingSender, RingTransfer, TransferKey, UnsignedRelay,
+        UtxoData, VouchSigner,
     },
     publish_viewing_rotation::RotateViewingKey,
     registry_records::{

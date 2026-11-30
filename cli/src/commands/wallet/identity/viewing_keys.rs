@@ -29,14 +29,14 @@ struct RotatedKeys {
 impl Context {
     /// The identity key and every rotated key of `identity`, the newest current.
     pub fn ring_keys(&self, identity: &ShieldedKeypair) -> Result<RotatingRingKeys> {
-        RotatedKeys::of(self, identity).holder(identity)
+        RotatedKeys::for_identity(self, identity).holder(identity)
     }
 }
 
 pub fn rotate(ctx: &Context) -> Result<()> {
     let owner = ctx.sender()?;
     let identity = ShieldedKeypair::from_keypair(&owner)?;
-    let rotated = RotatedKeys::of(ctx, &identity);
+    let rotated = RotatedKeys::for_identity(ctx, &identity);
     let keys = rotated.holder(&identity)?;
     let published = enrollment(ctx.ring, &ctx.zolana, &identity)?
         .context("the sender holds no enrollment, enroll before a rotation")?
@@ -105,7 +105,7 @@ pub fn rotate(ctx: &Context) -> Result<()> {
 }
 
 impl RotatedKeys {
-    fn of(ctx: &Context, identity: &ShieldedKeypair) -> Self {
+    fn for_identity(ctx: &Context, identity: &ShieldedKeypair) -> Self {
         Self {
             dir: ctx
                 .path(Path::new(ROTATED_VIEWING_KEY_DIR))

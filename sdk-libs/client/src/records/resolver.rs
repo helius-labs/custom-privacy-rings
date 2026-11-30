@@ -32,7 +32,7 @@ use zolana_ring_member_registry::{RecordTreeError, TrackingOpening, TrackingReco
 use crate::{
     indexer::{AsyncRingIndexer, RingIndexerError},
     records::{OpeningError, ServedOpening},
-    AuditError, SealedNullifierKey,
+    AuditError, EncryptedNullifierKey,
 };
 
 /// The salt stays with the address it came from.
@@ -102,7 +102,7 @@ pub struct TrackingLeaf {
     pub viewing_u: [u8; 32],
     /// Rotations the leaf has taken, `viewing_hash` binds it.
     pub seq: u64,
-    pub seal: SealedNullifierKey,
+    pub seal: EncryptedNullifierKey,
 }
 
 impl RecipientResolver<'_> {
@@ -201,7 +201,7 @@ impl TrackingLeafCheck<'_> {
         if viewing_hash(&viewing_u, served.seq)? != record.viewing_hash {
             return Err(ResolveError::ViewingKeyMismatch);
         }
-        let seal = SealedNullifierKey {
+        let seal = EncryptedNullifierKey {
             eph_pk: X25519Pubkey::from_bytes(fixed(&served.eph_pk.0)?)?,
             ciphertext: fixed(&served.ciphertext.0)?,
         };
@@ -224,8 +224,8 @@ impl TrackingLeafCheck<'_> {
 impl TrackingLeaf {
     /// The auditor's opening of the seal, accepted only when its secrets derive the leaf's nullifier key and list tag.
     pub fn nullifier_key(&self, auditor: &X25519Keypair) -> Result<NullifierKey, AuditError> {
-        let key = self.seal.open(auditor)?;
-        let list_tag = domain::list_tag(&self.seal.open_list_salt(auditor)?)?;
+        let key = self.seal.decrypt(auditor)?;
+        let list_tag = domain::list_tag(&self.seal.decrypt_list_salt(auditor)?)?;
         if key.pubkey()? != self.record.nullifier_pk || list_tag != self.record.list_tag {
             return Err(AuditError::NullifierKeyMismatch);
         }
@@ -446,10 +446,13 @@ mod tests {
                     )
                 })
                 .collect();
-            Self::of(&entries, keys)
+            Self::from_entries(&entries, keys)
         }
 
-        fn of(entries: &[TrackingEntry], keys: HashMap<[u8; 32], (Address, [u8; 32])>) -> Self {
+        fn from_entries(
+            entries: &[TrackingEntry],
+            keys: HashMap<[u8; 32], (Address, [u8; 32])>,
+        ) -> Self {
             let tree = TrackingTree::new()
                 .unwrap()
                 .apply([0; 32], entries)
@@ -629,7 +632,7 @@ mod tests {
         let mut leaf = entry(&owner, viewing);
         leaf.nullifier_pk = [8; 32];
         let solana = Address::new_from_array(solana_owner(&owner));
-        let served = Served::of(
+        let served = Served::from_entries(
             &[leaf],
             HashMap::from([(leaf.member, (solana, viewing.u()))]),
         );
