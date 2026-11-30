@@ -63,6 +63,7 @@ pub struct RingRpcSpec<'a> {
 pub struct LocalRingRpc {
     pub url: String,
     pub service: Address,
+    pub storage_authority: Address,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -268,7 +269,8 @@ impl RingRpcSpec<'_> {
                 .map_err(|e| anyhow!("hub {e:?}"))?,
         );
         let writer = hub.record_writer().map_err(|e| anyhow!("writer {e:?}"))?;
-        self.env.fund(writer.authority(), ACTOR_AIRDROP)?;
+        let storage_authority = writer.authority();
+        self.env.fund(storage_authority, ACTOR_AIRDROP)?;
         let ServedRpc { address, handle } = runtime
             .block_on(run_server(
                 hub.clone(),
@@ -296,6 +298,7 @@ impl RingRpcSpec<'_> {
         Ok(Served {
             rpc: LocalRingRpc {
                 service: hub.service_pubkey(),
+                storage_authority,
                 url: format!("http://{address}"),
                 runtime,
             },
