@@ -124,17 +124,7 @@ export class Scan {
         session.keys.includes(keyHex(entry.viewingPublicKey)),
       );
       if (first === undefined) throw new RingError("RING_SCAN_HISTORY_CHANGED");
-      const minimumSlot = this.#history.entries.reduce(
-        (floor, entry) =>
-          entry
-            .ringPositions()
-            .reduce(
-              (highest, position) => maxSlot(highest, position.afterSlot ?? 0n),
-              maxSlot(floor, entry.tagPosition ?? 0n),
-            ),
-        maxSlot(this.#sync.minimumSlot ?? 0n, this.#sync.config?.requireSlot ?? 0n),
-      );
-      requireFinalized(this.#chain, minimumSlot);
+      const minimumSlot = maxSlot(this.#storedPosition(), this.#sync.config?.requireSlot ?? 0n);
       const probe = await this.#client.getEncryptedUtxosByTags(
         { tags: [first.viewingPublicKey.u()], limit: 1, minContextSlot: minimumSlot },
         { poll: this.#sync.config?.poll ?? DEFAULT_INDEXER_POLL_CONFIG, requireSlot: minimumSlot },
@@ -144,9 +134,9 @@ export class Scan {
       session.targetSlot = probe.context.slot;
       remaining--;
     }
-    requireFinalized(this.#chain, session.targetSlot);
     if (session.targetSlot < (this.#sync.minimumSlot ?? 0n))
       throw new RingError("RING_SYNC_INCOMPLETE");
+    requireFinalized(this.#chain, session.targetSlot);
     while (remaining > 0) {
       await this.#ledger.assignNullifiers(this.#context);
       this.#enqueue(this.#ledger.takeNullifiers());
@@ -200,6 +190,24 @@ export class Scan {
     this.#pauseReason = complete ? null : (this.#pauseReason ?? "pageBudget");
     if (!complete) this.#history = this.#originalHistory;
     return complete ? null : session;
+  }
+
+  /** Rust `stored_position`, a scan from above the finalized slot has no slot to read. */
+  behindStoredPosition(): boolean {
+    return this.#storedPosition() > this.#chain.slot;
+  }
+
+  #storedPosition(): bigint {
+    return this.#history.entries.reduce(
+      (floor, entry) =>
+        entry
+          .ringPositions()
+          .reduce(
+            (highest, position) => maxSlot(highest, position.afterSlot ?? 0n),
+            maxSlot(floor, entry.tagPosition ?? 0n),
+          ),
+      this.#sync.minimumSlot ?? 0n,
+    );
   }
 
   #newSession(
@@ -462,7 +470,7 @@ export class Scan {
     };
   }
 
-  /** One verification per served row, a row of no ring passes as the core sync takes it. */
+  /** A row of no ring passes as the core sync takes it. */
   #backs(row: IndexedShieldedTransaction): Promise<boolean> {
     const ring = row.ringProgramId;
     if (ring === undefined) return Promise.resolve(true);

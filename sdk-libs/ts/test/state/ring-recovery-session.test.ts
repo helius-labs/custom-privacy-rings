@@ -186,15 +186,73 @@ describe("durable recovery", () => {
       () => required.fullScan(source.client(), bob.fresh(), RING),
     ])
       await expect(read()).rejects.toMatchObject({ code: "RING_FINALITY_BEHIND" });
-    source.finalizedSlot = 49n;
-    await expect(sync.fetchWallet(source.client(), held)).rejects.toMatchObject({
-      code: "RING_FINALITY_BEHIND",
-    });
     expect(source.ringQueries).toHaveLength(before);
     const { finalizedHistory: _, ...unverified } = source.client();
     await expect(sync.fetchWallet(unverified, held)).rejects.toMatchObject({
       code: "RING_ORIGIN_UNAVAILABLE",
     });
+  });
+
+  it("reads nothing and keeps the wallet when the finalized slot is below a stored position", async () => {
+    const source = new RecoverySource();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    await alice.pay(source.indexer, [{ to: bob.address, amount: 10n }], { slot: 10n });
+    const sync = AnonymousSync.create(bob.keys, ASSETS);
+    const held = await complete(sync, source, wallet(bob));
+    expect(held.history().current().ringPosition(RING)).toBe(100n);
+    const stored = held.toJson();
+    const queries = () =>
+      source.ringQueries.length + source.spendQueries.length + source.tagQueries.length;
+    const before = queries();
+    source.finalizedSlot = 99n;
+    for (const read of [
+      () => sync.fetchWallet(source.client(), held),
+      () => sync.fetch(source.client(), held.history()),
+      () => sync.fullScan(source.client(), held.history(), RING),
+    ]) {
+      const scan = await read();
+      expect(scan).toMatchObject({ status: "Complete", targetSlot: null, utxos: [] });
+      expect(scan.history).toBe(held.history());
+      await held.absorb(scan);
+    }
+    expect(queries()).toBe(before);
+    expect(held.toJson()).toBe(stored);
+    // At the stored position no slot lies above it, the ring read sends no request.
+    source.finalizedSlot = 100n;
+    const ringQueries = source.ringQueries.length;
+    await held.absorb(await sync.fetch(source.client(), held.history()));
+    expect(source.ringQueries).toHaveLength(ringQueries);
+    for (const query of [...source.ringQueries, ...source.spendQueries, ...source.tagQueries]) {
+      const slot = query.filters?.slot;
+      if (slot?.lte !== undefined) expect(slot.gt ?? -1n).toBeLessThan(slot.lte);
+    }
+    expect(held.history().current().ringPosition(RING)).toBe(100n);
+  });
+
+  it("refuses a paused recovery whose target is above the finalized slot", async () => {
+    const source = new RecoverySource();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    for (const slot of [10n, 20n, 30n])
+      await alice.pay(source.indexer, [{ to: bob.address, amount: slot }], { slot });
+    const sync = AnonymousSync.create(bob.keys, ASSETS).withScanLimits({
+      pageSize: 1,
+      maxPages: 1,
+    });
+    const held = wallet(bob);
+    const paused = await sync.fetchWallet(source.client(), held);
+    expect(paused).toMatchObject({ status: "Paused", targetSlot: 100n });
+    await held.absorb(paused);
+    const stored = held.toJson();
+    const before = source.ringQueries.length;
+    source.finalizedSlot = 99n;
+    await expect(sync.fetchWallet(source.client(), held)).rejects.toMatchObject({
+      code: "RING_FINALITY_BEHIND",
+      details: { requiredSlot: "100", finalizedSlot: "99" },
+    });
+    expect(source.ringQueries).toHaveLength(before);
+    expect(held.toJson()).toBe(stored);
   });
 
   it("resumes a capped page after restart and keeps the fixed target", async () => {

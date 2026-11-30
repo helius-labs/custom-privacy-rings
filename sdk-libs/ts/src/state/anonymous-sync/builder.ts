@@ -16,6 +16,7 @@ import {
   type AnonymousScan,
   RecoveryPaused,
   issuedScans,
+  type IssuedScan,
   type AuditorRecovery,
   type SyncKeys,
 } from "./scan-result.js";
@@ -78,6 +79,7 @@ export class AnonymousSync {
     context?: RequestContext,
   ): Promise<AnonymousScan> {
     const scan = await this.#scan(client, history, context);
+    if (scan.behindStoredPosition()) return unread(scan, { history });
     try {
       await scan.rings();
       await scan.merges();
@@ -125,15 +127,17 @@ export class AnonymousSync {
         details: { reason: "a held viewing key has no entry" },
       });
     const scan = new Scan(fields, await this.#finalized(client, context), history, context);
-    const session = await scan.resume(original.session, ring);
-    const result = await scan.result();
-    issuedScans.set(result, {
+    const issued = {
       history,
       wallet,
       revision: original.revision,
       coreRevision: original.coreRevision,
-      session,
-    });
+    };
+    // A paused read stays at its target, `resume` refuses a finalized slot below it.
+    if (original.session === null && scan.behindStoredPosition()) return unread(scan, issued);
+    const session = await scan.resume(original.session, ring);
+    const result = await scan.result();
+    issuedScans.set(result, { ...issued, session });
     return result;
   }
 
@@ -145,6 +149,7 @@ export class AnonymousSync {
     context?: RequestContext,
   ): Promise<AnonymousScan> {
     const scan = await this.#scan(client, history, context);
+    if (scan.behindStoredPosition()) return unread(scan, { history });
     try {
       await scan.recover(ring);
       await scan.merges();
@@ -172,6 +177,15 @@ export class AnonymousSync {
     requireFinalized(chain, this.#fields.config?.requireSlot);
     return { client: finalizedReads(client, chain.slot), chain };
   }
+}
+
+async function unread(
+  scan: Scan,
+  issued: Omit<IssuedScan, "session" | "unread">,
+): Promise<AnonymousScan> {
+  const result = await scan.result();
+  issuedScans.set(result, { ...issued, unread: true });
+  return result;
 }
 
 export interface RingFullScan {

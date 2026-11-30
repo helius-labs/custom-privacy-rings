@@ -90,14 +90,21 @@ export interface AnonymousScan extends AnonymousRecovery {
 }
 
 /** A scan a sync issued and no absorb took, no copy carries a position past its notes. */
-interface IssuedScan {
+export interface IssuedScan {
   readonly history: ViewingHistory;
   readonly wallet?: AnonymousWallet;
   readonly revision?: bigint;
   readonly coreRevision?: number;
   readonly session?: RecoverySession | null;
+  /** Issued with no read, an absorb leaves the wallet as stored. */
+  readonly unread?: true;
 }
 export const issuedScans = new WeakMap<AnonymousScan, IssuedScan>();
+
+/** @internal */
+export function isUnreadScan(scan: AnonymousScan): boolean {
+  return issuedScans.get(scan)?.unread === true;
+}
 
 /** @internal `AnonymousWallet.absorb` alone. */
 export function consumeScan(
@@ -123,7 +130,6 @@ export function consumeScan(
   return original.session;
 }
 
-/** The indexer names the candidates, the finalized history backs each row a scan keeps. */
 export type AnonymousSyncClient = HistoryReads & FinalizedHistorySource;
 
 export type SyncKeys = ShieldedKeys & RingKeys;

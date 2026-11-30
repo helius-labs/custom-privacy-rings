@@ -452,14 +452,42 @@ describe("syncRingWallet", () => {
     await syncRingWallet({ wallet, keys, client });
     expect(wallet.history().current().tagPosition).toBe(20n);
     const stored = wallet.toJson();
-    const reads = client.getShieldedTransactionsByTags.mock.calls.length;
+    const reads = [
+      client.getShieldedTransactionsByTags,
+      client.getEncryptedUtxosByTags,
+      client.getShieldedTransactionsByNullifiers,
+    ];
+    const before = reads.map((read) => read.mock.calls.length);
     client.tip.finalized = 19n;
-    await expect(syncRingWallet({ wallet, keys, client })).rejects.toMatchObject({
-      code: "WALLET_SYNC",
+    await expect(syncRingWallet({ wallet, keys, client })).resolves.toEqual({
+      storedUtxos: 0,
+      unparsedTransactions: 0,
+      undecryptableCandidates: 0,
+      unknownAssetIds: [],
+      unknownAssetFields: [],
+      unregisteredRingNotes: [],
     });
     expect(wallet.toJson()).toBe(stored);
-    // The core read refuses first, the tag read never runs.
-    expect(client.getShieldedTransactionsByTags).toHaveBeenCalledTimes(reads + 1);
+    expect(reads.map((read) => read.mock.calls.length)).toEqual(before);
+    await expect(
+      syncRingWallet({ wallet, keys, client, config: { requireSlot: 20n } }),
+    ).rejects.toMatchObject({ code: "RING_FINALITY_BEHIND" });
+    // A core checkpoint alone above the finalized slot keeps its place and sends no request.
+    const core = ringWallet(owner);
+    core.wallet._setSyncCheckpoint("nullifiers", bytesKey(new Uint8Array(32).fill(5)), 30n);
+    const other = syncClient([]);
+    other.tip.finalized = 19n;
+    await syncRingWallet({ wallet: core, keys, client: other });
+    for (const read of [
+      other.getShieldedTransactionsByTags,
+      other.getEncryptedUtxosByTags,
+      other.getShieldedTransactionsByNullifiers,
+    ])
+      for (const [request] of read.mock.calls) {
+        const slot = request.filters?.slot;
+        expect(slot?.gt ?? -1n).toBeLessThan(slot?.lte ?? 0n);
+      }
+    expect(core.history().current().tagPosition).toBe(19n);
     const history = wallet.history();
     const viewing = keys.viewingPublicKeys();
     expect(history._withTagPosition(viewing, 19n).toJson()).toBe(history.toJson());
@@ -730,13 +758,10 @@ describe("syncRingWallet", () => {
 
     expect(second.storedUtxos).toBe(0);
     expect(wallet.utxos()).toHaveLength(1);
-    const above = { slot: { gt: 20n, lte: 20n } };
-    const [core, ...streams] = client.getShieldedTransactionsByTags.mock.calls.slice(tagged);
-    expect(core?.[0].filters).toEqual(above);
-    expect(streams.map(([request]) => [request.filters, request.tags])).toEqual([[above, listed]]);
-    expect(
-      client.getEncryptedUtxosByTags.mock.calls.slice(deposits).map(([request]) => request.filters),
-    ).toEqual([above, above]);
+    // No slot lies above the position at an unmoved finalized slot, no request leaves.
+    expect(client.getShieldedTransactionsByTags.mock.calls.slice(tagged)).toEqual([]);
+    expect(client.getEncryptedUtxosByTags.mock.calls.slice(deposits)).toEqual([]);
+    expect(ring.history().current().tagPosition).toBe(20n);
   });
 
   it("opens a later payment and a spend once above the cursors", async () => {

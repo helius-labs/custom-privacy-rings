@@ -54,12 +54,10 @@ export interface MergeReads {
   readonly ledger: NoteLedger;
   /** Output hash keys of the held notes. */
   readonly held: ReadonlySet<string>;
-  /** `false` for a row the finalized chain lacks. */
   readonly backs: (row: IndexedShieldedTransaction) => Promise<boolean>;
   readonly context: RequestContext | undefined;
 }
 
-/** A spend marks a note only once the finalized chain holds its row. */
 export async function noteBackedSpends(
   input: Pick<MergeReads, "ledger" | "backs">,
   rows: readonly IndexedShieldedTransaction[],

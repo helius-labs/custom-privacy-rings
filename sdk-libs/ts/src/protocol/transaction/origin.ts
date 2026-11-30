@@ -675,7 +675,6 @@ function bindConfirmedTransaction(
   return found === undefined ? undefined : bindRingEvent(found, confirmed, indexed, ring);
 }
 
-/** `undefined` for an event another program called. */
 function confirmedRingEvent(
   confirmed: unknown,
   indexed: IndexedShieldedTransaction,

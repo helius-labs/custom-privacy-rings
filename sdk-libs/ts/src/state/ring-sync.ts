@@ -47,11 +47,10 @@ import {
 import { isSmallOrder } from "../crypto/keys/x25519.js";
 import { answered, decoded, unseen } from "./batch.js";
 import {
-  finalizedPage,
+  finalizedReads,
   HalvingPageLimit,
   nextHistoryToken,
   TAGS_PER_REQUEST,
-  throughSlot,
 } from "../rpc/history.js";
 import { isPendingNote } from "./ring-wallet.js";
 import type { SenderClaim } from "./anonymous-sync.js";
@@ -167,6 +166,8 @@ export async function syncRingWallet(
     const chain = await finalizedHistoryOf(client, context);
     const requireSlot = input.config?.requireSlot ?? client.indexerConfig?.requireSlot;
     requireFinalized(chain, requireSlot);
+    // A tag position above the finalized slot reads nothing and stays, Rust `sync_finalized`.
+    if (history.entries.some((entry) => (entry.tagPosition ?? 0n) > chain.slot)) return UNREAD;
     const reads = new RingReads(input, staging, chain, context);
     const report = await syncWallet({ ...input, wallet: staging, client: reads.client }, context);
     // 2. Core opens the rows under each held key's listed tags past its position.
@@ -256,7 +257,15 @@ export async function syncRingWallet(
   });
 }
 
-/** The finalized history every wallet read verifies against. */
+const UNREAD: SyncReport = Object.freeze({
+  storedUtxos: 0,
+  unparsedTransactions: 0,
+  undecryptableCandidates: 0,
+  unknownAssetIds: Object.freeze([]),
+  unknownAssetFields: Object.freeze([]),
+  unregisteredRingNotes: Object.freeze([]),
+});
+
 export async function finalizedHistoryOf(
   client: FinalizedHistorySource,
   context: RequestContext | undefined,
@@ -268,7 +277,7 @@ export async function finalizedHistoryOf(
   return chain;
 }
 
-/** The caller waits for finality, no read covers a slot the chain can still drop. */
+/** No hidden wait, the caller retries after finality. */
 export function requireFinalized(chain: FinalizedRingHistory, slot: bigint | undefined): void {
   if (slot !== undefined && chain.slot < slot)
     throw new RingError("RING_FINALITY_BEHIND", {
@@ -555,6 +564,7 @@ class RingReads {
       this.#ringOutputs.add(ringLeaf(ring, note.outputContext));
       if (note.spent) this.#finalizedSpends.add(ringSpend(ring, note.nullifier));
     }
+    const finalized = finalizedReads(client, chain.slot);
     this.client = {
       ...defined({
         solanaRpc: client.solanaRpc,
@@ -562,14 +572,7 @@ class RingReads {
         indexerConfig: client.indexerConfig,
       }),
       getEncryptedUtxosByTags: async (request, rpcConfig, context) => {
-        const page = finalizedPage(
-          await client.getEncryptedUtxosByTags(
-            throughSlot(request, chain.slot),
-            rpcConfig,
-            context,
-          ),
-          chain.slot,
-        );
+        const page = await finalized.getEncryptedUtxosByTags(request, rpcConfig, context);
         const tags = new Set(request.tags.map(bytesKey));
         for (const item of page.data)
           if (
@@ -586,18 +589,14 @@ class RingReads {
       },
       getShieldedTransactionsByTags: async (request, rpcConfig, context) =>
         this.#events(
-          await client.getShieldedTransactionsByTags(
-            throughSlot(request, chain.slot),
-            rpcConfig,
-            context,
-          ),
+          await finalized.getShieldedTransactionsByTags(request, rpcConfig, context),
           chain,
           request,
         ),
       getShieldedTransactionsByNullifiers: async (request, rpcConfig, context) =>
         this.#events(
-          await client.getShieldedTransactionsByNullifiers(
-            throughSlot({ limit, ...request }, chain.slot),
+          await finalized.getShieldedTransactionsByNullifiers(
+            { limit, ...request },
             rpcConfig ?? this.#rpcConfig,
             context,
           ),
@@ -608,11 +607,10 @@ class RingReads {
   }
 
   async #events(
-    raw: GetShieldedTransactionsByTagsResponse,
+    page: GetShieldedTransactionsByTagsResponse,
     chain: FinalizedRingHistory,
     query: Readonly<{ tags: readonly Bytes32[] } | { nullifiers: readonly Bytes32[] }>,
   ): Promise<GetShieldedTransactionsByTagsResponse> {
-    const page = finalizedPage(raw, chain.slot);
     const spend = "nullifiers" in query;
     const keys = new Set((spend ? query.nullifiers : query.tags).map(bytesKey));
     const matches = (event: IndexedShieldedTransaction): boolean =>
