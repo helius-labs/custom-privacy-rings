@@ -1237,11 +1237,13 @@ pub(crate) mod tests {
             .source
             .registry_stalled
             .store(true, Ordering::Relaxed);
-        let abandoned = tokio::time::timeout(
-            Duration::from_millis(1),
-            shared.is_registered_mint(&unknown),
-        );
-        assert!(abandoned.await.is_err());
+        tokio::select! {
+            biased;
+            result = shared.is_registered_mint(&unknown) => panic!("unexpected refresh {result:?}"),
+            cached = tokio::time::timeout(Duration::from_secs(1), shared.is_registered_mint(&MINT)) => {
+                assert!(cached.expect("cached mint waited for refresh").expect("cached mint"));
+            }
+        }
         shared
             .source
             .registry_stalled

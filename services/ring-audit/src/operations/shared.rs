@@ -39,7 +39,7 @@ pub struct Shared<S> {
     pub service: Address,
     keys: KeySource,
     pub clock: Clock,
-    assets: AsyncMutex<AssetCache>,
+    assets: AssetCache,
     pub origins: Origins,
     pub replay: ReplayGuard,
     pub(crate) active_readers: Mutex<HashSet<(Address, ReaderKey)>>,
@@ -66,8 +66,8 @@ pub struct SharedInit<S> {
 }
 
 struct AssetCache {
-    registry: RingAssets,
-    refresh: RefreshState,
+    registry: AsyncMutex<RingAssets>,
+    refresh: AsyncMutex<RefreshState>,
 }
 
 enum RefreshState {
@@ -106,10 +106,10 @@ impl<S> SharedInit<S> {
             service: self.service,
             keys: self.keys,
             clock: self.clock,
-            assets: AsyncMutex::new(AssetCache {
-                registry: assets,
-                refresh: RefreshState::Never,
-            }),
+            assets: AssetCache {
+                registry: AsyncMutex::new(assets),
+                refresh: AsyncMutex::new(RefreshState::Never),
+            },
             origins: self.origins,
             replay: ReplayGuard::new(self.store.store().clone(), self.clock),
             active_readers: Mutex::new(HashSet::new()),
@@ -277,7 +277,7 @@ impl<S: TransactionSource> Shared<S> {
     }
 
     pub async fn cached_assets(&self) -> RingAssets {
-        self.assets.lock().await.registry.clone()
+        self.assets.registry.lock().await.clone()
     }
 
     /// A failed read serves the cached registry.
@@ -291,7 +291,7 @@ impl<S: TransactionSource> Shared<S> {
     pub async fn is_registered_mint(&self, mint: &Address) -> Result<bool, RingAuditError> {
         let asset_id = |assets: &RingAssets| assets.registry().asset_id(mint);
         // SPP never closes a registration, a cached mint needs no read.
-        let cached = asset_id(&self.assets.lock().await.registry);
+        let cached = asset_id(&*self.assets.registry.lock().await);
         let found = match cached {
             Ok(id) => Ok(id),
             Err(_) => self.with_fresh_assets(asset_id).await?,
@@ -308,21 +308,22 @@ impl<S: TransactionSource> Shared<S> {
         &self,
         read: impl FnOnce(&RingAssets) -> T,
     ) -> Result<T, RingAuditError> {
-        let mut cache = self.assets.lock().await;
-        let refresh_due = match cache.refresh {
+        let mut refresh = self.assets.refresh.lock().await;
+        let refresh_due = match *refresh {
             RefreshState::Never => true,
             RefreshState::Succeeded(at) | RefreshState::Failed(at) => {
                 at.elapsed() >= ASSET_REFRESH_INTERVAL
             }
         };
         if refresh_due {
-            cache.refresh = RefreshState::Failed(tokio::time::Instant::now());
-            cache.registry = self.source.ring_assets().await?;
-            cache.refresh = RefreshState::Succeeded(tokio::time::Instant::now());
-        } else if matches!(cache.refresh, RefreshState::Failed(_)) {
+            *refresh = RefreshState::Failed(tokio::time::Instant::now());
+            let registry = self.source.ring_assets().await?;
+            *self.assets.registry.lock().await = registry;
+            *refresh = RefreshState::Succeeded(tokio::time::Instant::now());
+        } else if matches!(*refresh, RefreshState::Failed(_)) {
             return Err(ClientError::Rpc("asset registry is unavailable".to_owned()).into());
         }
-        Ok(read(&cache.registry))
+        Ok(read(&*self.assets.registry.lock().await))
     }
 }
 
