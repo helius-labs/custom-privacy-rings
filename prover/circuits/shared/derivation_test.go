@@ -35,7 +35,6 @@ func TestRingDomainsAreTheAsciiTags(t *testing.T) {
 		{"CRPT", shared.ListTagDomain},
 		{"CRAO", shared.ApprovalTotalsDomain},
 		{"CRPL", shared.ListKeyDomain},
-		{"CRPR", shared.RingListKeyDomain},
 		{"CRDS", shared.DeliveredSlotDomain},
 		{"CRVC", shared.VouchDomain},
 		{"CR_S", shared.DomSepCRShared},

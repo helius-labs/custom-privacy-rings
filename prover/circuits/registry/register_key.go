@@ -45,6 +45,7 @@ func (c *RegisterKeyCircuit) Define(api frontend.API) error {
 	// Poseidon(0) is the zero key, never enrolled.
 	// A transfer or deposit output under that key carries no secret and proves its owner absent from the named tracking root, see ZeroNullifierPk in shared/derivation.go.
 	api.AssertIsDifferent(secret, 0)
+	// Global nullifier secret intentionally matches SPP derivation without ring domain separation.
 	nullifierPk := gadget.PoseidonHash(api, []frontend.Variable{secret})
 	// 2. A salt the envelope does not hold would leave the owner off the auditor's list writes.
 	// The tag commits to the owner's one salt. policy/subjects.go forces a present row's salt to open the tag, and so forces the key ListKey(owner, salt) a private entry sits under, with no choice left to the prover.

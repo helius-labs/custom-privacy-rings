@@ -73,8 +73,8 @@ import (
 type TransferCircuit struct {
 	Shape Shape `gnark:"-"`
 	// Delegate is the authority rail.
-	InProof, Hidden, Delegate frontend.Variable
-	Sender                    frontend.Variable
+	InProof, Hidden, Delegate, HasDelegate frontend.Variable
+	Sender                                 frontend.Variable
 	// Zero for the ring's delegate and off the authority rail.
 	DelegateAsset frontend.Variable
 	// PartyIdentities are an anonymous frame's co-signers, an absent co-signer is zero.
@@ -211,7 +211,11 @@ func (c *TransferCircuit) Define(api frontend.API) error {
 	c.assertBypass(api, c.Delegate)
 	// 7. The policy screens the bound slots. The rows hold every input note owner by step 5, so no owner's funds escape the sender rules or the attribution.
 	// A ring with an own policy registry reads its root on every rail but the delegate's, no prover bit clears the thresholds.
-	g := policy.Rail{ThresholdsActive: ringgadget.IsNonZero(api, c.OwnRoot), Delegate: c.Delegate}.Gates(api, c.PolicyHash)
+	g := policy.Rail{
+		ThresholdsActive:     ringgadget.IsNonZero(api, c.OwnRoot),
+		Delegate:             c.Delegate,
+		DelistWithdrawalOnly: api.Sub(1, c.HasDelegate),
+	}.Gates(api, c.PolicyHash)
 	screening := c.Screen(api, rc, g, policy.Spend{Senders: rows.Members, Inputs: section.Slots, Tracking: tracking, Vouch: vouch}, opened.Slots)
 	// Zero key recipients must be absent at the accepted tracking root, including on delegate transfers.
 	AssertOutputOwners(api, tracking, opened.Slots, c.OutputEntries)
@@ -230,6 +234,7 @@ func (c *TransferCircuit) assertRail(api frontend.API) {
 	api.AssertIsBoolean(c.InProof)
 	api.AssertIsBoolean(c.Hidden)
 	api.AssertIsBoolean(c.Delegate)
+	api.AssertIsBoolean(c.HasDelegate)
 	api.AssertIsBoolean(api.Add(c.InProof, c.Hidden, c.Delegate))
 	abstractor.CallVoid(api, gadget.AssertZeroWhen{Cond: api.Sub(1, c.InProof), V: c.Sender})
 }
@@ -270,7 +275,7 @@ func (c *Sections) assertBypass(api frontend.API, delegate frontend.Variable) {
 // The program rebuilds every element from the frame and live accounts, a wire outside the list stays private and only a constraint fixes it.
 func (c *TransferCircuit) statement(e audit.Envelope, w audit.AuditWires, s audit.Stream, recordChain frontend.Variable, signers SignerSet) []frontend.Variable {
 	fields := slices.Concat(e.Head(w, s, shared.TransferStatementDomain), []frontend.Variable{
-		c.InProof, c.Hidden, c.Delegate, c.ApprovalMask, c.ApprovalTotals, s.NoSpend,
+		c.InProof, c.Hidden, c.Delegate, c.HasDelegate, c.ApprovalMask, c.ApprovalTotals, s.NoSpend,
 		c.OutputCount, recordChain,
 		c.InputCount, c.PrivateTxHash, c.Sender, c.DelegateAsset,
 	}, c.PartyIdentities[:], []frontend.Variable{

@@ -11,11 +11,10 @@
 // 1. The gates follow from statement values alone, no prover bit clears a section. Screened is a nonzero policy_hash off the authority rail. Outflow is a nonzero own root.
 // 2. Each read goes through a pool under the bound root of its source, own or curator per list, present or proven absent.
 // 3. An owner reads each public list at its zero salt key, an enrolled owner each private list at the one key its tracking row fixes.
-// 4. Every owner, enrolled or not, also reads each private list at the one key the ring's committed salt fixes, and is on a list when either record lists it. A ring with a zero RingListTag reads no such record.
-// 5. A padded row, a dummy, an unused payment and an unused public slot close their gates and read zeros.
-// 6. A live input's asset reads its lists under Screened alone and decodes no mint policy.
-// 7. A mint policy reads from the own record alone, an asset with no record reads no limit.
-// 8. A sender and a payment owner read the voucher's allow bits beside their own, policy/voucher.go.
+// 4. A padded row, a dummy, an unused payment and an unused public slot close their gates and read zeros.
+// 5. A live input's asset reads its lists under Screened alone and decodes no mint policy.
+// 6. A mint policy reads from the own record alone, an asset with no record reads no limit.
+// 7. A sender and a payment owner read the voucher's allow bits beside their own, policy/voucher.go.
 
 package policy
 
@@ -40,9 +39,8 @@ type subjects struct {
 	voucher        subjectView
 	vouched        frontend.Variable
 	owners, assets []subjectView
-	// inputAssets[i] is the asset of input slot i, liveInputs[i] is set on a spent note.
+	// inputAssets[i] is the asset of input slot i.
 	inputAssets  []subjectView
-	liveInputs   []frontend.Variable
 	mintPolicies []mintPolicyWires
 	publicAssets []publicAsset
 }
@@ -53,6 +51,8 @@ type Rail struct {
 	ThresholdsActive frontend.Variable
 	// Delegate is the authority rail, it bypasses the rules, the caps and the approval.
 	Delegate frontend.Variable
+	// DelistWithdrawalOnly exempts exits, withdrawals and spent ring notes from asset rules when no ring delegate exists.
+	DelistWithdrawalOnly frontend.Variable
 }
 
 // Gates switch the policy sections on, derived once from the rail and policy_hash.
@@ -63,16 +63,20 @@ type Gates struct {
 	Outflow frontend.Variable
 	// Rows holds the owner rows ascending, off the authority rail.
 	Rows frontend.Variable
+	// DelistWithdrawalOnly exempts exits, withdrawals and spent ring notes from asset rules.
+	DelistWithdrawalOnly frontend.Variable
 }
 
 func (r Rail) Gates(api frontend.API, policyHash frontend.Variable) Gates {
 	// The authority rail reads a zero own root, the bit would leave its proof unsolvable.
 	abstractor.CallVoid(api, gadget.AssertZeroWhen{Cond: r.Delegate, V: r.ThresholdsActive})
+	api.AssertIsBoolean(r.DelistWithdrawalOnly)
 	offAuthority := api.Sub(1, r.Delegate)
 	return Gates{
-		Screened: api.Mul(ringgadget.IsNonZero(api, policyHash), offAuthority),
-		Outflow:  r.ThresholdsActive,
-		Rows:     offAuthority,
+		Screened:             api.Mul(ringgadget.IsNonZero(api, policyHash), offAuthority),
+		Outflow:              r.ThresholdsActive,
+		Rows:                 offAuthority,
+		DelistWithdrawalOnly: r.DelistWithdrawalOnly,
 	}
 }
 
@@ -94,31 +98,21 @@ func (p *Policy) resolveSubjects(api frontend.API, table tableView, g Gates, spe
 	// registry/register_key.go refuses a zero salt, so an enrolled salt never names the public key.
 	// A private list holds an owner at ListKey(owner, salt). A free salt would pick an empty key, and a blocked owner would prove itself off its list. The row's ListTag commits to the one salt enrollment fixed, registry/register_key.go seals that salt to the auditor, a list writer needs it to name the key, and a rotation keeps the tag.
 	//
-	// The tracking floor closes the skip for an owner a private write names. An owner absent under the tracking root reads no key of its own, only the ring's. An old root could prove a blocked owner unenrolled and skip the entry under its own key, and no constraint here can see the root's age.
+	// The tracking floor closes the skip for an owner a private write names. An owner absent under the tracking root reads no salted key. An old root could prove a blocked owner unenrolled and skip the entry under its own key, and no constraint here can see the root's age.
 	// A private write proves the owner's row under the tracking root it names, registry/apply_records.go, and the program raises the source's floor to that root's revision. The program refuses a tracking root below a salted source's floor in LiveRoots::tracking, program-libs/interface/src/accounts/state.rs, and refuses a salted source pinned to another tracking registry in RingPolicy::check_source_pair. Every root at or above the floor holds the row, a row stays under every later root.
 	anySalted := api.Or(table.sources.saltedOwn, table.sources.saltedCurated)
 	ownerCurated := api.Mul(curated, table.sources.publicForeign)
-	// The ring salt opens the committed tag, a free salt would pick an empty key and pass a private block.
-	ringSalted := api.Mul(anySalted, ringgadget.IsNonZero(api, p.RingListTag))
-	abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: api.Mul(g.Screened, ringSalted), A: shared.ListTag(api, p.RingSalt), B: p.RingListTag})
-	salted := func(active, key, ownIndex, curatorIndex frontend.Variable) [NSources]frontend.Variable {
-		ownLists := pooledRecordAt(own.resolve(api, recordQuery{active: api.Mul(active, table.sources.saltedOwn), member: key, index: ownIndex})).onList
-		curatorLists := curator.resolve(api, recordQuery{active: api.Mul(active, table.sources.saltedCurated), member: key, index: curatorIndex})
-		return table.sources.lists(api, ownLists, [NSources]frontend.Variable(curatorLists))
-	}
 	resolveOwner := func(entry OwnerEntry, active, member frontend.Variable) subjectView {
 		view, _ := resolve(entry.PoolEntry, active, ownerCurated, shared.ListKey(api, member, 0))
 		// An enrolled row forces its salt and so its key, an owner with no row reads no key of its own.
 		row := spend.Tracking.Row(api, api.Mul(active, anySalted), member, entry.Tracking)
 		enrolled := ringgadget.IsNonZero(api, row.NullifierPk)
 		abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: enrolled, A: shared.ListTag(api, entry.ListSalt), B: row.ListTag})
-		ownLists := salted(enrolled, shared.ListKey(api, member, entry.ListSalt), entry.OwnSalted, entry.CuratorSalted[0])
-		// The read under the ring salt ignores the tracking row, enrollment sheds no entry written before it.
-		ringLists := salted(api.Mul(active, ringSalted), shared.RingListKey(api, member, p.RingSalt), entry.OwnRing, entry.CuratorRing[0])
-		for i := range ownLists {
-			ownLists[i] = api.Or(ownLists[i], ringLists[i])
-		}
-		view.onList = table.sources.owner(api, view.onList, ownLists)
+		key := shared.ListKey(api, member, entry.ListSalt)
+		ownLists := pooledRecordAt(own.resolve(api, recordQuery{active: api.Mul(enrolled, table.sources.saltedOwn), member: key, index: entry.OwnSalted})).onList
+		curatorLists := curator.resolve(api, recordQuery{active: api.Mul(enrolled, table.sources.saltedCurated), member: key, index: entry.CuratorSalted[0]})
+		saltedLists := table.sources.lists(api, ownLists, [NSources]frontend.Variable(curatorLists))
+		view.onList = table.sources.owner(api, view.onList, saltedLists)
 		return view
 	}
 	resolved := subjects{owners: make([]subjectView, len(payments)), assets: make([]subjectView, len(payments)), mintPolicies: make([]mintPolicyWires, len(payments))}
@@ -150,9 +144,8 @@ func (p *Policy) resolveSubjects(api frontend.API, table tableView, g Gates, spe
 		resolved.publicAssets = append(resolved.publicAssets, publicAsset{limitedAsset: limitedAsset{asset: asset, active: active, policy: decodeMintPolicy(api, record.mintPolicy)}, withdrawalThreshold: record.withdrawalThreshold})
 	}
 	// 5. Every live input's asset reads its lists like a payment's, off the slot SPP spends, and a repeated asset can share one subject row. Only the rules read it, so the outflow gate opens no query here and no mint policy decodes. The authority rail clears Screened and spends with no read.
-	resolved.inputAssets, resolved.liveInputs = make([]subjectView, len(spend.Inputs)), make([]frontend.Variable, len(spend.Inputs))
+	resolved.inputAssets = make([]subjectView, len(spend.Inputs))
 	for i, input := range spend.Inputs {
-		resolved.liveInputs[i] = input.Utxo
 		resolved.inputAssets[i], _ = resolve(p.AssetEntries[len(payments)+i], api.Mul(input.Utxo, g.Screened), curated, input.Asset)
 	}
 	return resolved

@@ -49,7 +49,6 @@ func (w World) BuildRows(t testing.TB, rows Rows) Witness {
 	}
 	WriteSalted(t, own, w.Salted, ownKey)
 	WriteSalted(t, curator, w.CuratorSalted, ownKey)
-	WriteSalted(t, own, w.RingSalted, func(t testing.TB, owner *big.Int) *big.Int { return ringregistry.RingListKey(t, owner, RingSalt) })
 	mintPolicies := map[string]*big.Int{}
 	assets := map[string]*big.Int{}
 	for i, a := range rows.InlineAssets {
@@ -128,7 +127,7 @@ func (w World) BuildRows(t testing.TB, rows Rows) Witness {
 		}
 	}
 	c.InputChain = inputChain
-	c.ThresholdsActive, c.Delegate = ringtest.Bit(!w.NoOwnRegistry && !w.Delegate), ringtest.Bit(w.Delegate)
+	c.ThresholdsActive, c.Delegate, c.HasDelegate = ringtest.Bit(!w.NoOwnRegistry && !w.Delegate), ringtest.Bit(w.Delegate), ringtest.Bit(!w.NoDelegate)
 	c.ApprovalMask, c.ApprovalTotals, c.ApprovalBlinder = w.Approval, 0, 0
 	c.Vouched, c.Voucher = ringtest.Bit(w.Voucher != 0), w.Voucher
 	tracking := ringregistry.NewTracking(t)

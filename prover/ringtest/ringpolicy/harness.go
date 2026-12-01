@@ -25,6 +25,7 @@ type SectionCircuit struct {
 	PrivateTxBlinding frontend.Variable
 	ThresholdsActive  frontend.Variable
 	Delegate          frontend.Variable
+	HasDelegate       frontend.Variable
 	ApprovalMask      frontend.Variable
 	ApprovalTotals    frontend.Variable
 	ApprovalBlinder   frontend.Variable
@@ -75,7 +76,12 @@ func (c *SectionCircuit) Define(api frontend.API) error {
 	for i, w := range c.Inputs {
 		inputs[i] = w.Open(api)
 	}
-	g := policy.Rail{ThresholdsActive: c.ThresholdsActive, Delegate: c.Delegate}.Gates(api, c.PolicyHash)
+	api.AssertIsBoolean(c.HasDelegate)
+	g := policy.Rail{
+		ThresholdsActive:     c.ThresholdsActive,
+		Delegate:             c.Delegate,
+		DelistWithdrawalOnly: api.Sub(1, c.HasDelegate),
+	}.Gates(api, c.PolicyHash)
 	api.AssertIsBoolean(c.Vouched)
 	screening := c.Screen(api, rc, g, policy.Spend{Senders: c.Senders, Inputs: inputs, Tracking: c.OpenTracking(api), Vouch: policy.Vouch{Active: c.Vouched, Identity: c.Voucher}}, outputs)
 	api.AssertIsEqual(c.ApprovalMask, screening.ApprovalMask)
@@ -86,7 +92,7 @@ func (c *SectionCircuit) Define(api frontend.API) error {
 
 // Statement binds every value the section reads from the program, in the harness's own order.
 func (c *SectionCircuit) Statement() []frontend.Variable {
-	fields := []frontend.Variable{c.ThresholdsActive, c.Delegate, c.Vouched, c.ApprovalMask, c.ApprovalTotals, c.PrivateTxHash, c.PolicyHash, c.RingProgramID, c.OwnRoot, c.CuratorRoot, c.TrackingRoot}
+	fields := []frontend.Variable{c.ThresholdsActive, c.Delegate, c.HasDelegate, c.Vouched, c.ApprovalMask, c.ApprovalTotals, c.PrivateTxHash, c.PolicyHash, c.RingProgramID, c.OwnRoot, c.CuratorRoot, c.TrackingRoot}
 	fields = append(fields, c.Senders...)
 	for k := range c.PublicAssets {
 		fields = append(fields, c.PublicAssets[k], c.PublicAmounts[k], c.PublicGross[k])

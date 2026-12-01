@@ -224,7 +224,7 @@ func TestApplyRequestRequiresActiveWrites(t *testing.T) {
 	}
 }
 
-func TestAssignNilSlotsAndAbsentPrivateOwnerRoundTrip(t *testing.T) {
+func TestAssignNilSlotsRoundTrip(t *testing.T) {
 	records := applyRequest(t, "custom-ring-apply-records-2", 2)
 	records.Count = 1
 	records.Writes[1] = nil
@@ -238,13 +238,7 @@ func TestAssignNilSlotsAndAbsentPrivateOwnerRoundTrip(t *testing.T) {
 	assertAllZeroVariables(t, reflect.ValueOf(assigned.(*registry.ApplyRecordsCircuit).Writes[1]), "Writes[1]")
 
 	batch := ringregistry.PrivateBatch(t, 2, ringregistry.PrivateBlockBit)
-	batch.Owners[0].Present = 0
-	batch.Owners[0].Ring = 1
-	batch.Owners[0].Owner = 42
 	private := requestOf[PrivateApplyRecordsParams](t, "custom-ring-apply-records-private-2", batch)
-	if private.Owners[0].Absent == nil || !private.Owners[0].Ring {
-		t.Fatalf("absent ring owner dropped in requestOf: %+v", private.Owners[0])
-	}
 	private.Writes[1] = nil
 	private.Owners[1] = nil
 	assigned, err = decode("custom-ring-apply-records-private-2", mustMarshal(t, private))
@@ -257,7 +251,7 @@ func TestAssignNilSlotsAndAbsentPrivateOwnerRoundTrip(t *testing.T) {
 	pc := assigned.(*registry.PrivateApplyRecordsCircuit)
 	assertAllZeroVariables(t, reflect.ValueOf(pc.Writes[1]), "Private.Writes[1]")
 	assertAllZeroVariables(t, reflect.ValueOf(pc.Owners[1]), "Private.Owners[1]")
-	if pc.Owners[0].Present != frontend.Variable(0) || pc.Owners[0].Ring != frontend.Variable(1) || fmt.Sprint(pc.Owners[0].Owner) != "42" {
-		t.Fatalf("unexpected absent owner assignment: %+v", pc.Owners[0])
+	if pc.Owners[0].Present != frontend.Variable(1) || fmt.Sprint(pc.Owners[0].Owner) != "101" {
+		t.Fatalf("unexpected enrolled owner assignment: %+v", pc.Owners[0])
 	}
 }

@@ -17,7 +17,7 @@ import (
 type Shape struct {
 	Inputs, Outputs, Withdrawals, Owners int
 	Entry                                bool
-	// Wide fits a public record and the records under the owner's salt and the ring salt.
+	// Wide fits a public record and the owner salted record.
 	Wide bool
 	// Standard format excludes input and public slot assets.
 	Tracking, Records int
@@ -25,17 +25,14 @@ type Shape struct {
 
 // Shapes mirrors TRANSFER_SHAPES in program-libs/interface/src/proof/key_catalog.rs.
 var Shapes = [...]Shape{
-	{Inputs: 24, Outputs: 2, Withdrawals: 4, Owners: 4, Tracking: 6, Records: 12},
-	{Inputs: 24, Outputs: 4, Withdrawals: 4, Owners: 4, Tracking: 8, Records: 16},
-	{Inputs: 16, Outputs: 8, Withdrawals: 4, Owners: 4, Tracking: 12, Records: 24},
-	// Sixteen outputs have no wide row, so each owner row and output takes two salted reads beside its public records.
-	{Inputs: 4, Outputs: 16, Withdrawals: 4, Owners: 2, Tracking: 21, Records: 74},
-	{Inputs: 24, Outputs: 8, Withdrawals: 32, Owners: 13, Wide: true, Tracking: 42, Records: 115},
-	{Inputs: 40, Outputs: 2, Withdrawals: 4, Owners: 9, Wide: true, Tracking: 12, Records: 19},
-	{Inputs: 8, Outputs: 4, Withdrawals: 4, Owners: 8, Entry: true, Wide: true, Tracking: 16, Records: 52},
-	{Inputs: 2, Outputs: 8, Withdrawals: 4, Owners: 2, Entry: true, Wide: true, Tracking: 14, Records: 50},
-	{Inputs: 5, Outputs: 8, Withdrawals: 4, Owners: 4, Entry: true, Wide: true, Tracking: 16, Records: 56},
-	{Inputs: 8, Outputs: 8, Withdrawals: 32, Owners: 8, Entry: true, Wide: true, Tracking: 41, Records: 110},
+	{Inputs: 24, Outputs: 2, Withdrawals: 4, Owners: 4, Tracking: 10, Records: 12},
+	{Inputs: 32, Outputs: 2, Withdrawals: 4, Owners: 9, Tracking: 15, Records: 26},
+	{Inputs: 24, Outputs: 4, Withdrawals: 4, Owners: 4, Tracking: 12, Records: 16},
+	{Inputs: 16, Outputs: 8, Withdrawals: 4, Owners: 4, Tracking: 16, Records: 26},
+	{Inputs: 24, Outputs: 8, Withdrawals: 32, Owners: 13, Wide: true, Tracking: 42, Records: 72},
+	{Inputs: 8, Outputs: 4, Withdrawals: 4, Owners: 8, Entry: true, Wide: true, Tracking: 16, Records: 36},
+	{Inputs: 4, Outputs: 8, Withdrawals: 4, Owners: 4, Entry: true, Wide: true, Tracking: 16, Records: 40},
+	{Inputs: 8, Outputs: 8, Withdrawals: 32, Owners: 8, Entry: true, Wide: true, Tracking: 41, Records: 83},
 }
 
 // Keyed returns the catalog row with the widths of shape.

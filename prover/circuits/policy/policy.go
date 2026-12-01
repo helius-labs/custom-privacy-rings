@@ -12,8 +12,8 @@
 //  3. An enrolled owner reads a private list at the one salted key its tracking row fixes, only an owner
 //     proven absent under the tracking root skips the read.
 //  4. Every sender rule holds over every live row, every owner rule over every live payment's nonzero
-//     owner and every asset rule over every live payment unless its guard exempts the total, and every
-//     unconditional asset rule over every live input's asset.
+//     owner and every asset rule over every live payment unless its guard or DelistWithdrawalOnly exempts it, and every
+//     unconditional asset rule over every screened live input's asset.
 //  5. Payment totals read output and withdrawal amounts, an input's amount only nets a same ring
 //     receipt of its own owner and asset.
 //  6. While Outflow is set the caps hold and Screening carries the approval bits the flows reach.
@@ -69,8 +69,6 @@ type Policy struct {
 	OwnerEntries    []OwnerEntry
 	// VoucherEntry indexes the voucher's records in the pools the owners share, no pool grows for it.
 	VoucherEntry OwnerEntry
-	// RingSalt opens RingListTag, every owner reads the private lists under it beside its own salt.
-	RingSalt frontend.Variable
 	// AssetEntries index each payment's asset subject, then each input slot's.
 	AssetEntries       []PoolEntry
 	PublicAssetEntries []frontend.Variable

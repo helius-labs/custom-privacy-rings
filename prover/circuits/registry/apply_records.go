@@ -39,9 +39,9 @@ import (
 // 4. A present member keeps its leaf, its member and its link, a record a write empties stays in the list and reads as empty.
 // 5. An absent member is proven absent under the running root and inserted after its low record at exactly the next index below Capacity, and a write that would leave its record empty inserts nothing.
 // 6. Every write keeps the links one sorted run from the sentinel to q-1 with every member at a link's end.
-// 7. Under a private key every selected write carries a private mask and opens its owner's tracking row or its proven absence under the bound tracking root. A key under the owner's salt opens the enrolled row whose tag fixes that salt, a key under the ring domain takes any salt.
+// 7. Under a private key every selected write carries a private mask, writes to ListKey(owner, salt) and opens the owner's enrolled row under the bound tracking root whose tag fixes that salt.
 // 8. The statement binds both roots, both next indexes, both chain ends, the count and the restrictive bit, a private key also the private write bitmap and the tracking root.
-// 9. The restrictive bit is set exactly when an active write clears a grant bit, sets a deny bit, masks a private list, lowers the guard threshold, tightens a cap, cosign or withdrawal bound, or changes an asset limit.
+// 9. The restrictive bit is set exactly when an active write clears a grant bit, sets a deny bit, lowers the guard threshold, tightens a cap, cosign or withdrawal bound, or changes an asset limit.
 //
 // The program holds what the circuit takes as given. RuleTable::validate reads grant lists only by presence and deny lists only by absence. chain_start in program-libs/interface/src/accounts/storage.rs names one registry at one revision in ChainStart, and list_and_mint_entry in program-libs/interface/src/instructions/instruction.rs refuses a member outside [1, q-2], a Value outside its Mask and invalid limits.
 // The program derives PrivateWrites from private mask bits after it verifies each asset exemption through Member::asset, and a nonzero bitmap alone selects a private key.
@@ -117,8 +117,6 @@ type PrivateApplyRecordsCircuit struct {
 type PrivateOwner struct {
 	Owner    frontend.Variable
 	ListSalt frontend.Variable
-	// Ring puts the key under RingListKey, a clear bit under the owner's enrolled salt.
-	Ring frontend.Variable
 	TrackingOpening
 }
 
@@ -277,8 +275,7 @@ type listBits struct{ old, value, mask []frontend.Variable }
 // Every stored amount is a u64 the program encoded, and the sentinel and the empty leaf hold zeros.
 func (w RecordWriteProofInput) restricts(api frontend.API, lists listBits, policyBits []frontend.Variable, updated RecordBody) frontend.Variable {
 	// 1. A value bit implies its mask bit, a grant bit clears when old, masked and not in value, a deny bit sets when in value and not old.
-	// A private mask always restricts.
-	tightens := []frontend.Variable{anyBit(api, lists.mask, privateListBits)}
+	var tightens []frontend.Variable
 	for _, i := range grantListBits {
 		tightens = append(tightens, api.Mul(lists.old[i], lists.mask[i], api.Sub(1, lists.value[i])))
 	}
@@ -350,33 +347,16 @@ func (c *PrivateApplyRecordsCircuit) privateBits(api frontend.API) []frontend.Va
 	return api.ToBinary(c.PrivateWrites, c.NumWrites)
 }
 
-// Assert opens the owner's row or its absence under root while active is set, an unset active forces a zero owner, salt and family.
-//
-// A private entry sits at ListKey(owner, salt) under the owner's enrolled salt, or at RingListKey(owner, salt)
-// under the ring salt. The two domains and the public record at ListKey(owner, 0) share no key.
-// An entry under the owner's salt needs its enrolled row, and the row's tag fixes the salt, so the write
-// names the one key the owner's own read computes. The program raises tracking_floor to the revision of
-// root, every root from it on holds the row, and no later read proves the owner absent to skip the entry.
-// An entry under the ring domain needs no row and takes any salt. policy/subjects.go reads that domain
-// only under the salt the policy's RingListTag commits and whatever the owner's row, so an entry under
-// another salt is one no proof reads and no tracking state hides an entry under the committed one.
+// Assert opens the owner's enrolled tracking row under root while active is set and zeroes unselected slots.
 func (o PrivateOwner) Assert(api frontend.API, active, key, root frontend.Variable) {
 	api.AssertIsBoolean(active)
-	api.AssertIsBoolean(o.Ring)
-	// 1. The opened leaf is the owner's row, or the link proving the owner absent under root.
 	row := o.Resolve(api, active, root, o.Owner)
-	ring := api.Mul(active, o.Ring)
-	own := api.Sub(active, ring)
-	// 2. The write's key is the owner's key in the family Ring selects.
-	abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: own, A: shared.ListKey(api, o.Owner, o.ListSalt), B: key})
-	abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: ring, A: shared.RingListKey(api, o.Owner, o.ListSalt), B: key})
-	// 3. A key under the owner's salt opens an enrolled row whose tag fixes the salt, the sentinel holds the zero key and the empty leaf has no preimage.
-	abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: own, A: row.Present, B: 1})
-	abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: own, A: shared.ListTag(api, o.ListSalt), B: o.Record.ListTag})
-	abstractor.CallVoid(api, gadget.AssertZeroWhen{Cond: own, V: api.IsZero(o.Record.NullifierPk)})
-	// 4. An unselected slot carries no private owner, salt or family.
+	abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: active, A: shared.ListKey(api, o.Owner, o.ListSalt), B: key})
+	abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: active, A: row.Present, B: 1})
+	abstractor.CallVoid(api, gadget.AssertEqualWhen{Cond: active, A: shared.ListTag(api, o.ListSalt), B: o.Record.ListTag})
+	abstractor.CallVoid(api, gadget.AssertZeroWhen{Cond: active, V: api.IsZero(o.Record.NullifierPk)})
 	inactive := api.Sub(1, active)
-	for _, value := range []frontend.Variable{o.ListSalt, o.Owner, o.Ring} {
+	for _, value := range []frontend.Variable{o.ListSalt, o.Owner} {
 		abstractor.CallVoid(api, gadget.AssertZeroWhen{Cond: inactive, V: value})
 	}
 }
