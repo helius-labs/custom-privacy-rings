@@ -48,6 +48,7 @@ interface Decrypted {
   readonly order: Publication;
 }
 
+/** @internal */
 export interface MergeReads {
   readonly keys: ShieldedKeys;
   readonly owner: ShieldedAddress;
@@ -59,6 +60,7 @@ export interface MergeReads {
   readonly context: RequestContext | undefined;
 }
 
+/** @internal */
 export async function noteBackedSpends(
   input: Pick<MergeReads, "ledger" | "backs">,
   rows: readonly IndexedShieldedTransaction[],
@@ -68,7 +70,7 @@ export async function noteBackedSpends(
   input.ledger.noteSpends(spends);
 }
 
-/** The merges spending the found and held ring notes, round after round. */
+/** @internal The merges spending the found and held ring notes, round after round. */
 export function openMerges(
   input: MergeReads,
   spendsOf: (frontier: readonly Bytes32[]) => Promise<readonly IndexedShieldedTransaction[]>,
@@ -89,7 +91,7 @@ export function openMerges(
   });
 }
 
-/** Keeps each merge output of `rows` the owner's keys open and no held or found note holds. */
+/** @internal Keeps each merge output of `rows` the owner's keys open and no held or found note holds. */
 export async function keepRingMerges(
   input: MergeReads,
   rows: readonly IndexedShieldedTransaction[],

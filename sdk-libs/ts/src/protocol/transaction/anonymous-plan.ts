@@ -26,20 +26,28 @@ export type AnonymousSlot =
   | Readonly<{ kind: "exit" }>
   | Readonly<{ kind: "dummy" }>;
 
+const ANONYMOUS_PLAN_TOKEN = Symbol("AnonymousPlan");
+
 /** Payments in declared order, Rust `AnonymousPlan`. */
 export class AnonymousPlan {
   readonly payments: readonly PlannedPayment[];
   /** One per change slot in slot order, a change slot past them takes random bytes. */
   readonly #changeTags: readonly Bytes32[];
 
-  private constructor(payments: readonly PlannedPayment[], changeTags: readonly Bytes32[]) {
+  private constructor(
+    token: symbol,
+    payments: readonly PlannedPayment[],
+    changeTags: readonly Bytes32[],
+  ) {
+    if (token !== ANONYMOUS_PLAN_TOKEN)
+      throw new TypeError("AnonymousPlan constructor is internal");
     this.payments = Object.freeze([...payments]);
     this.#changeTags = Object.freeze([...changeTags]);
     Object.freeze(this);
   }
 
   static create(): AnonymousPlan {
-    return new AnonymousPlan([], []);
+    return new AnonymousPlan(ANONYMOUS_PLAN_TOKEN, [], []);
   }
 
   /** A relay's plan, the sealed outputs already publish the wallet's tags. */
@@ -54,6 +62,7 @@ export class AnonymousPlan {
   withPayment(payment: Omit<PlannedPayment, "tag">): AnonymousPlan {
     const tag = bootstrapSlotTag(payment.recipient.u());
     return new AnonymousPlan(
+      ANONYMOUS_PLAN_TOKEN,
       [...this.payments, Object.freeze({ ...payment, tag })],
       this.#changeTags,
     );
@@ -71,7 +80,10 @@ export class AnonymousPlan {
 
   /** A tag one change slot publishes, each call names the next change slot. */
   withSenderTag(tag: Bytes32): AnonymousPlan {
-    return new AnonymousPlan(this.payments, [...this.#changeTags, slotTag(tag)]);
+    return new AnonymousPlan(ANONYMOUS_PLAN_TOKEN, this.payments, [
+      ...this.#changeTags,
+      slotTag(tag),
+    ]);
   }
 
   /** Change leads, every other ring output takes the next payment in declared order. */
@@ -134,6 +146,7 @@ export class AnonymousPlan {
     const latest = this.payments.at(-1);
     if (latest === undefined) return this;
     return new AnonymousPlan(
+      ANONYMOUS_PLAN_TOKEN,
       [...this.payments.slice(0, -1), Object.freeze({ ...latest, tag })],
       this.#changeTags,
     );

@@ -4,7 +4,13 @@ import { privateTxBlinding, privateTxHash, Utxo } from "@heliuslabs/spr/transact
 import { ringBlindingSeed } from "../../crypto/derivation/blinding.js";
 import { RecordKind, type OutputRecord } from "../../protocol/codec/audit-stream.js";
 import { RingTransactData } from "../../protocol/transaction/transact.js";
-import { type ExpectedDelegate, mismatch, SourceSpends, withMismatch } from "./expected.js";
+import {
+  type ExpectedDelegate,
+  mismatch,
+  type SourceSpends,
+  sourceSpendsInternal,
+  withMismatch,
+} from "./expected.js";
 
 export function mintInputSpends({
   expected,
@@ -28,7 +34,7 @@ export function mintInputSpends({
     throw mismatch("SpendsUnrequestedNote");
   }
   return withMismatch("SpendsUnrequestedNote", () => {
-    const spends = new SourceSpends(new Map());
+    const spends = sourceSpendsInternal.create(new Map());
     const inputHashes = inputOpenings.map((opening) => {
       const source = expected.sources[opening.sourceIndex];
       const ringDataHash = opening.ringDataHash ?? ZERO_32;
@@ -46,7 +52,7 @@ export function mintInputSpends({
         blinding: opening.blinding,
         ringProgramId: expected.ring,
       });
-      spends.credit(source, mint, opening.amount);
+      sourceSpendsInternal.credit(spends, source, mint, opening.amount);
       return note.proofInput(source.nullifierPk, opening.treeId, ZERO_32, ringDataHash).hash();
     });
     const outputHashes = frame.outputs.flatMap((output, index) =>

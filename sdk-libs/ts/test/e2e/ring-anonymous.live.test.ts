@@ -4,14 +4,13 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 
-import type { RuleTable } from "../../src/ring/advanced.js";
+import { RING_DEPOSIT_COMPUTE_UNIT_LIMIT, type RuleTable } from "../../src/ring/advanced.js";
 import {
   AnonymousSync,
   createRingTransferSubmission,
   prepareRingTransferRelay,
   messageSignerSpendSigner,
   PreparedRingDeposit,
-  RING_DEPOSIT_COMPUTE_UNIT_LIMIT,
 } from "../../src/ring/index.js";
 import type { Actor } from "./live-helpers.js";
 import {

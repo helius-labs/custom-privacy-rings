@@ -9,15 +9,29 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { SHIELDED_POOL_PROGRAM_ID } from "@heliuslabs/spr";
 import { decodeRingConfig, StateDiscriminator } from "@heliuslabs/spr/interface";
+import { SYSTEM_PROGRAM } from "@heliuslabs/spr/internal";
 import { kitReads } from "../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
+import {
+  ringAuthAddress,
+  ringCoSignerAddress,
+  ringPolicyPda,
+} from "../../src/protocol/pda/index.js";
+import {
+  fetchRingCoSignerRecord,
+  fetchRingPolicy,
+  fetchSppRingConfig,
+  findStorageRegistry,
+} from "../../src/protocol/membership/config.js";
+import { ringRole } from "../../src/protocol/membership/role.js";
 import { listRegisteredRings } from "../../src/rpc/ring-directory.js";
+import { ringPolicyData } from "../helpers/ring-accounts.js";
 
 const base64Decoder = getBase64Decoder();
 const addressEncoder = getAddressEncoder();
 
 const AUTHORITY = address("54XGz8UVJaGpwba1nxsNC4AfVZ6Uiue6J9cymVSv2Qpu");
 const RING_PROGRAM = address("8QqsEqz1ff1YYt6hH7VNq6VVzq5TGWQ66bkdtrALbhn6");
-const CONFIG_PDA = address("CFXxaVUTKtHr4yrL7zxWbeP9E2dcB15a7cwuVG1hGHP");
+const CONFIG_PDA = await ringAuthAddress(RING_PROGRAM);
 
 /** The account exactly as the program lays it out: 1 + 32 + 32 + 1 + 1 + 1 + 1. */
 function ringConfigAccount(
@@ -74,7 +88,7 @@ describe("ring config account", () => {
 });
 
 describe("listRegisteredRings", () => {
-  function reader(accounts: readonly { pubkey: string; data: Uint8Array }[]) {
+  function reader(accounts: readonly { pubkey: string; data: Uint8Array; owner?: string }[]) {
     const send = vi.fn(async () =>
       accounts.map((entry) => ({
         pubkey: entry.pubkey,
@@ -82,7 +96,7 @@ describe("listRegisteredRings", () => {
           data: [base64Decoder.decode(entry.data) as Base64EncodedBytes, "base64"],
           executable: false,
           lamports: 0n,
-          owner: SHIELDED_POOL_PROGRAM_ID,
+          owner: entry.owner ?? SHIELDED_POOL_PROGRAM_ID,
           rentEpoch: 0n,
           space: BigInt(entry.data.length),
         },
@@ -170,6 +184,77 @@ describe("listRegisteredRings", () => {
     await expect(listRegisteredRings(rpc)).rejects.toMatchObject({
       code: "CLIENT_UNSUPPORTED_RPC_METHOD",
       details: { method: "getProgramAccounts" },
+    });
+  });
+
+  it("refuses attacker-owned accounts, non-canonical PDAs, and duplicate ring programIds", async () => {
+    const wrongOwner = reader([
+      { pubkey: CONFIG_PDA, data: ringConfigAccount(), owner: AUTHORITY },
+    ]);
+    await expect(listRegisteredRings(wrongOwner.rpc)).rejects.toMatchObject({
+      code: "CLIENT_INVALID_RPC_RESPONSE",
+      details: { method: "getProgramAccounts", path: "$.result[0].account.owner" },
+    });
+
+    const wrongPda = reader([{ pubkey: AUTHORITY, data: ringConfigAccount() }]);
+    await expect(listRegisteredRings(wrongPda.rpc)).rejects.toMatchObject({
+      code: "CLIENT_INVALID_RPC_RESPONSE",
+      details: { method: "getProgramAccounts", path: "$.result[0].pubkey" },
+    });
+
+    const duplicate = reader([
+      { pubkey: CONFIG_PDA, data: ringConfigAccount() },
+      { pubkey: CONFIG_PDA, data: ringConfigAccount({ paused: true }) },
+    ]);
+    await expect(listRegisteredRings(duplicate.rpc)).rejects.toMatchObject({
+      code: "CLIENT_INVALID_RPC_RESPONSE",
+      details: { method: "getProgramAccounts", path: "$.result[1].pubkey" },
+    });
+  });
+});
+
+describe("ringRole and dusted config PDAs", () => {
+  it("refuses a non-canonical RingPolicy bump in ringRole", async () => {
+    const [policyAddress, bump] = await ringPolicyPda(RING_PROGRAM);
+    const badBump = bump === 255 ? 254 : bump + 1;
+    const rpcWith = (policyBump: number) => ({
+      getMultipleAccounts: async (accounts: readonly string[]) =>
+        accounts.map((account) =>
+          account === policyAddress
+            ? {
+                owner: RING_PROGRAM,
+                lamports: 1n,
+                data: ringPolicyData({
+                  roles: { policy: AUTHORITY },
+                  bump: policyBump,
+                }),
+              }
+            : undefined,
+        ),
+    });
+    await expect(
+      ringRole({ rpc: rpcWith(badBump), ring: RING_PROGRAM, reader: AUTHORITY }),
+    ).rejects.toMatchObject({ code: "RING_CONFIG_INVALID" });
+    await expect(
+      ringRole({ rpc: rpcWith(bump), ring: RING_PROGRAM, reader: AUTHORITY }),
+    ).resolves.toEqual(["policy"]);
+  });
+
+  it("treats dusted uninitialized system PDAs as absent across config readers", async () => {
+    const dusted = { owner: SYSTEM_PROGRAM, lamports: 1n, data: new Uint8Array(0) };
+    const [policyAddress] = await ringPolicyPda(RING_PROGRAM);
+    const coSignerAddress = await ringCoSignerAddress(RING_PROGRAM, AUTHORITY);
+    const reader = {
+      getAccount: async (account: string) =>
+        account === policyAddress || account === coSignerAddress || account === CONFIG_PDA
+          ? dusted
+          : dusted,
+    };
+    expect(await fetchRingCoSignerRecord(reader, RING_PROGRAM, AUTHORITY)).toBeUndefined();
+    expect(await fetchSppRingConfig(reader, RING_PROGRAM)).toBeUndefined();
+    expect(await findStorageRegistry(reader, AUTHORITY)).toBeUndefined();
+    await expect(fetchRingPolicy(reader, RING_PROGRAM)).rejects.toMatchObject({
+      code: "RING_POLICY_MISSING",
     });
   });
 });

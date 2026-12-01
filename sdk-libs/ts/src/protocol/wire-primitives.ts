@@ -93,14 +93,27 @@ export function invalidObjectField(
 /** JSON text `JSON.stringify` writes in place. */
 export type RawJson = Readonly<{ rawJSON: string }>;
 
-/** The engine floor holds `JSON.rawJSON` and a reviver's `context.source`, the TS lib types neither. */
-const engineJson = JSON as unknown as Readonly<{
+interface EngineJson {
   rawJSON(text: string): RawJson;
   parse(
     text: string,
     reviver: (key: string, value: unknown, context: Readonly<{ source?: string }>) => unknown,
   ): unknown;
-}>;
+}
+
+function isEngineJson(value: object): value is EngineJson {
+  return (
+    "rawJSON" in value &&
+    typeof value.rawJSON === "function" &&
+    "parse" in value &&
+    typeof value.parse === "function"
+  );
+}
+
+function engineJson(): EngineJson {
+  if (!isEngineJson(JSON)) throw new TypeError("JSON.rawJSON unavailable");
+  return JSON;
+}
 
 /** A request `u64` in its exact digits, the number Rust serde reads. */
 export function toU64(value: bigint, path: string): RawJson {
@@ -111,14 +124,14 @@ export function toU64(value: bigint, path: string): RawJson {
       `an integer from 0 through ${U64_MAX}`,
       value,
     );
-  return engineJson.rawJSON(value.toString());
+  return engineJson().rawJSON(value.toString());
 }
 
 const INTEGER_LITERAL = /^(?:0|-?[1-9][0-9]*)$/;
 
 /** `JSON.parse` that hands `integer` each integer literal's digits and refuses any other number. */
 export function parseExactJson(text: string, integer: (digits: string) => unknown): unknown {
-  return engineJson.parse(text, (_key, value, context) => {
+  return engineJson().parse(text, (_key, value, context) => {
     if (typeof value !== "number") return value;
     const digits = context.source;
     if (digits === undefined || !INTEGER_LITERAL.test(digits))

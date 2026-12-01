@@ -50,7 +50,7 @@ import { depositRequestDigest } from "../../protocol/ring-rpc/relay-proof-inputs
 import type { RelayIntent, RelayQuote } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import type { RingListSalt } from "../../protocol/membership/policy.js";
 import { saltsByOwner } from "../../proof/policy-proof.js";
-import { PreparedRelay } from "../../rpc/relay.js";
+import { createPreparedRelay, type PreparedRelay } from "../../rpc/relay.js";
 import { mismatch } from "../../rpc/relay-message.js";
 import {
   relayRequestAttestation,
@@ -73,7 +73,11 @@ import {
   RingTransactionSubmission,
   type RingSubmissionAttempt,
 } from "../workflow/submission.js";
-import { RingTransfer, type CustomRingTransferInput } from "./transfer-rails.js";
+import {
+  RingTransfer,
+  ringTransferInternal,
+  type CustomRingTransferInput,
+} from "./transfer-rails.js";
 import { checkHiddenParties, depositPaymentTag, payeeOf, type PaymentPayee } from "./anonymous.js";
 import { assetLabel, MAX_RING_TRANSFER_PAYMENTS, type RingTransferClient } from "./transfer.js";
 import { defined } from "../../protocol/defined.js";
@@ -166,6 +170,14 @@ type ResolvedAllocation = Readonly<{
   amount: bigint;
 }>;
 
+const PREPARED_RING_DEPOSIT_TOKEN = Symbol("PreparedRingDeposit");
+let proveDepositTransfer!: (
+  prepared: PreparedRingDeposit,
+  client: RingDepositClient,
+  context?: RequestContext,
+) => Promise<ProvenRingTransfer>;
+let depositIntent!: (prepared: PreparedRingDeposit) => RingTransactionIntent;
+
 /** One attempt's frame, its sender drawn fresh. */
 export class PreparedRingDeposit {
   readonly #ringProgramId: Address;
@@ -176,6 +188,7 @@ export class PreparedRingDeposit {
   #state: DepositState;
 
   private constructor(
+    token: symbol,
     fields: Readonly<{
       ringProgramId: Address;
       allocations: readonly ResolvedAllocation[];
@@ -185,12 +198,19 @@ export class PreparedRingDeposit {
       sender: DepositSender;
     }>,
   ) {
+    if (token !== PREPARED_RING_DEPOSIT_TOKEN)
+      throw new TypeError("PreparedRingDeposit constructor is internal");
     this.#ringProgramId = fields.ringProgramId;
     this.#allocations = Object.freeze([...fields.allocations]);
     this.#asset = fields.asset;
     this.#amount = fields.amount;
     this.#rail = fields.rail;
     this.#state = { kind: "prepared", sender: fields.sender };
+  }
+
+  static {
+    proveDepositTransfer = (prepared, client, context) => prepared.#proveTransfer(client, context);
+    depositIntent = (prepared) => prepared.#intent();
   }
 
   /** Builds the frame against the ring's mode, nothing is proven. */
@@ -233,7 +253,7 @@ export class PreparedRingDeposit {
         context,
       );
       sender = prepared.#takeSender();
-      const intent = prepared.intent();
+      const intent = prepared.#intent();
       const summary =
         prepared.#allocations.length === 1
           ? `ring deposit of ${String(prepared.#amount)} ${assetLabel(prepared.#asset)} into ring ${params.ringProgramId}`
@@ -244,7 +264,8 @@ export class PreparedRingDeposit {
         summary,
       });
       checkRingIntentApproval(approval, intent, ringIntentMismatch);
-      const frame = await prepared.#rail.depositRelay(
+      const frame = await ringTransferInternal.depositRelay(
+        prepared.#rail,
         params.client,
         { quote, nullifierKey: sender.nullifierKey },
         context,
@@ -259,7 +280,7 @@ export class PreparedRingDeposit {
         await signMessage(params.depositorSigner, request),
       ) as Signature;
       return Object.freeze({
-        relay: new PreparedRelay(
+        relay: createPreparedRelay(
           {
             ring: params.ringProgramId,
             quote,
@@ -282,7 +303,7 @@ export class PreparedRingDeposit {
 
   async prove(client: RingDepositClient, context?: RequestContext): Promise<ProvenRingDeposit> {
     try {
-      const proven = await this.proveTransfer(client, context);
+      const proven = await this.#proveTransfer(client, context);
       const live = proven.outputs.filter((slot) => !slot.isDummy() && !slot.isCompact());
       const funded = live.filter((slot) => slot.amount > 0n);
       const utxos = (funded.length > 0 ? funded : live).map((slot) =>
@@ -301,8 +322,7 @@ export class PreparedRingDeposit {
     }
   }
 
-  /** @internal A second proof is refused, a retry prepares a new frame. */
-  proveTransfer(client: RingDepositClient, context?: RequestContext): Promise<ProvenRingTransfer> {
+  #proveTransfer(client: RingDepositClient, context?: RequestContext): Promise<ProvenRingTransfer> {
     const sender = this.#takeSender();
     return this.#rail.prove(client, context).finally(sender.destroy);
   }
@@ -321,8 +341,7 @@ export class PreparedRingDeposit {
     return sender;
   }
 
-  /** @internal */
-  intent(): RingTransactionIntent {
+  #intent(): RingTransactionIntent {
     const [first] = this.#allocations;
     if (first === undefined) throw new RingError("RING_BUILD_DEPOSIT");
     if (this.#allocations.length === 1) {
@@ -409,7 +428,11 @@ export class PreparedRingDeposit {
     const sender = depositSender(client.proofService);
     try {
       const address = sender.keys.address();
-      const transfer = ConfidentialTransfer.newDeposit(address, outputTree.treeId, params.feePayer);
+      const transfer = ConfidentialTransfer.newDeposit(
+        address,
+        outputTree.treeId,
+        params.feePayer,
+      ).withRingProgramId(ringProgramId);
       transfer.deposit(asset, totalAmount, source);
       const input: CustomRingTransferInput = {
         ringProgramId,
@@ -438,7 +461,7 @@ export class PreparedRingDeposit {
         }
         rail = named;
       }
-      return new PreparedRingDeposit({
+      return new PreparedRingDeposit(PREPARED_RING_DEPOSIT_TOKEN, {
         ringProgramId,
         allocations: resolved.map(({ entry, paid }) =>
           Object.freeze({ recipient: paid.address, amount: entry.amount }),
@@ -549,11 +572,11 @@ async function depositAttempt(
   const prepared = await PreparedRingDeposit.prepare(params, context);
   return provenRingAttempt(
     {
-      proven: await prepared.proveTransfer(params.client, context),
+      proven: await proveDepositTransfer(prepared, params.client, context),
       feePayer: params.feePayer,
       chain: params.client,
       transaction: {},
-      intentHash: ringIntentHash(prepared.intent()),
+      intentHash: ringIntentHash(depositIntent(prepared)),
     },
     context,
   );

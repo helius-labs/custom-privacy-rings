@@ -78,9 +78,11 @@ describe("shared transfer plans", () => {
       ),
     );
     const rail = () => {
-      const transfer = pinned.compact
-        ? ConfidentialTransfer.compact(sender, notes, fixture.authority)
-        : new ConfidentialTransfer(sender, notes, fixture.authority);
+      const transfer = (
+        pinned.compact
+          ? ConfidentialTransfer.compact(sender, notes, fixture.authority)
+          : new ConfidentialTransfer(sender, notes, fixture.authority)
+      ).withRingProgramId(ring);
       const start = RingTransfer.publicOwner(
         {
           ringProgramId: ring,

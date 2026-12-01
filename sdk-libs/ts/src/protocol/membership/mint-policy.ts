@@ -93,19 +93,38 @@ export function mintPolicyWrite(policy: MintPolicy | undefined): Uint8Array {
 /** Rust `MintPolicy::from_bytes`. */
 export function mintPolicyFromBytes(bytes: Uint8Array): MintPolicy {
   if (bytes.length !== MINT_POLICY_LEN) throw new RingError("RING_MEMBER_REGISTRY_INVALID");
-  const [threshold = 0n, cap = 0n, cosignAbove = 0n, withdrawalThreshold = 0n, ...amounts] =
-    Array.from({ length: MINT_POLICY_LEN / 8 }, (_, index) =>
-      bytesToBigInt(bytes.subarray(8 * index, 8 * index + 8)),
-    );
-  const limits = Object.fromEntries(
-    ASSET_LIMIT_KEYS.map((key, index) => [key, amounts[index] ?? 0n]),
-  ) as unknown as AssetLimits;
+  const [
+    threshold = 0n,
+    cap = 0n,
+    cosignAbove = 0n,
+    withdrawalThreshold = 0n,
+    senderCap = 0n,
+    senderWindowSlots = 0n,
+    volumeCap = 0n,
+    volumeWindowSlots = 0n,
+    depositCap = 0n,
+    depositWindowSlots = 0n,
+    withdrawalCap = 0n,
+    withdrawalWindowSlots = 0n,
+  ] = Array.from({ length: MINT_POLICY_LEN / 8 }, (_, index) =>
+    bytesToBigInt(bytes.subarray(8 * index, 8 * index + 8)),
+  );
+  const limits: AssetLimits = Object.freeze({
+    senderCap,
+    senderWindowSlots,
+    volumeCap,
+    volumeWindowSlots,
+    depositCap,
+    depositWindowSlots,
+    withdrawalCap,
+    withdrawalWindowSlots,
+  });
   return Object.freeze({
     threshold,
     cap,
     cosignAbove,
     withdrawalThreshold,
-    limits: Object.freeze(limits),
+    limits,
   });
 }
 

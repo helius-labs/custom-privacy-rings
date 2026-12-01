@@ -9,7 +9,7 @@ import { compileUnsignedTransaction, encodeBase58 } from "@heliuslabs/spr/intern
 import { ringComputeUnitLimit } from "../../../src/operations/management/admin.js";
 import { SIZE_PROBE_LIFETIME } from "../../../src/operations/workflow/compile.js";
 import { FunderApproval } from "../../../src/proof/cosign.js";
-import { PendingRelaySignature } from "../../../src/rpc/relay.js";
+import { createPendingRelaySignature } from "../../../src/rpc/relay.js";
 import { anonymousPartyIdentities } from "../../../src/protocol/membership/parties.js";
 import { decodeRingPolicy } from "../../../src/protocol/codec/ring-codecs.js";
 import { ringAuthAddress, ringPolicyAddress } from "../../../src/protocol/pda/index.js";
@@ -23,6 +23,9 @@ import {
   type RelayFunderTerms,
 } from "../../../src/rpc/relay-message.js";
 import { RingTransactData } from "../../../src/protocol/transaction/transact.js";
+import { RecordKind } from "../../../src/protocol/codec/audit-stream.js";
+import { publishedRecordLen } from "../../../src/protocol/codec/ring-disclosure-layout.js";
+import { CONFIDENTIAL_DATA_FREE_BODY_LEN } from "../../../src/protocol/transaction/output.js";
 import { ringPolicyData } from "../../helpers/ring-accounts.js";
 import { field, ringFrame, ringInstructionData } from "../../helpers/ring-frame.js";
 
@@ -49,6 +52,7 @@ const SLOTS: RelayFunderTerms["slots"] = FRAME.outputs.map(({ hash, ownerTag }) 
 const terms = (
   legs: RelayFunderTerms["legs"],
   slots: RelayFunderTerms["slots"] = SLOTS,
+  outputs: typeof FRAME.outputs = FRAME.outputs,
 ): RelayFunderTerms => ({
   ring: RING,
   feePayer: PAYER,
@@ -56,6 +60,7 @@ const terms = (
   externalDataHash: RingTransactData.externalDataHash(
     {
       ...FRAME,
+      outputs,
       interfaceTransfers: legs.map(({ amount, mint, direction }) =>
         mint === null
           ? { kind: direction === "deposit" ? "solDeposit" : "solWithdrawal", amount }
@@ -168,7 +173,7 @@ describe("a public funder's check", () => {
   it("signs a sealed deposit frame through the funder's own terms and the returned message", async () => {
     const bytes = await message({ transfers: [solLeg(5n)], groups: solGroup });
     const named = terms([sol(5n)]);
-    const sealed = new PendingRelaySignature(RELAY_ID, bytes, {
+    const sealed = createPendingRelaySignature(RELAY_ID, bytes, {
       kind: "sealed",
       terms: [],
       funders: [named],
@@ -209,6 +214,27 @@ describe("a public funder's check", () => {
     const plain = await message({ transfers: [solLeg(5n)], groups: solGroup });
     expect(await verdict(terms([sol(5n)], untagged), plain)).toBe("Recipients");
     expect(await verdict(terms([sol(5n)], SLOTS.slice(0, 1)), plain)).toBe("UnopenedOutput");
+
+    const exitRecordLen = publishedRecordLen(RingTransactData.recordForm(FRAME), RecordKind.exit);
+    const exitOutputs = FRAME.outputs.map((output, at) =>
+      at === 0
+        ? {
+            ...output,
+            record: new Uint8Array(exitRecordLen),
+            body: {
+              kind: "exit" as const,
+              payload: new Uint8Array(CONFIDENTIAL_DATA_FREE_BODY_LEN),
+            },
+          }
+        : output,
+    );
+    const exitBytes = await message({
+      transfers: [solLeg(5n)],
+      groups: solGroup,
+      outputs: exitOutputs,
+    });
+    expect(await verdict(terms([sol(5n)], SLOTS, exitOutputs), exitBytes)).toBe("Recipients");
+    expect(await verdict(terms([sol(5n)], untagged, exitOutputs), exitBytes)).toBe("Accepted");
   });
 
   it("refuses its exact leg beside a withdrawal leg its terms do not name", async () => {

@@ -26,7 +26,11 @@ import { RingError } from "../../protocol/error.js";
 import type { FinalizedRingHistory } from "../../protocol/transaction/origin.js";
 import { requireFinalized } from "../ring-sync.js";
 import { fetchNullifierSpends } from "../shared-nullifier-frontier.js";
-import { ViewingHistory, type RingViewingKeyEntry } from "../viewing-history.js";
+import {
+  ViewingHistory,
+  viewingHistoryInternal,
+  type RingViewingKeyEntry,
+} from "../viewing-history.js";
 import {
   type SyncFields,
   RecoveryPaused,
@@ -371,7 +375,8 @@ export class Scan {
     task.workOffset = 0;
     if (task.token === null) {
       for (const key of task.keys)
-        this.#history = this.#history._withRingCheckpoint(
+        this.#history = viewingHistoryInternal.withRingCheckpoint(
+          this.#history,
           task.ring as Address,
           X25519PublicKey.fromBytes(hexToBytes(key)),
           session.targetSlot ?? 0n,
@@ -402,7 +407,7 @@ export class Scan {
   /** Entries at one position of one ring share a read, a key added later is its own query. */
   async rings(): Promise<void> {
     const held = this.#sync.keys.viewingPublicKeys();
-    for (const read of this.#history._ringReads(held, this.#sync.fullRescan))
+    for (const read of viewingHistoryInternal.ringReads(this.#history, held, this.#sync.fullRescan))
       await this.#readRing({ ...read, fullScan: false });
   }
 
@@ -518,7 +523,7 @@ export class Scan {
     }
     const { checkpoint } = reach;
     this.#history = keys.reduce(
-      (history, key) => history._withRingCheckpoint(ring, key, checkpoint),
+      (history, key) => viewingHistoryInternal.withRingCheckpoint(history, ring, key, checkpoint),
       this.#history,
     );
   }

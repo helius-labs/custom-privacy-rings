@@ -16,11 +16,15 @@ import { type Bytes32, type Bytes33, ShieldedPublicKey } from "@heliuslabs/spr";
 import { memberOfIdentity, memberOfTag, ownerRecordKey, type Member } from "./policy.js";
 import { RingError } from "../error.js";
 
+const P256_READER_KEY_TOKEN = Symbol("P256ReaderKey");
+
 /** Passkey public key for ring-rpc audit access. */
 export class P256ReaderKey {
   readonly #bytes: Uint8Array;
 
-  private constructor(bytes: Uint8Array) {
+  private constructor(token: symbol, bytes: Uint8Array) {
+    if (token !== P256_READER_KEY_TOKEN)
+      throw new TypeError("P256ReaderKey constructor is internal");
     this.#bytes = bytes;
   }
 
@@ -31,7 +35,7 @@ export class P256ReaderKey {
     } catch (error) {
       throw wrapKeypairError("KEYPAIR_INVALID_PUBLIC_KEY", error);
     }
-    return new P256ReaderKey(owned);
+    return new P256ReaderKey(P256_READER_KEY_TOKEN, owned);
   }
 
   /** A 65-byte `0x04 || x || y` point, what WebAuthn and SPKI carry. */

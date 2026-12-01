@@ -7,9 +7,27 @@ import {
 } from "@solana/kit";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { initializePoseidon } from "@heliuslabs/spr";
+import { initializePoseidon, SHIELDED_POOL_PROGRAM_ID } from "@heliuslabs/spr";
 import { LocalKeys } from "@heliuslabs/spr/client";
-import type { Bytes32, Bytes64 } from "@heliuslabs/spr/interface";
+import {
+  SPL_TOKEN_PROGRAM_ID,
+  StateDiscriminator,
+  type Bytes32,
+  type Bytes64,
+} from "@heliuslabs/spr/interface";
+import {
+  addressBytes,
+  associatedTokenAddress,
+  splAssetRegistryAddress,
+} from "@heliuslabs/spr/internal";
+import {
+  buildRuleTable,
+  ListId,
+  memberOfAsset,
+  memberOfIdentity,
+  publicMember,
+  recordBit,
+} from "../../../src/protocol/membership/policy.js";
 import { ShieldedKeypair, SigningKey } from "@heliuslabs/spr/keypair";
 import { AssetRegistry, SOL_MINT } from "@heliuslabs/spr/transaction";
 
@@ -200,8 +218,7 @@ describe("ring deposit", () => {
       });
       await prepared.prove(client);
       const published = indexedFrame(fixture).outputSlots.map((slot) => slot.viewTag);
-      // The fresh sender holds another key than the tags derive from, its change takes random bytes.
-      expect(published[1]).toEqual(slotTag(request.tag as Bytes32));
+      expect(published[0]).toEqual(slotTag(request.tag as Bytes32));
       expect(published).not.toContainEqual(tags.sender);
     }
 
@@ -456,5 +473,78 @@ describe("ring deposit", () => {
     const tags = indexedFrame(fixture).outputSlots.map((slot) => slot.viewTag);
     expect(tags).toContainEqual(slotTag(reqA.tag as Bytes32));
     expect(tags).toContainEqual(slotTag(reqB.tag as Bytes32));
+  });
+
+  it("proves a 1-recipient anonymous SPL deposit under non-SOL asset and output-owner allowlists", async () => {
+    const splMint = randomAddress();
+    const recipient = ShieldedKeypair.generate();
+    const funder = randomAddress();
+    const table = buildRuleTable({
+      rules: [
+        {
+          subject: "asset",
+          source: { kind: "lists", present: [ListId.allow], absent: [] },
+          guard: { kind: "always" },
+        },
+        {
+          subject: "outputOwner",
+          source: { kind: "lists", present: [ListId.allow], absent: [] },
+          guard: { kind: "always" },
+        },
+      ],
+    });
+    const fixture = await ringFixture({
+      mode: "anonymous",
+      table,
+      records: [
+        { member: memberOfAsset(splMint), lists: recordBit(ListId.allow) },
+        {
+          member: publicMember(
+            memberOfIdentity(recipient.shieldedAddress().signingPublicKey.ownerProofInputHash()),
+          ),
+          lists: recordBit(ListId.allow),
+        },
+      ],
+    });
+    fixture.enroll(recipient.shieldedAddress());
+    const registryData = new Uint8Array(48);
+    registryData[0] = StateDiscriminator.splAssetRegistry;
+    registryData.set(addressBytes(splMint), 8);
+    new DataView(registryData.buffer).setBigUint64(40, 2n, true);
+    fixture.accounts.set(await splAssetRegistryAddress(splMint), {
+      owner: SHIELDED_POOL_PROGRAM_ID,
+      data: registryData,
+      lamports: 1n,
+    });
+    const request = new RingPaymentRequest({
+      address: new RingAddress({
+        recipient: recipient.shieldedAddress(),
+        ringProgramId: fixture.ringProgramId,
+      }),
+      tag: new Uint8Array(32).fill(0x5c) as Bytes32,
+      listSalt: SALT,
+    });
+    const splTokenAccount = await associatedTokenAddress(funder, splMint, SPL_TOKEN_PROGRAM_ID);
+    const client = depositClient(fixture);
+    const prepared = await PreparedRingDeposit.prepare({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      feePayer: fixture.authority,
+      depositor: funder,
+      asset: splMint,
+      splTokenAccount,
+      splTokenProgram: SPL_TOKEN_PROGRAM_ID,
+      recipient: { kind: "anonymousPayment", to: request },
+      amount: 40n,
+    });
+    const proven = await prepared.prove(client);
+
+    expect(proven.utxos.map((utxo) => [utxo.asset, utxo.amount])).toEqual([[splMint, 40n]]);
+    const liveOutputs = fixture.sppCalls
+      .at(-1)!
+      .proofInputs.outputs.filter((output) => !output.isDummy());
+    expect(liveOutputs).toHaveLength(1);
+    expect(liveOutputs[0]?.asset).toBe(splMint);
+    expect(liveOutputs[0]?.amount).toBe(40n);
   });
 });

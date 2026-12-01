@@ -123,19 +123,21 @@ export function writeRelayListSalts(writer: Writer, salts: readonly RingListSalt
 export function encodeRelayProofInputs(value: RelayProofInputs): Uint8Array {
   const writer = new Writer();
   writeRail(writer, value.rail);
-  const nullifierSecret = value.nullifierKey.secretBytes();
-  const txViewingSecret = value.txViewingKey.secretBytes();
+  if (!equalBytes(value.nullifierKey.publicKey(), value.sender.nullifierPublicKey))
+    throw refused("nullifierKey");
+  let nullifierSecret: Uint8Array | undefined;
+  let txViewingSecret: Uint8Array | undefined;
   try {
-    if (!equalBytes(value.nullifierKey.publicKey(), value.sender.nullifierPublicKey))
-      throw refused("nullifierKey");
+    nullifierSecret = value.nullifierKey.secretBytes();
+    txViewingSecret = value.txViewingKey.secretBytes();
     writer
       .bytes(addressBytes(value.ringProgramId), 32, "ringProgramId")
       .bytes(value.sender.toBytes(), undefined, "sender")
       .bytes(nullifierSecret, BLINDING_LENGTH, "nullifierSecret")
       .bytes(txViewingSecret, 32, "txViewingSecret");
   } finally {
-    nullifierSecret.fill(0);
-    txViewingSecret.fill(0);
+    nullifierSecret?.fill(0);
+    txViewingSecret?.fill(0);
   }
   writer.u8(value.inputs.length, "inputs.length");
   // 1. Each spend matches its owner by address and nullifier key, the co-owner secrets below follow the match.
@@ -152,13 +154,14 @@ export function encodeRelayProofInputs(value: RelayProofInputs): Uint8Array {
     .u8(value.wideOwners ? 1 : 0, "wideOwners")
     .u8(disclosed.length, "coOwners.length");
   for (const { owner, nullifierKey } of disclosed) {
-    const secret = nullifierKey.secretBytes();
+    let secret: Uint8Array | undefined;
     try {
+      secret = nullifierKey.secretBytes();
       writer
         .bytes(addressBytes(owner), 32, "coOwner.owner")
         .bytes(secret, BLINDING_LENGTH, "coOwner.nullifierSecret");
     } finally {
-      secret.fill(0);
+      secret?.fill(0);
     }
   }
   if (value.approvalBlinder === undefined) writer.u8(0, "approvalBlinder");
@@ -213,17 +216,18 @@ export function mergeRequestDigest(encoded: Uint8Array): Bytes32 {
 /** The caller wipes the returned bytes, they hold the nullifier secret. */
 export function encodeRelayMergeInputs(value: RelayMergeInputs): Uint8Array {
   if (equalBytes(value.sender.nullifierPublicKey, ZERO_NULLIFIER_PK)) throw refused("nullifierKey");
+  if (!equalBytes(value.nullifierKey.publicKey(), value.sender.nullifierPublicKey))
+    throw refused("nullifierKey");
   const writer = new Writer();
-  const nullifierSecret = value.nullifierKey.secretBytes();
+  let nullifierSecret: Uint8Array | undefined;
   try {
-    if (!equalBytes(value.nullifierKey.publicKey(), value.sender.nullifierPublicKey))
-      throw refused("nullifierKey");
+    nullifierSecret = value.nullifierKey.secretBytes();
     writer
       .bytes(addressBytes(value.ringProgramId), 32, "ringProgramId")
       .bytes(value.sender.toBytes(), undefined, "sender")
       .bytes(nullifierSecret, BLINDING_LENGTH, "nullifierSecret");
   } finally {
-    nullifierSecret.fill(0);
+    nullifierSecret?.fill(0);
   }
   writer.u8(value.inputs.length, "inputs.length");
   value.inputs.forEach((input, index) =>
@@ -252,10 +256,18 @@ export async function decodeRelayProofInputs(
   let txViewingKey: ViewingKey | undefined;
   const coOwners: CoOwner[] = [];
   try {
-    nullifierKey = NullifierKey.fromSecret(
-      reader.bytes(BLINDING_LENGTH, "nullifierSecret") as Bytes31,
-    );
-    txViewingKey = ViewingKey.fromBytes(reader.hash("txViewingSecret"));
+    const nullifierBytes = reader.bytes(BLINDING_LENGTH, "nullifierSecret") as Bytes31;
+    try {
+      nullifierKey = NullifierKey.fromSecret(nullifierBytes);
+    } finally {
+      nullifierBytes.fill(0);
+    }
+    const txViewingBytes = reader.hash("txViewingSecret");
+    try {
+      txViewingKey = ViewingKey.fromBytes(txViewingBytes);
+    } finally {
+      txViewingBytes.fill(0);
+    }
     if (!equalBytes(nullifierKey.publicKey(), sender.nullifierPublicKey))
       throw refused("nullifierKey");
     const senderKey = nullifierKey;
@@ -277,10 +289,13 @@ export async function decodeRelayProofInputs(
     const wideOwners = wideOwnersByte === 1;
     reader.list("coOwners", () => {
       const owner = reader.address("coOwner.owner");
-      const key = NullifierKey.fromSecret(
-        reader.bytes(BLINDING_LENGTH, "coOwner.nullifierSecret") as Bytes31,
-      );
-      coOwners.push(Object.freeze({ owner, nullifierKey: key }));
+      const coOwnerBytes = reader.bytes(BLINDING_LENGTH, "coOwner.nullifierSecret") as Bytes31;
+      try {
+        const key = NullifierKey.fromSecret(coOwnerBytes);
+        coOwners.push(Object.freeze({ owner, nullifierKey: key }));
+      } finally {
+        coOwnerBytes.fill(0);
+      }
     });
     const approvalBlinder = readApprovalBlinder(reader);
     reader.done();

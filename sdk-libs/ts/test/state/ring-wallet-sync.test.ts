@@ -49,8 +49,8 @@ import { deliveredSlotSecret, slotTag } from "../../src/crypto/derivation/ring-s
 import { noteState } from "../../src/state/exposed-notes.js";
 import { LocalRingKeys } from "../../src/state/ring-keys.js";
 import { ringNoteCodec, syncRingWallet, type RingSyncClient } from "../../src/state/ring-sync.js";
-import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
-import { ViewingHistory } from "../../src/state/viewing-history.js";
+import { AnonymousWallet, anonymousWalletInternal } from "../../src/state/anonymous-wallet.js";
+import { ViewingHistory, viewingHistoryInternal } from "../../src/state/viewing-history.js";
 import {
   RING as SCAN_RING,
   ScanIndexer,
@@ -490,8 +490,12 @@ describe("syncRingWallet", () => {
     expect(core.history().current().tagPosition).toBe(19n);
     const history = wallet.history();
     const viewing = keys.viewingPublicKeys();
-    expect(history._withTagPosition(viewing, 19n).toJson()).toBe(history.toJson());
-    expect(history._withTagPosition(viewing, 21n).current().tagPosition).toBe(21n);
+    expect(viewingHistoryInternal.withTagPosition(history, viewing, 19n).toJson()).toBe(
+      history.toJson(),
+    );
+    expect(
+      viewingHistoryInternal.withTagPosition(history, viewing, 21n).current().tagPosition,
+    ).toBe(21n);
   });
 
   it("keeps the wallet unchanged without finalized history", async () => {
@@ -1031,7 +1035,7 @@ describe("syncRingWallet", () => {
     expect(ring.pendingOpenings().map((entry) => entry.outputContext.hash)).toEqual([
       merge.commitment,
     ]);
-    expect(ring._mergeRetries()).toEqual([]);
+    expect(anonymousWalletInternal.mergeRetries(ring)).toEqual([]);
     ring.wallet.ensureAsset(9n, unknownMint);
     await syncRingWallet({ wallet: ring, keys, client });
     expect(ring.pendingOpenings()).toEqual([]);
@@ -1060,12 +1064,12 @@ describe("syncRingWallet", () => {
     // A lagging indexer returns no spend row, the retry stays.
     client.spent.length = 0;
     await syncRingWallet({ wallet: ring, keys, client });
-    expect(ring._mergeRetries()).toEqual([nullifier]);
+    expect(anonymousWalletInternal.mergeRetries(ring)).toEqual([nullifier]);
     expect(ring.wallet.utxos()).toHaveLength(1);
 
     client.spent.push(merge.transaction);
     await syncRingWallet({ wallet: ring, keys, client });
-    expect(ring._mergeRetries()).toEqual([]);
+    expect(anonymousWalletInternal.mergeRetries(ring)).toEqual([]);
     expect(ring.wallet.utxos().map((entry) => [entry.outputContext.hash, entry.spent])).toEqual([
       [hash, true],
       [merge.commitment, false],

@@ -292,10 +292,20 @@ export class RingOutputRail {
     const anonymous = this.delivery.kind === "anonymous";
     const proofOutputs = withPaymentData(prepared.proofOutputs(), this.#payments);
     checkCompactSuffix(proofOutputs);
+    const declared = prepared.outputs.slice(prepared.senderOutputCount);
     // SPP leads with the change it adds, an anonymous frame with no change of the sender takes a zero one.
     const added = new Set(Array.from({ length: prepared.senderOutputCount }, (_, slot) => slot));
+    const spendsNote = prepared.inputs.some(
+      (spent) => !spent.isDummy() && !spent.isCompact() && !spent.isAddress(),
+    );
+    const paysRing = proofOutputs.some(
+      (output) => !output.isDummy() && output.ringProgramId !== undefined,
+    );
     const spare =
-      anonymous && !proofOutputs.some((output) => isChange(output, sender))
+      anonymous &&
+      spendsNote &&
+      paysRing &&
+      !proofOutputs.some((output) => isChange(output, sender))
         ? spareSlot(proofOutputs)
         : -1;
     const ringProgramId = proofOutputs[spare]?.ringProgramId;
@@ -309,10 +319,14 @@ export class RingOutputRail {
             ringProgramId,
           });
     if (zeroChange !== undefined) added.add(spare);
-    const led = leadChange(
-      proofOutputs.map((output, slot) => (slot === spare ? (zeroChange ?? output) : output)),
+    const led = stripSynthesizedTagChange(
+      declared,
+      leadChange(
+        proofOutputs.map((output, slot) => (slot === spare ? (zeroChange ?? output) : output)),
+        sender,
+        added,
+      ),
       sender,
-      added,
     );
     const planned = anonymous
       ? led.map((output) =>
@@ -571,6 +585,34 @@ function schemeBody(data: Uint8Array, scheme: RingScheme, slotIndex: number): Ui
   const frame = readRingOutput(data);
   if (frame.encoding !== "encrypted" || frame.scheme !== scheme) throw framingError(slotIndex);
   return frame.body;
+}
+
+/** Ring circuits accept zero dummy tags without synthetic change. */
+function stripSynthesizedTagChange(
+  declared: readonly ProofOutputUtxo[],
+  outputs: readonly ProofOutputUtxo[],
+  sender: ShieldedAddress,
+): readonly ProofOutputUtxo[] {
+  if (!declared.every((output) => output.isDummy())) return outputs;
+  const live = outputs.filter((output) => !output.isDummy());
+  if (
+    live.length === 0 ||
+    !live.every(
+      (output) => output.amount === 0n && output.asset === SOL_MINT && isChange(output, sender),
+    )
+  )
+    return outputs;
+  return outputs.map((output) =>
+    output.isCompact()
+      ? output
+      : createProofOutput({
+          asset: SOL_MINT,
+          amount: 0n,
+          blinding: output.blinding,
+          ...defined({ ringProgramId: output.ringProgramId }),
+          ownerTag: new Uint8Array(32) as Bytes32,
+        }),
+  );
 }
 
 /** Omission removes a suffix, no index moves and every published slot keeps its blinding. */

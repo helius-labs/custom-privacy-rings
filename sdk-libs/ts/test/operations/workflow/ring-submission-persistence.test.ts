@@ -19,7 +19,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ringPolicyPda } from "../../../src/protocol/pda/index.js";
 import { buildRingTransferTransaction } from "../../../src/operations/payments/transfer.js";
 import {
-  RingTransactionSubmission,
+  createSubmissionFromBuilder,
   reconcileRingSubmissions,
 } from "../../../src/operations/workflow/submission.js";
 import { ringTransferClient } from "../../helpers/clients.js";
@@ -130,7 +130,7 @@ it("retains unknown submissions after the lease interval and confirmation until 
   const payer = await generateKeyPairSigner();
   let now = 1_000;
   vi.spyOn(Date, "now").mockImplementation(() => now);
-  const submission = await RingTransactionSubmission.fromBuilder({
+  const submission = await createSubmissionFromBuilder({
     wallet: f.wallet,
     build: async (retry) => {
       retry.entries = [f.entry];
@@ -200,7 +200,7 @@ async function persistedFixture(count = 1) {
     });
   }
   const payer = await generateKeyPairSigner();
-  const submission = await RingTransactionSubmission.fromBuilder({
+  const submission = await createSubmissionFromBuilder({
     wallet: f.wallet,
     build: async (retry) => {
       retry.entries = f.wallet.utxos();

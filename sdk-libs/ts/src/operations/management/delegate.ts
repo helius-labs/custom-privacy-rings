@@ -37,6 +37,7 @@ import {
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import {
   RingTransfer,
+  ringTransferInternal,
   type DelegateOutput,
   type DelegateTransferClient,
   type DelegateWithdrawal,
@@ -52,7 +53,8 @@ import {
   type Cover,
 } from "../workflow/selection.js";
 import {
-  RingTransactionSubmission,
+  createSubmissionFromBuilder,
+  type RingTransactionSubmission,
   checkRetainedEntries,
   provenRingAttempt,
   type RingSubmissionAttempt,
@@ -115,7 +117,7 @@ export function createRingDelegateSubmission(
   context?: RequestContext,
 ): Promise<RingTransactionSubmission> {
   const source = keysSource(input);
-  return RingTransactionSubmission.fromBuilder(
+  return createSubmissionFromBuilder(
     {
       wallet: input.wallet,
       registry: input.client,
@@ -147,7 +149,7 @@ export function createRingDelegateRecoveredSubmission(
 ): Promise<RingTransactionSubmission> {
   const wallet = recoveredWallet(input);
   const source = recoveredSource(input);
-  return RingTransactionSubmission.fromBuilder(
+  return createSubmissionFromBuilder(
     {
       wallet,
       registry: input.client,
@@ -363,7 +365,12 @@ async function buildDelegateTransaction(
           );
       },
     };
-    const proven = await transfer.proveApproved(move.client, approval, context);
+    const proven = await ringTransferInternal.proveApproved(
+      transfer,
+      move.client,
+      approval,
+      context,
+    );
     return await provenRingAttempt(
       {
         proven,

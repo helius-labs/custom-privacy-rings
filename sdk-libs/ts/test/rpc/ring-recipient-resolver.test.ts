@@ -317,4 +317,40 @@ describe("resolveRingRecipient", () => {
         details: { reason: "openings", count: openings.length },
       });
   });
+
+  it("refuses non-canonical or zero 32-byte listSalt with typed RingError before branching", async () => {
+    const { to } = await addressed();
+    const zeroTo = new RingAddress({
+      recipient: ShieldedAddress.fromPublicKeys(
+        to.recipient.signingPublicKey,
+        ZERO_NULLIFIER_PK as Bytes32,
+        to.recipient.viewingPublicKey,
+      ),
+      ringProgramId: RING,
+    });
+    const nonCanonical = new Uint8Array(32).fill(0xff) as Bytes32;
+    const failingClient: RingRecipientClient = {
+      getAccount: async () => {
+        throw new Error("should validate listSalt before RPC");
+      },
+      getTrackingOpenings: async () => {
+        throw new Error("should validate listSalt before RPC");
+      },
+    };
+    for (const badSalt of [nonCanonical, ZERO_32]) {
+      for (const target of [to, zeroTo]) {
+        await expect(
+          resolveRingRecipient({
+            client: failingClient,
+            trackingRegistry: REGISTRY,
+            to: target,
+            listSalt: badSalt,
+          }),
+        ).rejects.toMatchObject({
+          code: "RING_ADDRESS_MISMATCH",
+          details: { field: "listSalt" },
+        });
+      }
+    }
+  });
 });

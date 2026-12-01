@@ -6,6 +6,10 @@ The custom ring surface of `@heliuslabs/zolana` 0.4.0-alpha moves into `@heliusl
 
 Breaking
 
+- Root `.` exports narrow to high-level client, keypair, payment, management, sync, and audit APIs, and low-level instruction, PDA, codec, wire, attestation, and circuit exports move to `@heliuslabs/zolana-custom-rings/advanced` → import low-level helpers from `@heliuslabs/zolana-custom-rings/advanced`.
+- Internal constructors (`UnsignedRelay`, `PreparedRelay`, `PendingRelaySignature`, `SourceSpends`, `TransferTags`, `VerifiedRelayMessage`, `ProgramPlan`, `ProvenRingTransfer`) and internal state mutators (`AnonymousWallet`, `RingWallet`, `ViewingHistory`) are sealed at runtime and stripped from published declarations (`stripInternal: true`, `types: []`) → construct values through their public factory methods and workflows.
+- `RingTransfer` clones the caller's `ConfidentialTransfer` on staging without mutating it, so one `ConfidentialTransfer` can build independent transfers.
+- `RelayTransferTerms` carries `SlotOpening` entries and `RelayFunderTerms` carries `SlotCommitment` entries with per-slot commitments and tags verified before signing.
 - `RingAddress` drops `listSalt` and encodes 137 bytes. Interactive `RingPaymentRequest` carries optional `list_salt` for self proved sends on private list rings.
 - `ringSalt`, `ringListTag`, `unregisteredOwners`, `RingRpcRefusal.ringSaltNotCommitted`, and `RingRpcRefusal.unregisteredOwnerUnmatched` are removed. Private lists read enrolled owner salts only.
 - Enrollment uses two steps through `SubmitEnrollmentIntent` and `CancelEnrollmentIntent` PDAs up to `ENROLLMENT_BATCH` 8. `SubmitEnrollmentRequest` takes `{ ring, owner }`, `EnrollmentWrite` and `SignedEnrollment` are removed, and `RingRpcRefusal` renames `-32182` to `invalidEnrollmentIntent` and drops `registerKeyProof` and `enrollmentInFlight`.
@@ -122,6 +126,7 @@ Changed
 
 Fixed
 
+- Self-paid non-compact full withdrawals stripped no synthesized zero SOL ring output, so a ring without a delegate could fail asset rules on a delisted asset withdrawal. `RingOutputRail.encrypt` now converts that synthesized zero change slot into a ring dummy with zero owner tag.
 - `PublicOwnerTransfer.withPayment` and `AnonymousTransfer.withPayment` left the recipient's list salt out of the policy read, and a registered recipient on a ring reading a salted list was refused with `RING_LIST_SALT_MISSING` unless `listSalts` named it again, now the salt of the payment's `RingAddress` reaches the proof on every rail and two different salts for one owner raise `RING_ADDRESS_MISMATCH`.
 - A spend of a zero-key or co-owner note on an `SprClient` whose prover reads the proof data, the default, raised `CLIENT_INVALID_PROOF_AUTHORITY`, now the ring spend authority also proves through `proveIndexed` and fills those slots there.
 - A confidential withdrawal of an SPL asset on a ring whose policy reads withdrawals raised `RING_ANONYMOUS_EXIT_TOKEN_ACCOUNT_INVALID` while the recipient had no token account, now the withdrawal builders name the recipient as its owner and `CustomRingTransfer.withWithdrawalAccounts` takes that owner.

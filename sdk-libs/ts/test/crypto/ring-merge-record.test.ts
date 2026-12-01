@@ -131,9 +131,9 @@ describe("the merge record seal", () => {
   });
 
   const sealed = () => {
-    const auditor = X25519Keypair.generate();
-    const owner = ViewingKey.generate();
-    const ephemeral = X25519Keypair.generate();
+    const auditor = X25519Keypair.fromBytes(new Uint8Array(32).fill(0x21) as Bytes32);
+    const owner = ViewingKey.fromBytes(new Uint8Array(32).fill(0x22) as Bytes32);
+    const ephemeral = X25519Keypair.fromBytes(new Uint8Array(32).fill(0x23) as Bytes32);
     const { sealed: record } = encryptMergeRecordWith({
       merge,
       recipient: owner.publicKey(),
@@ -160,7 +160,7 @@ describe("the merge record seal", () => {
       recipient: owner.publicKey(),
       auditorPublicKey: auditor.publicKey(),
       firstNullifier,
-      ephemeral: X25519Keypair.generate(),
+      ephemeral: X25519Keypair.fromBytes(new Uint8Array(32).fill(0x24) as Bytes32),
     }).sealed;
     expect(() =>
       decryptMergeRecord(auditor, { ...record, envelope: other.envelope }, firstNullifier),

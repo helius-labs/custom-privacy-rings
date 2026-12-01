@@ -77,6 +77,8 @@ export interface SignedRingRead {
   readonly signature: Uint8Array | WebAuthnSignature;
 }
 
+const RING_READ_REQUEST_TOKEN = Symbol("RingReadRequest");
+
 /** Mirrors Rust `ReadRequest`, every signature draws its own nonce. */
 export class RingReadRequest extends AttestationRequest {
   readonly #method: RingPagedRead;
@@ -85,22 +87,26 @@ export class RingReadRequest extends AttestationRequest {
   #limit?: bigint;
   #wallet?: Address;
 
-  private constructor(method: RingPagedRead, target: RingReadTarget) {
+  private constructor(token: symbol, method: RingPagedRead, target: RingReadTarget) {
+    if (token !== RING_READ_REQUEST_TOKEN)
+      throw new TypeError("RingReadRequest constructor is internal");
     super();
     this.#method = method;
     this.#target = checkedReadTarget(target);
   }
 
   static decryptedTransactions(target: RingReadTarget): RingReadRequest {
-    return new RingReadRequest("getDecryptedTransactions", target);
+    return new RingReadRequest(RING_READ_REQUEST_TOKEN, "getDecryptedTransactions", target);
   }
 
   static walletActivity(target: RingReadTarget, wallet: Address): RingReadRequest {
-    return new RingReadRequest("getWalletActivity", target).withWallet(wallet);
+    return new RingReadRequest(RING_READ_REQUEST_TOKEN, "getWalletActivity", target).withWallet(
+      wallet,
+    );
   }
 
   static auditedMerges(target: RingReadTarget): RingReadRequest {
-    return new RingReadRequest("getAuditedMerges", target);
+    return new RingReadRequest(RING_READ_REQUEST_TOKEN, "getAuditedMerges", target);
   }
 
   withCursor(cursor: Uint8Array): this {
@@ -235,7 +241,7 @@ const SIGNED_READ_REQUIRED_FIELDS = new Set([
 ]);
 const WEBAUTHN_FIELDS = new Set(["signature", "authenticatorData", "clientDataJSON"]);
 
-function checkedReaderBytes(value: unknown): Uint8Array {
+export function checkedReaderBytes(value: unknown): Uint8Array {
   if (!(value instanceof Uint8Array) || value.length !== 34) {
     throw new RingError("RING_READER_KEY", {
       details: { length: value instanceof Uint8Array ? value.length : -1 },

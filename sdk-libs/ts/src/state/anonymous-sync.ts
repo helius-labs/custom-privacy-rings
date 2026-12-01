@@ -9,9 +9,6 @@ export {
   type AnonymousRecovery,
   type AuditorRecovery,
   type AnonymousScan,
-  consumeScan,
-  isUnreadScan,
   type AnonymousSyncClient,
 } from "./anonymous-sync/scan-result.js";
 export * from "./anonymous-sync/builder.js";
-export { NoteLedger } from "./anonymous-sync/note-ledger.js";

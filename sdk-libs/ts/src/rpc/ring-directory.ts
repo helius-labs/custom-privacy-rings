@@ -8,6 +8,7 @@ import {
 } from "@heliuslabs/spr";
 import { runKitRpc } from "@heliuslabs/spr/internal";
 import { decodeRingConfig, StateDiscriminator } from "@heliuslabs/spr/interface";
+import { ringAuthAddress } from "../protocol/pda/index.js";
 
 const base64Decoder = getBase64Decoder();
 const base64Encoder = getBase64Encoder();
@@ -87,7 +88,16 @@ export async function listRegisteredRings(
   );
 
   const rings: RegisteredRing[] = [];
+  const seen = new Set<Address>();
   for (const [index, { pubkey, account }] of accounts.entries()) {
+    if (account.owner !== SHIELDED_POOL_PROGRAM_ID) {
+      throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+        details: {
+          method: "getProgramAccounts",
+          path: `$.result[${index}].account.owner`,
+        },
+      });
+    }
     const data = new Uint8Array(base64Encoder.encode(account.data[0]));
     let config;
     try {
@@ -105,6 +115,16 @@ export async function listRegisteredRings(
         cause,
       });
     }
+    const expectedAddress = await ringAuthAddress(config.programId);
+    if (pubkey !== expectedAddress || seen.has(config.programId)) {
+      throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+        details: {
+          method: "getProgramAccounts",
+          path: `$.result[${index}].pubkey`,
+        },
+      });
+    }
+    seen.add(config.programId);
     rings.push(
       Object.freeze({
         configAddress: pubkey,

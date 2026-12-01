@@ -94,6 +94,7 @@ import {
 import { checkCoOwnerKeys, placeholderInput, ringSpendAuthority } from "./ring-spend.js";
 import { type CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.js";
+import { isSmallOrder } from "../../crypto/keys/x25519.js";
 import { defined } from "../../protocol/defined.js";
 import type { TransferTags } from "../../state/viewing-history.js";
 
@@ -241,19 +242,67 @@ type DelegateState = Readonly<{ kind: "delegate"; input: DelegateTransferInput }
 type TransferState = Readonly<{ kind: "owner"; transfer: RailTransfer }> | DelegateState;
 
 const EMPTY_STEPS: TransferSteps = Object.freeze({ outputs: Object.freeze([]) });
+const RING_TRANSFER_TOKEN = Symbol("RingTransfer");
+
+/** @internal */
+export interface RingTransferInternal {
+  withOutputTree(
+    transfer: RingTransfer<"confidential">,
+    outputTreeId: number,
+  ): RingTransfer<"confidential">;
+  withOutput(
+    transfer: RingTransfer<"confidential">,
+    output: Readonly<{ recipient: ShieldedAddress; asset: Address; amount: bigint }>,
+  ): RingTransfer<"confidential">;
+  proveApproved<M extends RingTransferMode>(
+    transfer: RingTransfer<M>,
+    client: RingTransferClients[M],
+    approval: RingTransferApproval,
+    context?: RequestContext,
+  ): Promise<ProvenRingTransfer>;
+  prepareRelayApproved<Self extends "confidential" | "anonymous">(
+    transfer: RingTransfer<Self>,
+    client: Pick<RingProvingClient, "getAccount">,
+    input: RingRelayInput,
+    approval: RingTransferApproval,
+    context?: RequestContext,
+  ): Promise<RelayResult<Self>>;
+  depositRelay<Self extends "confidential" | "publicOwners">(
+    transfer: RingTransfer<Self>,
+    client: Pick<RingProvingClient, "getAccount">,
+    input: DepositRelayInput,
+    context?: RequestContext,
+  ): Promise<DepositRelayFrame>;
+}
+
+let ringTransferOps!: RingTransferInternal;
 
 export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
   readonly mode: M;
   readonly #state: TransferState;
 
-  private constructor(mode: M, state: TransferState) {
+  private constructor(token: symbol, mode: M, state: TransferState) {
+    if (token !== RING_TRANSFER_TOKEN) throw new TypeError("RingTransfer constructor is internal");
     this.mode = mode;
     this.#state = state;
     Object.freeze(this);
   }
 
+  static {
+    ringTransferOps = Object.freeze<RingTransferInternal>({
+      withOutputTree: (transfer, outputTreeId) => transfer.#withOutputTree(outputTreeId),
+      withOutput: (transfer, output) => transfer.#withOutput(output),
+      proveApproved: (transfer, client, approval, context) =>
+        transfer.#prove(client, approval, context),
+      prepareRelayApproved: (transfer, client, input, approval, context) =>
+        transfer.#prepareRelay(client, input, approval, context),
+      depositRelay: (transfer, client, input, context) =>
+        transfer.#depositRelay(client, input, context),
+    });
+  }
+
   static confidential(input: CustomRingTransferInput): RingTransfer<"confidential"> {
-    return new RingTransfer("confidential", {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "confidential", {
       kind: "owner",
       transfer: {
         owner: { ...input, steps: EMPTY_STEPS },
@@ -279,19 +328,17 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
   }
 
   static delegate(input: DelegateTransferInput): RingTransfer<"delegate"> {
-    return new RingTransfer("delegate", { kind: "delegate", input });
+    return new RingTransfer(RING_TRANSFER_TOKEN, "delegate", { kind: "delegate", input });
   }
 
-  /** @internal */
-  withOutputTree(
+  #withOutputTree(
     this: RingTransfer<"confidential">,
     outputTreeId: number,
   ): RingTransfer<"confidential"> {
     return this.#withOwner((owner) => ({ ...owner, steps: { ...owner.steps, outputTreeId } }));
   }
 
-  /** @internal */
-  withOutput(
+  #withOutput(
     this: RingTransfer<"confidential">,
     output: Readonly<{ recipient: ShieldedAddress; asset: Address; amount: bigint }>,
   ): RingTransfer<"confidential"> {
@@ -346,7 +393,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     const current = this.#ownerTransfer();
     const updated =
       owner === undefined ? current.owner : { ...current.owner, withdrawalOwner: owner };
-    return new RingTransfer("confidential", {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "confidential", {
       kind: "owner",
       transfer: { ...current, owner: updated, withdrawal },
     });
@@ -357,7 +404,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     signer: AnonymousSpendSigner,
   ): RingTransfer<"confidential"> {
     const current = this.#ownerTransfer();
-    return new RingTransfer("confidential", {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "confidential", {
       kind: "owner",
       transfer: { ...current, rail: { kind: "confidential", inProofOwner: signer } },
     });
@@ -368,7 +415,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     coOwner: CoOwner,
   ): RingTransfer<Self> {
     const current = this.#ownerTransfer();
-    return new RingTransfer(this.mode, {
+    return new RingTransfer(RING_TRANSFER_TOKEN, this.mode, {
       kind: "owner",
       transfer: { ...current, coOwners: [...current.coOwners, Object.freeze({ ...coOwner })] },
     });
@@ -378,7 +425,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     const current = this.#ownerTransfer();
     const inProofOwner =
       current.rail.kind === "confidential" && current.rail.inProofOwner !== undefined;
-    return new RingTransfer("publicOwners", {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "publicOwners", {
       kind: "owner",
       transfer: {
         ...current,
@@ -398,7 +445,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     signer: AnonymousSpendSigner,
   ): RingTransfer<"anonymous"> {
     const current = this.#ownerTransfer();
-    return new RingTransfer("anonymous", {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "anonymous", {
       kind: "owner",
       transfer: {
         ...current,
@@ -435,7 +482,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
         ],
       },
     };
-    return new RingTransfer(this.mode, {
+    return new RingTransfer(RING_TRANSFER_TOKEN, this.mode, {
       kind: "owner",
       transfer: {
         ...current,
@@ -451,7 +498,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
   ): RingTransfer<Self> {
     const current = this.#ownerTransfer();
     if (current.rail.kind === "confidential") throw new RingError("RING_PROGRAM_RAIL_UNSUPPORTED");
-    return new RingTransfer(this.mode, {
+    return new RingTransfer(RING_TRANSFER_TOKEN, this.mode, {
       kind: "owner",
       transfer: { ...current, rail: { ...current.rail, tags } },
     });
@@ -480,7 +527,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     this: RingTransfer<"delegate">,
     txViewingKey: Bytes32,
   ): RingTransfer<"delegate"> {
-    return new RingTransfer("delegate", {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "delegate", {
       kind: "delegate",
       input: { ...this.#delegateInput(), txViewingKey },
     });
@@ -488,7 +535,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
 
   withCoSource(this: RingTransfer<"delegate">, coSource: CoOwner): RingTransfer<"delegate"> {
     const input = this.#delegateInput();
-    return new RingTransfer("delegate", {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "delegate", {
       kind: "delegate",
       input: { ...input, coSources: [...(input.coSources ?? []), Object.freeze({ ...coSource })] },
     });
@@ -496,15 +543,6 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
 
   prove(client: RingTransferClients[M], context?: RequestContext): Promise<ProvenRingTransfer> {
     return this.#prove(client, undefined, context);
-  }
-
-  /** @internal */
-  proveApproved(
-    client: RingTransferClients[M],
-    approval: RingTransferApproval,
-    context?: RequestContext,
-  ): Promise<ProvenRingTransfer> {
-    return this.#prove(client, approval, context);
   }
 
   prepareRelay<Self extends "confidential" | "anonymous">(
@@ -516,19 +554,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     return this.#prepareRelay(client, input, undefined, context);
   }
 
-  /** @internal */
-  prepareRelayApproved<Self extends "confidential" | "anonymous">(
-    this: RingTransfer<Self>,
-    client: Pick<RingProvingClient, "getAccount">,
-    input: RingRelayInput,
-    approval: RingTransferApproval,
-    context?: RequestContext,
-  ): Promise<RelayResult<Self>> {
-    return this.#prepareRelay(client, input, approval, context);
-  }
-
-  /** @internal */
-  async depositRelay<Self extends "confidential" | "publicOwners">(
+  async #depositRelay<Self extends "confidential" | "publicOwners">(
     this: RingTransfer<Self>,
     client: Pick<RingProvingClient, "getAccount">,
     input: DepositRelayInput,
@@ -591,7 +617,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     update: (owner: Owned) => Owned,
   ): RingTransfer<Self> {
     const current = this.#ownerTransfer();
-    return new RingTransfer(this.mode, {
+    return new RingTransfer(RING_TRANSFER_TOKEN, this.mode, {
       kind: "owner",
       transfer: { ...current, owner: update(current.owner) },
     });
@@ -603,7 +629,7 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
   ): RingTransfer<"anonymous"> {
     const current = this.#ownerTransfer();
     if (current.rail.kind !== "anonymous") throw new RingError("RING_PROGRAM_RAIL_UNSUPPORTED");
-    return new RingTransfer("anonymous", {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "anonymous", {
       kind: "owner",
       transfer: { ...current, rail: { ...current.rail, ...changed } },
     });
@@ -619,6 +645,9 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
     return this.#state.input;
   }
 }
+
+/** @internal */
+export const ringTransferInternal: RingTransferInternal = ringTransferOps;
 
 function withPaymentSalt(owner: Owned, payment: AnonymousPayment): Owned {
   if (payment.listSalt === undefined) return owner;
@@ -734,6 +763,11 @@ async function proveDelegate(
   const first = input.inputs[0];
   if (first === undefined)
     throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "inputs" } });
+  if (
+    isSmallOrder(input.source.viewingPublicKey) ||
+    input.outputs.some((output) => isSmallOrder(output.recipient.viewingPublicKey))
+  )
+    throw new RingError("RING_RECIPIENT_KEY_NOT_CONTRIBUTORY");
   const prepared = prepareDelegateTransfer({
     input,
     outputTreeId: input.outputTreeId ?? first.treeId,

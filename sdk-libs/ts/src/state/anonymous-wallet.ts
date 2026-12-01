@@ -14,9 +14,9 @@ import {
   isUnreadScan,
   type AnonymousScan,
   type SenderClaim,
-} from "./anonymous-sync.js";
+} from "./anonymous-sync/scan-result.js";
 import type { RingKeys, ViewTagStream } from "./ring-keys.js";
-import { RingWallet, type NoteCommit, type NoteDelta } from "./ring-wallet.js";
+import { RingWallet, ringWalletInternal, type NoteCommit, type NoteDelta } from "./ring-wallet.js";
 import {
   recoveryAllows,
   recoverySessionJson,
@@ -28,7 +28,8 @@ import {
 import {
   parseExact,
   storedViewingKey,
-  ViewingHistory,
+  viewingHistoryInternal,
+  type ViewingHistory,
   type AdvancedTag,
   type TransferTags,
 } from "./viewing-history.js";
@@ -60,6 +61,27 @@ export interface FoundTag {
 
 export type AnonymousNoteState = NoteState | "pendingSpendCheck";
 
+const ANONYMOUS_WALLET_TOKEN = Symbol("AnonymousWallet");
+
+/** @internal */
+export interface AnonymousWalletInternal {
+  absorbSync(
+    wallet: AnonymousWallet,
+    commit: SyncCommit,
+    base: Wallet,
+    write: (fields: NoteCommit) => void,
+  ): void;
+  mergeRetries(wallet: AnonymousWallet): readonly Bytes32[];
+  recoveryState(wallet: AnonymousWallet): Readonly<{
+    session: RecoverySession | null;
+    revision: bigint;
+    coreRevision: number;
+  }>;
+  recoveryMinimumSlot(wallet: AnonymousWallet, base?: Wallet): bigint;
+}
+
+let anonymousWalletOps!: AnonymousWalletInternal;
+
 export class AnonymousWallet {
   readonly #notes: RingWallet;
   #history: ViewingHistory;
@@ -71,6 +93,7 @@ export class AnonymousWallet {
   #mergeRetries: ReadonlyMap<string, Bytes32>;
 
   private constructor(
+    token: symbol,
     fields: Readonly<{
       notes: RingWallet;
       history: ViewingHistory;
@@ -81,6 +104,8 @@ export class AnonymousWallet {
       recoveryFloor?: bigint;
     }>,
   ) {
+    if (token !== ANONYMOUS_WALLET_TOKEN)
+      throw new TypeError("AnonymousWallet constructor is internal");
     this.#notes = fields.notes;
     this.#history = fields.history;
     this.#claims = fields.claims;
@@ -113,8 +138,17 @@ export class AnonymousWallet {
     );
   }
 
+  static {
+    anonymousWalletOps = Object.freeze<AnonymousWalletInternal>({
+      absorbSync: (wallet, commit, base, write) => wallet.#absorbSync(commit, base, write),
+      mergeRetries: (wallet) => wallet.#mergeRetriesList(),
+      recoveryState: (wallet) => wallet.#recoveryState(),
+      recoveryMinimumSlot: (wallet, base) => wallet.#recoveryMinimumSlot(base),
+    });
+  }
+
   static create(wallet: Wallet, history: ViewingHistory): AnonymousWallet {
-    return new AnonymousWallet({
+    return new AnonymousWallet(ANONYMOUS_WALLET_TOKEN, {
       notes: RingWallet.create(wallet),
       history,
       claims: [],
@@ -135,7 +169,7 @@ export class AnonymousWallet {
     });
   }
 
-  _recoveryState(): Readonly<{
+  #recoveryState(): Readonly<{
     session: RecoverySession | null;
     revision: bigint;
     coreRevision: number;
@@ -147,7 +181,7 @@ export class AnonymousWallet {
     };
   }
 
-  _recoveryMinimumSlot(wallet: Wallet = this.wallet): bigint {
+  #recoveryMinimumSlot(wallet: Wallet = this.wallet): bigint {
     let floor = this.#recoveryFloor;
     const observe = (slot: bigint) => {
       if (slot > floor) floor = slot;
@@ -207,13 +241,14 @@ export class AnonymousWallet {
   async applyScan(scan: AnonymousScan): Promise<void> {
     return this.wallet._withSyncLock(async () => {
       const unread = isUnreadScan(scan);
-      const recovery = consumeScan(scan, this.#history, this);
+      const recovery = consumeScan(scan, this.#history, this, this.#recoveryState());
       if (recovery === undefined && this.#recovery !== null)
         throw new RingError("RING_SCAN_HISTORY_CHANGED");
       if (unread) return;
       const claims = this.#withClaims(scan.senderClaims);
-      const history = this.#history._withScanProgress(scan.history);
-      this.#notes._absorb(
+      const history = viewingHistoryInternal.withScanProgress(this.#history, scan.history);
+      ringWalletInternal.absorb(
+        this.#notes,
         {
           notes: [...scan.utxos, ...scan.pendingOpenings],
           spentNullifiers: scan.spentNullifiers,
@@ -230,33 +265,36 @@ export class AnonymousWallet {
     });
   }
 
-  /** @internal */
-  _mergeRetries(): readonly Bytes32[] {
+  #mergeRetriesList(): readonly Bytes32[] {
     return [...this.#mergeRetries.values()];
   }
 
-  /**
-   * @internal Lands one ring sync, the caller holds the sync lock.
-   *
-   * `write` stores the wallet fields and the core checkpoints, a refusal there leaves the positions and retries unmoved.
-   */
-  _absorbSync(commit: SyncCommit, base: Wallet, write: (fields: NoteCommit) => void): void {
+  #absorbSync(commit: SyncCommit, base: Wallet, write: (fields: NoteCommit) => void): void {
     if (
       this.#recovery !== null &&
       (commit.tagPosition !== undefined ||
         commit.foundTags.length > 0 ||
         (this.#recovery.targetSlot !== null &&
-          this._recoveryMinimumSlot(base) > this.#recovery.targetSlot))
+          this.#recoveryMinimumSlot(base) > this.#recovery.targetSlot))
     )
       throw new RingError("RING_SYNC_INCOMPLETE");
-    this.#notes._absorb(commit, base, write);
+    ringWalletInternal.absorb(this.#notes, commit, base, write);
     this.#revision += 1n;
     this.#claims = this.#withClaims(commit.senderClaims);
     for (const { viewingPublicKey, stream, index } of commit.foundTags)
-      this.#history = this.#history._withFound(viewingPublicKey, stream, index);
+      this.#history = viewingHistoryInternal.withFound(
+        this.#history,
+        viewingPublicKey,
+        stream,
+        index,
+      );
     const { tagPosition } = commit;
     if (tagPosition !== undefined)
-      this.#history = this.#history._withTagPosition(tagPosition.keys, tagPosition.afterSlot);
+      this.#history = viewingHistoryInternal.withTagPosition(
+        this.#history,
+        tagPosition.keys,
+        tagPosition.afterSlot,
+      );
     // A retry leaves only once the indexer returned its spend row, a lagging indexer keeps it stored.
     const retries = new Map(this.#mergeRetries);
     for (const nullifier of commit.retried) retries.delete(bytesKey(nullifier));
@@ -295,19 +333,20 @@ export class AnonymousWallet {
     // A paused recovery fixes the key scope, and its counters can trail an index already used.
     if (this.#recovery !== null && updated.toJson() !== this.#history.toJson())
       throw new RingError("RING_SCAN_HISTORY_CHANGED");
-    if (!updated._progressMatches(this.#history)) throw new RingError("RING_SCAN_PROGRESS_MOVED");
+    if (!viewingHistoryInternal.progressMatches(updated, this.#history))
+      throw new RingError("RING_SCAN_PROGRESS_MOVED");
     this.#history = updated;
     this.#revision += 1n;
   }
 
   /** Concurrent callers never share an index, a holder failure burns it. */
   async takeRequestTag(keys: RingKeys, context?: RequestContext): Promise<ViewTag> {
-    return this.commitTag(this.#history._takeRequest())(keys, context);
+    return this.commitTag(viewingHistoryInternal.takeRequest(this.#history))(keys, context);
   }
 
   /** The sender tag of one transfer, its index taken as `takeRequestTag` takes one. */
   async takeTransferTags(keys: RingKeys, context?: RequestContext): Promise<TransferTags> {
-    return this.commitTag(this.#history._takeSender())(keys, context);
+    return this.commitTag(viewingHistoryInternal.takeSender(this.#history))(keys, context);
   }
 
   commitTag<Tag>({ expected, history, tag }: AdvancedTag<Tag>): Tag {
@@ -323,7 +362,7 @@ export class AnonymousWallet {
       claimedOwnerKey: bytesToHex(claim.claimedOwnerKey),
       claimedNullifierPk: bytesToHex(claim.claimedNullifierPk),
     }));
-    const { wallet, pending } = this.#notes._documentFields();
+    const { wallet, pending } = ringWalletInternal.documentFields(this.#notes);
     return (
       `{"history":${this.#history.toJson()},` +
       `"wallet":${JSON.stringify(wallet)},` +
@@ -351,9 +390,9 @@ export class AnonymousWallet {
       throw invalid("the document names other fields");
     if (!Array.isArray(claims)) throw invalid("claims is not a list");
     if (!Array.isArray(mergeRetries)) throw invalid("mergeRetries is not a list");
-    return new AnonymousWallet({
-      notes: RingWallet._fromDocument(wallet, pending),
-      history: ViewingHistory._fromValue(history),
+    return new AnonymousWallet(ANONYMOUS_WALLET_TOKEN, {
+      notes: ringWalletInternal.fromDocument(wallet, pending),
+      history: viewingHistoryInternal.fromValue(history),
       claims: claims.map(storedClaim),
       mergeRetries: mergeRetries.map(field),
       recovery: restoreRecoverySession(stored.recovery),
@@ -368,6 +407,9 @@ export class AnonymousWallet {
       .filter((note) => recoveryAllows(coverage, note, bytesKey(note.nullifier)));
   }
 }
+
+/** @internal */
+export const anonymousWalletInternal: AnonymousWalletInternal = anonymousWalletOps;
 
 function storedClaim(value: unknown): PendingClaim {
   const claim = record(value, "claim");

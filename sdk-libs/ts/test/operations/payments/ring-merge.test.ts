@@ -76,11 +76,8 @@ import type {
 } from "../../../src/protocol/proof/ring-proof-requests.js";
 import { ringAuthAddress, ringPolicyPda } from "../../../src/protocol/pda/index.js";
 import type { RingMode } from "../../../src/protocol/codec/ring-codecs.js";
-import {
-  MAX_RING_MERGE_INPUTS,
-  buildRingMergeTransaction,
-  ringMergeInstruction,
-} from "../../../src/index.js";
+import { buildRingMergeTransaction } from "../../../src/index.js";
+import { MAX_RING_MERGE_INPUTS, ringMergeInstruction } from "../../../src/ring-advanced.js";
 import { RingInstructionTag } from "../../../src/protocol/transaction/instruction-tag.js";
 import { RecordKind } from "../../../src/protocol/codec/audit-stream.js";
 import { CUSTOM_RING_PROOF_LENGTH } from "../../../src/protocol/codec/ring-codecs.js";

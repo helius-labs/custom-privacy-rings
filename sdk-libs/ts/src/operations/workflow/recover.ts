@@ -57,6 +57,7 @@ export type RingRecoveryStep =
   | Readonly<{ kind: "paused"; progress: RingRecoveryProgress }>;
 
 // Set in the static block of `RingRecoveryProgress`, no other code reads its state.
+const RING_RECOVERY_PROGRESS_TOKEN = Symbol("RingRecoveryProgress");
 let pausedAt: (cursor: string, member: Bytes32, state: RecoveryState) => RingRecoveryProgress;
 let resumedState: (progress: RingRecoveryProgress, member: Bytes32) => RecoveryState;
 
@@ -67,17 +68,21 @@ export class RingRecoveryProgress {
   readonly #state: RecoveryState;
 
   private constructor(
+    token: symbol,
     readonly cursor: string,
     member: Bytes32,
     state: RecoveryState,
   ) {
+    if (token !== RING_RECOVERY_PROGRESS_TOKEN)
+      throw new TypeError("RingRecoveryProgress constructor is internal");
     this.member = Uint8Array.from(member) as Bytes32;
     this.#state = state;
     Object.freeze(this);
   }
 
   static {
-    pausedAt = (cursor, member, state) => new RingRecoveryProgress(cursor, member, state);
+    pausedAt = (cursor, member, state) =>
+      new RingRecoveryProgress(RING_RECOVERY_PROGRESS_TOKEN, cursor, member, state);
     resumedState = (progress, member) => {
       if (!equalBytes(progress.member, member))
         throw new RingError("RING_RECOVERY_PROGRESS_MISMATCH");

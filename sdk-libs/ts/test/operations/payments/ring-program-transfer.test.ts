@@ -1,3 +1,4 @@
+import { AccountState, getTokenEncoder } from "@solana-program/token";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   AccountRole,
@@ -5,14 +6,19 @@ import {
   getBase64Encoder,
   getProgramDerivedAddress,
   isOffCurveAddress,
+  none,
   type Address,
 } from "@solana/kit";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { initializePoseidon } from "@heliuslabs/spr";
 
-import { TransactWithdrawal } from "@heliuslabs/spr/interface";
-import { treeAddress } from "@heliuslabs/spr/internal";
+import { SPL_TOKEN_PROGRAM_ID, TransactWithdrawal } from "@heliuslabs/spr/interface";
+import {
+  associatedTokenAddress,
+  splInterfaceWithBump,
+  treeAddress,
+} from "@heliuslabs/spr/internal";
 import {
   NullifierKey,
   ShieldedKeypair,
@@ -42,7 +48,12 @@ import { ringTransactInstruction } from "../../../src/operations/workflow/pipeli
 import { transactionHash } from "../../../src/operations/workflow/program-commitment.js";
 import { RING_COSIGN_TRANSFERS } from "../../../src/protocol/codec/ring-codecs.js";
 import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
-import { buildRuleTable, ListId } from "../../../src/protocol/membership/policy.js";
+import {
+  buildRuleTable,
+  ListId,
+  memberOfAsset,
+  recordBit,
+} from "../../../src/protocol/membership/policy.js";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 import { INSTRUCTIONS_SYSVAR, ringCoSignerAddress } from "../../../src/protocol/pda/index.js";
 import {
@@ -598,4 +609,109 @@ describe("payment address list salts", () => {
       );
     },
   );
+
+  it("escapes a delisted asset without a delegate under a program commitment without ring change", async () => {
+    const allowedMint = randomAddress();
+    const delistedMint = randomAddress();
+    const table = buildRuleTable({
+      rules: [
+        {
+          subject: "asset",
+          source: { kind: "lists", present: [ListId.allow], absent: [] },
+          guard: { kind: "always" },
+        },
+      ],
+    });
+    const fixture = await ringFixture({
+      mode: "anonymous",
+      table,
+      records: [{ member: memberOfAsset(allowedMint), lists: recordBit(ListId.allow) }],
+    });
+    const owner = ShieldedKeypair.generate();
+    fixture.enroll(owner.shieldedAddress());
+    const recipient = ShieldedKeypair.generate().shieldedAddress().solanaAddress();
+    const [recipientTokenAccount, [splTokenInterface, splInterfaceBump]] = await Promise.all([
+      associatedTokenAddress(recipient, delistedMint, SPL_TOKEN_PROGRAM_ID),
+      splInterfaceWithBump(delistedMint),
+    ]);
+    fixture.accounts.set(recipientTokenAccount, {
+      owner: SPL_TOKEN_PROGRAM_ID,
+      data: new Uint8Array(
+        getTokenEncoder().encode({
+          mint: delistedMint,
+          owner: recipient,
+          amount: 0n,
+          delegate: none(),
+          state: AccountState.Initialized,
+          isNative: none(),
+          delegatedAmount: 0n,
+          closeAuthority: none(),
+        }),
+      ),
+      lamports: 1n,
+    });
+    const withdrawNote = noteInput(owner, 10n, fixture.ringProgramId, delistedMint);
+    const buildWithdraw = () => {
+      const transfer = new ConfidentialTransfer(
+        owner.shieldedAddress(),
+        [withdrawNote],
+        fixture.authority,
+      ).withRingProgramId(fixture.ringProgramId);
+      transfer.withdraw(
+        delistedMint,
+        10n,
+        WithdrawalTarget.spl({ recipientTokenAccount, splTokenInterface, splInterfaceBump }),
+      );
+      return RingTransfer.confidential({
+        ringProgramId: fixture.ringProgramId,
+        keys: walletKeys(owner),
+        transfer,
+        assets,
+      })
+        .withWithdrawalAccounts(
+          TransactWithdrawal.spl({
+            mint: delistedMint,
+            splTokenInterface,
+            recipientTokenAccount,
+            tokenProgram: SPL_TOKEN_PROGRAM_ID,
+          }),
+          recipient,
+        )
+        .spendPublic(owner.shieldedAddress().solanaAddress());
+    };
+    const withdrawPlan = await buildWithdraw().planForProgram(fixture.client);
+    await buildWithdraw().withProgram(withdrawPlan.commitment()).prove(fixture.client);
+    const withdrawLive = fixture.sppCalls
+      .at(-1)!
+      .proofInputs.outputs.filter((output) => !output.isDummy());
+    expect(withdrawLive).toEqual([]);
+
+    const outside = ShieldedKeypair.generate();
+    const exitNote = noteInput(owner, 10n, fixture.ringProgramId, delistedMint);
+    const buildExit = () => {
+      const transfer = new ConfidentialTransfer(
+        owner.shieldedAddress(),
+        [exitNote],
+        fixture.authority,
+      ).withRingProgramId(fixture.ringProgramId);
+      transfer.sendDefaultRing(outside.shieldedAddress(), delistedMint, 10n);
+      return RingTransfer.publicOwner(
+        {
+          ringProgramId: fixture.ringProgramId,
+          keys: walletKeys(owner),
+          transfer,
+          assets: new AssetRegistry([[2n, delistedMint]]),
+        },
+        owner.shieldedAddress().solanaAddress(),
+      );
+    };
+    const exitPlan = await buildExit().planForProgram(fixture.client);
+    await buildExit().withProgram(exitPlan.commitment()).prove(fixture.client);
+    const exitLive = fixture.sppCalls
+      .at(-1)!
+      .proofInputs.outputs.filter((output) => !output.isDummy());
+    expect(exitLive).toHaveLength(1);
+    expect(exitLive[0]?.ringProgramId).toBeUndefined();
+    expect(exitLive[0]?.amount).toBe(10n);
+  });
 });

@@ -80,13 +80,20 @@ export function authorityTransferAttestation(
   );
 }
 
+const AUTHORITY_TRANSFER_REQUEST_TOKEN = Symbol("RingAuthorityTransferRequest");
+const LIST_SALT_REQUEST_TOKEN = Symbol("RingListSaltRequest");
+const READER_GRANT_REQUEST_TOKEN = Symbol("RingReaderGrantRequest");
+const MERGE_SETTINGS_REQUEST_TOKEN = Symbol("RingMergeSettingsRequest");
+
 /** Mirrors Rust `AuthorityTransferRequest`, the ring delegate signs it. */
 export class RingAuthorityTransferRequest extends AttestationRequest {
   readonly #target: RingReadTarget;
   readonly #transfer: AuthorityTransfer;
   #txViewingKey?: Bytes32;
 
-  private constructor(target: RingReadTarget, transfer: AuthorityTransfer) {
+  private constructor(token: symbol, target: RingReadTarget, transfer: AuthorityTransfer) {
+    if (token !== AUTHORITY_TRANSFER_REQUEST_TOKEN)
+      throw new TypeError("RingAuthorityTransferRequest constructor is internal");
     super();
     this.#target = checkedReadTarget(target);
     this.#transfer = transfer;
@@ -96,7 +103,7 @@ export class RingAuthorityTransferRequest extends AttestationRequest {
     target: RingReadTarget,
     transfer: AuthorityTransfer,
   ): RingAuthorityTransferRequest {
-    return new RingAuthorityTransferRequest(target, transfer);
+    return new RingAuthorityTransferRequest(AUTHORITY_TRANSFER_REQUEST_TOKEN, target, transfer);
   }
 
   /** A fresh key when absent. */
@@ -166,14 +173,16 @@ export class RingListSaltRequest extends AttestationRequest {
   readonly #target: RingReadTarget;
   readonly #owner: Address;
 
-  private constructor(target: RingReadTarget, owner: Address) {
+  private constructor(token: symbol, target: RingReadTarget, owner: Address) {
+    if (token !== LIST_SALT_REQUEST_TOKEN)
+      throw new TypeError("RingListSaltRequest constructor is internal");
     super();
     this.#target = checkedReadTarget(target);
     this.#owner = requestAddress(owner, "owner");
   }
 
   static forOwner(target: RingReadTarget, owner: Address): RingListSaltRequest {
-    return new RingListSaltRequest(target, owner);
+    return new RingListSaltRequest(LIST_SALT_REQUEST_TOKEN, target, owner);
   }
 
   async sign(writer: MessagePartialSigner): Promise<GetListSaltRequest> {
@@ -228,7 +237,9 @@ export class RingReaderGrantRequest extends AttestationRequest {
   readonly #target: RingReadTarget;
   readonly #grant: RingReaderGrant;
 
-  private constructor(target: RingReadTarget, grant: RingReaderGrant) {
+  private constructor(token: symbol, target: RingReadTarget, grant: RingReaderGrant) {
+    if (token !== READER_GRANT_REQUEST_TOKEN)
+      throw new TypeError("RingReaderGrantRequest constructor is internal");
     super();
     this.#target = checkedReadTarget(target);
     if (grant.wallet !== undefined) addressBytes(grant.wallet, "wallet");
@@ -239,7 +250,7 @@ export class RingReaderGrantRequest extends AttestationRequest {
   }
 
   static forGrant(target: RingReadTarget, grant: RingReaderGrant): RingReaderGrantRequest {
-    return new RingReaderGrantRequest(target, grant);
+    return new RingReaderGrantRequest(READER_GRANT_REQUEST_TOKEN, target, grant);
   }
 
   async sign(signer: MessagePartialSigner): Promise<SetReaderGrantRequest> {
@@ -296,7 +307,9 @@ export class RingMergeSettingsRequest extends AttestationRequest {
   readonly #target: RingReadTarget;
   readonly #settings: MergeSettings;
 
-  private constructor(target: RingReadTarget, settings: MergeSettings) {
+  private constructor(token: symbol, target: RingReadTarget, settings: MergeSettings) {
+    if (token !== MERGE_SETTINGS_REQUEST_TOKEN)
+      throw new TypeError("RingMergeSettingsRequest constructor is internal");
     super();
     this.#target = checkedReadTarget(target);
     // The wire codec refuses a value the Rust request cannot carry before any signature.
@@ -306,7 +319,7 @@ export class RingMergeSettingsRequest extends AttestationRequest {
 
   /** A zero `targetNoteCount` stops managed merges of the mint. */
   static forSettings(target: RingReadTarget, settings: MergeSettings): RingMergeSettingsRequest {
-    return new RingMergeSettingsRequest(target, settings);
+    return new RingMergeSettingsRequest(MERGE_SETTINGS_REQUEST_TOKEN, target, settings);
   }
 
   async sign(owner: MessagePartialSigner): Promise<SetMergeSettingsRequest> {

@@ -10,7 +10,8 @@ import {
 import type { Bytes32, PageOptions } from "@heliuslabs/spr/interface";
 import { SOL_MINT, Wallet, type IndexedShieldedTransaction } from "@heliuslabs/spr/transaction";
 import { AnonymousSync, type AnonymousSyncClient } from "../../src/state/anonymous-sync.js";
-import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
+import { AnonymousWallet, anonymousWalletInternal } from "../../src/state/anonymous-wallet.js";
+import { viewingHistoryInternal } from "../../src/state/viewing-history.js";
 import { RECOVERY_DIAGNOSTIC_SAMPLES } from "../../src/state/recovery-session.js";
 import { extended } from "../../src/operations/workflow/extended.js";
 import { selectRingInputs } from "../../src/operations/payments/transfer.js";
@@ -488,7 +489,7 @@ describe("durable recovery", () => {
       count = scan.auditorRecovery.unopenedCount;
       expect(scan.auditorRecovery.unopened.length).toBeLessThanOrEqual(RECOVERY_DIAGNOSTIC_SAMPLES);
       await held.applyScan(scan);
-      const session = held._recoveryState().session;
+      const session = anonymousWalletInternal.recoveryState(held).session;
       expect(session?.queue ?? []).toEqual([]);
       expect(session?.checked ?? []).toEqual([]);
       expect(session?.active ?? null).toBeNull();
@@ -546,7 +547,7 @@ describe("durable recovery", () => {
     expect(scan.status).toBe("Complete");
     await held.applyScan(scan);
     const restored = AnonymousWallet.fromJson(held.toJson());
-    expect(restored._recoveryMinimumSlot()).toBe(200n);
+    expect(anonymousWalletInternal.recoveryMinimumSlot(restored)).toBe(200n);
     expect(JSON.parse(restored.toJson()).recoveryFloor).toBe("200");
     const document = restored.toJson();
     source.finalizedSlot = 200n;
@@ -568,10 +569,11 @@ describe("durable recovery", () => {
   it("uses the highest ring, tag and core checkpoint as the target floor", async () => {
     const source = new RecoverySource();
     const bob = new ScanWallet(2);
-    const history = bob
-      .fresh()
-      ._withRingCheckpoint(RING, bob.viewingKey, 200n)
-      ._withTagPosition([bob.viewingKey], 250n);
+    const history = viewingHistoryInternal.withTagPosition(
+      viewingHistoryInternal.withRingCheckpoint(bob.fresh(), RING, bob.viewingKey, 200n),
+      [bob.viewingKey],
+      250n,
+    );
     const held = AnonymousWallet.create(
       new Wallet({ identity: bob.address, registry: ASSETS }),
       history,
@@ -663,7 +665,7 @@ describe("durable recovery", () => {
     expect(discoverySource.ringQueries.map((query) => query.limit)).toEqual([16, 8]);
     await heldDiscovery.applyScan(first);
     const reloaded = AnonymousWallet.fromJson(heldDiscovery.toJson());
-    expect(reloaded._recoveryState().session?.tasks[0]?.limit).toBe(4);
+    expect(anonymousWalletInternal.recoveryState(reloaded).session?.tasks[0]?.limit).toBe(4);
 
     const second = await AnonymousSync.create(bob.keys, ASSETS)
       .withScanLimits({ pageSize: 16, maxPages: 2 })
@@ -671,7 +673,7 @@ describe("durable recovery", () => {
     expect(second).toMatchObject({ status: "Paused", pauseReason: "pageBudget" });
     expect(discoverySource.ringQueries.map((query) => query.limit)).toEqual([16, 8, 4, 2]);
     await reloaded.applyScan(second);
-    expect(reloaded._recoveryState().session?.tasks[0]?.limit).toBe(1);
+    expect(anonymousWalletInternal.recoveryState(reloaded).session?.tasks[0]?.limit).toBe(1);
 
     await expect(
       AnonymousSync.create(bob.keys, ASSETS)
@@ -705,7 +707,7 @@ describe("durable recovery", () => {
     expect(spendPaused).toMatchObject({ status: "Paused", pauseReason: "pageBudget" });
     expect(spendSource.spendQueries.map((query) => query.limit)).toEqual([8, 4]);
     await heldSpend.applyScan(spendPaused);
-    expect(heldSpend._recoveryState().session?.active?.limit).toBe(2);
+    expect(anonymousWalletInternal.recoveryState(heldSpend).session?.active?.limit).toBe(2);
 
     await expect(spendSync.fetchWallet(spendClient, heldSpend)).rejects.toMatchObject({
       code: "CLIENT_INDEXER_RESPONSE_TOO_LARGE",

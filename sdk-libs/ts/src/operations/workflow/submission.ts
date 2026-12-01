@@ -200,51 +200,6 @@ export class RingTransactionSubmission {
     this.#utxoHashes = (input.utxoHashes ?? []).map((hash) => new Uint8Array(hash) as Bytes32);
   }
 
-  /** @internal The reservation `build` records outlives every attempt. */
-  static async fromBuilder(
-    input: Readonly<{
-      wallet: Wallet;
-      build: (
-        retry: RingSubmissionBuildState,
-        context?: RequestContext,
-      ) => Promise<RingSubmissionAttempt>;
-      registry?: Pick<ChainReader, "getAccount">;
-    }>,
-    context?: RequestContext,
-  ): Promise<RingTransactionSubmission> {
-    const retry: RingSubmissionBuildState = { lifetime: "submission" };
-    const build: RingSubmissionBuild = (context) => input.build(retry, context);
-    let first: RingSubmissionAttempt;
-    try {
-      first = await build(context);
-    } catch (cause) {
-      if (retry.reservation !== undefined) input.wallet._releaseReservation(retry.reservation.id);
-      throw cause;
-    }
-    return new RingTransactionSubmission({
-      first,
-      build,
-      wallet: input.wallet,
-      ...defined({ registry: input.registry }),
-      ...(retry.reservation === undefined
-        ? {}
-        : {
-            reservationId: retry.reservation.id,
-            utxoHashes: retry.reservation.utxoHashes,
-          }),
-      reservation: {
-        release: () => {
-          if (retry.reservation !== undefined) {
-            input.wallet._releaseReservation(retry.reservation.id);
-          }
-        },
-        extend: () => {
-          if (retry.entries !== undefined) checkRetainedEntries(input.wallet, retry.entries);
-        },
-      },
-    });
-  }
-
   async sendPersisted(
     input: WalletPersistence & Readonly<{ transport: RingSubmissionTransport }>,
     context?: RequestContext,
@@ -491,6 +446,51 @@ export async function reconcileRingSubmissions(
   }
   await savePersistedWallet(input);
   return results;
+}
+
+/** @internal */
+export async function createSubmissionFromBuilder(
+  input: Readonly<{
+    wallet: Wallet;
+    build: (
+      retry: RingSubmissionBuildState,
+      context?: RequestContext,
+    ) => Promise<RingSubmissionAttempt>;
+    registry?: Pick<ChainReader, "getAccount">;
+  }>,
+  context?: RequestContext,
+): Promise<RingTransactionSubmission> {
+  const retry: RingSubmissionBuildState = { lifetime: "submission" };
+  const build: RingSubmissionBuild = (context) => input.build(retry, context);
+  let first: RingSubmissionAttempt;
+  try {
+    first = await build(context);
+  } catch (cause) {
+    if (retry.reservation !== undefined) input.wallet._releaseReservation(retry.reservation.id);
+    throw cause;
+  }
+  return new RingTransactionSubmission({
+    first,
+    build,
+    wallet: input.wallet,
+    ...defined({ registry: input.registry }),
+    ...(retry.reservation === undefined
+      ? {}
+      : {
+          reservationId: retry.reservation.id,
+          utxoHashes: retry.reservation.utxoHashes,
+        }),
+    reservation: {
+      release: () => {
+        if (retry.reservation !== undefined) {
+          input.wallet._releaseReservation(retry.reservation.id);
+        }
+      },
+      extend: () => {
+        if (retry.entries !== undefined) checkRetainedEntries(input.wallet, retry.entries);
+      },
+    },
+  });
 }
 
 /** A signer that changes the message would sign a transaction the wallet never approved. */

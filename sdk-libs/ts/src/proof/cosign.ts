@@ -17,7 +17,7 @@ import { RingError } from "../protocol/error.js";
 import { fetchRingCoSignerRecord } from "../protocol/membership/config.js";
 import { ringCoSignerAddress } from "../protocol/pda/index.js";
 import { ApprovalMask } from "../protocol/transaction/transact.js";
-import { PendingRelaySignature } from "../rpc/relay.js";
+import { createPendingRelaySignature, type PendingRelaySignature } from "../rpc/relay.js";
 import {
   expectedCoSigner,
   expectedFunder,
@@ -155,7 +155,7 @@ export class CoSignerApproval {
 
   async pending(): Promise<PendingRelaySignature> {
     const { relayId, message } = this.#input;
-    return new PendingRelaySignature(relayId, message, await expectedCoSigner(this.#input));
+    return createPendingRelaySignature(relayId, message, await expectedCoSigner(this.#input));
   }
 }
 
@@ -170,19 +170,19 @@ export class FunderApproval {
 
   async pending(): Promise<PendingRelaySignature> {
     const { relayId, message, terms, config } = this.#input;
-    return new PendingRelaySignature(relayId, message, await expectedFunder({ terms, config }));
+    return createPendingRelaySignature(relayId, message, await expectedFunder({ terms, config }));
   }
 }
 
 export interface FunderApprovalInput {
-  readonly relayId: ConstructorParameters<typeof PendingRelaySignature>[0];
+  readonly relayId: PendingRelaySignature["relayId"];
   readonly message: Uint8Array;
   readonly terms: RelayFunderTerms;
   readonly config: RingPolicy;
 }
 
 export interface CoSignerApprovalInput {
-  readonly relayId: ConstructorParameters<typeof PendingRelaySignature>[0];
+  readonly relayId: PendingRelaySignature["relayId"];
   readonly message: Uint8Array;
   readonly ring: Address;
   readonly feePayer: Address;
