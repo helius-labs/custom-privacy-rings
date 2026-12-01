@@ -37,9 +37,10 @@ Tests sit under `prover/circuits/transfer` unless the entry names another path.
 
 ### A rail is one fixed combination of bits
 
-- The program fixes the rail from the instruction tag, the ring mode and the frame flags. `rail_bits` writes `in_proof`, `hidden` and `delegate`.
+- The program fixes the rail from the instruction tag, the ring mode and the frame flags. `rail_bits` writes `in_proof`, `hidden` and `delegate`, and the program writes `has_delegate` (`ring.delegate().is_some()`) immediately after `delegate` (45 statement elements).
+- `delegate` and `has_delegate` stay independent. A Token-2022 `PermanentDelegate` transfer on a ring with `ring.delegate() == None` sets `delegate = 1` and `has_delegate = 0`, so the circuit does not constrain `delegate` to imply `has_delegate`.
 - The program refuses `OWNER_IN_PROOF` on an anonymous ring and on the delegate rail. It refuses reply metadata except on the anonymous frame. It refuses a policy section on the delegate rail.
-- The circuit holds the bits boolean with at most one set, and holds `sender` to zero except on the in-proof rail, in `assertRail`.
+- The circuit holds the four bits boolean with at most one rail bit set, and holds `sender` to zero except on the in-proof rail, in `assertRail`.
 - One key serves every rail, so only the program-set `delegate` bit separates the signer and delegate rails.
 - The tests are `TestRailsSolve`, `TestRailCells` and `TestDelegateBitIsTheProgramsWall`.
 
@@ -70,7 +71,7 @@ Tests sit under `prover/circuits/transfer` unless the entry names another path.
 
 ### A mint's permanent delegate moves that mint alone
 
-- The program takes any signer in the delegate slot of `AuthorityTransfer`. A signer other than the ring's delegate names a mint in the next slot. The program requires a Token-2022 mint whose `PermanentDelegate` is that signer, in `MintDelegate::asset`, the parse Ring RPC and the Rust SDK also run, and writes `hash_bytes(mint)` as `delegate_asset`. The program writes zero for the ring's delegate.
+- By design, a Token-2022 mint's `PermanentDelegate` invokes `AuthorityTransfer` independently of `ring.delegate()`, bypassing ring policy rules, caps, and co-signing. The program takes any signer in the delegate slot of `AuthorityTransfer`. A signer other than `ring.delegate` names a mint in the next slot. The program requires a Token-2022 mint whose `PermanentDelegate` is that signer, in `MintDelegate::asset`, and writes `hash_bytes(mint)` as `delegate_asset`. The program writes zero for `ring.delegate`.
 - The circuit holds the asset of every live input and every live output to a nonzero `delegate_asset`, an exit included, in `assertAsset`. A zero value holds nothing.
 - SPP conserves each asset over the notes and the public slots, and the program refuses a deposit leg on the rail, so no withdrawal of another asset balances.
 - The tests are `TestDelegateAssetHoldsEveryNote`, `a_mint_names_its_asset_only_to_its_live_permanent_delegate` in `sdk-libs/client/tests/transact.rs`, `a_mint_names_its_live_permanent_delegate_on_the_authority_rail` in `program-tests/custom-ring/tests/rules/transact_rules.rs` and `a_mint_delegate_moves_its_mint_alone_and_reads_no_secret` in `services/ring-relay/src/operations/authority_transfer.rs`.
@@ -104,22 +105,23 @@ Tests sit under `prover/circuits/transfer` unless the entry names another path.
 - The circuit answers each query through a pool bound to a root, present or proven absent, in `resolveSubjects`. No prover list bit reaches a rule.
 - `curatorColumns` projects list bits alone, and mint settings read the own pool.
 - An owner reads its public lists at `ListKey(owner, 0)`, and an asset at its asset field.
-- The circuit forces a present owner's salt to open its row's `list_tag`, then reads the record at the forced salted key. Every owner also reads the record at `Poseidon(CRPR, owner, ring_salt)` under the salt that opens the policy's `ring_list_tag`, and a zero tag reads no such record. Registration refuses a zero salt, so no private record sits on the public key.
+- Private lists apply strictly to enrolled owners. When the owner's tracking row is present (`enrolled == 1`), the circuit asserts `ListTag(list_salt) == row.ListTag` and reads private lists at `ListKey(owner, list_salt)`. Unenrolled owners read public list keys at `ListKey(owner, 0)` only. Registration refuses a zero salt, so no private record sits on the public key.
 - `RegistrySlots::load` refuses a salted source that pins another tracking registry. `LiveRoots::tracking` refuses a tracking revision below the highest floor of the salted sources.
 - The tests in `program-tests/custom-ring/tests/rules/storage_root_rules.rs` are `a_tracking_root_below_the_salted_floor_is_refused_at_load` and `a_private_list_mapped_to_a_curator_on_another_tracking_registry_is_refused`.
 - The tests in `prover/circuits/policy` are `TestPooledPolicyBindsSubjectReferences`, `TestRecordPoolBindsEveryActiveQuery`, `TestPublicAndPrivateBlocksAreTwoRules` and `TestPresentRowCannotSkipTheSaltedRead`.
 
 ### Every owner, payment and input asset meets its rules
 
-- The circuit screens each live row under every sender rule, in `assertSenderRules`, whether or not that owner receives an output.
+- The circuit screens each live row under every sender rule, in `assertSenderRules`, whether or not that owner receives an output. Sender rules take no guard (`SenderGuard`), and per-asset `AboveAmountByAsset` guards apply strictly to output owner rules (`PerAssetGuardNotOwner`), because `mintPolicies[o].threshold` compares against per-owner totals.
 - The circuit screens each live output and withdrawal leg by owner and asset within its guard, in `assertPaymentRules`.
+- When `has_delegate == 0` (`ring.delegate() == None`), delisted-asset withdrawal and exit escape is active (`delist_escape = !has_delegate`). In `paymentScreen.assert`, exits and public withdrawals (`pay.Ring == 0`) are exempt from `Subject::Asset` rules, while ring outputs (`pay.Ring == 1`, including deposits, shielded transfers, and change) stay screened by `Subject::Asset` rules.
 - A guard reads same-ring receipts net of the owner's own inputs, and exits and legs gross. Entry funding stays a receipt.
-- The circuit screens each live input's asset under every unconditional asset rule, in `assertInputAssetRules`. A zero-value note therefore cannot carry a delisted asset past the rules.
+- In `assertInputAssetRules`, when `has_delegate == 1`, every live input (`input.Ring == 1` and `input.Ring == 0`) meets every unconditional asset rule, preventing a zero-value note from moving a delisted asset past the rules. When `has_delegate == 0`, ring inputs (`input.Ring == 1`) skip unconditional asset rules while default-ring entry inputs (`input.Ring == 0`) stay screened, permitting existing holders to exit or withdraw 100% of a delisted asset with zero new ring outputs or default-ring entries.
 - The tests in `prover/circuits/policy` are `TestEveryCoOwnerIsScreened`, `TestReceiptTable`, `TestAssetGuardNetsChange`, `TestZeroValueDelistedInputFailsAnUnconditionalAssetRule` and `TestPolicyWithdrawalBindingAndPadding`.
 
 ### A voucher's allow entry admits the transfer it signs
 
-- The circuit verifies one Ed25519 signature over `Poseidon(CRVC, ring_id, private_tx_hash, withdrawal_hash)` on every proof, in `VoucherWires.Open`. `ring_id` is the statement's ring id, so a vouch made for one ring verifies on no other, a transfer of default-ring notes alone included. The tag keeps the signed bytes apart from SPP's owner authorization digest, so a vouch authorizes no spend.
+- Vouching is enabled unconditionally by design on every policy ring (`Screened == 1`). The circuit verifies one Ed25519 signature over `Poseidon(CRVC, ring_id, private_tx_hash, withdrawal_hash)` on every proof, in `VoucherWires.Open`. `ring_id` is the statement's ring id, so a vouch made for one ring verifies on no other, a transfer of default-ring notes alone included. The tag keeps the signed bytes apart from SPP's owner authorization digest, so a vouch authorizes no spend.
 - The program sets the vouched flag from the frame, through bit 0 of the layout element. No prover bit sets it.
 - The circuit refuses a vouched transfer unless `Screened` is set, in `resolveSubjects`, so the delegate rail and a ring with no rule table take no voucher.
 - The circuit reads the signer's records as an owner's and refuses a signer on neither `Allow` nor `PrivateAllow`, in `assertVouches`. It holds the signer to every sender rule in `assertSenderRules`. The key the stream seals is therefore a listed key the sender rules admit.
@@ -161,7 +163,7 @@ Tests sit under `prover/circuits/transfer` unless the entry names another path.
 ### Every slot's record opens to its key and the auditor reads the key
 
 - The program supplies the auditor key from the ring account. It hashes the transmitted envelope and recipient keys into `envelope_digest`, and each slot's record into `record_chain`, from the frame.
-- The circuit seals each slot's record to its supplied recipient key under that slot's secret, in `RecordChain`. It refuses a noncanonical key and a zero agreement. No constraint ties the key to the intended recipient.
+- The circuit seals each slot's record to its supplied recipient key under that slot's secret, in `RecordChain`. It refuses a noncanonical key and a zero agreement. By design, no constraint ties `V_i` to the intended recipient, so a wrong `V_i` strands only the sender's payment like a burn while remaining open to the auditor.
 - The circuit proves one key expansion and one `CTREncrypt` under `CRING/adt` over the envelope and every recipient key, in `SealStream`. `countedDigest` covers the transmitted envelope over `n` and the keys over `m`, each with its length as a tag.
 - The circuit derives each record's kind from the slot, holds the owner key to the owner identity, the mint to the asset and the blinding to the slot's blinding wire. A slot's key counter is fixed by its index.
 - The auditor rebuilds each commitment and accepts only an exact match with the published hash. That check is the reader's, and the record proof makes it complete for every slot. The record chain tags each cell with the slot's exit claim, and `TestExitClaimBindsThroughTheCellTag` pins the tag.
@@ -205,24 +207,24 @@ Tests sit under `prover/circuits/transfer` unless the entry names another path.
 
 ### An enrollment binds its owner and its seal
 
-- The Storage program computes the member from the owner each write names, and holds that owner to its Ed25519 signature or its CPI signature. It takes the ring id and the auditor key from the tracking registry the ring created.
-- The circuit holds the nullifier key and the list tag to nonzero secrets, and seals both secrets under `CRING/nfk`, in `RegisterKeyCircuit`.
-- The program computes each applied entry from the write its owner signed, and marks it proven only when its `RegisterKey` proof verifies. `ApplyEnrollmentsCircuit` inserts a proven entry of an absent owner once at the next index and keeps the tree sorted. An entry of a present owner moves only its viewing key hash, so no write changes a leaf's member, nullifier key, ciphertext hash or list tag.
+- Enrollment uses the two-step `EnrollmentIntent` PDA flow. In Step 1 (`SubmitEnrollmentIntent`), the Storage program checks the owner's direct signature (EOA wallet, hardware wallet without `signMessage`, or Squads or Realms DAO PDA via CPI), validates the write fields, and for `ENROLL` verifies `RegisterKeyCircuit` on chain against `tracking_registry.{ring_id, auditor_pubkey}` before writing the 258-byte `EnrollmentIntent` PDA at `[b"enrollment_intent", tracking_registry, owner]`. `CancelEnrollmentIntent` lets `owner` close an unapplied intent and refund rent strictly to `intent.payer`.
+- `RegisterKeyCircuit` holds the nullifier key and the list tag to nonzero secrets, and seals both secrets under `CRING/nfk`.
+- In Step 2 (`ApplyEnrollments`, up to `ENROLLMENT_BATCH = 8` intents), the Storage program validates each `EnrollmentIntent` PDA, computes each `TrackingEntry` from the stored intent (`proven = true` for `ENROLL`, since Step 1 verified `RegisterKey`), updates `TrackingRegistry` after `ApplyEnrollmentsCircuit` verifies, closes every consumed intent PDA refunding rent to `intent.payer`, and emits `EnrollmentsApplied` without the 192-byte proof. `ApplyEnrollmentsCircuit` inserts a proven entry of an absent owner once at the next index and keeps the tree sorted. An entry of a present owner moves only its viewing key hash, so no write changes a leaf's member, nullifier key, ciphertext hash or list tag.
 - The proof does not show that the secret came from a particular derivation. A wallet that seals another secret harms itself alone.
-- The tests in `prover/circuits/registry` are `TestRegisterKeySealsTheEnrolledSecret`, `TestRegisterKeyRefusals`, `TestApplyEnrollmentsAppliesEntriesInNamedOrder`, `TestApplyEnrollmentsUpdatesPresentOwnersAndSkipsUnprovenAbsentOnes`, `TestApplyEnrollmentsRefusals` and `TestApplyEnrollmentsAtCapacity`. The tests in `program-tests/custom-ring/tests/storage_lifecycle.rs` are `a_batch_applies_only_what_each_owner_signed_over_its_registry`, `an_apply_needs_the_registry_authority_and_the_storage_program`, `an_apply_refuses_a_write_no_proof_or_signature_binds` and `signed_rotations_reach_the_apply_proof_under_the_registry_authority`. The tests in `program-tests/custom-ring/tests/rules/operator_rules.rs` are `only_the_enrollment_writer_reaches_storage_through_the_ring_pda` and `pda_enrollment_requires_one_owner_signature_per_invocation`.
+- The tests in `prover/circuits/registry` are `TestRegisterKeySealsTheEnrolledSecret`, `TestRegisterKeyRefusals`, `TestApplyEnrollmentsAppliesEntriesInNamedOrder`, `TestApplyEnrollmentsUpdatesPresentOwnersAndSkipsUnprovenAbsentOnes`, `TestApplyEnrollmentsRefusals` and `TestApplyEnrollmentsAtCapacity`.
 
 ### A private owner write proves its owner's row and raises the floor
 
-- The Storage program classes each write from its masks. A private write needs its owner's row unless an asset entry names a mint whose hash is the member.
+- The Storage program classes each write from its masks. A private write needs its owner's enrolled tracking row unless an asset entry names a mint whose hash is the member.
 - A batch with a private write proves under the private apply key. Its statement adds the private write bitmap and the tracking root at the revision the update names. The program reads that root from the tracking registry the source pins.
-- `ApplyRecordsCircuit` proves that `ListKey(member, salt)` equals the written member, and that the salt opens the `list_tag` of the owner's row under that root. The row must hold a nonzero nullifier key, and the write a private list bit.
+- `PrivateApplyRecordsCircuit` requires every active private owner write to open an enrolled row (`row.Present == 1`, nonzero `nullifier_pk`, `ListTag(list_salt) == row.ListTag`) under that root and writes strictly to `ListKey(owner, list_salt)`.
 - After the proof the program raises `tracking_floor` to the revision together with the new root. A refusal writes neither.
 - The tests are `TestPrivateWriteOpensTheOwnersTrackingRow` and `TestPrivateKeyRefusesAPublicMask` in `prover/ringtest/ringregistry`, and `a_private_write_refuses_a_missing_or_substituted_tracking_registry` and `private_proof_failure_and_stale_revision_keep_the_root_and_floor` in `program-tests/custom-ring/tests/storage_lifecycle.rs`.
 
 ### A policy update applies its writes in order
 
 - The program chains each entry from the instruction data, and takes the grace from the statement's restrictive bit.
-- `ApplyRecordsCircuit` keeps list bits outside each mask, moves mint settings only under the entry's flag, and keeps the records sorted. It sets the restrictive bit exactly when an active write tightens a list, guard or bound, writes a private list or changes an asset limit. It reads an absent member's old fields as zero.
+- `ApplyRecordsCircuit` keeps list bits outside each mask, moves mint settings only under the entry's flag, and keeps the records sorted. It sets the restrictive bit exactly when an active write clears a grant list bit (including `PrivateAllow`), sets a deny list bit (including `PrivateBlock` or `PrivateFrozen`), lowers a guard threshold, sets or lowers a cap, co-sign or withdrawal bound, or changes an asset limit. Purely permissive `PrivateAllow` additions set `restrictive = 0` and preserve the 32-root policy history under grace. It reads an absent member's old fields as zero.
 - The tests in `prover/circuits/registry` are `TestApplyRecordsAppliesWritesInOrder`, `TestApplyRecordsRefusals` and `TestMintRecordsMatchRustAndPreserveSettings`.
 
 ### A hidden sender approves none of its own outflow
@@ -253,6 +255,21 @@ Tests sit under `prover/circuits/transfer` unless the entry names another path.
 - A reader rebuilds a commitment under its own keys, and that match is its only authentication. [Recipient delivery](audit-and-recovery.md#recipient-delivery) states what recovers a bad tag, a wrong key and a bad payload.
 - A reader's coverage describes finalized history, and no proof backs it. [Reading through Ring RPC](audit-and-recovery.md#reading-through-ring-rpc) states what it claims.
 - A hidden owner's privacy rests on the conditions in [privacy](privacy.md). No constraint covers them.
+
+## Transfer catalog
+
+Every ring transfer targets one inline 4,096-byte v1 Solana transaction (at most 64 addresses and 10 KiB SPP CPI data). `Shapes` in `prover/circuits/transfer/shapes.go` and `TRANSFER_SHAPES` in `program-libs/interface/src/proof/key_catalog.rs` define 8 transfer proving keys ordered strictly ascending by `(outputs, inputs)` inside each `(entry, frame_wide)` family.
+
+| Key | `(O, I, W, S)` | `entry` | `frame_wide` | `Tracking` | `Records` |
+|---|---|---|---|---|---|
+| `transfer_2_in24_w4_s4` | `(2, 24, 4, 4)` | false | false | `10` | `12` |
+| `transfer_2_in32_w4_s9` | `(2, 32, 4, 9)` | false | false | `15` | `26` |
+| `transfer_4_in24_w4_s4` | `(4, 24, 4, 4)` | false | false | `12` | `16` |
+| `transfer_8_in16_w4_s4` | `(8, 16, 4, 4)` | false | false | `16` | `26` |
+| `transfer_wide_8_in24_w32_s13` | `(8, 24, 32, 13)` | false | true | `42` | `72` |
+| `transfer_entry_4_in8_w4_s8` | `(4, 8, 4, 8)` | true | false | `16` | `36` |
+| `transfer_entry_8_in4_w4_s4` | `(8, 4, 4, 4)` | true | false | `16` | `40` |
+| `transfer_entry_8_in8_w32_s8` | `(8, 8, 32, 8)` | true | true | `41` | `83` |
 
 ## Review practice
 

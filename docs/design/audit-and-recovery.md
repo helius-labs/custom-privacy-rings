@@ -1,6 +1,6 @@
 # Audit and recovery
 
-The auditor holds one viewing key for the ring's life. Every operation proves a record per output, sealed to a recipient key the auditor reads. Payloads and non-exit tags stay outside every proof. [Spec](../spec.md)
+By design, `auditor_pubkey` is immutable for the ring's life (rotate by deploying a new ring). On-chain co-signing uses separate Ed25519 `CoSigner` accounts, while off-chain `ring-cosigner` reads `ring-audit` decryptions to enforce per-owner caps and window limits. Every operation proves a record per output, sealed to a recipient key the auditor reads. Payloads and non-exit tags stay outside every proof. [Spec](../spec.md)
 
 ## Transfers
 
@@ -34,7 +34,7 @@ The auditor holds one viewing key for the ring's life. Every operation proves a 
 
 ## Nullifier secrets
 
-- A wallet has one nullifier secret. Enrollment seals it to the ring's auditor key beside the wallet's list salt, and the program verifies the seal proof, see [tracking](records-and-roots.md#tracking).
+- By design, a wallet holds a single global `nullifier_secret` matching the SPP specification ([Nullifier Key](../../zolana/docs/spec.md#nullifier-key)). Enrollment seals it to the ring's auditor key beside the wallet's list salt, and Storage verifies the `RegisterKey` seal proof in `SubmitEnrollmentIntent`, see [tracking](records-and-roots.md#tracking).
 - The `EnrollmentsApplied` event carries the ciphertext, and the tracking leaf holds its hash. A restarted auditor checks each row the ring indexer serves against the tracking root and each seal against the row's `ct_hash`, then opens the seal.
 - A tracking scan that has not reached the root's next index is no evidence that an owner is unenrolled.
 - With a secret the auditor derives the nullifier of any note whose hash and blinding it knows. The derivation reaches every ring and the default pool.
@@ -43,8 +43,8 @@ The auditor holds one viewing key for the ring's life. Every operation proves a 
 
 ## Recipient delivery
 
-- The proof makes each record's encryption to its supplied recipient key correct. It does not tie that key to the intended recipient, and choosing it is the sender's responsibility.
-- Discovery tags, payloads and replies stay outside the circuit. SPP's external data hash binds the bytes a frame submits. A replaced byte fails SPP's verification, and a correct proof says nothing about what those bytes contain.
+- By design, recipient viewing keys `V_i` stay unbound to the intended recipient inside the circuit. The proof makes each record's encryption to its supplied `V_i` correct, and choosing `V_i` is the sender's responsibility. Encrypting to a wrong `V_i` strands only the sender's payment like a burn and remains recoverable through authorized auditor fallback.
+- Discovery tags, payloads and `sender_memo` replies stay outside the circuit. By design, `sender_memo` in `reply_metadata` is unauthenticated and never establishes a verified sender identity. SPP's external data hash binds the bytes a frame submits. A replaced byte fails SPP's verification, and a correct proof says nothing about what those bytes contain.
 - A transaction with a correct proof can therefore carry a wrong key, a payload or a tag its recipient cannot use. Nothing promises delivery.
 - A full scan repairs a bad discovery tag. It never repairs a record sealed to another key, since no held key rebuilds that note's commitment. A malformed payload loses the application data alone.
 - Auditor recovery is a separate authorized fallback. It depends on Ring RPC, and an owner with no Ring RPC cannot open a note sealed to another key.
@@ -107,7 +107,7 @@ History-only calls do not preserve a wallet recovery session. A paused Rust `fet
 - The indexer receives every tag the wallet lists and learns that wallet's transfers as they land, see [who else sees what](privacy.md#who-else-sees-what).
 - The list holds one tag for each request a key ever minted and each transfer it ever tagged, and 64 more per stream. Every sync sends the whole list, at most `TAGS_PER_REQUEST` tags a call.
 - A wrong tag hides a payment from the sync, unless another read of the sync returns its transaction. The recovery scan finds it when its body is sealed to a held key. A note sealed to another key opens under neither.
-- Tags repeat across transactions, and zolana's View Tags say a tag should not be reused. The bootstrap tag repeats on every payment with no request. A request tag repeats when its request is paid twice, and a sender tag when two transfers take one index. The SDKs publish each tag once inside one anonymous frame.
+- By design, a payment with no payment request publishes the static `bootstrap_tag` (the low 8 bytes of the recipient's `viewing_u`), enabling zero-coordination discovery. Recipient hiding on anonymous rings uses payment requests carrying a fresh request tag. Tags repeat across transactions, and zolana's View Tags say a tag should not be reused. The bootstrap tag repeats on every payment with no request. A request tag repeats when its request is paid twice, and a sender tag when two transfers take one index. The SDKs publish each tag once inside one anonymous frame.
 - Two devices on one seed keep separate counters and take the same indices. Equal sender tags then link their transfers in public, and both devices mint the same request tags. A sync finds every transfer under a repeated tag.
 - A wallet restored from its seed alone starts each counter at zero. Its sync stops at the first 64 unpaid requests in a row and finds no later one. `ViewingHistory::with_request_count` states how many requests the key minted, and the list then covers them. The CLI states that count with `address --request-count <n>`. The recovery scan finds the notes without it.
 - A member's bootstrap tag is public, so anyone can publish a slot under it. The wallet pays the trial opens of that transaction, each ring body under each held key.
@@ -133,6 +133,6 @@ History-only calls do not preserve a wallet recovery session. A paused Rust `fet
 - Only an unreadable stream stops `history_through` for every wallet. The balance sums `Unspent` notes, and `Unknown` and `ExposedIfSpent` stay out of it.
 - `getSpendCoverage` is the one read that lists unclassified nullifiers, and it serves the ring authority alone.
 - `getDelegateNotes` hands the owner's openings and nullifier secret to the ring's configured delegate alone. No other read returns a nullifier secret.
-- A co-signer reads debits from the frame and the note index. It refuses with `LimitsUnavailable` a frame whose resolved notes and entry records do not count `R`.
+- By design, off-chain `ring-cosigner` reads `ring-audit` decryptions opened under the immutable auditor key to derive per-owner debits and enforce per-owner caps and window limits, independent of the separate Ed25519 `CoSigner` keys checked on chain. It refuses with `LimitsUnavailable` a frame whose resolved notes and entry records do not count `R`.
 
 Member recovery returns a bounded sample of unmatched input nullifiers and their total count. The sample does not establish complete spend coverage.

@@ -72,7 +72,7 @@ The lists are the centralized form of the ring's proven lists. The ring proves n
 
 ### What the co-signer reads
 
-- Ring RPC opens every frame it co-signs with the ring's auditor key. It reads the recipients and the assets from the auditor envelope the transfer proof binds.
+- On-chain co-signing uses separate Ed25519 `CoSigner` accounts managed by the co-signer admin, independent of the immutable X25519 `auditor_pubkey`. By design, off-chain `ring-cosigner` reads `ring-audit` decryptions opened under the ring's auditor key to enforce per-owner caps, window limits, and operator lists. It reads the recipients and the assets from the auditor envelope the transfer proof binds.
 - It reads the senders from the input notes it has ingested. For a note it has not ingested, the signer run names the sender, and the lists decide with no wait.
 - A frame that hides its sender or holds an in-proof owner has no such run. Ring RPC refuses it with `LimitsUnavailable` until it has ingested the notes.
 - The delegate reads an owner's notes through `getDelegateNotes`. Ring RPC opens them with the auditor key too.

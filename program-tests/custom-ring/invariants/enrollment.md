@@ -1,8 +1,8 @@
 # Enrollment Invariants
 
-Covers the ring program's `EnrollBatch` (tag 66) and the storage program's `InitializeTracking` (tag 9) and `ApplyEnrollments` (tag 7).
+Covers the ring program's `EnrollBatch` (tag 66) and the storage program's `InitializeTracking` (tag 9), `ApplyEnrollments` (tag 7), `SubmitEnrollmentIntent` (tag 11) and `CancelEnrollmentIntent` (tag 12).
 
-A ring's tracking registry has `ring_auth` as its authority, so every write reaches it through `EnrollBatch`. The ring decides who submits, storage checks every owner signature, every `RegisterKey` seal and the apply proof. The shared root history rule (`advance_roots`, `root_at`), the canonical PDA creation and the storage dispatch live in `cross-cutting.md`.
+A ring's tracking registry has `ring_auth` as its authority, so every batch reaches it through `EnrollBatch`. Each owner creates an `EnrollmentIntent` PDA through `SubmitEnrollmentIntent` with its owner signature and any `RegisterKey` proof, or closes it with `CancelEnrollmentIntent`. Storage verifies the apply proof over the intent PDAs, closes each intent into its recorded payer and emits the applied event. The shared root history rule (`advance_roots`, `root_at`), the canonical PDA creation and the storage dispatch live in `cross-cutting.md`.
 
 ## EnrollBatch
 
@@ -47,21 +47,16 @@ A ring's tracking registry has `ring_auth` as its authority, so every write reac
 ### CPI
 
 - [x] **INV-ENROLL-05: the ring forwards the batch unchanged under `ring_auth`**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `only_the_enrollment_writer_reaches_storage_through_the_ring_pda` (storage accepts `ring_auth` and stops at the signature check), `pda_enrollment_and_rotation_require_the_vault_manager` (an enroll and a rotation land) (LiteSVM)
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `only_the_enrollment_writer_reaches_storage_through_the_ring_pda` (storage accepts `ring_auth` and stops at `MissingAccounts`, plus `TooManyAccounts` and `InvalidInstructionData`), `pda_enrollment_intent_cancel_and_apply_through_vault_cpi` (an enroll and a rotation land) (LiteSVM)
   - Kind: postcondition
-  - Statement: a successful `EnrollBatch` makes exactly one CPI, to the storage program, with data exactly `APPLY_ENROLLMENTS || data` and accounts exactly `[ring_auth, tracking_registry, owner_authorization, storage_program]`, `ring_auth` raised to signer.
-  - Location: `programs/custom-ring/src/instructions/tracking/enroll_batch.rs:42-52` (`fn process_enroll_batch_ix`)
+  - Statement: a successful `EnrollBatch` makes exactly one CPI, to the storage program, with data exactly `APPLY_ENROLLMENTS || data` of size `1 + ApplyEnrollmentsIxData::SIZE` and accounts `[ring_auth, tracking_registry, storage_program]` followed by at most `ENROLLMENT_BATCH` intent and payer pairs, `ring_auth` raised to signer.
+  - Location: `programs/custom-ring/src/instructions/tracking/enroll_batch.rs:37-50` (`fn process_enroll_batch_ix`)
   - Severity: Critical
   - Suggested test: positive with inner instruction inspection, harness: LiteSVM
 
-- [x] **INV-ENROLL-06: the ring lends no signature to the owner slot**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_requires_one_owner_signature_per_invocation` (an unsigned PDA owner meets `MissingSignature`, the writer and `ring_auth` as owners meet `OwnerSignatureMismatch`) (LiteSVM)
-  - Kind: precondition
-  - Statement: the forwarded `owner_authorization` carries exactly the signer flag it held on entry, except when it is `ring_auth`. The CPI raises every copy of the PDA to signer. Storage then refuses every write whose owner is the registry authority, so a raised `ring_auth` enrolls nothing.
-  - Location: `programs/custom-ring/src/instructions/runtime/instruction_runtime.rs:168-175` (`fn PlacedRingAuth::invoke_program`), `program-libs/interface/src/instructions/storage.rs:282-287` (`fn EnrollmentWrite::check_pda_owner`)
-  - Error: `StorageError::MissingSignature = 9011` / `StorageError::OwnerSignatureMismatch = 9043`
-  - Severity: Critical (the writer must never enroll a key its owner did not sign)
-  - Suggested test: negative per owner kind, harness: LiteSVM
+- [-] **INV-ENROLL-06: retired**
+  - Retired. `EnrollBatch` no longer forwards an owner signer slot because owner consent moved to `SubmitEnrollmentIntent`. `RingAuth::check_slot` (`programs/custom-ring/src/instructions/tracking/enroll_batch.rs:43`) pins `ring_auth` to forwarded index 0 alone (`CustomRingError::RingAuthOutOfSlot = 8234`).
+  - Kind: retired
 
 ### Frame
 
@@ -189,31 +184,31 @@ A ring's tracking registry has `ring_auth` as its authority, so every write reac
 
 ### Instruction Data Validation
 
-- [x] **INV-ST-APPLY-01: a batch names 1 to 5 writes and exactly that many follow**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_refuses_a_write_no_proof_or_signature_binds` (count 0 and 6) (LiteSVM storage), `sdk-libs/client/tests/accounts.rs` `a_request_parses_exactly_its_count_of_writes`, `an_apply_names_one_to_a_full_batch_of_writes` (library)
+- [x] **INV-ST-APPLY-01: a batch names 1 to 8 intents in a fixed header**
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_validates_intent_accounts_and_batch_bounds` (count 0 and 9) (LiteSVM storage), `sdk-libs/client/tests/accounts.rs` `apply_and_submit_intent_requests_parse_strictly`, `an_apply_names_one_to_a_full_batch_of_writes` (library)
   - Kind: precondition
-  - Statement: every `ApplyEnrollments` returns `NoEnrollmentsNamed` for a count of 0, `BatchTooLarge` for a count above `ENROLLMENT_BATCH` (5), and `InvalidInstructionData` when the data holds an unknown write kind or a byte past the counted writes.
-  - Location: `program-libs/interface/src/instructions/storage.rs:343-351` (`fn ApplyEnrollmentsRequest::parse`), `storage.rs:362-368` (`fn check_count`), `storage.rs:499-512` (`fn parse_writes`), `storage.rs:235-251` (`fn EnrollmentWrite::parse`)
+  - Statement: every `ApplyEnrollments` returns `NoEnrollmentsNamed` for a count of 0, `BatchTooLarge` for a count above `ENROLLMENT_BATCH` (8), and `InvalidInstructionData` when the data length differs from `ApplyEnrollmentsIxData::SIZE`.
+  - Location: `program-libs/interface/src/instructions/storage.rs:319-324` (`fn ApplyEnrollmentsRequest::parse`), `storage.rs:339-345` (`fn ApplyEnrollmentsIxData::check_count`)
   - Error: `StorageError::NoEnrollmentsNamed = 9030` / `StorageError::BatchTooLarge = 9006` / `StorageError::InvalidInstructionData = 9005`
   - Severity: Medium
   - Suggested test: negative per case, harness: LiteSVM storage
 
 ### Accounts and Authorization
 
-- [ ] **INV-ST-APPLY-02: the instruction names four accounts**
-  - Not covered.
+- [x] **INV-ST-APPLY-02: the instruction names three fixed accounts and `2 * count` trailing intent and payer accounts**
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_validates_intent_accounts_and_batch_bounds` (short and extra trailing accounts) (LiteSVM storage)
   - Kind: precondition
-  - Statement: every `ApplyEnrollments` with fewer than four accounts returns Err.
-  - Location: `programs/storage/src/instructions/apply_enrollments.rs:44-47` (`fn process_apply_enrollments_ix`)
-  - Error: `StorageError::MissingAccounts = 9010`
+  - Statement: every `ApplyEnrollments` with fewer than `3 + 2 * count` accounts returns `MissingAccounts`, and every one with more returns `InvalidInstructionData`.
+  - Location: `programs/storage/src/instructions/apply_enrollments.rs:33-41` (`fn process_apply_enrollments_ix`)
+  - Error: `StorageError::MissingAccounts = 9010` / `StorageError::InvalidInstructionData = 9005`
   - Severity: Medium
   - Suggested test: negative, harness: LiteSVM storage
 
-- [x] **INV-ST-APPLY-03: the fourth account is the storage program**
+- [x] **INV-ST-APPLY-03: the third account is the storage program**
   - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_needs_the_registry_authority_and_the_storage_program` (LiteSVM storage)
   - Kind: precondition
-  - Statement: every `ApplyEnrollments` whose fourth account is not the storage program id returns Err.
-  - Location: `programs/storage/src/instructions/apply_enrollments.rs:50` (`fn process_apply_enrollments_ix`), `programs/storage/src/loader.rs:308-317` (`fn check_storage_program`)
+  - Statement: every `ApplyEnrollments` whose third account is not the storage program id returns Err.
+  - Location: `programs/storage/src/instructions/apply_enrollments.rs:43` (`fn process_apply_enrollments_ix`), `programs/storage/src/loader.rs:343-351` (`fn check_storage_program`)
   - Error: `StorageError::InvalidStorageProgram = 9041`
   - Severity: Medium (the event self CPI resolves the program from this account)
   - Suggested test: negative, harness: LiteSVM storage
@@ -222,65 +217,50 @@ A ring's tracking registry has `ring_auth` as its authority, so every write reac
   - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_needs_the_registry_authority_and_the_storage_program` (a policy registry in the slot) (LiteSVM storage)
   - Kind: precondition
   - Statement: every `ApplyEnrollments` whose second account is not a program-owned, writable `TrackingRegistry` of exact size, discriminator 3 and `next_index` in 1 to `TRACKING_CAPACITY` returns Err.
-  - Location: `programs/storage/src/loader.rs:156-167` (`fn load_tracking_registry_mut`), `loader.rs:206-220` (`fn ProgramAccount::load_mut`)
+  - Location: `programs/storage/src/loader.rs:156-166` (`fn load_tracking_registry_mut`), `loader.rs:206-219` (`fn ProgramAccount::load_mut`)
   - Error: `StorageError::InvalidTrackingRegistry = 9022`
   - Severity: High
   - Suggested test: negative per field, harness: LiteSVM storage
 
 - [x] **INV-ST-APPLY-05: only the registry's authority applies**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_needs_the_registry_authority_and_the_storage_program` (unsigned, another signer) (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_and_rotation_require_the_vault_manager` (LiteSVM)
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_needs_the_registry_authority_and_the_storage_program` (unsigned, another signer) (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_intent_cancel_and_apply_through_vault_cpi` (LiteSVM)
   - Kind: precondition
   - Statement: every `ApplyEnrollments` whose first account does not sign returns `MissingSignature`, and every one whose first account is not the registry's `authority` returns `Unauthorized`.
-  - Location: `programs/storage/src/instructions/apply_enrollments.rs:49, 53-55` (`fn process_apply_enrollments_ix`)
+  - Location: `programs/storage/src/instructions/apply_enrollments.rs:42, 47-49` (`fn process_apply_enrollments_ix`)
   - Error: `StorageError::MissingSignature = 9011` / `StorageError::Unauthorized = 9001`
   - Severity: Critical
   - Suggested test: negative both legs, harness: LiteSVM storage
 
 ### Owner Consent
 
-- [x] **INV-ST-APPLY-06: a batch reads its signatures from the instruction right before it**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `a_batch_applies_only_what_each_owner_signed_over_its_registry` (no precompile, another signature count) (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `only_the_enrollment_writer_reaches_storage_through_the_ring_pda` (LiteSVM)
-  - Kind: precondition
-  - Statement: when `owner_authorization` is the instructions sysvar, every `ApplyEnrollments` whose preceding top-level instruction is not the Ed25519 precompile, or names a signature count other than the write count, returns Err.
-  - Location: `programs/storage/src/loader.rs:264-274` (`fn EnrollmentOwners::authorize`), `program-libs/interface/src/proof/owner_signature.rs:42-55` (`fn Ed25519Signatures::parse`)
-  - Error: `StorageError::InvalidSignatureInstruction = 9042`
-  - Severity: Critical
-  - Suggested test: negative per case, harness: LiteSVM storage
+- [-] **INV-ST-APPLY-06: retired**
+  - Retired. Ed25519 precompile signature introspection on `ApplyEnrollments` was replaced by owner-signed `EnrollmentIntent` PDAs created through `SubmitEnrollmentIntent` (`programs/storage/src/instructions/enrollment_intent.rs`).
+  - Kind: retired
 
-- [x] **INV-ST-APPLY-07: each write carries its owner's signature over its registry and entry**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `a_batch_applies_only_what_each_owner_signed_over_its_registry` (swapped owners, another registry), `an_owner_signs_the_enrollment_text_and_a_binary_message_is_refused` (LiteSVM storage), `sdk-libs/client/tests/accounts.rs` `a_signature_matches_only_its_own_owner_and_message_inside_the_precompile` (library)
-  - Kind: precondition
-  - Statement: for every write `i`, descriptor `i` must point every field into the precompile instruction itself, name the write's owner as its key, and sign exactly the text over the registry address, the entry hash and the action. Every other descriptor returns Err.
-  - Location: `programs/storage/src/loader.rs:295-302` (`fn EnrollmentAuthorization::entry_hash`), `program-libs/interface/src/proof/owner_signature.rs:58-89` (`fn Ed25519Signatures::check`), `program-libs/interface/src/instructions/storage.rs:307-338` (`fn EnrollmentWrite::signed`)
-  - Error: `StorageError::OwnerSignatureMismatch = 9043`
-  - Severity: Critical (the writer submits only what each owner signed)
-  - Suggested test: negative per descriptor field, harness: LiteSVM storage
+- [-] **INV-ST-APPLY-07: retired**
+  - Retired. Inline owner signature descriptors on `ApplyEnrollments` were replaced by `EnrollmentIntent` PDA verification (`EnrollmentIntentPda::check`, `load_enrollment_intent` in `programs/storage/src/instructions/apply_enrollments.rs:66-98`, covered by `storage_lifecycle.rs` `enrollment_intents_open_cancel_and_refund_payer_rent` and `an_apply_validates_intent_accounts_and_batch_bounds`).
+  - Kind: retired
 
-- [x] **INV-ST-APPLY-08: a PDA owner signs one write of its own**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_requires_one_owner_signature_per_invocation` (unsigned PDA, a keypair owner, the writer and `ring_auth` as owners, two writes) (LiteSVM)
-  - Kind: precondition
-  - Statement: when `owner_authorization` is not the instructions sysvar, `ApplyEnrollments` returns `MissingSignature` unless it signs, `UnsupportedBatch` unless the batch holds exactly one write, and `OwnerSignatureMismatch` unless the write's owner is that signer, differs from the registry authority and lies off the Ed25519 curve.
-  - Location: `programs/storage/src/loader.rs:254-263` (`fn EnrollmentOwners::authorize`), `loader.rs:285-293` (`fn EnrollmentAuthorization::entry_hash`), `program-libs/interface/src/instructions/storage.rs:282-287` (`fn check_pda_owner`)
-  - Error: `StorageError::MissingSignature = 9011` / `StorageError::UnsupportedBatch = 9016` / `StorageError::OwnerSignatureMismatch = 9043`
-  - Severity: Critical
-  - Suggested test: negative per case, harness: LiteSVM
+- [-] **INV-ST-APPLY-08: retired**
+  - Retired. The single-write PDA owner path on `ApplyEnrollments` was replaced by CPI calls to `SubmitEnrollmentIntent` and `CancelEnrollmentIntent` (covered by `storage_lifecycle.rs` `a_program_owner_submits_and_cancels_enrollment_intent_through_cpi` and `operator_rules.rs` `pda_enrollment_intent_cancel_and_apply_through_vault_cpi`).
+  - Kind: retired
 
 ### Write Checks
 
 - [x] **INV-ST-APPLY-09: every viewing key is nonzero and canonical**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_refuses_a_write_no_proof_or_signature_binds` (a zero rotation key) (LiteSVM storage)
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `enrollment_intents_open_cancel_and_refund_payer_rent` (a zero rotation key) (LiteSVM storage), `sdk-libs/client/tests/accounts.rs` `the_enrollment_checks_what_no_proof_binds_and_refuses_a_zero_key` (library)
   - Kind: precondition
-  - Statement: every write whose viewing key is zero or not a canonical X25519 coordinate returns Err.
-  - Location: `program-libs/interface/src/instructions/storage.rs:275-280` (`fn EnrollmentWrite::check`), `program-libs/interface/src/accounts/tracking.rs:233-238` (`fn check_viewing_key`)
+  - Statement: every `SubmitEnrollmentIntent` whose viewing key is zero or not a canonical X25519 coordinate returns Err.
+  - Location: `programs/storage/src/instructions/enrollment_intent.rs:27` (`fn process_submit_enrollment_intent_ix`), `program-libs/interface/src/instructions/storage.rs:284-299` (`fn SubmitEnrollmentIntentRequest::check`), `program-libs/interface/src/accounts/tracking.rs:233-238` (`fn check_viewing_key`)
   - Error: `StorageError::NonCanonicalViewingKey = 9021`
   - Severity: High (a sender would seal to a key that opens nothing)
   - Suggested test: negative per write kind, harness: LiteSVM storage
 
 - [x] **INV-ST-APPLY-10: no write enrolls the zero nullifier key**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_refuses_a_write_no_proof_or_signature_binds` (LiteSVM storage), `sdk-libs/client/tests/accounts.rs` `the_enrollment_checks_what_no_proof_binds_and_refuses_a_zero_key` (library)
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `enrollment_intents_open_cancel_and_refund_payer_rent` (LiteSVM storage), `sdk-libs/client/tests/accounts.rs` `the_enrollment_checks_what_no_proof_binds_and_refuses_a_zero_key` (library)
   - Kind: precondition
-  - Statement: every enroll write whose nullifier key is `ZERO_NULLIFIER_PUBKEY` returns Err.
-  - Location: `program-libs/interface/src/accounts/tracking.rs:220-222` (`fn EnrollIxData::check`)
+  - Statement: every enroll `SubmitEnrollmentIntent` whose nullifier key is `ZERO_NULLIFIER_PUBKEY` returns Err.
+  - Location: `programs/storage/src/instructions/enrollment_intent.rs:27` (`fn process_submit_enrollment_intent_ix`), `program-libs/interface/src/accounts/tracking.rs:220-222` (`fn EnrollIxData::check`)
   - Error: `StorageError::ZeroNullifierKey = 9028`
   - Severity: High (a zero key's row would read as present)
   - Suggested test: negative, harness: LiteSVM storage
@@ -288,26 +268,26 @@ A ring's tracking registry has `ring_auth` as its authority, so every write reac
 - [ ] **INV-ST-APPLY-11: the enrolled nullifier key and list tag are canonical field values**
   - Partial coverage: `sdk-libs/client/tests/accounts.rs` `the_enrollment_checks_what_no_proof_binds_and_refuses_a_zero_key` (library). No on-chain test.
   - Kind: precondition
-  - Statement: every enroll write whose nullifier key or list tag is not a canonical BN254 scalar returns Err.
-  - Location: `program-libs/interface/src/accounts/tracking.rs:223-227` (`fn EnrollIxData::check`)
+  - Statement: every enroll `SubmitEnrollmentIntent` whose nullifier key or list tag is not a canonical BN254 scalar returns Err.
+  - Location: `programs/storage/src/instructions/enrollment_intent.rs:27` (`fn process_submit_enrollment_intent_ix`), `program-libs/interface/src/accounts/tracking.rs:223-227` (`fn EnrollIxData::check`)
   - Error: `StorageError::InvalidInstructionData = 9005`
   - Severity: Medium
   - Suggested test: negative, harness: LiteSVM storage
 
 - [x] **INV-ST-APPLY-12: every first enrollment proves its seal to the registry's auditor**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_refuses_a_write_no_proof_or_signature_binds` (a zero proof) (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_and_rotation_require_the_vault_manager` (a real proof lands) (LiteSVM)
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `enrollment_intents_open_cancel_and_refund_payer_rent` (a zero proof) (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_intent_cancel_and_apply_through_vault_cpi` (a real proof lands) (LiteSVM)
   - Kind: precondition
-  - Statement: every enroll write returns Err unless its `RegisterKey` proof verifies over the registry's `ring_id`, the owner's member identity, the write's nullifier key, list tag, ephemeral key, ciphertext hash and the registry's `auditor_pubkey`.
-  - Location: `programs/storage/src/instructions/apply_enrollments.rs:68-77` (`fn process_apply_enrollments_ix`), `program-libs/interface/src/proof/verification.rs:57-78` (`fn RegisterKeyCheck::verify`), `program-libs/interface/src/proof/statement.rs:468-483` (`fn RegisterKeyStatement::elements`)
+  - Statement: every enroll `SubmitEnrollmentIntent` returns Err unless its `RegisterKey` proof verifies over the registry's `ring_id`, the owner's member identity, the write's nullifier key, list tag, ephemeral key, ciphertext hash and the registry's `auditor_pubkey`.
+  - Location: `programs/storage/src/instructions/enrollment_intent.rs:39-48` (`fn process_submit_enrollment_intent_ix`), `program-libs/interface/src/proof/verification.rs:57-78` (`fn RegisterKeyCheck::verify`), `program-libs/interface/src/proof/statement.rs:468-483` (`fn RegisterKeyStatement::elements`)
   - Error: `StorageError::ProofVerificationFailed = 9008`
   - Severity: Critical (a false seal would hide an owner's nullifier secret from the auditor)
   - Suggested test: negative per statement element with a real proof, harness: LiteSVM
 
-- [ ] **INV-ST-APPLY-13: a rotation's sequence number stays in u64**
-  - Not covered.
+- [x] **INV-ST-APPLY-13: a rotation's sequence number stays in u64**
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `enrollment_intents_open_cancel_and_refund_payer_rent` (LiteSVM storage), `program-libs/interface/src/instructions/storage.rs` `submit_enrollment_intent_round_trips_and_rejects_trailing_bytes` (unit)
   - Kind: precondition
-  - Statement: every rotation write whose prior sequence number is `u64::MAX` returns Err.
-  - Location: `program-libs/interface/src/accounts/tracking.rs:175` (`fn TrackingEntry::from_rotation`)
+  - Statement: every rotation `SubmitEnrollmentIntent` whose prior sequence number is `u64::MAX` returns Err.
+  - Location: `program-libs/interface/src/instructions/storage.rs:294-295` (`fn SubmitEnrollmentIntentRequest::check`), `program-libs/interface/src/accounts/tracking.rs:175` (`fn TrackingEntry::from_rotation`)
   - Error: `StorageError::InvalidInstructionData = 9005`
   - Severity: Medium
   - Suggested test: negative, harness: library
@@ -315,10 +295,10 @@ A ring's tracking registry has `ring_auth` as its authority, so every write reac
 ### Apply Proof and Root
 
 - [x] **INV-ST-APPLY-14: the apply names the registry's current revision**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_refuses_a_write_no_proof_or_signature_binds` (revision 1 on a rotation) (LiteSVM storage)
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `an_apply_validates_intent_accounts_and_batch_bounds` (revision 1 on an empty registry) (LiteSVM storage)
   - Kind: precondition
   - Statement: every `ApplyEnrollments` whose revision differs from the newest root's revision returns Err.
-  - Location: `programs/storage/src/instructions/apply_enrollments.rs:85-90` (`fn process_apply_enrollments_ix`), `program-libs/interface/src/accounts/storage.rs:261-263` (`fn advance_roots`)
+  - Location: `programs/storage/src/instructions/apply_enrollments.rs:52-57` (`fn process_apply_enrollments_ix`), `program-libs/interface/src/accounts/storage.rs:261-263` (`fn advance_roots`)
   - Error: `StorageError::RevisionChanged = 9002`
   - Severity: High
   - Suggested test: negative, harness: LiteSVM storage
@@ -341,46 +321,46 @@ A ring's tracking registry has `ring_auth` as its authority, so every write reac
   - Severity: High (an in-flight proof under a kept root must still settle)
   - Suggested test: negative then positive at the expiry slot, harness: LiteSVM storage
 
-- [x] **INV-ST-APPLY-17: the apply proof binds the transition and the ordered writes**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `signed_rotations_reach_the_apply_proof_under_the_registry_authority` (a zero proof leaves the root) (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_and_rotation_require_the_vault_manager` (a real proof lands) (LiteSVM)
+- [x] **INV-ST-APPLY-17: the apply proof binds the transition and the ordered intents**
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `submitted_intents_reach_the_apply_proof_under_the_registry_authority` (a zero proof leaves the root and intent accounts unchanged) (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_intent_cancel_and_apply_through_vault_cpi` (a real proof lands) (LiteSVM)
   - Kind: precondition
-  - Statement: every `ApplyEnrollments` returns Err unless its proof verifies under the `ApplyEnrollments` key of `apply_width(count)` over `[APPLY_ENROLLMENTS, old root, new root, old next index, new next index, chain start, chain end, count]`, with the old values read from the account, the chain started at `(registry, revision)` and linked over every entry hash in write order.
-  - Location: `programs/storage/src/instructions/apply_enrollments.rs:61-81, 92-109` (`fn process_apply_enrollments_ix`), `program-libs/interface/src/accounts/tracking.rs:262-267` (`fn tracking_chain_start`), `program-libs/interface/src/proof/statement.rs:433-444` (`fn ApplyEnrollmentsStatement::elements`)
+  - Statement: every `ApplyEnrollments` returns Err unless its proof verifies under the `ApplyEnrollments` key of `apply_width(count)` over `[APPLY_ENROLLMENTS, old root, new root, old next index, new next index, chain start, chain end, count]`, with the old values read from the account, the chain started at `(registry, revision)` and linked over every loaded intent entry hash in account order.
+  - Location: `programs/storage/src/instructions/apply_enrollments.rs:60-117` (`fn process_apply_enrollments_ix`), `program-libs/interface/src/accounts/tracking.rs:262-267` (`fn tracking_chain_start`), `program-libs/interface/src/proof/statement.rs:433-444` (`fn ApplyEnrollmentsStatement::elements`)
   - Error: `StorageError::ProofVerificationFailed = 9008`
   - Severity: Critical (a root the proof does not bind would hold rows no owner signed)
   - Suggested test: negative per statement element with a real proof, harness: LiteSVM storage
 
 - [x] **INV-ST-APPLY-18: a failed apply proof reverts the root it wrote**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `signed_rotations_reach_the_apply_proof_under_the_registry_authority`, `an_apply_over_unexpired_roots_waits_until_the_oldest_expires` (the registry equals its value before) (LiteSVM storage)
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `submitted_intents_reach_the_apply_proof_under_the_registry_authority`, `an_apply_over_unexpired_roots_waits_until_the_oldest_expires` (the registry equals its value before) (LiteSVM storage)
   - Kind: rollback
   - Statement: when the apply proof fails after the registry's roots and next index were written, every byte of the registry equals its value before the instruction.
-  - Location: `programs/storage/src/instructions/apply_enrollments.rs:85-109` (`fn process_apply_enrollments_ix`, the update at 85 precedes the proof at 101)
+  - Location: `programs/storage/src/instructions/apply_enrollments.rs:52-117` (`fn process_apply_enrollments_ix`, the update at 52 precedes the proof at 109)
   - Severity: Critical
   - Suggested test: negative with a byte compare, harness: LiteSVM storage
 
 ### Success and Frame
 
 - [x] **INV-ST-APPLY-19: a successful apply moves the root one revision on and keeps the old one for the grace**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_and_rotation_require_the_vault_manager` (newest root, revision, next index) (LiteSVM), `sdk-libs/client/tests/accounts.rs` `a_tracking_update_serves_the_old_root_for_its_grace` (library)
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_intent_cancel_and_apply_through_vault_cpi` (newest root, revision, next index) (LiteSVM), `sdk-libs/client/tests/accounts.rs` `a_tracking_update_serves_the_old_root_for_its_grace` (library)
   - Kind: postcondition
   - Statement: after a successful `ApplyEnrollments` at slot `s`, `roots[0]` is exactly the new root at revision `r + 1`, the outgoing root sits at `roots[1]` with expiry `s + TRACKING_GRACE_SLOTS` (750), and `next_index` is exactly the new next index.
-  - Location: `program-libs/interface/src/accounts/tracking.rs:135-152` (`fn TrackingRegistry::update`), `program-libs/interface/src/accounts/storage.rs:255-286` (`fn advance_roots`)
+  - Location: `program-libs/interface/src/accounts/tracking.rs:135-151` (`fn TrackingRegistry::update`), `program-libs/interface/src/accounts/storage.rs:255-286` (`fn advance_roots`)
   - Severity: High
   - Suggested test: positive with the expiry read back, harness: LiteSVM storage
 
-- [ ] **INV-ST-APPLY-20: a successful apply emits one event carrying every write**
-  - Partial coverage: `sdk-libs/client/tests/accounts.rs` `an_event_decodes_only_under_its_tag_kind_and_exact_writes` (library) pins the encoding. No on-chain test reads the inner instruction.
+- [ ] **INV-ST-APPLY-20: a successful apply emits one event carrying every applied entry**
+  - Partial coverage: `sdk-libs/client/tests/accounts.rs` `an_event_decodes_only_under_its_tag_kind_and_exact_entries` (library) pins the encoding. No on-chain test reads the inner instruction.
   - Kind: postcondition
-  - Statement: after a successful `ApplyEnrollments`, the transaction holds exactly one storage self CPI with zero accounts and data `EMIT_EVENT || ENROLLMENTS_APPLIED || { registry, new revision, new root, new next index, count } || every write as sent`, and no event is emitted on a refused apply.
-  - Location: `programs/storage/src/instructions/apply_enrollments.rs:111-124` (`fn process_apply_enrollments_ix`), `programs/storage/src/lib.rs:69-80` (`fn emit_event`), `program-libs/interface/src/instructions/storage.rs:375-384` (`fn StorageEvent::encode`)
+  - Statement: after a successful `ApplyEnrollments`, the transaction holds exactly one storage self CPI with zero accounts and data `EMIT_EVENT || ENROLLMENTS_APPLIED || { registry, new revision, new root, new next index, count } || every EnrollmentEventEntry`, and no event is emitted on a refused apply.
+  - Location: `programs/storage/src/instructions/apply_enrollments.rs:127-134` (`fn process_apply_enrollments_ix`), `programs/storage/src/lib.rs:76-87` (`fn emit_event`), `program-libs/interface/src/instructions/storage.rs:431-446` (`fn StorageEvent::encode`)
   - Severity: High (the tree and every sealed secret rebuild from events alone)
   - Suggested test: positive with inner instruction inspection, harness: LiteSVM
 
-- [ ] **INV-ST-APPLY-21: an apply changes the tracking registry alone**
-  - Not covered.
+- [ ] **INV-ST-APPLY-21: an apply changes the tracking registry, closes each consumed intent and refunds its payer alone**
+  - Partial coverage: `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_intent_cancel_and_apply_through_vault_cpi` asserts each intent closes and refunds exact rent to `payer` (LiteSVM). No test checks every other registry field across an apply.
   - Kind: frame
-  - Statement: after every `ApplyEnrollments`, every field of the registry other than `roots` and `next_index` is unchanged, and no other account changes.
-  - Location: `program-libs/interface/src/accounts/tracking.rs:135-152` (`fn TrackingRegistry::update`)
+  - Statement: after every `ApplyEnrollments`, every field of the registry other than `roots` and `next_index` is unchanged, each consumed `EnrollmentIntent` closes into its recorded `payer`, and no other account changes.
+  - Location: `program-libs/interface/src/accounts/tracking.rs:135-151` (`fn TrackingRegistry::update`), `programs/storage/src/instructions/apply_enrollments.rs:118-126` (`fn process_apply_enrollments_ix`)
   - Severity: Medium
   - Suggested test: positive with an account snapshot, harness: LiteSVM storage
 
