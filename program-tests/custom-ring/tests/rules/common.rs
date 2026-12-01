@@ -343,6 +343,14 @@ impl Ring {
         self.svm.get_balance(address).unwrap_or_default()
     }
 
+    pub fn fund(&mut self, address: &Address, lamports: u64) {
+        self.svm.airdrop(address, lamports).expect("fund account");
+    }
+
+    pub fn minimum_rent(&self, len: usize) -> u64 {
+        self.svm.minimum_balance_for_rent_exemption(len)
+    }
+
     /// Replaces a program account's data, the state a sequence of instructions would reach.
     pub fn write<T: Pod>(&mut self, address: &Address, value: &T) {
         self.store(*address, PROGRAM, bytemuck::bytes_of(value).to_vec());
@@ -755,6 +763,10 @@ pub fn set_delegate(admin: &Address, delegate: &Address) -> Instruction {
         &[AccountMeta::new_readonly(*delegate, true)],
         &[],
     )
+}
+
+pub fn revoke_delegate(admin: &Address) -> Instruction {
+    ring_write(tag::REVOKE_DELEGATE, admin, &[], &[])
 }
 
 pub fn delegate_ring(delegate: &Keypair) -> Ring {

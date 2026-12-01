@@ -26,7 +26,7 @@ use zolana_ring_indexer::{
     rpc::MAX_RING_MEMBER_PAGE_LIMIT,
     tracking::{GetTrackingOpeningsRequest, RingTrackingOpening, RingTrackingRecordView},
 };
-use zolana_ring_keys::{RingAddress, RingKeyError};
+use zolana_ring_keys::{RingAddress, RingKeyError, RingPaymentRequest};
 use zolana_ring_member_registry::{RecordTreeError, TrackingOpening, TrackingRecord};
 
 use crate::{
@@ -81,6 +81,7 @@ pub enum ResolveError {
 #[must_use]
 pub struct RecipientResolver<'a> {
     pub address: &'a RingAddress,
+    pub list_salt: Option<[u8; 32]>,
     pub registry: Address,
     pub root: [u8; 32],
 }
@@ -139,7 +140,9 @@ impl RecipientResolver<'_> {
         view: &RingTrackingOpening,
     ) -> Result<ResolvedRecipient, ResolveError> {
         let address = self.address;
-        RingAddress::check_list_salt(&address.recipient, &address.list_salt)?;
+        if let Some(list_salt) = &self.list_salt {
+            RingPaymentRequest::check_list_salt(&address.recipient, list_salt)?;
+        }
         let nullifier_pk = address.recipient.nullifier_pubkey;
         let opened = TrackingLeafCheck {
             view,
@@ -161,8 +164,11 @@ impl RecipientResolver<'_> {
             [0; 32]
         } else if record.nullifier_pk != nullifier_pk {
             return Err(ResolveError::NullifierKeyMismatch);
-        } else if domain::list_tag(&address.list_salt)? != record.list_tag {
-            return Err(ResolveError::ListTagMismatch);
+        } else if let Some(list_salt) = &self.list_salt {
+            if domain::list_tag(list_salt)? != record.list_tag {
+                return Err(ResolveError::ListTagMismatch);
+            }
+            record.list_tag
         } else {
             record.list_tag
         };
@@ -368,7 +374,6 @@ mod tests {
                 ..owner.shielded_address().unwrap()
             },
             ring_program_id: RING,
-            list_salt: [0; 32],
         }
     }
 
@@ -504,8 +509,17 @@ mod tests {
         }
 
         async fn resolve(&self, address: &RingAddress) -> Result<ResolvedRecipient, ResolveError> {
+            self.resolve_with_salt(address, None).await
+        }
+
+        async fn resolve_with_salt(
+            &self,
+            address: &RingAddress,
+            list_salt: Option<[u8; 32]>,
+        ) -> Result<ResolvedRecipient, ResolveError> {
             RecipientResolver {
                 address,
+                list_salt,
                 registry: REGISTRY,
                 root: self.tree.root().unwrap(),
             }
@@ -615,12 +629,14 @@ mod tests {
     #[tokio::test]
     async fn a_salt_of_another_list_tag_is_refused() {
         let owner = wallet(3);
-        let mut address = enrolled(&owner);
-        address.list_salt = [9; 32];
+        let address = enrolled(&owner);
+        let served = Served::new(&[(&owner, ViewingKey::new().pubkey())]);
+        assert!(served
+            .resolve_with_salt(&address, Some(owner.list_salt(&RING).unwrap()))
+            .await
+            .is_ok());
         assert!(matches!(
-            Served::new(&[(&owner, ViewingKey::new().pubkey())])
-                .resolve(&address)
-                .await,
+            served.resolve_with_salt(&address, Some([9; 32])).await,
             Err(ResolveError::ListTagMismatch)
         ));
     }

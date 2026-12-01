@@ -22,6 +22,8 @@ mod tests;
 mod voucher;
 pub use voucher::VouchSigner;
 
+use std::sync::Arc;
+
 use custom_ring_interface::{
     anonymous_party_identities,
     cosign::{ApprovalMask, CoSignOperation},
@@ -118,6 +120,12 @@ pub trait RingSender: ShieldedKeys + Send + Sync {}
 
 impl<T: ShieldedKeys + Send + Sync + ?Sized> RingSender for T {}
 
+#[async_trait::async_trait]
+pub trait ListSaltResolver: Send + Sync {
+    /// Returns the enrolled owner's list salt for `member`, or `None` when absent.
+    async fn list_salt(&self, member: [u8; 32]) -> Result<Option<[u8; 32]>, RingError>;
+}
+
 /// `Authorized` asks core again for each attempt's final proof inputs.
 #[derive(Clone, Copy)]
 pub(crate) enum OwnerSource<'a> {
@@ -194,14 +202,6 @@ pub enum RailKind<'a> {
 }
 
 impl<'a> RailKind<'a> {
-    fn payments(self) -> &'a [AnonymousPayment] {
-        match self {
-            Self::Anonymous(rail) => &rail.payments,
-            Self::PublicOwners(rail) => &rail.payments,
-            Self::Owner(_) | Self::Delegated(_) | Self::Relayed(_) => &[],
-        }
-    }
-
     fn voucher(self) -> Option<&'a dyn VouchSigner> {
         match self {
             Self::Owner(owner) => owner.voucher,
@@ -262,7 +262,7 @@ pub struct RingTransfer<R: Rail> {
     co_signers: Vec<Address>,
     priority_fee: Option<u64>,
     list_salts: Vec<SubjectListSalt>,
-    ring_salt: Option<[u8; 32]>,
+    salt_resolver: Option<Arc<dyn ListSaltResolver>>,
     approval: ApprovalDisclosure,
     /// `None` encrypts ahead of the relay's reads under the row the public counts select.
     audit_row: Option<AuditRow>,
@@ -441,7 +441,7 @@ impl<R: Rail> RingTransfer<R> {
             co_signers: Vec::new(),
             priority_fee: None,
             list_salts: Vec::new(),
-            ring_salt: None,
+            salt_resolver: None,
             approval: ApprovalDisclosure::None,
             audit_row: None,
             program: None,
@@ -455,7 +455,7 @@ impl<R: Rail> RingTransfer<R> {
             co_signers: self.co_signers,
             priority_fee: self.priority_fee,
             list_salts: self.list_salts,
-            ring_salt: self.ring_salt,
+            salt_resolver: self.salt_resolver,
             approval: self.approval,
             audit_row: self.audit_row,
             program: self.program,
@@ -476,10 +476,9 @@ impl<R: Rail> RingTransfer<R> {
         self
     }
 
-    /// A salted list on a ring that commits a ring list tag refuses a proof with no ring salt.
     #[must_use = "use the updated transfer"]
-    pub fn with_ring_salt(mut self, ring_salt: [u8; 32]) -> Self {
-        self.ring_salt = Some(ring_salt);
+    pub fn with_list_salt_resolver(mut self, resolver: Arc<dyn ListSaltResolver>) -> Self {
+        self.salt_resolver = Some(resolver);
         self
     }
 
@@ -605,10 +604,6 @@ impl<R: Rail> RingTransfer<R> {
             )?)?;
         }
         check_ring_output_markers(&staged.proof_inputs)?;
-        // Each payment's address carries its recipient's salt, every rail reads it here.
-        staged
-            .list_salts
-            .extend(anonymous::payment_salts(kind.payments())?);
         staged.list_salts.extend_from_slice(&self.list_salts);
         let voucher = kind.voucher().map(Voucher::from_signer).transpose()?;
         let approval_blinder = kind.approval_blinder(self.approval);
@@ -625,7 +620,7 @@ impl<R: Rail> RingTransfer<R> {
                 priority_fee: self.priority_fee,
                 approval_blinder,
                 voucher,
-                ring_salt: self.ring_salt,
+                salt_resolver: self.salt_resolver.clone(),
             }
             .prepare(client)
         })
@@ -642,7 +637,7 @@ struct Pipeline<'a> {
     priority_fee: Option<u64>,
     approval_blinder: Option<[u8; 32]>,
     voucher: Option<Voucher<'a>>,
-    ring_salt: Option<[u8; 32]>,
+    salt_resolver: Option<Arc<dyn ListSaltResolver>>,
 }
 
 struct Frame {
@@ -843,7 +838,7 @@ impl<'a> Prepared<'a> {
         let staged = &self.pipeline.staged;
         let proof_inputs = &staged.proof_inputs;
         let public = public_slots(&proof_inputs.external_data.interface_transfers)?;
-        let salts = KnownSalts::new(staged.list_salts.clone(), self.pipeline.ring_salt);
+        let salts = KnownSalts::new(staged.list_salts.clone());
         let planner = self.planner()?;
         // A relayed frame arrives sealed, a read keeps it only under the row its owner sealed.
         let sealed = staged
@@ -864,7 +859,8 @@ impl<'a> Prepared<'a> {
             config: &self.pipeline.config,
             inputs: proof_inputs,
             public: &public,
-            salts: &salts,
+            salts,
+            salt_resolver: self.pipeline.salt_resolver.as_deref(),
             planner,
             sealed,
         }
@@ -985,7 +981,7 @@ impl<'a> EncryptedTransfer<'a> {
                     priority_fee,
                     approval_blinder,
                     voucher,
-                    ring_salt: _,
+                    salt_resolver: _,
                 },
             sealed,
             trees,
@@ -1267,6 +1263,7 @@ impl Unwitnessed<'_> {
             .transfer_statement(TransferBinding {
                 ring_id: &frame.ring_id,
                 auditor_pubkey: auditor.as_bytes(),
+                has_delegate: config.account().delegate().is_some(),
                 sender: &sender,
                 delegate_asset: &frame.delegate_asset,
                 signers,

@@ -26,8 +26,6 @@ use ring_service_core::{
 };
 use zolana_ring_indexer::redact::redacted;
 
-use ring_writer::record_update::RecordUpdateRefusal;
-
 use crate::{
     error::{RingAuditError, RingRelayError, ServiceError},
     relay::Relay,
@@ -298,7 +296,7 @@ pub async fn list_salt<S: TransactionSource>(
     let (ring, writer, owner) = (request.ring.0, request.writer.0, request.owner.0);
     let service = shared.service(Some(ring))?;
     // 1. Named key signed the read and holds a writer role under the served auditor key.
-    let config = WalletAuthorization {
+    WalletAuthorization {
         ring,
         wallet: writer,
         signature: &request.signature,
@@ -325,22 +323,12 @@ pub async fn list_salt<S: TransactionSource>(
         if !writes {
             return Err(AuthorityTransferError::NotListWriter.into());
         }
-        require_served_auditor(&config, &service)?;
-        Ok(config)
+        require_served_auditor(&config, &service)
     })
     .await?;
     let list_salt = service.enrolled_list_salt(&owner.to_bytes()).await?;
-    let ring_salt = match (list_salt.is_some(), *config.ring_list_tag() == [0; 32]) {
-        (true, true) => None,
-        _ => {
-            let salt = service.ring_salt()?;
-            RecordUpdateRefusal::unless_committed(&salt, config.ring_list_tag())?;
-            Some(Hash(*salt))
-        }
-    };
     Ok(GetListSaltResponse {
         list_salt: list_salt.map(Hash),
-        ring_salt,
     })
 }
 
@@ -1227,7 +1215,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_list_writer_reads_the_enrolled_salt_or_the_ring_salt_and_another_key_nothing() {
+    async fn a_list_writer_reads_the_enrolled_salt_and_another_key_nothing() {
         let (fixture, _prover) = served(Keypair::new_from_array([21; 32]).pubkey()).await;
         let wallet = Keypair::new_from_array([11; 32]);
         fixture.enroll(&wallet, &NullifierKey::from_secret([11; 31]));
@@ -1238,8 +1226,7 @@ mod tests {
         )
         .await
         .expect("the writer reads");
-        assert_eq!(read.list_salt.as_ref().expect("salt").0, LIST_SALT);
-        assert_eq!(read.ring_salt, None);
+        assert_eq!(read.list_salt, Some(Hash(LIST_SALT)));
         let impostor = Keypair::new_from_array([22; 32]);
         let refused = list_salt(
             &fixture.shared,
@@ -1249,50 +1236,13 @@ mod tests {
         .expect_err("only a writer reads");
         assert_eq!(ErrorObjectOwned::from(refused).code(), -32226);
         let unenrolled = Keypair::new_from_array([12; 32]);
-        let uncommitted = list_salt(
-            &fixture.shared,
-            &salt_request(&fixture, &writer, unenrolled.pubkey()),
-        )
-        .await
-        .expect_err("a ring with no ring list tag serves no ring salt");
-        assert_eq!(ErrorObjectOwned::from(uncommitted).code(), -32279);
-        let ring_salt = fixture
-            .shared
-            .service(Some(RING))
-            .expect("service")
-            .ring_salt()
-            .expect("ring salt");
-        let source = &fixture.shared.source;
-        *source.ring_list_tag.lock().unwrap() =
-            custom_ring_interface::domain::list_tag(&[9; 32]).expect("tag");
-        list_salt(
-            &fixture.shared,
-            &salt_request(&fixture, &writer, unenrolled.pubkey()),
-        )
-        .await
-        .expect_err("a tag of another salt serves no ring salt");
-        *source.ring_list_tag.lock().unwrap() =
-            custom_ring_interface::domain::list_tag(&ring_salt).expect("tag");
         let none = list_salt(
             &fixture.shared,
             &salt_request(&fixture, &writer, unenrolled.pubkey()),
         )
         .await
-        .expect("an owner with no enrollment reads the committed ring salt");
-        assert_eq!(
-            (&none.list_salt, &none.ring_salt),
-            (&None, &Some(Hash(*ring_salt)))
-        );
-        let both = list_salt(
-            &fixture.shared,
-            &salt_request(&fixture, &writer, wallet.pubkey()),
-        )
-        .await
-        .expect("an enrolled owner on a ring with a committed tag reads both salts");
-        assert_eq!(
-            (&both.list_salt, &both.ring_salt),
-            (&Some(Hash(LIST_SALT)), &Some(Hash(*ring_salt)))
-        );
+        .expect("an unenrolled owner reads no salt");
+        assert_eq!(none.list_salt, None);
     }
 
     async fn spent(fixture: &Fixture) -> i64 {

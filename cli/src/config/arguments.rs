@@ -80,10 +80,10 @@ pub enum Command {
     /// Set, clear or show the ring's co-signer.
     #[command(subcommand)]
     Cosigner(CoSignerCommand),
-    /// Set or show the permanent delegate, or move a note as the delegate.
+    /// Set, revoke or show the delegate, or move a note as the delegate.
     #[command(subcommand)]
     Delegate(DelegateCommand),
-    /// Enroll the member's nullifier key in the ring's tracking registry, apply pending enrollments, or rotate its viewing key.
+    /// Enroll the member key, rotate its viewing key, or cancel a pending enrollment intent.
     #[command(subcommand)]
     Key(KeyCommand),
     /// List the wallet updates pending list approval, or approve one.
@@ -189,8 +189,11 @@ pub enum CoSignerCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum DelegateCommand {
-    /// Set the permanent delegate from the operator manifest.
+    /// Set the delegate from the operator manifest.
     Set,
+    /// Revoke the ring's delegate under the admin role.
+    #[command(alias = "revoke-delegate")]
+    Revoke,
     Show,
     /// Move a source member's ring balance to shielded addresses over the delegate rail.
     Move(Box<DelegateMoveArgs>),
@@ -229,10 +232,13 @@ pub enum ListApprovalCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum KeyCommand {
-    /// Seal the member's nullifier key to the ring auditor and hand the signed enrollment to ring rpc, `transfer` does it on first use.
+    /// Submit an enrollment intent on chain and notify ring rpc, `transfer` does it on first use.
     Register,
-    /// Replace the member's viewing key in its user record and tracking leaf, earlier keys stay held for old notes.
+    /// Submit a viewing key rotation intent on chain and notify ring rpc, earlier keys stay held for old notes.
     Rotate,
+    /// Cancel a pending enrollment intent on chain and return rent to its payer.
+    #[command(alias = "cancel-enrollment-intent")]
+    Cancel,
 }
 
 #[derive(Debug, Subcommand)]
@@ -316,6 +322,9 @@ pub struct AddressArgs {
     /// Prints the bare address with no request tag. A payment to it carries the member's public viewing key tag, every observer reads its recipient.
     #[arg(long)]
     pub bootstrap: bool,
+    /// Attach the member's private list salt in the request query.
+    #[arg(long)]
+    pub list_salt: bool,
     /// The requests minted before a restore from the seed alone. A sync then reads them and the next request takes an index past them.
     #[arg(long)]
     pub request_count: Option<u64>,

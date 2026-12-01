@@ -118,7 +118,6 @@ fn anonymous_payment<'a>(
         to: RingAddress {
             recipient: recipient.shielded_address().unwrap(),
             ring_program_id: ring().program_id(),
-            list_salt: [7; 32],
         },
         asset: Mint::SOL,
         amount: 4,
@@ -329,9 +328,11 @@ async fn relay_attempt(
 /// A frame at its shape's limit, one ring data hash on every slot, every leg paying its own owner.
 struct FullLoad {
     sender: ShieldedKeypair,
+    co_owners: Vec<ShieldedKeypair>,
     recipients: Vec<ShieldedKeypair>,
     destinations: Vec<ShieldedKeypair>,
     notes: u64,
+    distinct_assets: bool,
 }
 
 const FULL_LOAD_PAYER: Address = Address::new_from_array([0x44; 32]);
@@ -340,14 +341,25 @@ impl FullLoad {
     fn new(notes: u64, outputs: u8, legs: u8) -> Self {
         Self {
             sender: keypair(1),
+            co_owners: Vec::new(),
             recipients: (0..outputs).map(|slot| keypair(10 + slot)).collect(),
             destinations: (0..legs).map(|leg| keypair(40 + leg)).collect(),
             notes,
+            distinct_assets: false,
+        }
+    }
+
+    fn salted_overflow(notes: u64, outputs: u8, legs: u8, co_owners: u8) -> Self {
+        Self {
+            co_owners: (0..co_owners).map(|index| keypair(70 + index)).collect(),
+            distinct_assets: true,
+            ..Self::new(notes, outputs, legs)
         }
     }
 
     fn everyone(&self) -> impl Iterator<Item = &ShieldedKeypair> {
         core::iter::once(&self.sender)
+            .chain(&self.co_owners)
             .chain(&self.recipients)
             .chain(&self.destinations)
     }
@@ -359,9 +371,22 @@ impl FullLoad {
     }
 
     fn transfer(&self) -> CustomRingTransfer<'_> {
-        let utxos = (0..self.notes)
-            .map(|leaf| ring_utxo(&self.sender, Mint::SOL, 100, leaf))
-            .collect();
+        let utxos: Vec<_> = if self.distinct_assets {
+            let mut notes = vec![ring_utxo(&self.sender, Mint::SOL, self.notes * 100, 0)];
+            for leaf in 1..self.notes {
+                let owner = self
+                    .co_owners
+                    .get((leaf - 1) as usize)
+                    .unwrap_or(&self.sender);
+                let asset = Mint::new(Address::new_from_array([leaf as u8; 32]), 100 + leaf);
+                notes.push(ring_utxo(owner, asset, 0, leaf));
+            }
+            notes
+        } else {
+            (0..self.notes)
+                .map(|leaf| ring_utxo(&self.sender, Mint::SOL, 100, leaf))
+                .collect()
+        };
         let mut transaction =
             ConfidentialTransaction::new_with_ring(utxos, FULL_LOAD_PAYER, ring().program_id())
                 .unwrap();
@@ -394,14 +419,20 @@ impl FullLoad {
                 TransactInterfaceTransferAccounts::Sol(TransactSolTransferAccounts { recipient })
             })
             .collect();
-        CustomRingTransfer::new(CustomRingTransferInput {
+        let transfer = CustomRingTransfer::new(CustomRingTransferInput {
             ring: ring(),
             sender: &self.sender,
             nullifier_key: Some(&self.sender.nullifier_key),
             transaction,
         })
         .with_interface_transfer_accounts(accounts)
-        .with_in_proof_owner(&self.sender.signing_key)
+        .with_in_proof_owner(&self.sender.signing_key);
+        self.co_owners.iter().fold(transfer, |transfer, owner| {
+            transfer.with_co_owner(crate::CoOwner {
+                owner: owner.shielded_address().unwrap().solana_address().unwrap(),
+                nullifier_key: &owner.nullifier_key,
+            })
+        })
     }
 }
 
@@ -438,7 +469,7 @@ async fn a_salted_read_raises_the_flag_on_a_frame_of_one_stream() {
     use zolana_ring_policy::{ListId, Member, Rule, RuleTable, Subject};
 
     let salt = [7; 32];
-    let load = FullLoad::new(5, 8, 4);
+    let load = FullLoad::salted_overflow(16, 8, 4, 2);
     let rules = RuleTable::builder()
         .rule(Rule::forbid(Subject::Sender, ListId::PrivateBlock))
         .build();
@@ -478,7 +509,7 @@ async fn a_salted_read_of_another_stream_refuses_until_the_owner_reseals() {
     use zolana_ring_policy::{ListId, Member, Rule, RuleTable, Subject};
 
     let salt = [7; 32];
-    let load = FullLoad::new(24, 2, 4);
+    let load = FullLoad::salted_overflow(24, 2, 4, 1);
     let rules = RuleTable::builder()
         .rule(Rule::forbid(Subject::Sender, ListId::PrivateBlock))
         .build();
@@ -641,11 +672,11 @@ async fn a_relayed_spend_proves_on_the_key_its_owner_sealed() {
     let (wide, circuit, _) = relayed(2, None).await;
     assert_eq!((wide, shape(circuit)), (false, (2, 24, false)));
     let (wide, circuit, _) = relayed(25, None).await;
-    assert_eq!((wide, shape(circuit)), (true, (2, 40, true)));
+    assert_eq!((wide, shape(circuit)), (false, (2, 32, false)));
     let (wide, circuit, _) = relayed(2, Some([3; 32])).await;
     assert_eq!((wide, shape(circuit)), (false, (2, 24, false)));
     let (wide, circuit, built) = relayed(25, Some([3; 32])).await;
-    assert_eq!((wide, shape(circuit)), (true, (2, 40, true)));
+    assert_eq!((wide, shape(circuit)), (false, (2, 32, false)));
 
     crate::tests::support::pinned_request(
         "tests/fixtures/custom-ring-transfer-relayed-wide-data.json",
@@ -2500,7 +2531,6 @@ mod public_signers {
             to: RingAddress {
                 recipient: to.shielded_address().unwrap(),
                 ring_program_id: ring().program_id(),
-                list_salt: [7; 32],
             },
             asset: Mint::SOL,
             amount,

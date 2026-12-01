@@ -403,8 +403,6 @@ pub(crate) mod tests {
         registry_offline: AtomicBool,
         registry_stalled: AtomicBool,
         pub(crate) mint_delegate: Mutex<Option<Address>>,
-        /// Zero until a test commits one.
-        pub(crate) ring_list_tag: Mutex<[u8; 32]>,
         pub(crate) origins: Mutex<HashMap<Signature, RingOrigin>>,
         pub(crate) tracking: TrackingLedger,
     }
@@ -489,9 +487,7 @@ pub(crate) mod tests {
             &self,
             _ring: Address,
         ) -> Result<Option<RingConfiguration>, ClientError> {
-            let mut config = self.config;
-            config.policy.ring_list_tag = *self.ring_list_tag.lock().unwrap();
-            Ok(Some(config))
+            Ok(Some(self.config))
         }
 
         async fn ring_chain_status(&self, _ring: Address) -> Result<RingChainStatus, ClientError> {
@@ -773,7 +769,6 @@ pub(crate) mod tests {
                     },
                 },
                 mint_delegate: Mutex::new(Some(mint_delegate().pubkey())),
-                ring_list_tag: Mutex::default(),
                 origins: Mutex::default(),
                 tracking: TrackingLedger::default(),
             };
@@ -1305,7 +1300,6 @@ pub(crate) mod tests {
                 },
             },
             mint_delegate: Mutex::new(Some(mint_delegate().pubkey())),
-            ring_list_tag: Mutex::new([0; 32]),
             origins: Mutex::new(HashMap::new()),
             tracking: TrackingLedger::default(),
         };

@@ -226,6 +226,7 @@ impl From<CoSignError> for ErrorObjectOwned {
     }
 }
 
+/// Cosigner reads `ring-audit` decryptions under an independent Ed25519 key while `auditor_pubkey` stays immutable.
 #[async_trait]
 pub trait CoSignPolicy: Send + Sync {
     /// `None` when the policy never signs.

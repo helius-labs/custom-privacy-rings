@@ -8,11 +8,11 @@
 //! 1. The processor checks the signature of each creator or owner a seed names, ahead of its `init` or `write`.
 
 use custom_ring_interface::{
+    enrollment_intent::{EnrollmentIntent, NewEnrollmentIntent},
     owner_grant::OwnerGrant,
-    owner_signature::Ed25519Signatures,
     storage::{Revision, StorageError, StorageRegistry},
     storage_instruction::{
-        EnrollmentWrite, InitializeIxData, InitializeTrackingIxData, OwnerGrantIxData,
+        InitializeIxData, InitializeTrackingIxData, OwnerGrantIxData, SubmitEnrollmentIntentRequest,
     },
     tracking::TrackingRegistry,
 };
@@ -20,7 +20,6 @@ use pinocchio::{
     account::{Ref, RefMut},
     cpi::{Seed, Signer},
     error::ProgramError,
-    sysvars::instructions::Instructions,
     AccountView, Address, ProgramResult,
 };
 
@@ -228,80 +227,115 @@ pub fn check_authority(registry: &StorageRegistry, authority: &AccountView) -> P
     Ok(())
 }
 
-pub struct EnrollmentOwners<'a> {
-    pub account: &'a AccountView,
+#[must_use]
+pub struct EnrollmentIntentInit<'a> {
+    pub program_id: &'a Address,
+    pub payer: &'a AccountView,
+    pub owner: &'a Address,
     pub registry: &'a Address,
-    pub authority: &'a Address,
 }
 
-pub enum EnrollmentAuthorization<'a> {
-    Pda {
-        signer: &'a Address,
-        authority: &'a Address,
-    },
-    Batch {
-        signatures: Ed25519Signatures<'a>,
-        registry: &'a Address,
-    },
-}
+impl<'a> EnrollmentIntentInit<'a> {
+    fn seeds(&self) -> [&'a [u8]; 3] {
+        EnrollmentIntent::seeds(self.registry, self.owner)
+    }
 
-impl EnrollmentOwners<'_> {
-    pub fn authorize<T>(
-        &self,
-        count: usize,
-        apply: impl FnOnce(EnrollmentAuthorization<'_>) -> Result<T, ProgramError>,
-    ) -> Result<T, ProgramError> {
-        if self.account.address() != &pinocchio::sysvars::instructions::INSTRUCTIONS_ID {
-            check_signer(self.account)?;
-            if count != 1 {
-                return Err(StorageError::UnsupportedBatch.into());
-            }
-            return apply(EnrollmentAuthorization::Pda {
-                signer: self.account.address(),
-                authority: self.authority,
-            });
+    pub fn check_uninitialized(&self, account: &AccountView) -> Result<u8, StorageError> {
+        let seeds = self.seeds();
+        let bump = CanonicalPda {
+            program_id: self.program_id,
+            payer: self.payer,
+            seeds: &seeds,
+            invalid: StorageError::InvalidInstructionData,
         }
-        let instructions = Instructions::try_from(self.account)?;
-        let precompile = instructions
-            .get_instruction_relative(-1)
-            .map_err(|_| StorageError::InvalidSignatureInstruction)?;
-        if precompile.get_program_id() != &solana_sdk_ids::ed25519_program::ID {
-            return Err(StorageError::InvalidSignatureInstruction.into());
+        .bump(account)?;
+        if account.data_len() != 0 {
+            return Err(StorageError::AlreadyInitialized);
         }
-        apply(EnrollmentAuthorization::Batch {
-            signatures: Ed25519Signatures::parse(precompile.get_instruction_data(), count)?,
-            registry: self.registry,
-        })
+        Ok(bump)
+    }
+
+    #[inline(always)]
+    pub fn create(
+        self,
+        account: &mut AccountView,
+        bump: u8,
+        request: SubmitEnrollmentIntentRequest<'_>,
+    ) -> ProgramResult {
+        let seeds = self.seeds();
+        CanonicalPda {
+            program_id: self.program_id,
+            payer: self.payer,
+            seeds: &seeds,
+            invalid: StorageError::InvalidInstructionData,
+        }
+        .create_with_bump(account, EnrollmentIntent::SIZE, bump)?;
+        let mut data = account.try_borrow_mut()?;
+        let intent = bytemuck::try_from_bytes_mut::<EnrollmentIntent>(&mut data)
+            .map_err(|_| StorageError::InvalidInstructionData)?;
+        NewEnrollmentIntent {
+            owner: *self.owner,
+            payer: *self.payer.address(),
+            request,
+        }
+        .write_into(intent);
+        Ok(())
     }
 }
 
-impl EnrollmentAuthorization<'_> {
-    pub fn entry_hash(
-        &self,
-        index: usize,
-        write: &EnrollmentWrite<'_>,
-    ) -> Result<[u8; 32], StorageError> {
-        match self {
-            Self::Pda { signer, authority } => {
-                if *signer != write.owner {
-                    return Err(StorageError::OwnerSignatureMismatch);
-                }
-                write.check_pda_owner(authority)?;
-                write
-                    .entry()?
-                    .hash()
-                    .map_err(|_| StorageError::HashingFailed)
-            }
-            Self::Batch {
-                signatures,
-                registry,
-            } => {
-                let signed = write.signed(registry)?;
-                signatures.check(index, write.owner, &signed.message)?;
-                Ok(signed.entry_hash)
-            }
+#[must_use]
+pub struct EnrollmentIntentPda<'a> {
+    pub program_id: &'a Address,
+    pub registry: &'a Address,
+    pub owner: &'a Address,
+}
+
+impl EnrollmentIntentPda<'_> {
+    #[inline(always)]
+    pub fn check(self, account: &AccountView) -> Result<(), StorageError> {
+        let (address, _) = Address::derive_program_address(
+            &EnrollmentIntent::seeds(self.registry, self.owner),
+            self.program_id,
+        )
+        .ok_or(StorageError::InvalidInstructionData)?;
+        if account.address() != &address {
+            return Err(StorageError::InvalidInstructionData);
         }
+        Ok(())
     }
+}
+
+#[inline(always)]
+pub fn load_enrollment_intent<'a>(
+    program_id: &Address,
+    account: &'a AccountView,
+) -> Result<Ref<'a, EnrollmentIntent>, ProgramError> {
+    ProgramAccount {
+        program_id,
+        invalid: StorageError::InvalidInstructionData,
+    }
+    .load(account, EnrollmentIntent::from_data)
+}
+
+pub fn close_into(
+    account: &mut AccountView,
+    rent_recipient: &mut AccountView,
+    invalid: StorageError,
+) -> ProgramResult {
+    if !account.is_writable() || !rent_recipient.is_writable() {
+        return Err(invalid.into());
+    }
+    if account.address() == rent_recipient.address() {
+        return Err(invalid.into());
+    }
+    account.try_borrow_mut()?.fill(0);
+    let refund = rent_recipient
+        .lamports()
+        .checked_add(account.lamports())
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    rent_recipient.set_lamports(refund);
+    account.set_lamports(0);
+    account.close()
 }
 
 /// The event self invocation resolves the program from the instruction's accounts.
@@ -347,10 +381,16 @@ impl<const N: usize> CanonicalPda<'_, N> {
     /// Refuses an occupied account and handles a donated balance.
     #[inline(always)]
     fn create(self, account: &mut AccountView, size: usize) -> ProgramResult {
-        let bump = [self.bump(account)?];
+        let bump = self.bump(account)?;
+        self.create_with_bump(account, size, bump)
+    }
+
+    #[inline(always)]
+    fn create_with_bump(self, account: &mut AccountView, size: usize, bump: u8) -> ProgramResult {
         if account.data_len() != 0 {
             return Err(StorageError::AlreadyInitialized.into());
         }
+        let bump = [bump];
         // The slot past the last seed keeps the bump, the slice below ends on it.
         let mut signer_seeds: [Seed; MAX_SIGNER_SEEDS] =
             core::array::from_fn(|_| Seed::from(&bump));

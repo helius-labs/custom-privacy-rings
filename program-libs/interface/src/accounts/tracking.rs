@@ -7,8 +7,7 @@
 //! root, and a transfer or deposit output under that key to an absent row. Without the row a sender could
 //! pay a key the auditor cannot open, and a wallet could skip its salted lists.
 //!
-//! No account exists per owner. The registry's authority, the ring's `ring_auth` acting for its
-//! `EnrollmentWriter`, submits owner-signed writes in batches, and each batch event carries every record.
+//! No permanent account exists per owner. Each owner opens a temporary `EnrollmentIntent` PDA directly or by CPI, and the registry authority (`ring_auth` acting for `EnrollmentWriter`) applies batches that close each consumed intent and return rent to its payer.
 //!
 //! A ring pins its tracking registry's address, `ring_id` and the seeds authenticate nothing.
 //!
@@ -16,7 +15,7 @@
 //! 1. A row's nullifier key, ciphertext hash and list tag never move after insert. A later entry of its owner moves only `viewing_hash`, and an owner holds one row.
 //! 2. Enrollment refuses `ZERO_NULLIFIER_PUBKEY` and proves every key a Poseidon output, so a present row's key is nonzero, and the policy circuit reads presence from the literal zero an absent query returns.
 //! 3. Only a proven entry inserts, a rotation of an absent owner changes nothing.
-//! 4. Every entry carries its owner's signature over the registry and the entry hash, so the writer submits only what the owner signed.
+//! 4. Every applied entry comes from an owner-signed `EnrollmentIntent` PDA for the registry, so the writer applies only what the owner submitted.
 //! 5. A retired tracking root serves its whole grace, an apply that would evict an unexpired root refuses. A source's `tracking_floor` is the one exception, and only on a salted read.
 
 use bytemuck::{Pod, Zeroable};
@@ -76,6 +75,7 @@ pub struct TrackingRegistry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackingEntry {
     pub member: [u8; 32],
+    /// Derived from one global `nullifier_secret` per owner matching SPP intentionally.
     pub nullifier_pk: [u8; 32],
     pub ct_hash: [u8; 32],
     pub list_tag: [u8; 32],

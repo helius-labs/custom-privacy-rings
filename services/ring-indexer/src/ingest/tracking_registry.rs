@@ -9,14 +9,13 @@
 use custom_ring_interface::{
     storage::StorageError,
     storage_instruction::{
-        tag, EnrollmentChange, EnrollmentWrite, EnrollmentsAppliedEvent, InitializeTrackingIxData,
-        StorageEvent,
+        tag, EnrollmentEventChange, EnrollmentEventEntry, EnrollmentsAppliedEvent,
+        InitializeTrackingIxData, StorageEvent,
     },
     tracking::{next_viewing_seq, tracking_chain_start, TrackingRegistry, TrackingRootUpdate},
 };
 use sea_orm::ConnectionTrait;
 use solana_address::Address;
-use zolana_ring_client::StorageEventDecode;
 use zolana_ring_client::TrackingRegistryHost;
 use zolana_ring_indexer::tree::{TrackingRecord, TrackingWriteProofInput};
 
@@ -29,7 +28,7 @@ use crate::{
 
 pub(crate) enum TrackingCall<'a> {
     Initialize(TrackingInit<'a>),
-    Applied(AppliedEnrollments<'a>),
+    Applied(AppliedEnrollments),
 }
 
 pub(crate) struct TrackingInit<'a> {
@@ -37,9 +36,9 @@ pub(crate) struct TrackingInit<'a> {
     pub data: &'a InitializeTrackingIxData,
 }
 
-pub(crate) struct AppliedEnrollments<'a> {
+pub(crate) struct AppliedEnrollments {
     pub header: EnrollmentsAppliedEvent,
-    pub writes: Vec<EnrollmentWrite<'a>>,
+    pub entries: Vec<EnrollmentEventEntry>,
 }
 
 /// `InitializeTracking`, accounts `payer, creator, tracking_registry, system_program`.
@@ -61,17 +60,20 @@ pub(crate) fn decode(instruction: &Instruction) -> Option<RegistryInstruction<Tr
 }
 
 /// An event under its `ApplyEnrollments` parent, accounts `authority, tracking_registry, ..`.
-pub(crate) fn decode_event<'a>(
+pub(crate) fn decode_event(
     parent: &Instruction,
-    event: &'a Instruction,
-) -> Option<RegistryInstruction<TrackingCall<'a>>> {
-    let StorageEvent { header, writes } = StorageEvent::decode(&event.data)?;
+    event: &Instruction,
+) -> Option<RegistryInstruction<TrackingCall<'static>>> {
+    let StorageEvent { header, entries } = StorageEvent::decode(&event.data)?;
     let registry = header.registry;
     let named = parent.accounts.get(1) == Some(&registry);
     Some(RegistryInstruction {
         registry,
         call: named
-            .then_some(TrackingCall::Applied(AppliedEnrollments { header, writes }))
+            .then_some(TrackingCall::Applied(AppliedEnrollments {
+                header,
+                entries,
+            }))
             .ok_or(StorageError::InvalidTrackingRegistry),
     })
 }
@@ -102,12 +104,15 @@ impl RegistryCall<TrackingRegistry> for TrackingCall<'_> {
 }
 
 impl<C: ConnectionTrait> Projection<'_, '_, C, TrackingRegistry> {
-    async fn apply(self, applied: AppliedEnrollments<'_>) -> Result<(), ApplyError> {
-        let AppliedEnrollments { header, writes } = applied;
+    async fn apply(self, applied: AppliedEnrollments) -> Result<(), ApplyError> {
+        let AppliedEnrollments {
+            header,
+            entries: event_entries,
+        } = applied;
         // 1. The entries the program hashed, in write order.
-        let entries = writes
+        let entries = event_entries
             .iter()
-            .map(EnrollmentWrite::entry)
+            .map(EnrollmentEventEntry::tracking_entry)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| fault(format!("entry hash failed ({error})")))?;
         // 2. The roots rotate as the program rotates them, the event names the revision reached.
@@ -142,7 +147,10 @@ impl<C: ConnectionTrait> Projection<'_, '_, C, TrackingRegistry> {
         .save(self.store.tree())
         .await?;
         self.store
-            .encrypt_leaves(revision, &leaf_encryption_meta(&writes, &inputs.writes)?)
+            .encrypt_leaves(
+                revision,
+                &leaf_encryption_meta(&event_entries, &inputs.writes)?,
+            )
             .await
             .map_err(from_storage)?;
         *self.state.account = rotated;
@@ -155,25 +163,25 @@ impl<C: ConnectionTrait> Projection<'_, '_, C, TrackingRegistry> {
 
 /// Rotate of an absent owner writes nothing, Enroll of a present one updates viewing key only.
 fn leaf_encryption_meta(
-    writes: &[EnrollmentWrite<'_>],
+    entries: &[EnrollmentEventEntry],
     proofs: &[TrackingWriteProofInput],
 ) -> Result<Vec<LeafEncryptionMeta>, ApplyError> {
-    writes
+    entries
         .iter()
         .zip(proofs)
-        .filter_map(|(write, proof)| {
-            let (viewing_u, seq, encrypted) = match write.change {
-                EnrollmentChange::Enroll { ix, .. } => (
+        .filter_map(|(entry, proof)| {
+            let (viewing_u, seq, encrypted) = match &entry.change {
+                EnrollmentEventChange::Enroll(ix) => (
                     ix.viewing_u,
                     0,
                     (!proof.present).then_some(EncryptedLeafKey {
-                        owner: write.owner.to_bytes(),
+                        owner: entry.owner.to_bytes(),
                         eph_u: ix.eph_u,
                         ciphertext: ix.ciphertext,
                     }),
                 ),
-                EnrollmentChange::Rotate { .. } if !proof.present => return None,
-                EnrollmentChange::Rotate {
+                EnrollmentEventChange::Rotate { .. } if !proof.present => return None,
+                EnrollmentEventChange::Rotate {
                     viewing_u,
                     prior_seq,
                     ..

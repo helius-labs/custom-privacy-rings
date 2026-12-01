@@ -324,6 +324,37 @@ mod tests {
     }
 
     #[test]
+    fn delegate_revoke_and_key_cancel_parse_with_aliases() {
+        for argv in [
+            ["zolana-ring", "delegate", "revoke"],
+            ["zolana-ring", "delegate", "revoke-delegate"],
+        ] {
+            assert!(matches!(
+                Cli::try_parse_from(argv).map(|cli| cli.command),
+                Ok(Command::Delegate(DelegateCommand::Revoke))
+            ));
+        }
+        for argv in [
+            ["zolana-ring", "key", "cancel"],
+            ["zolana-ring", "key", "cancel-enrollment-intent"],
+        ] {
+            assert!(matches!(
+                Cli::try_parse_from(argv).map(|cli| cli.command),
+                Ok(Command::Key(KeyCommand::Cancel))
+            ));
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["zolana-ring", "address", "--bootstrap", "--list-salt"])
+                .map(|cli| cli.command),
+            Ok(Command::Address(AddressArgs {
+                bootstrap: true,
+                list_salt: true,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
     fn deploy_takes_its_binary_on_the_command_or_on_close_buffer_never_both() {
         let parse = |args: &[&str]| {
             let argv = ["zolana-ring", "deploy"].iter().chain(args).copied();

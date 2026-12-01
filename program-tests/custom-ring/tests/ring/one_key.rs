@@ -577,6 +577,7 @@ impl Binding {
         let binding = TransferBinding {
             ring_id: &self.ring_id,
             auditor_pubkey: &self.auditor,
+            has_delegate: false,
             sender: &[0; 32],
             delegate_asset: &[0; 32],
             signers: SignerSet::new(

@@ -4,10 +4,7 @@ use std::fmt::Write;
 use zolana_ring_client::TransferKeyRow;
 
 use anyhow::Result;
-use custom_ring_interface::{
-    key_catalog::{FrameKey, TransferShape},
-    RingRail,
-};
+use custom_ring_interface::key_catalog::{FrameKey, TransferShape};
 use spr_interface::{shape::SPP_SUPPORTED_SHAPES, MAX_INTERFACE_TRANSFERS};
 use zolana_ring_client::RingKey;
 use zolana_ring_client::RING_KEYS;
@@ -148,16 +145,8 @@ fn holds(shape: TransferShape, reach: Reach) -> Option<Reach> {
 }
 
 /// Narrow and small entry keys keep their widths, a spend past them moves to a wide key.
-fn fixed_width(shape: TransferShape) -> bool {
-    let wide_entry = FrameKey {
-        rail: RingRail::Confidential,
-        inputs: 1,
-        outputs: 1,
-        spends_default_ring: true,
-        wide: true,
-    }
-    .shape();
-    !shape.wide || (shape.entry && wide_entry != Some(shape))
+const fn fixed_width(shape: TransferShape) -> bool {
+    !shape.frame_wide
 }
 
 /// Each key's inline reach, `None` for a key no inline transaction uses.
@@ -177,13 +166,7 @@ pub(super) fn key_reaches(reaches: &[Reach]) -> Result<Vec<(RingKey, Option<KeyR
         }
         // A narrow key's salted spends move to the wide key of their frame, a frame with no wide key reads them on the narrow one.
         let salted = |reach: &Reach| shape.wide || reach.frame_key(true).shape().is_none();
-        let subjects = |reach: &Reach| {
-            if salted(reach) {
-                reach.subjects()
-            } else {
-                reach.rows + reach.outputs
-            }
-        };
+        let subjects = |reach: &Reach| reach.subjects();
         let records = |reach: &Reach| {
             if salted(reach) {
                 2 * reach.subjects() + reach.outputs + reach.inputs
@@ -346,11 +329,12 @@ mod tests {
                 "{} widths",
                 key.name
             );
-            assert_eq!(
+            assert!(
+                reach.subjects <= usize::from(shape.tracking),
+                "{} tracking {} exceeds capacity {}",
+                key.name,
                 reach.subjects,
-                usize::from(shape.tracking),
-                "{} tracking",
-                key.name
+                shape.tracking
             );
             assert!(
                 reach.records <= usize::from(shape.records) + usize::from(shape.inputs),

@@ -47,7 +47,6 @@ fn to(owner: &spr_keypair::ShieldedKeypair) -> RingAddress {
     RingAddress {
         recipient: owner.shielded_address().unwrap(),
         ring_program_id: ring().program_id(),
-        list_salt: [7; 32],
     }
 }
 

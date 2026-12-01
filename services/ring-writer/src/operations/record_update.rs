@@ -8,7 +8,6 @@ use clap::ValueEnum;
 use zolana_ring_client::PolicySources;
 
 use custom_ring_interface::{
-    domain,
     storage::{Revision, StorageRegistry},
     RecordWrite, RecordWriteData, RingPolicy, APPLY_BATCH,
 };
@@ -86,10 +85,6 @@ ring_service_core::listed_refusals! {
         ListApprovalWindow = -32245,
         #[error("records creation message is not the one the service builds for the ring authority")]
         RecordsMessageMismatch = -32261,
-        #[error("ring policy commits no tag of the service ring salt")]
-        RingSaltNotCommitted = -32279,
-        #[error("an unregistered owner keys no entry of the update under the ring salt")]
-        UnregisteredOwnerUnmatched = -32280,
         #[error("mint limits are unpaired or exceed the window bound")]
         InvalidLimits = -32276,
         #[error("mint limits name an asset without a record")]
@@ -172,8 +167,6 @@ pub(crate) struct QueuedUpdate {
     pub registry: Address,
     pub joined: Vec<[u8; 32]>,
     pub writes: Vec<RecordWriteData>,
-    /// Owners the submit matched to a written key under the ring salt.
-    pub unregistered: Vec<Address>,
     pub signer: UpdateSigner,
     pub queued_slot: u64,
     pub valid_until_slot: u64,
@@ -232,12 +225,6 @@ impl RecordUpdateRefusal {
     pub const fn code(self) -> i32 {
         self as i32
     }
-
-    pub fn unless_committed(salt: &[u8; 32], ring_list_tag: &[u8; 32]) -> Result<(), Self> {
-        let committed = *ring_list_tag != [0; 32]
-            && domain::list_tag(salt).is_ok_and(|tag| tag == *ring_list_tag);
-        committed.then_some(()).ok_or(Self::RingSaltNotCommitted)
-    }
 }
 
 pub(crate) fn verify_submit_request(
@@ -247,9 +234,6 @@ pub(crate) fn verify_submit_request(
     let entries = &request.update.entries;
     if !(1..=APPLY_BATCH).contains(&entries.len()) {
         return Err(RecordUpdateRefusal::EntryCount);
-    }
-    if request.unregistered_owners.len() > entries.len() {
-        return Err(RecordUpdateRefusal::UnregisteredOwnerUnmatched);
     }
     if !entries.iter().all(limits_within_bounds) {
         return Err(RecordUpdateRefusal::InvalidLimits);

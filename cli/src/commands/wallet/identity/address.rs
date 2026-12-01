@@ -3,7 +3,7 @@
 use anyhow::{ensure, Result};
 use custom_ring_interface::RingMode;
 use spr_keypair::{viewing_key::ViewTag, ShieldedKeypair};
-use zolana_ring_keys::{RingAddress, RingPaymentRequest};
+use zolana_ring_keys::{ListSaltHolder, RingAddress, RingPaymentRequest};
 
 use crate::{file, AddressArgs, Context};
 
@@ -40,17 +40,27 @@ pub fn run(ctx: &Context, args: AddressArgs) -> Result<()> {
                 }
             })?
     };
-    println!("{}", args.request(address, tag));
+    let list_salt = args
+        .list_salt
+        .then(|| member.list_salt(&ctx.ring.program_id()))
+        .transpose()?;
+    println!("{}", args.request(address, tag, list_salt));
     Ok(())
 }
 
 impl AddressArgs {
-    fn request(self, address: RingAddress, tag: Option<ViewTag>) -> RingPaymentRequest {
+    fn request(
+        self,
+        address: RingAddress,
+        tag: Option<ViewTag>,
+        list_salt: Option<[u8; 32]>,
+    ) -> RingPaymentRequest {
         RingPaymentRequest {
             amount: self.amount,
             mint: self.mint.map(|mint| mint.0),
             label: self.label,
             tag,
+            list_salt,
             ..RingPaymentRequest::new(address)
         }
     }
@@ -90,7 +100,7 @@ mod tests {
         uri: String,
         recipient: String,
         ring_program_id: String,
-        list_salt: String,
+        list_salt: Option<String>,
         amount: Option<String>,
         mint: Option<String>,
         label: Option<String>,
@@ -119,17 +129,25 @@ mod tests {
                     flags.extend([flag, value.as_str()]);
                 }
             }
+            if case.list_salt.is_some() {
+                flags.push("--list-salt");
+            }
             let address = RingAddress {
                 recipient: ShieldedAddress::from_bytes(&recipient).unwrap(),
                 ring_program_id: case.ring_program_id.parse().unwrap(),
-                list_salt: hex::decode(&case.list_salt).unwrap().try_into().unwrap(),
             };
             let tag = case
                 .tag
                 .as_ref()
                 .map(|tag| hex::decode(tag).unwrap().try_into().unwrap());
+            let list_salt = case
+                .list_salt
+                .as_ref()
+                .map(|salt| hex::decode(salt).unwrap().try_into().unwrap());
+            let parsed = parse(&flags);
+            assert_eq!(parsed.list_salt, list_salt.is_some());
             assert_eq!(
-                parse(&flags).request(address, tag).to_string(),
+                parsed.request(address, tag, list_salt).to_string(),
                 case.uri,
                 "{}",
                 case.name

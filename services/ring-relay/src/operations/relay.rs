@@ -31,7 +31,7 @@ use zolana_ring_client::{
         RelayRequestAttestation, RelayStatus, RelayStep, ServiceTarget, SubmitRelayRequest,
         TokenAccountSetupError,
     },
-    AuditRow, FitError, FitSigners, RingError, TransactionFit,
+    AuditRow, FitError, FitSigners, ListSaltResolver, RingError, TransactionFit,
 };
 use zolana_ring_transaction::ClassifiedInput;
 
@@ -151,9 +151,33 @@ pub trait ServedRings: Send + Sync {
 
     async fn delegate(&self, ring: Address) -> Result<Option<Address>, RingRelayError>;
 
-    /// `None` proves no salted read on a ring with a ring salt.
-    async fn ring_salt(&self, _ring: Address) -> Result<Option<[u8; 32]>, RingRelayError> {
+    async fn list_salt(
+        &self,
+        _ring: Address,
+        _member: [u8; 32],
+    ) -> Result<Option<[u8; 32]>, RingRelayError> {
         Ok(None)
+    }
+}
+
+struct RingListSaltResolver {
+    rings: Arc<dyn ServedRings>,
+    ring: Address,
+}
+
+#[async_trait]
+impl ListSaltResolver for RingListSaltResolver {
+    async fn list_salt(&self, member: [u8; 32]) -> Result<Option<[u8; 32]>, RingError> {
+        self.rings
+            .list_salt(self.ring, member)
+            .await
+            .map_err(|error| match error {
+                RingRelayError::Service(ServiceError::Upstream(error)) => RingError::Client(error),
+                RingRelayError::Service(ServiceError::Refused(refused)) => {
+                    RingError::Indexer(refused)
+                }
+                other => RingError::Client(spr_client::ClientError::Rpc(other.to_string())),
+            })
     }
 }
 
@@ -319,8 +343,16 @@ impl<S: TransactionSource + 'static> ServedRings for SharedRings<S> {
             .ok_or_else(|| RelayError::RingNotServed.into())
     }
 
-    async fn ring_salt(&self, ring: Address) -> Result<Option<[u8; 32]>, RingRelayError> {
-        Ok(Some(*self.0.service(Some(ring))?.ring_salt()?))
+    async fn list_salt(
+        &self,
+        ring: Address,
+        member: [u8; 32],
+    ) -> Result<Option<[u8; 32]>, RingRelayError> {
+        Ok(self
+            .0
+            .service(Some(ring))?
+            .enrolled_list_salt_by_member(&member)
+            .await?)
     }
 
     async fn delegate(&self, ring: Address) -> Result<Option<Address>, RingRelayError> {
@@ -382,6 +414,13 @@ impl Relay {
 
     pub fn fee_payer(&self) -> Address {
         self.fee_payer.address()
+    }
+
+    fn salt_resolver(&self, ring: Address) -> Arc<dyn ListSaltResolver> {
+        Arc::new(RingListSaltResolver {
+            rings: Arc::clone(&self.rings),
+            ring,
+        })
     }
 
     fn parties(&self, named: &[spr_indexer_api::SerializablePubkey]) -> RelayParties {
@@ -463,7 +502,7 @@ impl Relay {
                         parties: parties.clone(),
                         payload: &payload,
                         owner_signature,
-                        ring_salt: self.rings.ring_salt(ring).await?,
+                        salt_resolver: Some(self.salt_resolver(ring)),
                     })
                     .await?
             };
@@ -621,7 +660,7 @@ impl Relay {
                         parties: parties.clone(),
                         payload: &payload,
                         owner_signature: None,
-                        ring_salt: self.rings.ring_salt(ring).await?,
+                        salt_resolver: Some(self.salt_resolver(ring)),
                     })
                     .await?;
                 (payload, proven)
@@ -940,7 +979,7 @@ impl Relay {
                 parties: self.parties(&[]),
                 payload: &payload,
                 owner_signature: None,
-                ring_salt: None,
+                salt_resolver: None,
             })
             .await?;
         // The decoded secret zeroizes before the store and send awaits.

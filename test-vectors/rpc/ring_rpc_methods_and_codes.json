@@ -20,7 +20,6 @@
     "health",
     "prepareAuthorityTransfer",
     "prepareRelay",
-    "prepareVaultEnrollment",
     "refuseListApproval",
     "registerEnrollmentRing",
     "releaseDelegateSnapshot",
@@ -30,8 +29,7 @@
     "setReaderGrant",
     "submitEnrollment",
     "submitRecordUpdate",
-    "submitRelay",
-    "submitVaultEnrollment"
+    "submitRelay"
   ],
   "refusals": [
     {
@@ -220,11 +218,7 @@
     },
     {
       "code": -32182,
-      "name": "EnrollmentRefusal::InvalidWrite"
-    },
-    {
-      "code": -32183,
-      "name": "EnrollmentRefusal::RegisterKeyProof"
+      "name": "EnrollmentRefusal::InvalidIntent"
     },
     {
       "code": -32184,
@@ -237,10 +231,6 @@
     {
       "code": -32186,
       "name": "EnrollmentRefusal::RingsFull"
-    },
-    {
-      "code": -32187,
-      "name": "EnrollmentRefusal::InFlight"
     },
     {
       "code": -32190,
@@ -393,14 +383,6 @@
     {
       "code": -32277,
       "name": "RecordUpdateRefusal::LimitsWithoutRecord"
-    },
-    {
-      "code": -32279,
-      "name": "RecordUpdateRefusal::RingSaltNotCommitted"
-    },
-    {
-      "code": -32280,
-      "name": "RecordUpdateRefusal::UnregisteredOwnerUnmatched"
     },
     {
       "code": -32296,

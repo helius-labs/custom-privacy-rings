@@ -60,6 +60,8 @@ struct TransferCase {
     in_proof: bool,
     public_owners: bool,
     delegate: bool,
+    #[serde(default)]
+    has_delegate: bool,
     approval_mask: u8,
     approval_totals: String,
     no_spend: bool,
@@ -207,6 +209,7 @@ fn transfer_statements_reach_the_go_public_inputs() {
             input_count: case.input_count,
             private_tx_hash: &array(&case.private_tx_hash),
             delegate_asset: &array(&case.delegate_asset),
+            has_delegate: case.has_delegate,
             signers: run,
             roots: &roots,
             public_assets: &arrays::<32>(&case.public_assets).try_into().unwrap(),

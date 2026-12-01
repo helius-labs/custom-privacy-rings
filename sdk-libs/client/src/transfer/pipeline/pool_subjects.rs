@@ -126,7 +126,6 @@ impl SourceGates {
 #[derive(Default)]
 pub(crate) struct KnownSalts {
     owners: Vec<SubjectListSalt>,
-    ring: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -136,19 +135,18 @@ pub(crate) struct SaltedKey {
 }
 
 impl KnownSalts {
-    pub fn new(owners: Vec<SubjectListSalt>, ring: Option<[u8; 32]>) -> Self {
-        Self { owners, ring }
+    pub fn new(owners: Vec<SubjectListSalt>) -> Self {
+        Self { owners }
     }
 
-    /// `None` under a zero tag, the circuit holds the salt of any other tag to it.
-    pub fn ring_salt(&self, ring_list_tag: &[u8; 32]) -> Result<Option<[u8; 32]>, RingError> {
-        if *ring_list_tag == [0; 32] {
-            return Ok(None);
-        }
-        self.ring
-            .filter(|salt| domain::list_tag(salt).is_ok_and(|tag| tag == *ring_list_tag))
-            .map(Some)
-            .ok_or(RingError::RingSaltUnknown)
+    pub fn has_salt(&self, member: &[u8; 32]) -> bool {
+        self.owners
+            .iter()
+            .any(|salt| salt.member == *member && salt.list_salt != [0; 32])
+    }
+
+    pub fn push(&mut self, salt: SubjectListSalt) {
+        self.owners.push(salt);
     }
 
     /// `None` only with no tracking row.
@@ -186,14 +184,6 @@ impl SaltedKey {
             key: *key.as_bytes(),
         })
     }
-
-    pub fn ring(member: &[u8; 32], ring_salt: [u8; 32]) -> Result<Self, RingError> {
-        let key = Member::ring_salted(&Member::from_bytes(*member)?, &ring_salt)?;
-        Ok(Self {
-            list_salt: ring_salt,
-            key: *key.as_bytes(),
-        })
-    }
 }
 
 pub(crate) struct OwnerQuery {
@@ -202,8 +192,6 @@ pub(crate) struct OwnerQuery {
     pub tracking: u32,
     /// `None` with no tracking row.
     pub salted: Option<SaltedKey>,
-    /// `None` on a ring with no ring salt.
-    pub ring: Option<SaltedKey>,
 }
 
 #[derive(Default)]
@@ -224,13 +212,11 @@ impl RecordPlan {
         }
     }
 
-    /// Public lists sit under `Member::public`, salted lists under the owner's and the ring's key.
     pub fn owner(&mut self, query: OwnerQuery) -> Result<OwnerEntry, RingError> {
         let OwnerQuery {
             member,
             tracking,
             salted,
-            ring,
         } = query;
         let gates = self.gates;
         let public = *Member::public(&Member::from_bytes(member)?)?.as_bytes();
@@ -241,13 +227,10 @@ impl RecordPlan {
             own: self.own.index(Some(public)),
             curator: [self.curator.index(gates.public_foreign().then_some(public))],
         };
-        let (salted_key, ring_key) = (salted.map(|key| key.key), ring.map(|key| key.key));
-        self.salted_keys.extend(
-            [salted_key, ring_key]
-                .into_iter()
-                .flatten()
-                .map(|key| (member, key)),
-        );
+        let salted_key = salted.map(|key| key.key);
+        if let Some(key) = salted_key {
+            self.salted_keys.push((member, key));
+        }
         Ok(OwnerEntry {
             entry,
             tracking,
@@ -256,10 +239,6 @@ impl RecordPlan {
             curator_salted: [self
                 .curator
                 .index(salted_key.filter(|_| gates.salted_curated()))],
-            own_ring: self.own.index(ring_key.filter(|_| gates.salted_own())),
-            curator_ring: [self
-                .curator
-                .index(ring_key.filter(|_| gates.salted_curated()))],
         })
     }
 

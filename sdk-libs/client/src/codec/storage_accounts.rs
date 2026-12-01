@@ -5,9 +5,19 @@ use custom_ring_interface::{
     storage::{RegistryId, StorageRegistry},
     storage_instruction::InitializeTrackingIxData,
     tracking::TrackingRegistry,
-    OwnerGrant, ReaderKeyBytes, STORAGE_PROGRAM_ID,
+    EnrollmentIntent, OwnerGrant, ReaderKeyBytes, STORAGE_PROGRAM_ID,
 };
 use solana_address::Address;
+
+pub trait EnrollmentIntentHost {
+    fn find_address(registry: &Address, owner: &Address) -> (Address, u8);
+}
+
+impl EnrollmentIntentHost for EnrollmentIntent {
+    fn find_address(registry: &Address, owner: &Address) -> (Address, u8) {
+        Address::find_program_address(&Self::seeds(registry, owner), &STORAGE_PROGRAM_ID)
+    }
+}
 
 pub trait OwnerGrantHost {
     fn find_address(registry: &Address, owner: &Address, reader: &ReaderKeyBytes) -> (Address, u8);

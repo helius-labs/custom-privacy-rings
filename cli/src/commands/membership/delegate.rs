@@ -1,11 +1,12 @@
-//! `delegate move`, the permanent delegate spends a member's ring notes.
+//! Delegate controls and moves.
 
 use anyhow::{anyhow, ensure, Context as _, Result};
+use custom_ring_interface::RingRole;
 use spr_client::{IndexerRpcConfig, Rpc};
 use spr_transaction::SOL_MINT;
 use zolana_ring_client::{
     DelegateMove, DelegatePayment, DelegateSource, DelegateSourceError, RecoveryStep,
-    ResolvedSource, RingRecovery, SourceMember, TrackingEnrollment,
+    ResolvedSource, RevokeDelegate, RingRecovery, SourceMember, TrackingEnrollment,
 };
 
 use crate::{
@@ -16,6 +17,29 @@ use crate::{
     transact::{PAYER_FEE_BUDGET, SENDER_FEE_BUDGET},
     Context, DelegateMoveArgs,
 };
+
+pub fn revoke(ctx: &Context) -> Result<()> {
+    let current = ctx
+        .ring_config()?
+        .delegate
+        .context("the ring has no delegate")?;
+    let payer = ctx.funded_authority()?;
+    let admin = ctx.role_signer(RingRole::Admin)?;
+    let revoke = RevokeDelegate {
+        ring: ctx.ring,
+        authority: admin.address(),
+    }
+    .instruction();
+    ctx.send_operator(
+        Operators {
+            payer: payer.as_ref(),
+            signers: &[admin.as_ref()],
+        },
+        &[revoke],
+    )?;
+    line("delegate", format_args!("{current} revoked"));
+    Ok(())
+}
 
 /// The source keeps note ownership until the delegate's signed move executes.
 pub fn run_move(ctx: &Context, args: DelegateMoveArgs) -> Result<()> {

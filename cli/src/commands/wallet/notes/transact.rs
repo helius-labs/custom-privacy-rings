@@ -23,8 +23,9 @@ use zolana_ring_client::{
     entry_shape_keyed, mint_balances, owner_record_key, rpc::DecryptedOutputKind,
     select_spend_where, shape_keyed, AnonymousMove, CoSignScope, CustomRingConfig,
     CustomRingTransfer, CustomRingTransferInput, DepositAsset, DepositRecipient, EntrySpend,
-    ListRegistry, LocalSigners, PolicySources, PublicOwnerTransfer, ReaderKey, RingDeposit,
+    ListRegistry, LocalSigners, PolicySources, PublicOwnerTransfer, Rail, ReaderKey, RingDeposit,
     RingDepositReceipt, RingError, RingMode, RingOperation, RingPayment, RingSubmission,
+    RingTransfer,
 };
 use zolana_ring_keys::{
     ring_address::RING_PAYMENT_SCHEME, ListSaltHolder, RingAddress, RingPaymentRequest,
@@ -99,7 +100,7 @@ struct Payments {
     mint: Address,
     payees: Payees,
     outputs: Option<usize>,
-    /// Only a `zolana:` address names a salt.
+    /// Only a `zolana:` payment request carries a list salt.
     list_salts: Vec<(Member, [u8; 32])>,
 }
 
@@ -233,14 +234,20 @@ pub fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
     let held = ctx.ring_keys(&sender)?;
     let recipient = ShieldedKeypair::new_ed25519()?;
     let to = match config.mode {
-        RingMode::Anonymous => {
-            Recipient::Address(Box::new(RingAddress::enrolled(&recipient, program)?))
-        }
+        RingMode::Anonymous => Recipient::Ring(Box::new(RingPaymentRequest {
+            list_salt: Some(recipient.list_salt(&program)?),
+            ..RingPaymentRequest::new(RingAddress::enrolled(&recipient, program)?)
+        })),
         RingMode::Confidential => Recipient::Shielded(recipient.shielded_address()?),
     };
-    let payments = PaymentPlan::new(&[to])
+    let mut payments = PaymentPlan::new(&[to])
         .with_amount(args.amount)
         .resolve(config.mode, program)?;
+    if config.mode == RingMode::Confidential {
+        payments
+            .list_salts
+            .push(sender_list_salt(&recipient, program)?);
+    }
     let assets = assets::resolve(ctx.rpc(), SOL_MINT)?.assets;
     let demand = payments.outflow(&sender.signing_pubkey())?.demand(ctx)?;
     let inputs = Inputs::Deposits {
@@ -578,6 +585,18 @@ impl<'a> PaymentPlan<'a> {
                     match recipient {
                         Recipient::Ring(request) => {
                             in_ring(&request.address, ring)?;
+                            if let Some(list_salt) = request.list_salt {
+                                list_salts.push((
+                                    Member::from_bytes(
+                                        request
+                                            .address
+                                            .recipient
+                                            .signing_pubkey
+                                            .owner_proof_input_hash()?,
+                                    )?,
+                                    list_salt,
+                                ));
+                            }
                             ring_payees
                                 .push(RingPayment::to_request(request, amount(request.amount)?));
                         }
@@ -622,15 +641,6 @@ impl<'a> PaymentPlan<'a> {
                             }),
                             Recipient::Address(address) => {
                                 let address = in_ring(address, ring)?;
-                                list_salts.push((
-                                    Member::from_bytes(
-                                        address
-                                            .recipient
-                                            .signing_pubkey
-                                            .owner_proof_input_hash()?,
-                                    )?,
-                                    address.list_salt,
-                                ));
                                 Ok(Payment {
                                     to: address.recipient,
                                     amount: amount(None)?,
@@ -1021,7 +1031,6 @@ impl AllowListWrite<'_> {
                 Ok(Subject {
                     member: owner_record_key(keys.pubkey().as_array())?,
                     label: (*party).to_owned(),
-                    unregistered: None,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1226,17 +1235,15 @@ impl Transfer<'_> {
                         transaction.transfer(&payment.to, self.payments.mint, payment.amount)?;
                     }
                 }
-                let (sender, sender_salt) = sender_list_salt(self.sender, ctx.ring.program_id())?;
-                let mut transfer = CustomRingTransfer::new(CustomRingTransferInput {
-                    ring: ctx.ring,
-                    sender: self.held,
-                    nullifier_key: Some(&self.sender.nullifier_key),
-                    transaction,
-                })
-                .with_list_salt(sender, sender_salt);
-                for (owner, list_salt) in &self.payments.list_salts {
-                    transfer = transfer.with_list_salt(*owner, *list_salt);
-                }
+                let mut transfer = self.with_list_salts(
+                    CustomRingTransfer::new(CustomRingTransferInput {
+                        ring: ctx.ring,
+                        sender: self.held,
+                        nullifier_key: Some(&self.sender.nullifier_key),
+                        transaction,
+                    }),
+                    ring,
+                )?;
                 if let Some(shape) = shape {
                     transfer = transfer.with_shape(shape)?;
                 }
@@ -1288,17 +1295,16 @@ impl Transfer<'_> {
                                 None,
                             )?;
                         }
-                        let (sender, sender_salt) =
-                            sender_list_salt(self.sender, ctx.ring.program_id())?;
-                        let transfer = CustomRingTransfer::new(CustomRingTransferInput {
-                            ring: ctx.ring,
-                            sender: self.held,
-                            nullifier_key: Some(&self.sender.nullifier_key),
-                            transaction,
-                        })
-                        .with_list_salt(sender, sender_salt)
-                        .spend_public(wallet);
-                        let mut transfer = self.named_wallet(ctx, transfer)?;
+                        let transfer = self.with_list_salts(
+                            CustomRingTransfer::new(CustomRingTransferInput {
+                                ring: ctx.ring,
+                                sender: self.held,
+                                nullifier_key: Some(&self.sender.nullifier_key),
+                                transaction,
+                            }),
+                            ring,
+                        )?;
+                        let mut transfer = self.named_wallet(ctx, transfer.spend_public(wallet))?;
                         for payment in payees {
                             transfer = transfer.with_payment(payment.in_asset(mint))?;
                         }
@@ -1332,7 +1338,7 @@ impl Transfer<'_> {
                             co_signer: self.cosigner,
                             tags: Some(&selected),
                         };
-                        ctx.block(select.select(ctx.ring_client()))?
+                        self.with_list_salts(ctx.block(select.select(ctx.ring_client()))?, ring)?
                     } else {
                         let mut transaction = transaction(inputs.clone(), self.payer.pubkey())?;
                         for payment in default_ring {
@@ -1343,16 +1349,17 @@ impl Transfer<'_> {
                                 None,
                             )?;
                         }
-                        let (sender, sender_salt) =
-                            sender_list_salt(self.sender, ctx.ring.program_id())?;
-                        let mut transfer = CustomRingTransfer::new(CustomRingTransferInput {
-                            ring: ctx.ring,
-                            sender: self.held,
-                            nullifier_key: Some(&self.sender.nullifier_key),
-                            transaction,
-                        })
-                        .with_list_salt(sender, sender_salt)
-                        .with_anonymous_signer(&self.sender.signing_key);
+                        let mut transfer = self
+                            .with_list_salts(
+                                CustomRingTransfer::new(CustomRingTransferInput {
+                                    ring: ctx.ring,
+                                    sender: self.held,
+                                    nullifier_key: Some(&self.sender.nullifier_key),
+                                    transaction,
+                                }),
+                                ring,
+                            )?
+                            .with_anonymous_signer(&self.sender.signing_key);
                         for payment in payees {
                             transfer = transfer.with_payment(payment.in_asset(mint))?;
                         }
@@ -1379,6 +1386,19 @@ impl Transfer<'_> {
 }
 
 impl<'a> Transfer<'a> {
+    fn with_list_salts<R: Rail>(
+        &self,
+        mut transfer: RingTransfer<R>,
+        ring: Address,
+    ) -> Result<RingTransfer<R>> {
+        let (sender, sender_salt) = sender_list_salt(self.sender, ring)?;
+        transfer = transfer.with_list_salt(sender, sender_salt);
+        for (owner, list_salt) in &self.payments.list_salts {
+            transfer = transfer.with_list_salt(*owner, *list_salt);
+        }
+        Ok(transfer)
+    }
+
     /// A wallet with no applied row takes zero-key change, a keyed change needs the row.
     fn named_wallet(
         &self,
@@ -1692,7 +1712,6 @@ mod tests {
         RingAddress {
             recipient: keypair(seed).shielded_address().unwrap(),
             ring_program_id: ring,
-            list_salt: [7; 32],
         }
     }
 
@@ -1705,26 +1724,37 @@ mod tests {
     }
 
     #[test]
-    fn a_confidential_payee_named_by_address_carries_its_list_salt() {
+    fn a_ring_address_checks_its_ring_and_a_request_carries_its_optional_list_salt() {
         let member = keypair(1);
         let address = |ring| {
             Recipient::Address(Box::new(RingAddress {
                 recipient: member.shielded_address().unwrap(),
                 ring_program_id: ring,
-                list_salt: [7; 32],
             }))
         };
         let payments = PaymentPlan::new(&[address(RING)])
             .resolve(RingMode::Confidential, RING)
             .unwrap();
-        let owner = member.signing_pubkey().owner_proof_input_hash().unwrap();
-        assert_eq!(
-            payments.list_salts,
-            [(Member::from_bytes(owner).unwrap(), [7; 32])]
-        );
+        assert!(payments.list_salts.is_empty());
         let foreign = Address::new_from_array([5; 32]);
         let refused = PaymentPlan::new(&[address(foreign)]).resolve(RingMode::Confidential, RING);
         assert!(refusal(refused).contains("the address pays ring"));
+
+        let salted = Recipient::Ring(Box::new(RingPaymentRequest {
+            list_salt: Some([7; 32]),
+            ..RingPaymentRequest::new(RingAddress {
+                recipient: member.shielded_address().unwrap(),
+                ring_program_id: RING,
+            })
+        }));
+        let anonymous = PaymentPlan::new(&[salted])
+            .resolve(RingMode::Anonymous, RING)
+            .unwrap();
+        let owner = member.signing_pubkey().owner_proof_input_hash().unwrap();
+        assert_eq!(
+            anonymous.list_salts,
+            [(Member::from_bytes(owner).unwrap(), [7; 32])]
+        );
     }
 
     #[test]
@@ -1932,8 +1962,8 @@ mod tests {
             },
             outputs: None,
         };
-        assert!(anonymous(15).fits(&deposits).is_ok());
-        let refused = refusal(anonymous(16).fits(&deposits));
+        assert!(anonymous(7).fits(&deposits).is_ok());
+        let refused = refusal(anonymous(8).fits(&deposits));
         assert!(refused.contains("no anonymous audit key"), "{refused}");
     }
 
@@ -2233,10 +2263,11 @@ mod tests {
             });
             assert!(key.is_some(), "{outputs}");
         };
-        for outputs in [2, 4, 8, 16] {
+        for outputs in [2, 4, 8] {
             within(Spendable::RingOnly, outputs, false);
         }
-        assert_eq!(Spendable::RingOnly.widest_anonymous(17), None);
+        assert_eq!(Spendable::RingOnly.widest_anonymous(9), None);
+        assert_eq!(Spendable::RingOnly.widest_anonymous(16), None);
         for outputs in [2, 4, 8] {
             within(Spendable::DefaultRingOnly, outputs, true);
         }

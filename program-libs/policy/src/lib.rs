@@ -28,8 +28,8 @@ pub use rule_table::{
     POLICY_TABLE_DOMAIN, POLICY_TABLE_FIELDS,
 };
 pub use rules::{
-    OutputSubjects, PaymentSubjects, RecordLists, RuleRefusal, TransferSubject, TransferSubjects,
-    VoucherCover,
+    InputAsset, InputAssets, OutputSubjects, PaymentSubjects, RecordLists, RuleRefusal,
+    TransferSubject, TransferSubjects, VoucherCover,
 };
 
 /// The ring id field a UTXO inside the ring carries.

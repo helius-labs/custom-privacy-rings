@@ -2,7 +2,7 @@
 use custom_ring_interface::key_catalog::{self, RingCircuit};
 
 use crate::key_catalog::RingKey;
-pub const RING_KEYS: [RingKey; 26] = [
+pub const RING_KEYS: [RingKey; 24] = [
     RingKey {
         circuit: RingCircuit::Transfer {
             outputs: 2,
@@ -13,6 +13,17 @@ pub const RING_KEYS: [RingKey; 26] = [
             wide: false,
         },
         name: "custom-ring-transfer-2-in24-w4-s4",
+    },
+    RingKey {
+        circuit: RingCircuit::Transfer {
+            outputs: 2,
+            inputs: 32,
+            withdrawals: 4,
+            owners: 9,
+            entry: false,
+            wide: false,
+        },
+        name: "custom-ring-transfer-2-in32-w4-s9",
     },
     RingKey {
         circuit: RingCircuit::Transfer {
@@ -38,17 +49,6 @@ pub const RING_KEYS: [RingKey; 26] = [
     },
     RingKey {
         circuit: RingCircuit::Transfer {
-            outputs: 16,
-            inputs: 4,
-            withdrawals: 4,
-            owners: 2,
-            entry: false,
-            wide: false,
-        },
-        name: "custom-ring-transfer-16-in4-w4-s2",
-    },
-    RingKey {
-        circuit: RingCircuit::Transfer {
             outputs: 8,
             inputs: 24,
             withdrawals: 32,
@@ -57,17 +57,6 @@ pub const RING_KEYS: [RingKey; 26] = [
             wide: true,
         },
         name: "custom-ring-transfer-wide-8-in24-w32-s13",
-    },
-    RingKey {
-        circuit: RingCircuit::Transfer {
-            outputs: 2,
-            inputs: 40,
-            withdrawals: 4,
-            owners: 9,
-            entry: false,
-            wide: true,
-        },
-        name: "custom-ring-transfer-wide-2-in40-w4-s9",
     },
     RingKey {
         circuit: RingCircuit::Transfer {
@@ -83,24 +72,13 @@ pub const RING_KEYS: [RingKey; 26] = [
     RingKey {
         circuit: RingCircuit::Transfer {
             outputs: 8,
-            inputs: 2,
-            withdrawals: 4,
-            owners: 2,
-            entry: true,
-            wide: true,
-        },
-        name: "custom-ring-transfer-entry-8-in2-w4-s2",
-    },
-    RingKey {
-        circuit: RingCircuit::Transfer {
-            outputs: 8,
-            inputs: 5,
+            inputs: 4,
             withdrawals: 4,
             owners: 4,
             entry: true,
             wide: true,
         },
-        name: "custom-ring-transfer-entry-8-in5-w4-s4",
+        name: "custom-ring-transfer-entry-8-in4-w4-s4",
     },
     RingKey {
         circuit: RingCircuit::Transfer {

@@ -7,7 +7,7 @@
 //! for a proof in flight.
 //!
 //! Invariants:
-//! 1. An update whose apply proof sets the restrictive bit retires every earlier root in the same instruction, and a proof in flight under one of them fails and proves again. The bit is set when a write clears a grant bit, sets a deny bit, masks a private list, tightens a mint setting or changes an asset limit, and the statement binds it.
+//! 1. An update whose apply proof sets the restrictive bit retires every earlier root in the same instruction, and a proof in flight under one of them fails and proves again. The bit is set when a write clears a grant bit, sets a deny bit, tightens a mint setting or changes an asset limit, and the statement binds it.
 //! 2. Any other update keeps the outgoing root for `grace_slots` and over a full history evicts the oldest kept root, so routine writes never stall. Every served root then reads each policy field no more permissive than the newest root, and rules are monotone in those fields, so a kept root admits no transfer the newest refuses.
 //! 3. Every private owner write proves the owner's row under the pinned tracking registry's root at the named revision, then raises `tracking_floor` to that revision in the same instruction. `LiveRoots::tracking` refuses a frame reading a salted list through the source under a lower revision. Without the floor an enrolled owner whose salted entry was just written names a tracking root from before its enrollment, proves its row absent and skips the salted read. Rows never leave the tree, so every root at or above the floor holds the row.
 //! 4. A revision counts up by one per update and names at most one root.

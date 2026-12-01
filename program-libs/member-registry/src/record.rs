@@ -257,9 +257,8 @@ impl RecordWriteProofInput {
     pub fn restricts(&self) -> bool {
         let RecordWrite { mask, value, .. } = self.entry;
         let old = self.old_lists;
-        // 1. A private mask always restricts.
-        if mask & ListSet::PRIVATE_LISTS.record_bits() != 0
-            || old & mask & !value & ListSet::GRANT_LISTS.record_bits() != 0
+        // 1. Clearing a grant bit or setting a deny bit restricts.
+        if old & mask & !value & ListSet::GRANT_LISTS.record_bits() != 0
             || value & !old & ListSet::DENY_LISTS.record_bits() != 0
         {
             return true;

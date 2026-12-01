@@ -718,6 +718,7 @@ pub(crate) mod tests {
             table.admit(
                 &sources,
                 &TransferSubjects {
+                    has_delegate: false,
                     sender: RecordLists::default(),
                     ring_inputs: &[],
                     outputs: &[OutputSubjects {

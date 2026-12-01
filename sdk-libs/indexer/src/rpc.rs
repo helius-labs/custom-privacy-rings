@@ -323,6 +323,6 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(MAX_RING_MEMBER_PAGE_LIMIT, widest as u64);
-        assert_eq!(MAX_RING_MEMBER_PAGE_LIMIT, 142);
+        assert_eq!(MAX_RING_MEMBER_PAGE_LIMIT, 99);
     }
 }

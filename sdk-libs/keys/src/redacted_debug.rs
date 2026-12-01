@@ -34,13 +34,13 @@ mod tests {
     struct Encrypted<'a> {
         ring: &'a str,
         list_salt: Option<[u8; 32]>,
-        ring_salt: Option<[u8; 32]>,
+        backup_salt: Option<[u8; 32]>,
         blinding: [u8; 32],
     }
 
     redacted_debug!(Encrypted<'_> {
         shown: [ring],
-        present: [list_salt, ring_salt],
+        present: [list_salt, backup_salt],
         hidden: [blinding],
     });
 
@@ -49,14 +49,14 @@ mod tests {
         let encrypted = Encrypted {
             ring: "ring",
             list_salt: Some([7; 32]),
-            ring_salt: None,
+            backup_salt: None,
             blinding: [9; 32],
         };
         let printed = format!("{encrypted:?}");
         assert!(!printed.contains(&format!("{:?}", encrypted.blinding)));
         assert_eq!(
             printed,
-            r#"Encrypted { ring: "ring", list_salt: Some("<redacted>"), ring_salt: None, blinding: "<redacted>" }"#
+            r#"Encrypted { ring: "ring", list_salt: Some("<redacted>"), backup_salt: None, blinding: "<redacted>" }"#
         );
     }
 }

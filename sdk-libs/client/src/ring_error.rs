@@ -1,6 +1,6 @@
 use crate::{
-    rpc::{EnrollmentRequestError, RecordUpdateError},
-    AnonymousError, AnonymousExitRefusal, RingIndexerError, RingIndexerRpcError,
+    rpc::RecordUpdateError, AnonymousError, AnonymousExitRefusal, RingIndexerError,
+    RingIndexerRpcError,
 };
 use custom_ring_interface::{
     key_catalog::RingCircuit, storage::StorageError, CustomRingError, PublicSlotError, RingRail,
@@ -198,8 +198,6 @@ pub enum RingError {
     DepositUnkeyed,
     #[error("a salted list reads enrolled owner {member:?} and no list salt is known")]
     ListSaltUnknown { member: [u8; 32] },
-    #[error("a salted list reads under the ring salt and no salt opens the ring list tag")]
-    RingSaltUnknown,
     #[error("no known list salt of owner {member:?} opens its tracking leaf's list tag")]
     ListSaltMismatch { member: [u8; 32] },
     #[error(
@@ -360,14 +358,6 @@ pub enum RingError {
         max = custom_ring_interface::storage_instruction::ENROLLMENT_BATCH
     )]
     EnrollmentBatchSize { writes: u64 },
-    #[error("the enrollment of {owner} takes the owner's own signature")]
-    EnrollmentSigner { owner: Address },
-    #[error("the vault manager {manager} must be a wallet key other than the enrollment writer")]
-    VaultManager { manager: Address },
-    #[error("ring rpc answered with a signature the enrollment writer {writer} did not make")]
-    WriterSignature { writer: Address },
-    #[error(transparent)]
-    EnrollmentRequest(#[from] EnrollmentRequestError),
     #[error("ring rpc failed the relay with {reason}")]
     RelayFailed { reason: String },
     #[error("the submission sends only an attempt its charged outflows were read from")]
@@ -382,8 +372,6 @@ pub enum RingError {
     ViewingKeyNotHeld { owner: Address },
     #[error("the owner of write {write_index} holds no applied tracking row")]
     WriteOwnerNotEnrolled { write_index: u8 },
-    #[error("the salt of write {write_index} opens no ring list tag the policy commits")]
-    RingSaltUncommitted { write_index: u8 },
     #[error("write {write_index} is not the list key of its owner under the salt")]
     ListKeyMismatch { write_index: u8 },
     #[error("the salted owners name other write positions than the private writes")]

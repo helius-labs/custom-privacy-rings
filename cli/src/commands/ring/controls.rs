@@ -197,7 +197,6 @@ pub fn reader(ctx: &Context, command: ReaderCommand) -> Result<()> {
     let subject = Subject {
         member: reader.record_key()?,
         label: format!("reader {reader}"),
-        unregistered: None,
     };
     let outcomes = ListUpdate {
         list_id: ListId::Reader,
@@ -252,7 +251,7 @@ pub fn delegate(ctx: &Context, command: DelegateCommand) -> Result<()> {
             let delegate = ctx.delegate_signer()?;
             let config = ctx.ring_config()?;
             if let Some(current) = config.delegate {
-                bail!("the ring's delegate {current} is permanent");
+                bail!("the ring already pins delegate {current}, revoke it first");
             }
             DualControl {
                 cosigner: ctx.config.cosigner.as_ref().map(|spec| spec.key.0),
@@ -276,6 +275,7 @@ pub fn delegate(ctx: &Context, command: DelegateCommand) -> Result<()> {
             )?;
             line("delegate", format_args!("{} set", delegate.address()));
         }
+        DelegateCommand::Revoke => crate::delegate::revoke(ctx)?,
         DelegateCommand::Show => {}
         DelegateCommand::Move(args) => return crate::delegate::run_move(ctx, *args),
     }

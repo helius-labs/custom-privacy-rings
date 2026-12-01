@@ -7,9 +7,10 @@ use async_trait::async_trait;
 use bytemuck::Zeroable;
 use custom_ring_interface::{
     storage::{Revision, StorageRegistry},
-    storage_instruction::{EnrollIxData, EnrollmentWrite},
+    storage_instruction::SubmitEnrollmentIntentRequest,
     tracking::viewing_hash,
-    ApplyRecordsIxData, CustomRingProof, RingPolicy, RingRoles, RING_POLICY, STORAGE_PROGRAM_ID,
+    ApplyRecordsIxData, EnrollmentIntent, NewEnrollmentIntent, RingPolicy, RingRoles, RING_POLICY,
+    STORAGE_PROGRAM_ID,
 };
 use solana_account::Account;
 use solana_instruction::Instruction;
@@ -20,7 +21,7 @@ use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use spr_keypair::X25519Keypair;
 use zolana_operator_custody::CustodyError;
-use zolana_ring_client::{EncryptedNullifierKey, OwnedChange, OwnerEnrollment, TrackingLeaf};
+use zolana_ring_client::{EncryptedNullifierKey, EnrollmentIntentHost, TrackingLeaf};
 use zolana_ring_indexer::rpc::{
     GetStorageApplyProofInputsRequest, GetStorageApplyProofInputsResponse,
     GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse,
@@ -111,6 +112,43 @@ impl StubChain {
         for seed in seeds {
             leaves.insert(owner(seed).pubkey().to_bytes(), prior_viewing_hash(seed));
         }
+    }
+
+    fn rotate_intent(&self, seed: u8) -> SubmitEnrollmentRequest {
+        self.rotate_intent_in(RING, seed)
+    }
+
+    fn rotate_intent_in(&self, ring: Address, seed: u8) -> SubmitEnrollmentRequest {
+        let owner_key = owner(seed).pubkey();
+        let viewing_u = X25519Keypair::from_bytes(&[seed; 32]).pubkey().u();
+        let prior_viewing_u = [seed; 32];
+        let prior_seq = [0; 8];
+        let mut intent = EnrollmentIntent::zeroed();
+        NewEnrollmentIntent {
+            owner: owner_key,
+            payer: owner_key,
+            request: SubmitEnrollmentIntentRequest::Rotate {
+                viewing_u: &viewing_u,
+                prior_viewing_u: &prior_viewing_u,
+                prior_seq: &prior_seq,
+            },
+        }
+        .write_into(&mut intent);
+        let (pda, _) = EnrollmentIntent::find_address(&REGISTRY, &owner_key);
+        self.accounts
+            .lock()
+            .unwrap()
+            .insert(pda, stored(STORAGE_PROGRAM_ID, bytemuck::bytes_of(&intent)));
+        SubmitEnrollmentRequest {
+            ring: ring.into(),
+            owner: owner_key.into(),
+        }
+    }
+
+    fn cancel_intent(&self, seed: u8) {
+        let owner_key = owner(seed).pubkey();
+        let (pda, _) = EnrollmentIntent::find_address(&REGISTRY, &owner_key);
+        self.accounts.lock().unwrap().remove(&pda);
     }
 
     fn proved(&self) -> Vec<(Address, usize)> {
@@ -217,7 +255,7 @@ impl StorageChain for StubChain {
         self.proved
             .lock()
             .unwrap()
-            .push((batch.tracking_registry, batch.writes.len()));
+            .push((batch.tracking_registry, batch.intents.len()));
         let revision = self
             .accounts
             .lock()
@@ -230,13 +268,12 @@ impl StorageChain for StubChain {
         if let Some(act) = self.during_proof.lock().unwrap().take() {
             act(self);
         }
-        let instruction = |program_id| Instruction {
-            program_id,
-            accounts: Vec::new(),
-            data: Vec::new(),
-        };
         Ok(ProvenEnrollBatch {
-            instructions: [instruction(STORAGE_PROGRAM_ID), instruction(RING)],
+            instruction: Instruction {
+                program_id: RING,
+                accounts: Vec::new(),
+                data: Vec::new(),
+            },
             revision,
         })
     }
@@ -306,34 +343,11 @@ fn owner(seed: u8) -> Keypair {
     Keypair::new_from_array([seed; 32])
 }
 
-fn enrollment(owner: &Keypair, change: OwnedChange) -> OwnerEnrollment {
-    OwnerEnrollment {
-        ring: CustomRing::new(RING),
-        tracking_registry: REGISTRY,
-        owner: owner.pubkey(),
-        change,
+fn submit_request(ring: Address, seed: u8) -> SubmitEnrollmentRequest {
+    SubmitEnrollmentRequest {
+        ring: ring.into(),
+        owner: owner(seed).pubkey().into(),
     }
-}
-
-/// A rotation needs no proof, the owner's signature alone authorizes it.
-fn rotation(seed: u8) -> SubmitEnrollmentRequest {
-    rotation_in(RING, seed)
-}
-
-fn rotation_in(ring: Address, seed: u8) -> SubmitEnrollmentRequest {
-    let viewing_u = X25519Keypair::from_bytes(&[seed; 32]).pubkey().u();
-    let owner = owner(seed);
-    let change = OwnedChange::Rotate {
-        viewing_u,
-        prior_viewing_u: [seed; 32],
-        prior_seq: [0; 8],
-    };
-    OwnerEnrollment {
-        ring: CustomRing::new(ring),
-        ..enrollment(&owner, change)
-    }
-    .sign(&owner)
-    .expect("signed")
 }
 
 /// The viewing hash the owner's leaf holds before the rotation, a field element as every leaf hash is.
@@ -359,81 +373,79 @@ fn refused(chain: &StubChain) {
 async fn a_write_the_program_would_refuse_is_never_held() {
     let chain = StubChain::new();
     let applier = applier(&chain).await;
-    let unserved = SubmitEnrollmentRequest {
-        ring: Address::new_from_array([12; 32]).into(),
-        ..rotation(3)
-    };
     assert_eq!(
-        refusal(applier.submit(unserved).await),
+        refusal(
+            applier
+                .submit(submit_request(Address::new_from_array([12; 32]), 3))
+                .await
+        ),
         EnrollmentRefusal::NotServed
     );
-    let uninitialized = SubmitEnrollmentRequest {
-        ring: UNINITIALIZED_RING.into(),
-        ..rotation(3)
-    };
     assert_eq!(
-        refusal(applier.submit(uninitialized).await),
+        refusal(applier.submit(submit_request(UNINITIALIZED_RING, 3)).await),
         EnrollmentRefusal::RingMissing
     );
-    let mut truncated = rotation(3);
-    truncated.write.0.pop();
     assert_eq!(
-        refusal(applier.submit(truncated).await),
-        EnrollmentRefusal::InvalidWrite
+        refusal(applier.submit(submit_request(RING, 3)).await),
+        EnrollmentRefusal::InvalidIntent
     );
-    let forged = SubmitEnrollmentRequest {
-        signature: rotation(4).signature,
-        ..rotation(3)
-    };
+    let owner_key = owner(3).pubkey();
+    let (pda, _) = EnrollmentIntent::find_address(&REGISTRY, &owner_key);
+    chain
+        .accounts
+        .lock()
+        .unwrap()
+        .insert(pda, stored(STORAGE_PROGRAM_ID, &[0; 10]));
     assert_eq!(
-        refusal(applier.submit(forged).await),
-        EnrollmentRefusal::InvalidWrite
+        refusal(applier.submit(submit_request(RING, 3)).await),
+        EnrollmentRefusal::InvalidIntent
     );
-    let owner = owner(5);
-    let mut ix = EnrollIxData::zeroed();
-    ix.viewing_u[31] = 9;
-    ix.nullifier_pk[31] = 1;
-    let unproven = enrollment(
-        &owner,
-        OwnedChange::Enroll {
-            ix,
-            proof: Box::new(CustomRingProof::zeroed()),
+    let _ = chain.rotate_intent(3);
+    chain
+        .accounts
+        .lock()
+        .unwrap()
+        .get_mut(&pda)
+        .expect("intent")
+        .owner = RING;
+    assert_eq!(
+        refusal(applier.submit(submit_request(RING, 3)).await),
+        EnrollmentRefusal::InvalidIntent
+    );
+    let mut wrong_owner = EnrollmentIntent::zeroed();
+    let viewing_u = X25519Keypair::from_bytes(&[3; 32]).pubkey().u();
+    NewEnrollmentIntent {
+        owner: owner(4).pubkey(),
+        payer: owner(4).pubkey(),
+        request: SubmitEnrollmentIntentRequest::Rotate {
+            viewing_u: &viewing_u,
+            prior_viewing_u: &[3; 32],
+            prior_seq: &[0; 8],
         },
-    )
-    .sign(&owner)
-    .expect("signed");
+    }
+    .write_into(&mut wrong_owner);
+    chain.accounts.lock().unwrap().insert(
+        pda,
+        stored(STORAGE_PROGRAM_ID, bytemuck::bytes_of(&wrong_owner)),
+    );
     assert_eq!(
-        refusal(applier.submit(unproven).await),
-        EnrollmentRefusal::RegisterKeyProof
+        refusal(applier.submit(submit_request(RING, 3)).await),
+        EnrollmentRefusal::InvalidIntent
     );
     applier.flush().await;
     assert!(chain.proved().is_empty());
 }
 
-/// The owner signs the enrollment text, a signature over the binary `CRING/enr` message is refused.
 #[tokio::test]
-async fn a_write_signed_over_the_binary_message_is_refused() {
+async fn a_pass_drops_a_cancelled_intent_before_proving() {
     let chain = StubChain::new();
+    chain.enrolled([3, 4]);
     let applier = applier(&chain).await;
-    let request = rotation(3);
-    let (write, _) = EnrollmentWrite::parse(&request.write.0).expect("write");
-    let entry = write.signed(&REGISTRY).expect("signed").entry_hash;
-    let binary = [
-        &b"CRING/enr"[..],
-        REGISTRY.as_ref(),
-        write.owner.as_ref(),
-        &entry,
-    ]
-    .concat();
-    let stale = SubmitEnrollmentRequest {
-        signature: owner(3).sign_message(&binary).into(),
-        ..request.clone()
-    };
-    assert_eq!(
-        refusal(applier.submit(stale).await),
-        EnrollmentRefusal::InvalidWrite
-    );
-    applier.submit(request).await.expect("held");
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
+    applier.submit(chain.rotate_intent(4)).await.expect("held");
+    chain.cancel_intent(3);
+    applier.flush().await;
+    assert_eq!(chain.proved(), [(REGISTRY, 1)]);
 }
 
 struct UnavailablePayer;
@@ -465,7 +477,7 @@ async fn a_batch_that_fails_ahead_of_its_send_keeps_its_writes_attempts_and_budg
     ] {
         let chain = StubChain::new();
         chain.enrolled([3]);
-        let mut applier = budgeted(&chain, signature_fees(2)).await;
+        let mut applier = budgeted(&chain, signature_fees(1)).await;
         let signer = applier.payer.clone();
         match fault {
             UnsentBatch::SignerUnavailable => applier.payer = Arc::new(UnavailablePayer),
@@ -473,7 +485,7 @@ async fn a_batch_that_fails_ahead_of_its_send_keeps_its_writes_attempts_and_budg
                 chain.blockhash_unavailable.store(true, Ordering::Relaxed)
             }
         }
-        applier.submit(rotation(3)).await.expect("held");
+        applier.submit(chain.rotate_intent(3)).await.expect("held");
         for _ in 0..MAX_ENROLLMENT_ATTEMPTS {
             applier.flush().await;
         }
@@ -498,7 +510,7 @@ async fn a_batch_whose_send_failed_stays_in_flight_and_its_landing_ends_it() {
     let chain = StubChain::new();
     chain.enrolled([3, 4]);
     let applier = applier(&chain).await;
-    applier.submit(rotation(3)).await.expect("held");
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
     chain.send_fails.store(true, Ordering::Relaxed);
 
     applier.flush().await;
@@ -506,7 +518,7 @@ async fn a_batch_whose_send_failed_stays_in_flight_and_its_landing_ends_it() {
     assert_eq!(chain.proofs.load(Ordering::Relaxed), 1);
 
     chain.landed(ChainOutcome::Confirmed { slot: SLOT });
-    applier.submit(rotation(4)).await.expect("held");
+    applier.submit(chain.rotate_intent(4)).await.expect("held");
     applier.flush().await;
     assert_eq!(chain.proved(), [(REGISTRY, 1), (REGISTRY, 1)]);
 }
@@ -515,8 +527,8 @@ async fn a_batch_whose_send_failed_stays_in_flight_and_its_landing_ends_it() {
 async fn a_batch_whose_send_failed_requeues_at_expiry_with_one_attempt() {
     let chain = StubChain::new();
     chain.enrolled([3]);
-    let applier = budgeted(&chain, 2 * signature_fees(2)).await;
-    applier.submit(rotation(3)).await.expect("held");
+    let applier = budgeted(&chain, 2 * signature_fees(1)).await;
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
     chain.send_fails.store(true, Ordering::Relaxed);
     applier.flush().await;
     assert!(chain.sent.lock().unwrap().is_empty());
@@ -532,7 +544,7 @@ async fn a_batch_whose_send_failed_requeues_at_expiry_with_one_attempt() {
         .as_ref()
         .expect("the requeued write is sent again");
     assert_eq!(resent.writes[0].attempts, 1);
-    assert_eq!(applier.budget.spent().total, 2 * signature_fees(2));
+    assert_eq!(applier.budget.spent().total, 2 * signature_fees(1));
 }
 
 #[tokio::test]
@@ -540,29 +552,39 @@ async fn the_budget_pays_batch_fees_and_a_spent_one_refuses_the_next_write() {
     let chain = StubChain::new();
     chain.enrolled([3, 4]);
     assert_eq!(
-        refusal(budgeted(&chain, 0).await.submit(rotation(3)).await),
+        refusal(
+            budgeted(&chain, 0)
+                .await
+                .submit(chain.rotate_intent(3))
+                .await
+        ),
         EnrollmentRefusal::Budget
     );
-    let applier = budgeted(&chain, signature_fees(2)).await;
-    applier.submit(rotation(3)).await.expect("held");
+    let applier = budgeted(&chain, signature_fees(1)).await;
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
     applier.flush().await;
     assert_eq!(chain.sent.lock().unwrap().len(), 1);
     assert_eq!(
-        refusal(applier.submit(rotation(4)).await),
+        refusal(applier.submit(chain.rotate_intent(4)).await),
         EnrollmentRefusal::Budget
     );
 }
 
 #[tokio::test]
-async fn a_batch_past_the_budget_shrinks_to_the_prefix_it_pays_for() {
+async fn a_spent_budget_holds_remaining_intents_without_counting_attempts() {
     let chain = StubChain::new();
-    chain.enrolled([3, 4]);
-    let applier = budgeted(&chain, signature_fees(2)).await;
-    applier.submit(rotation(3)).await.expect("held");
-    applier.submit(rotation(4)).await.expect("held");
+    let count = ENROLLMENT_BATCH as u8 + 1;
+    chain.enrolled(0..count);
+    let applier = budgeted(&chain, signature_fees(1)).await;
+    for seed in 0..count {
+        applier
+            .submit(chain.rotate_intent(seed))
+            .await
+            .expect("held");
+    }
 
     applier.flush().await;
-    assert_eq!(chain.proved(), [(REGISTRY, 1)]);
+    assert_eq!(chain.proved(), [(REGISTRY, ENROLLMENT_BATCH)]);
     assert_eq!(chain.sent.lock().unwrap().len(), 1);
 
     chain.landed(ChainOutcome::Confirmed { slot: SLOT });
@@ -575,7 +597,10 @@ async fn a_batch_past_the_budget_shrinks_to_the_prefix_it_pays_for() {
     let [unpaid] = state.queued.iter().collect::<Vec<_>>()[..] else {
         panic!("the write past the budget stays held");
     };
-    assert_eq!(unpaid.request, rotation(4));
+    assert_eq!(
+        unpaid.owner,
+        owner(ENROLLMENT_BATCH as u8).pubkey().to_bytes()
+    );
     assert_eq!(unpaid.attempts, 0);
 }
 
@@ -583,13 +608,23 @@ async fn a_batch_past_the_budget_shrinks_to_the_prefix_it_pays_for() {
 async fn a_full_ring_refuses_and_a_resubmission_is_held_once() {
     let chain = StubChain::new();
     let applier = applier(&chain).await;
-    applier.submit(rotation(0)).await.expect("held");
-    applier.submit(rotation(0)).await.expect("held once");
+    applier.submit(chain.rotate_intent(0)).await.expect("held");
+    applier
+        .submit(chain.rotate_intent(0))
+        .await
+        .expect("held once");
     for seed in 1..MAX_QUEUED_ENROLLMENTS as u8 {
-        applier.submit(rotation(seed)).await.expect("held");
+        applier
+            .submit(chain.rotate_intent(seed))
+            .await
+            .expect("held");
     }
     assert_eq!(
-        refusal(applier.submit(rotation(MAX_QUEUED_ENROLLMENTS as u8)).await),
+        refusal(
+            applier
+                .submit(chain.rotate_intent(MAX_QUEUED_ENROLLMENTS as u8))
+                .await
+        ),
         EnrollmentRefusal::Full
     );
 }
@@ -600,7 +635,10 @@ async fn a_pass_proves_one_batch_under_the_payer_alone_and_waits_for_its_landing
     let applier = applier(&chain).await;
     chain.enrolled(0..ENROLLMENT_BATCH as u8 + 2);
     for seed in 0..ENROLLMENT_BATCH as u8 + 2 {
-        applier.submit(rotation(seed)).await.expect("held");
+        applier
+            .submit(chain.rotate_intent(seed))
+            .await
+            .expect("held");
     }
 
     applier.flush().await;
@@ -628,7 +666,7 @@ async fn a_failed_batch_requeues_its_writes_until_their_attempts_run_out() {
     let chain = StubChain::new();
     chain.enrolled([3]);
     let applier = applier(&chain).await;
-    applier.submit(rotation(3)).await.expect("held");
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
     applier.flush().await;
     for attempt in 1..MAX_ENROLLMENT_ATTEMPTS {
         refused(&chain);
@@ -654,7 +692,7 @@ async fn a_pass_waits_out_the_grace_of_the_oldest_root() {
     });
     chain.enrolled([3]);
     let applier = applier(&chain).await;
-    applier.submit(rotation(3)).await.expect("held");
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
     applier.flush().await;
     assert!(chain.proved().is_empty());
 }
@@ -666,8 +704,8 @@ async fn a_root_moved_during_the_proof_sends_nothing() {
         chain.tracking(|registry| registry.roots[0].revision = Revision::from(1))
     }));
     chain.enrolled([3]);
-    let applier = budgeted(&chain, signature_fees(2)).await;
-    applier.submit(rotation(3)).await.expect("held");
+    let applier = budgeted(&chain, signature_fees(1)).await;
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
 
     applier.flush().await;
     assert!(chain.sent.lock().unwrap().is_empty());
@@ -689,7 +727,10 @@ async fn a_pass_drops_a_rotation_the_running_leaves_refuse() {
         .insert(owner(4).pubkey().to_bytes(), [0x44; 32]);
     let applier = applier(&chain).await;
     for seed in [3, 4, 5] {
-        applier.submit(rotation(seed)).await.expect("held");
+        applier
+            .submit(chain.rotate_intent(seed))
+            .await
+            .expect("held");
     }
     applier.flush().await;
     assert_eq!(chain.proved(), [(REGISTRY, 1)]);
@@ -699,154 +740,14 @@ async fn a_pass_drops_a_rotation_the_running_leaves_refuse() {
 mod enrollment_registration_tests;
 
 #[tokio::test]
-async fn vault_enrollment_requires_the_manager_and_charges_one_fee_on_retry() {
-    use zolana_ring_client::rpc::{
-        SignedVaultEnrollment, VaultEnrollmentBlock, VaultEnrollmentRequest,
-    };
-    use zolana_ring_client::VaultEnrollmentMessage;
-
-    let chain = StubChain::new();
-    let fee = signature_fees(2);
-    let service = budgeted(&chain, fee).await;
-    let writer = service.payer();
-    chain.policy(
-        RING,
-        RingRoles {
-            enrollment_writer: writer,
-            ..RingRoles::zeroed()
-        },
-    );
-    let program = Address::new_from_array([0x63; 32]);
-    let manager = Keypair::new();
-    let vector: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/registry/pda-enrollment.json"
-    ))
-    .unwrap();
-    let inner = hex::decode(vector["enroll"].as_str().unwrap()).unwrap();
-    let request = VaultEnrollmentRequest {
-        ring: RING.into(),
-        program: program.into(),
-        manager: manager.pubkey().into(),
-        vault: Address::find_program_address(&[b"owner"], &program)
-            .0
-            .into(),
-        payload: spr_indexer_api::Base64String(inner),
-    };
-    assert_eq!(
-        refusal(service.prepare_vault(request.clone()).await),
-        EnrollmentRefusal::NotServed
-    );
-    let mut service = service.with_vault_programs([program]);
-    let block = service.prepare_vault(request.clone()).await.unwrap();
-    let compile = |request: &VaultEnrollmentRequest, block: &VaultEnrollmentBlock| {
-        VaultEnrollmentMessage {
-            request,
-            writer,
-            registry: REGISTRY,
-        }
-        .compile(block)
-        .unwrap()
-    };
-    let unissued = VaultEnrollmentBlock {
-        blockhash: spr_indexer_api::Hash([9; 32]),
-        ..block.clone()
-    };
-    let unissued_bytes = compile(&request, &unissued).serialize();
-    assert_eq!(
-        refusal(
-            service
-                .submit_vault(SignedVaultEnrollment {
-                    enrollment: request.clone(),
-                    block: unissued,
-                    signature: manager.sign_message(&unissued_bytes).into(),
-                })
-                .await
-        ),
-        EnrollmentRefusal::InvalidWrite
-    );
-    let message = compile(&request, &block);
-    let bytes = message.serialize();
-    let mut signed = SignedVaultEnrollment {
-        enrollment: request,
-        block,
-        signature: Keypair::new().sign_message(&bytes).into(),
-    };
-    assert_eq!(
-        refusal(service.submit_vault(signed.clone()).await),
-        EnrollmentRefusal::InvalidWrite
-    );
-    assert!(chain.sent.lock().unwrap().is_empty());
-    signed.signature = manager.sign_message(&bytes).into();
-    let submitted = service.submit_vault(signed.clone()).await.unwrap();
-    service.payer = Arc::new(UnavailablePayer);
-    let vault_rotation = VaultEnrollmentRequest {
-        payload: spr_indexer_api::Base64String(
-            hex::decode(vector["rotate"].as_str().unwrap()).unwrap(),
-        ),
-        ..signed.enrollment.clone()
-    };
-    let rotation_bytes = compile(&vault_rotation, &signed.block).serialize();
-    assert_eq!(
-        refusal(
-            service
-                .submit_vault(SignedVaultEnrollment {
-                    enrollment: vault_rotation.clone(),
-                    block: signed.block.clone(),
-                    signature: manager.sign_message(&rotation_bytes).into(),
-                })
-                .await
-        ),
-        EnrollmentRefusal::InFlight
-    );
-    assert_eq!(
-        service.submit_vault(signed.clone()).await.unwrap(),
-        submitted
-    );
-    chain.landed(ChainOutcome::Confirmed { slot: SLOT });
-    service.flush().await;
-    assert_eq!(
-        refusal(
-            service
-                .submit_vault(SignedVaultEnrollment {
-                    enrollment: vault_rotation,
-                    block: signed.block.clone(),
-                    signature: manager.sign_message(&rotation_bytes).into(),
-                })
-                .await
-        ),
-        EnrollmentRefusal::Budget
-    );
-    let state = service.ring_state(RING);
-    let held = state.lock().await;
-    let expiry = signed.block.last_valid_block_height;
-    let retry = service.submit_vault(signed);
-    tokio::pin!(retry);
-    tokio::select! {
-        biased;
-        _ = &mut retry => panic!("submission completed while the ring was locked"),
-        _ = std::future::ready(()) => {}
-    }
-    chain.height.store(expiry + 1, Ordering::Relaxed);
-    drop(held);
-    assert_eq!(refusal(retry.await), EnrollmentRefusal::InvalidWrite);
-    let sent = chain.sent.lock().unwrap();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[1], sent[0]);
-    assert_eq!(sent[0].message, message);
-    assert_eq!(
-        sent[0].signatures,
-        [payer().sign_message(&bytes), manager.sign_message(&bytes)]
-    );
-    assert_eq!(submitted.0, sent[0].signatures[0]);
-    assert_eq!(service.budget.spent().total, fee);
-}
-
-#[tokio::test]
 async fn landing_error_keeps_in_flight_batch_for_retry() {
     let chain = StubChain::new();
     chain.enrolled([1]);
     let service = applier(&chain).await;
-    service.submit(rotation(1)).await.expect("queued");
+    service
+        .submit(chain.rotate_intent(1))
+        .await
+        .expect("queued");
     service.flush().await;
     assert_eq!(chain.sent.lock().unwrap().len(), 1);
 

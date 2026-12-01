@@ -94,8 +94,6 @@ mod tests {
                 RecordsMessageMismatch => -32261,
                 InvalidLimits => -32276,
                 LimitsWithoutRecord => -32277,
-                RingSaltNotCommitted => -32279,
-                UnregisteredOwnerUnmatched => -32280,
             };
             assert_eq!(refusal.code(), code);
         }
@@ -108,12 +106,10 @@ mod tests {
             let code = match refusal {
                 NotServed => -32180,
                 RingMissing => -32181,
-                InvalidWrite => -32182,
-                RegisterKeyProof => -32183,
+                InvalidIntent => -32182,
                 Full => -32184,
                 Budget => -32185,
                 RingsFull => -32186,
-                InFlight => -32187,
             };
             assert_eq!(
                 ErrorObjectOwned::from(&WriterError::Enrollment(refusal)).code(),

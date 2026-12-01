@@ -5,19 +5,18 @@
 //! prove fails verification. A private mask requires its owner's tracking row unless a mint preimage
 //! authenticates an asset key at the same write position.
 
-use arrayvec::ArrayVec;
 use bytemuck::{Pod, Zeroable};
 use solana_address::Address;
 use zolana_ring_policy::{ListSet, Member};
 
 use crate::{
     bytes::Bytes,
-    domain,
+    enrollment_intent::{EnrollmentIntent, EnrollmentIntentBody, ROTATE_PAYLOAD_LEN},
     error::CustomRingError,
     instruction::{list_and_mint_entry, write_count},
     member_registry::{RecordWrite, APPLY_BATCH},
     storage::{RegistryId, Revision, StorageError},
-    tracking::{check_viewing_key, TrackingEntry},
+    tracking::{check_viewing_key, next_viewing_seq, TrackingEntry},
     ApplyRecordsIxData, CustomRingProof, ReaderKeyBytes, RecordWriteData,
     REGISTER_KEY_CIPHERTEXT_LEN, TAGGED_X25519_KEY_LEN,
 };
@@ -34,6 +33,8 @@ pub mod tag {
     pub const INITIALIZE_TRACKING: u8 = 9;
     /// A no-op the program invokes on itself to record a `StorageEvent`.
     pub const EMIT_EVENT: u8 = 10;
+    pub const SUBMIT_ENROLLMENT_INTENT: u8 = 11;
+    pub const CANCEL_ENROLLMENT_INTENT: u8 = 12;
 }
 
 /// The byte after `tag::EMIT_EVENT`.
@@ -41,29 +42,12 @@ pub mod event_kind {
     pub const ENROLLMENTS_APPLIED: u8 = 1;
 }
 
-/// The byte after a write's owner.
 pub mod enrollment_kind {
     pub const ENROLL: u8 = 0;
     pub const ROTATE: u8 = 1;
 }
 
-/// Most writes per `ApplyEnrollments`, as many first enrollments and their signatures as one transaction holds.
-pub const ENROLLMENT_BATCH: usize = 5;
-/// The longest `EnrollmentWrite::signed` text, each base58 value at its widest.
-pub const SIGNED_MESSAGE_MAX_LEN: usize = domain::ENROLLMENT_SIGNATURE_DOMAIN.len()
-    + REGISTRY_LINE.len()
-    + BASE58_MAX_LEN
-    + ENTRY_LINE.len()
-    + BASE58_MAX_LEN
-    + ACTION_LINE.len()
-    + ENROLL_ACTION.len();
-
-const REGISTRY_LINE: &[u8] = b"\nregistry: ";
-const ENTRY_LINE: &[u8] = b"\nentry: ";
-const ACTION_LINE: &[u8] = b"\naction: ";
-const ENROLL_ACTION: &[u8; 6] = b"enroll";
-const ROTATE_ACTION: &[u8; 6] = b"rotate";
-const BASE58_MAX_LEN: usize = five8::BASE58_ENCODED_32_MAX_LEN;
+pub const ENROLLMENT_BATCH: usize = 8;
 
 /// The creator signs and becomes the authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -87,7 +71,7 @@ pub struct InitializeTrackingIxData {
     pub auditor_pubkey: [u8; TAGGED_X25519_KEY_LEN],
 }
 
-/// A first enrollment's record, verified by its `RegisterKey` proof and signed by its owner.
+/// A first enrollment's record, verified by its `RegisterKey` proof under the owner's signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct EnrollIxData {
@@ -101,7 +85,21 @@ pub struct EnrollIxData {
     pub ciphertext: [u8; REGISTER_KEY_CIPHERTEXT_LEN],
 }
 
-/// Tag 7 header, accounts `authority, tracking_registry, instructions_sysvar, storage_program`, `count` writes follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitEnrollmentIntentRequest<'a> {
+    Enroll {
+        ix: &'a EnrollIxData,
+        proof: &'a CustomRingProof,
+    },
+    Rotate {
+        viewing_u: &'a [u8; 32],
+        prior_viewing_u: &'a [u8; 32],
+        /// Little endian, the new key takes `prior_seq + 1`.
+        prior_seq: &'a [u8; 8],
+    },
+}
+
+/// Tag 7 data, accounts `authority, tracking_registry, storage_program`, followed by `count` intent and payer pairs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct ApplyEnrollmentsIxData {
@@ -113,42 +111,9 @@ pub struct ApplyEnrollmentsIxData {
     pub count: u8,
 }
 
-/// `owner || kind || body`, one owner-signed change to the tracking tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EnrollmentWrite<'a> {
-    pub owner: &'a Address,
-    pub change: EnrollmentChange<'a>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnrollmentChange<'a> {
-    /// Inserts an absent owner's row, a present owner's apply refuses.
-    Enroll {
-        ix: &'a EnrollIxData,
-        proof: &'a CustomRingProof,
-    },
-    /// Moves a present owner's viewing key from the prior key at `prior_seq`, an absent owner stays absent.
-    Rotate {
-        viewing_u: &'a [u8; 32],
-        prior_viewing_u: &'a [u8; 32],
-        /// Little endian, the new key takes `prior_seq + 1`.
-        prior_seq: &'a [u8; 8],
-    },
-}
-
-/// The chain and the signature check read the same entry hash.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedWrite {
-    pub entry_hash: [u8; 32],
-    /// The exact bytes a wallet's `signMessage` signs.
-    pub message: ArrayVec<u8, SIGNED_MESSAGE_MAX_LEN>,
-}
-
-/// Tag 7 data.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyEnrollmentsRequest<'a> {
     pub ix: &'a ApplyEnrollmentsIxData,
-    pub writes: Vec<EnrollmentWrite<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -163,13 +128,28 @@ pub struct EnrollmentsAppliedEvent {
     pub count: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnrollmentEventEntry {
+    pub owner: Address,
+    pub change: EnrollmentEventChange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnrollmentEventChange {
+    Enroll(EnrollIxData),
+    Rotate {
+        viewing_u: [u8; 32],
+        prior_viewing_u: [u8; 32],
+        /// Little endian, the new key takes `prior_seq + 1`.
+        prior_seq: [u8; 8],
+    },
+}
+
 /// `tag::EMIT_EVENT || kind || body`, trusted only as the inner instruction of a successful `ApplyEnrollments` of the storage program.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StorageEvent<'a> {
+pub struct StorageEvent {
     pub header: EnrollmentsAppliedEvent,
-    /// The batch's writes as the instruction carried them, proofs included.
-    /// The tracking leaf holds the `RegisterKey` seal as `ct_hash` alone, the auditor opens each enrolled secret from these writes.
-    pub writes: Vec<EnrollmentWrite<'a>>,
+    pub entries: Vec<EnrollmentEventEntry>,
 }
 
 /// Tag 8, accounts `payer, owner, tracking_registry, grant, system_program`.
@@ -230,35 +210,58 @@ impl EnrollIxData {
     pub const SIZE: usize = core::mem::size_of::<Self>();
 }
 
-impl<'a> EnrollmentWrite<'a> {
-    /// One write and the bytes after it.
-    pub fn parse(data: &'a [u8]) -> Result<(Self, &'a [u8]), StorageError> {
+impl<'a> SubmitEnrollmentIntentRequest<'a> {
+    pub const ENROLL_LEN: usize = 1 + EnrollIxData::SIZE + CustomRingProof::SIZE;
+    pub const ROTATE_LEN: usize = 1 + ROTATE_PAYLOAD_LEN;
+
+    pub fn parse(data: &'a [u8]) -> Result<Self, StorageError> {
         let mut bytes = Bytes::new(data, StorageError::InvalidInstructionData);
-        let owner = bytes.pod()?;
-        let change = match bytes.byte()? {
-            enrollment_kind::ENROLL => EnrollmentChange::Enroll {
+        let parsed = match bytes.byte()? {
+            enrollment_kind::ENROLL => Self::Enroll {
                 ix: bytes.pod()?,
                 proof: bytes.pod()?,
             },
-            enrollment_kind::ROTATE => EnrollmentChange::Rotate {
+            enrollment_kind::ROTATE => Self::Rotate {
                 viewing_u: bytes.array()?,
                 prior_viewing_u: bytes.array()?,
                 prior_seq: bytes.array()?,
             },
             _ => return Err(StorageError::InvalidInstructionData),
         };
-        Ok((Self { owner, change }, bytes.rest()))
+        if !bytes.rest().is_empty() {
+            return Err(StorageError::InvalidInstructionData);
+        }
+        Ok(parsed)
+    }
+
+    pub fn parse_instruction(data: &'a [u8]) -> Result<Self, StorageError> {
+        let body = data
+            .strip_prefix(&[tag::SUBMIT_ENROLLMENT_INTENT])
+            .ok_or(StorageError::InvalidInstructionData)?;
+        Self::parse(body)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut data);
+        data
+    }
+
+    pub fn encode_instruction(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(1 + self.encoded_len());
+        data.push(tag::SUBMIT_ENROLLMENT_INTENT);
+        self.encode_into(&mut data);
+        data
     }
 
     pub fn encode_into(&self, data: &mut Vec<u8>) {
-        data.extend_from_slice(self.owner.as_ref());
-        match self.change {
-            EnrollmentChange::Enroll { ix, proof } => {
+        match *self {
+            Self::Enroll { ix, proof } => {
                 data.push(enrollment_kind::ENROLL);
                 data.extend_from_slice(bytemuck::bytes_of(ix));
                 data.extend_from_slice(bytemuck::bytes_of(proof));
             }
-            EnrollmentChange::Rotate {
+            Self::Rotate {
                 viewing_u,
                 prior_viewing_u,
                 prior_seq,
@@ -271,83 +274,57 @@ impl<'a> EnrollmentWrite<'a> {
         }
     }
 
-    /// What no proof binds, a `RegisterKey` proof covers the rest of an Enroll.
+    pub const fn encoded_len(&self) -> usize {
+        match self {
+            Self::Enroll { .. } => Self::ENROLL_LEN,
+            Self::Rotate { .. } => Self::ROTATE_LEN,
+        }
+    }
+
     pub fn check(&self) -> Result<(), StorageError> {
-        match self.change {
-            EnrollmentChange::Enroll { ix, .. } => ix.check(),
-            EnrollmentChange::Rotate { viewing_u, .. } => check_viewing_key(viewing_u),
+        match *self {
+            Self::Enroll { ix, .. } => ix.check(),
+            Self::Rotate {
+                viewing_u,
+                prior_viewing_u,
+                prior_seq,
+            } => {
+                check_viewing_key(viewing_u)?;
+                check_viewing_key(prior_viewing_u)?;
+                next_viewing_seq(u64::from_le_bytes(*prior_seq))
+                    .ok_or(StorageError::InvalidInstructionData)?;
+                Ok(())
+            }
         }
     }
 
-    pub fn check_pda_owner(&self, registry_authority: &Address) -> Result<(), StorageError> {
-        if self.owner == registry_authority || self.owner.is_on_curve() {
-            return Err(StorageError::OwnerSignatureMismatch);
-        }
-        Ok(())
-    }
-
-    pub fn entry(&self) -> Result<TrackingEntry, StorageError> {
-        match self.change {
-            EnrollmentChange::Enroll { ix, .. } => TrackingEntry::from_enroll(self.owner, ix),
-            EnrollmentChange::Rotate {
+    pub fn entry(&self, owner: &Address) -> Result<TrackingEntry, StorageError> {
+        match *self {
+            Self::Enroll { ix, .. } => TrackingEntry::from_enroll(owner, ix),
+            Self::Rotate {
                 viewing_u,
                 prior_viewing_u,
                 prior_seq,
             } => TrackingEntry::from_rotation(
-                self.owner,
+                owner,
                 viewing_u,
                 prior_viewing_u,
                 u64::from_le_bytes(*prior_seq),
             ),
         }
     }
-
-    /// The entry hash the apply chains, and the text binding it to the registry so no other ring applies the signature.
-    /// Values are base58, and the owner is the signing key the entry hash also binds.
-    pub fn signed(&self, registry: &Address) -> Result<SignedWrite, StorageError> {
-        let entry_hash = self
-            .entry()?
-            .hash()
-            .map_err(|_| StorageError::HashingFailed)?;
-        let action = match self.change {
-            EnrollmentChange::Enroll { .. } => ENROLL_ACTION,
-            EnrollmentChange::Rotate { .. } => ROTATE_ACTION,
-        };
-        let (mut registry_text, mut entry_text) = ([0; BASE58_MAX_LEN], [0; BASE58_MAX_LEN]);
-        let registry_len = usize::from(five8::encode_32(registry.as_array(), &mut registry_text));
-        let entry_len = usize::from(five8::encode_32(&entry_hash, &mut entry_text));
-        let parts: [&[u8]; 7] = [
-            domain::ENROLLMENT_SIGNATURE_DOMAIN.as_bytes(),
-            REGISTRY_LINE,
-            &registry_text[..registry_len],
-            ENTRY_LINE,
-            &entry_text[..entry_len],
-            ACTION_LINE,
-            &action[..],
-        ];
-        let mut message = ArrayVec::new();
-        for part in parts {
-            message
-                .try_extend_from_slice(part)
-                .map_err(|_| StorageError::InvalidInstructionData)?;
-        }
-        Ok(SignedWrite {
-            entry_hash,
-            message,
-        })
-    }
 }
 
 impl<'a> ApplyEnrollmentsRequest<'a> {
-    /// The header and exactly `count` writes.
     pub fn parse(data: &'a [u8]) -> Result<Self, StorageError> {
-        let mut bytes = Bytes::new(data, StorageError::InvalidInstructionData);
-        let ix: &ApplyEnrollmentsIxData = bytes.pod()?;
+        let ix: &ApplyEnrollmentsIxData =
+            bytemuck::try_from_bytes(data).map_err(|_| StorageError::InvalidInstructionData)?;
         ApplyEnrollmentsIxData::check_count(ix.count)?;
-        Ok(Self {
-            ix,
-            writes: parse_writes(ix.count, bytes.rest())?,
-        })
+        Ok(Self { ix })
+    }
+
+    pub fn encode(&self) -> &[u8] {
+        bytemuck::bytes_of(self.ix)
     }
 }
 
@@ -368,19 +345,130 @@ impl ApplyEnrollmentsIxData {
     }
 }
 
-impl OwnerGrantIxData {
-    pub const SIZE: usize = core::mem::size_of::<Self>();
+impl EnrollmentEventEntry {
+    pub const ENROLL_LEN: usize = 32 + 1 + EnrollIxData::SIZE;
+    pub const ROTATE_LEN: usize = 32 + 1 + ROTATE_PAYLOAD_LEN;
+
+    pub fn from_intent(intent: &EnrollmentIntent) -> Result<Self, StorageError> {
+        let change = match intent.body().ok_or(StorageError::InvalidInstructionData)? {
+            EnrollmentIntentBody::Enroll(ix) => EnrollmentEventChange::Enroll(*ix),
+            EnrollmentIntentBody::Rotate {
+                viewing_u,
+                prior_viewing_u,
+                prior_seq,
+            } => EnrollmentEventChange::Rotate {
+                viewing_u: *viewing_u,
+                prior_viewing_u: *prior_viewing_u,
+                prior_seq: prior_seq.to_le_bytes(),
+            },
+        };
+        Ok(Self {
+            owner: intent.owner,
+            change,
+        })
+    }
+
+    pub fn parse(data: &[u8]) -> Result<(Self, &[u8]), StorageError> {
+        let mut bytes = Bytes::new(data, StorageError::InvalidInstructionData);
+        let owner = *bytes.pod::<Address>()?;
+        let change = match bytes.byte()? {
+            enrollment_kind::ENROLL => EnrollmentEventChange::Enroll(*bytes.pod::<EnrollIxData>()?),
+            enrollment_kind::ROTATE => EnrollmentEventChange::Rotate {
+                viewing_u: *bytes.array()?,
+                prior_viewing_u: *bytes.array()?,
+                prior_seq: *bytes.array()?,
+            },
+            _ => return Err(StorageError::InvalidInstructionData),
+        };
+        Ok((Self { owner, change }, bytes.rest()))
+    }
+
+    pub fn encode_into(&self, data: &mut Vec<u8>) {
+        data.extend_from_slice(self.owner.as_ref());
+        match &self.change {
+            EnrollmentEventChange::Enroll(ix) => {
+                data.push(enrollment_kind::ENROLL);
+                data.extend_from_slice(bytemuck::bytes_of(ix));
+            }
+            EnrollmentEventChange::Rotate {
+                viewing_u,
+                prior_viewing_u,
+                prior_seq,
+            } => {
+                data.push(enrollment_kind::ROTATE);
+                data.extend_from_slice(viewing_u);
+                data.extend_from_slice(prior_viewing_u);
+                data.extend_from_slice(prior_seq);
+            }
+        }
+    }
+
+    pub const fn encoded_len(&self) -> usize {
+        match self.change {
+            EnrollmentEventChange::Enroll(_) => Self::ENROLL_LEN,
+            EnrollmentEventChange::Rotate { .. } => Self::ROTATE_LEN,
+        }
+    }
+
+    pub fn tracking_entry(&self) -> Result<TrackingEntry, StorageError> {
+        match &self.change {
+            EnrollmentEventChange::Enroll(ix) => TrackingEntry::from_enroll(&self.owner, ix),
+            EnrollmentEventChange::Rotate {
+                viewing_u,
+                prior_viewing_u,
+                prior_seq,
+            } => TrackingEntry::from_rotation(
+                &self.owner,
+                viewing_u,
+                prior_viewing_u,
+                u64::from_le_bytes(*prior_seq),
+            ),
+        }
+    }
 }
 
-impl<'a> StorageEvent<'a> {
+impl StorageEvent {
     pub fn encode(&self) -> Vec<u8> {
-        let mut data = vec![tag::EMIT_EVENT, event_kind::ENROLLMENTS_APPLIED];
-        data.extend_from_slice(bytemuck::bytes_of(&self.header));
-        self.writes
+        let body_len: usize = self
+            .entries
             .iter()
-            .for_each(|write| write.encode_into(&mut data));
+            .map(EnrollmentEventEntry::encoded_len)
+            .sum();
+        let mut data =
+            Vec::with_capacity(2 + core::mem::size_of::<EnrollmentsAppliedEvent>() + body_len);
+        data.push(tag::EMIT_EVENT);
+        data.push(event_kind::ENROLLMENTS_APPLIED);
+        data.extend_from_slice(bytemuck::bytes_of(&self.header));
+        for entry in &self.entries {
+            entry.encode_into(&mut data);
+        }
         data
     }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let ([tag::EMIT_EVENT, event_kind::ENROLLMENTS_APPLIED], body) =
+            data.split_first_chunk::<2>()?
+        else {
+            return None;
+        };
+        let (header_bytes, mut rest) =
+            body.split_at_checked(core::mem::size_of::<EnrollmentsAppliedEvent>())?;
+        let header: EnrollmentsAppliedEvent =
+            bytemuck::try_pod_read_unaligned(header_bytes).ok()?;
+        ApplyEnrollmentsIxData::check_count(header.count).ok()?;
+        let count = usize::from(header.count);
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (entry, next) = EnrollmentEventEntry::parse(rest).ok()?;
+            entries.push(entry);
+            rest = next;
+        }
+        rest.is_empty().then_some(Self { header, entries })
+    }
+}
+
+impl OwnerGrantIxData {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
 }
 
 impl<I> RecordWriteClassification<'_, I>
@@ -495,22 +583,6 @@ impl RecordWriteData {
     }
 }
 
-/// Exactly `count` writes and no byte after them.
-pub fn parse_writes(count: u8, mut data: &[u8]) -> Result<Vec<EnrollmentWrite<'_>>, StorageError> {
-    let writes = (0..count)
-        .map(|_| {
-            let (write, rest) = EnrollmentWrite::parse(data)?;
-            data = rest;
-            Ok(write)
-        })
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    if data.is_empty() {
-        Ok(writes)
-    } else {
-        Err(StorageError::InvalidInstructionData)
-    }
-}
-
 pub fn storage_write_count(count: usize) -> Result<u8, StorageError> {
     write_count(count).map_err(|error| match error {
         CustomRingError::AuthorityBatchTooLarge => StorageError::BatchTooLarge,
@@ -526,10 +598,130 @@ const _: () = assert!(core::mem::align_of::<InitializeTrackingIxData>() == 1);
 const _: () = assert!(InitializeTrackingIxData::SIZE == 65);
 const _: () = assert!(core::mem::align_of::<EnrollIxData>() == 1);
 const _: () = assert!(EnrollIxData::SIZE == 192);
+const _: () = assert!(SubmitEnrollmentIntentRequest::ENROLL_LEN == 385);
+const _: () = assert!(SubmitEnrollmentIntentRequest::ROTATE_LEN == 73);
 const _: () = assert!(core::mem::align_of::<ApplyEnrollmentsIxData>() == 1);
 const _: () = assert!(ApplyEnrollmentsIxData::SIZE == 241);
 const _: () = assert!(core::mem::align_of::<EnrollmentsAppliedEvent>() == 1);
 const _: () = assert!(core::mem::size_of::<EnrollmentsAppliedEvent>() == 81);
-const _: () = assert!(SIGNED_MESSAGE_MAX_LEN == 144);
+const _: () = assert!(EnrollmentEventEntry::ENROLL_LEN == 225);
+const _: () = assert!(EnrollmentEventEntry::ROTATE_LEN == 105);
 const _: () = assert!(core::mem::align_of::<OwnerGrantIxData>() == 1);
 const _: () = assert!(OwnerGrantIxData::SIZE == 35);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enroll_data() -> EnrollIxData {
+        EnrollIxData {
+            nullifier_pk: [1; 32],
+            list_tag: [2; 32],
+            viewing_u: [3; 32],
+            eph_u: [4; 32],
+            ciphertext: [5; REGISTER_KEY_CIPHERTEXT_LEN],
+        }
+    }
+
+    #[test]
+    fn submit_enrollment_intent_round_trips_and_rejects_trailing_bytes() {
+        let ix = enroll_data();
+        let proof = CustomRingProof::zeroed();
+        let enroll = SubmitEnrollmentIntentRequest::Enroll {
+            ix: &ix,
+            proof: &proof,
+        };
+        let body = enroll.encode();
+        assert_eq!(body.len(), SubmitEnrollmentIntentRequest::ENROLL_LEN);
+        assert_eq!(SubmitEnrollmentIntentRequest::parse(&body), Ok(enroll));
+        let full = enroll.encode_instruction();
+        assert_eq!(full[0], tag::SUBMIT_ENROLLMENT_INTENT);
+        assert_eq!(
+            SubmitEnrollmentIntentRequest::parse_instruction(&full),
+            Ok(enroll)
+        );
+        let mut extended = body.clone();
+        extended.push(0);
+        assert_eq!(
+            SubmitEnrollmentIntentRequest::parse(&extended),
+            Err(StorageError::InvalidInstructionData)
+        );
+
+        let viewing_u = [6; 32];
+        let prior_viewing_u = [7; 32];
+        let prior_seq = 9u64.to_le_bytes();
+        let rotate = SubmitEnrollmentIntentRequest::Rotate {
+            viewing_u: &viewing_u,
+            prior_viewing_u: &prior_viewing_u,
+            prior_seq: &prior_seq,
+        };
+        let body = rotate.encode();
+        assert_eq!(body.len(), SubmitEnrollmentIntentRequest::ROTATE_LEN);
+        assert_eq!(SubmitEnrollmentIntentRequest::parse(&body), Ok(rotate));
+        assert_eq!(rotate.check(), Ok(()));
+
+        let overflow_seq = u64::MAX.to_le_bytes();
+        let overflow = SubmitEnrollmentIntentRequest::Rotate {
+            viewing_u: &viewing_u,
+            prior_viewing_u: &prior_viewing_u,
+            prior_seq: &overflow_seq,
+        };
+        assert_eq!(overflow.check(), Err(StorageError::InvalidInstructionData));
+    }
+
+    #[test]
+    fn apply_enrollments_request_accepts_one_through_eight_only() {
+        let mut ix = ApplyEnrollmentsIxData::zeroed();
+        ix.count = 0;
+        assert_eq!(
+            ApplyEnrollmentsRequest::parse(bytemuck::bytes_of(&ix)),
+            Err(StorageError::NoEnrollmentsNamed)
+        );
+        for count in 1..=ENROLLMENT_BATCH as u8 {
+            ix.count = count;
+            let parsed = ApplyEnrollmentsRequest::parse(bytemuck::bytes_of(&ix)).unwrap();
+            assert_eq!(parsed.ix, &ix);
+            assert_eq!(parsed.encode(), bytemuck::bytes_of(&ix));
+        }
+        ix.count = ENROLLMENT_BATCH as u8 + 1;
+        assert_eq!(
+            ApplyEnrollmentsRequest::parse(bytemuck::bytes_of(&ix)),
+            Err(StorageError::BatchTooLarge)
+        );
+        ix.count = 1;
+        let mut trailing = bytemuck::bytes_of(&ix).to_vec();
+        trailing.push(0);
+        assert_eq!(
+            ApplyEnrollmentsRequest::parse(&trailing),
+            Err(StorageError::InvalidInstructionData)
+        );
+    }
+
+    #[test]
+    fn storage_event_round_trips_eight_enrolls_without_proofs() {
+        let ix = enroll_data();
+        let entries: Vec<EnrollmentEventEntry> = (0..ENROLLMENT_BATCH)
+            .map(|index| EnrollmentEventEntry {
+                owner: Address::new_from_array([index as u8 + 1; 32]),
+                change: EnrollmentEventChange::Enroll(ix),
+            })
+            .collect();
+        let event = StorageEvent {
+            header: EnrollmentsAppliedEvent {
+                registry: Address::new_from_array([9; 32]),
+                revision: Revision::from(1),
+                new_root: [8; 32],
+                new_next_index: 9u64.to_le_bytes(),
+                count: ENROLLMENT_BATCH as u8,
+            },
+            entries,
+        };
+        let encoded = event.encode();
+        assert_eq!(
+            encoded.len(),
+            2 + core::mem::size_of::<EnrollmentsAppliedEvent>()
+                + ENROLLMENT_BATCH * EnrollmentEventEntry::ENROLL_LEN
+        );
+        assert_eq!(StorageEvent::decode(&encoded), Some(event));
+    }
+}

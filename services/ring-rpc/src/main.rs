@@ -157,8 +157,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             }
             .applier()
             .await
-            .context("loading the registered enrollment rings")?
-            .with_vault_programs(args.enrollment_vault_programs.iter().copied()),
+            .context("loading the registered enrollment rings")?,
         );
         info!("enrollment writer {}", applier.payer());
         if args.enrollment_budget_lamports == 0 {

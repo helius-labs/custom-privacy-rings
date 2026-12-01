@@ -17,6 +17,7 @@ pub const fn compute_unit_limit(tag: InstructionTag) -> u32 {
         InstructionTag::SetCoSigner => ACCOUNT_UNITS,
         InstructionTag::ClearCoSigner => ACCOUNT_UNITS,
         InstructionTag::SetDelegate => ACCOUNT_UNITS,
+        InstructionTag::RevokeDelegate => ACCOUNT_UNITS,
         InstructionTag::ApproveTransfer => ACCOUNT_UNITS,
         InstructionTag::AuthorityTransfer => PROOF_UNITS,
         InstructionTag::Initialize => 3 * ACCOUNT_UNITS + POLICY_UNITS,

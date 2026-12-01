@@ -3,6 +3,7 @@ use solana_signer::Signer;
 use spr_client::{AsyncRpc, ReservedKeys, RingTransferRequest, RingTransfers};
 use spr_transaction::instructions::transact::ConfidentialTransaction;
 use zolana_ring_keys::{RingAddress, RingPaymentRequest};
+use zolana_ring_policy::Member;
 
 use crate::{
     client::{RingClient, RingIndexerBackend},
@@ -32,7 +33,6 @@ pub struct OwnerRingTransfers<'a, R, I>(pub RingProving<'a, R, I>);
 /// Core's owner signs inside the proof, a public signer under its key is refused.
 pub struct AnonymousRingTransfers<'a, R, I> {
     pub proving: RingProving<'a, R, I>,
-    /// A payee missing here must be under the zero key, its list salt is zero.
     pub payees: &'a [RingPaymentRequest],
     /// The wallet's sender tag, core spends no ring note to find its change by.
     pub tags: &'a TransferTags,
@@ -127,16 +127,13 @@ impl<R, I> AnonymousRingTransfers<'_, R, I> {
         });
         let payee = match known {
             Some(payee) => payee.clone(),
-            None => {
-                RingAddress::check_list_salt(&payment.recipient, &[0; 32])?;
-                RingPaymentRequest::new(RingAddress {
-                    recipient: payment.recipient,
-                    ring_program_id,
-                    list_salt: [0; 32],
-                })
-            }
+            None => RingPaymentRequest::new(RingAddress {
+                recipient: payment.recipient,
+                ring_program_id,
+            }),
         };
-        self.proving
+        let mut transfer = self
+            .proving
             .transfer(&request.keys, request.transaction.clone())
             .with_anonymous_owner(OwnerSource::Authorized {
                 authorizer: &request.authorizer,
@@ -150,7 +147,13 @@ impl<R, I> AnonymousRingTransfers<'_, R, I> {
                 reply: None,
                 data: UtxoData::default(),
                 request_tag: payee.tag,
-            })
+            })?;
+        if let Some(list_salt) = payee.list_salt {
+            let member =
+                Member::from_bytes(payment.recipient.signing_pubkey.owner_proof_input_hash()?)?;
+            transfer = transfer.with_list_salt(member, list_salt);
+        }
+        Ok(transfer)
     }
 }
 

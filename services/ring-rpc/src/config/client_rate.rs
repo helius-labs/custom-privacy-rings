@@ -28,20 +28,18 @@ use solana_address::Address;
 use thiserror::Error;
 use tower::{Layer, Service};
 
-use custom_ring_interface::storage_instruction::EnrollmentWrite;
 use zolana_ring_client::rpc::{
     CoSignTransactionRequest, CreateRecordsRegistryRequest, EditCoSignListRequest,
     PrepareAuthorityTransferRequest, RefuseListApprovalRequest, RegisterEnrollmentRingRequest,
-    SetMergeSettingsRequest, SetReaderGrantRequest, SignedVaultEnrollment, SubmitEnrollmentRequest,
+    SetMergeSettingsRequest, SetReaderGrantRequest, SubmitEnrollmentRequest,
     SubmitRecordUpdateRequest, SubmitRelayRequest, CO_SIGN_TRANSACTION, CREATE_AUDITOR_KEY,
     CREATE_RECORDS_REGISTRY, EDIT_CO_SIGN_LIST, GET_AUDITED_MERGES, GET_AUDITED_UTXOS,
     GET_CO_SIGN_LISTS, GET_DECRYPTED_TRANSACTIONS, GET_DELEGATE_NOTES, GET_LIST_SALT,
     GET_PENDING_LIST_APPROVALS, GET_RECORD_UPDATE_STATUS, GET_RELAY_QUOTE, GET_RELAY_STATUS,
     GET_SPEND_COVERAGE, GET_WALLET_ACTIVITY, GET_WALLET_STATUS, HEALTH, PREPARE_AUTHORITY_TRANSFER,
-    PREPARE_RELAY, PREPARE_VAULT_ENROLLMENT, REFUSE_LIST_APPROVAL, REGISTER_ENROLLMENT_RING,
-    RELEASE_DELEGATE_SNAPSHOT, RELEASE_WALLET_SNAPSHOT, RING_STATUS, SET_MERGE_SETTINGS,
-    SET_READER_GRANT, SUBMIT_ENROLLMENT, SUBMIT_RECORD_UPDATE, SUBMIT_RELAY,
-    SUBMIT_VAULT_ENROLLMENT,
+    PREPARE_RELAY, REFUSE_LIST_APPROVAL, REGISTER_ENROLLMENT_RING, RELEASE_DELEGATE_SNAPSHOT,
+    RELEASE_WALLET_SNAPSHOT, RING_STATUS, SET_MERGE_SETTINGS, SET_READER_GRANT, SUBMIT_ENROLLMENT,
+    SUBMIT_RECORD_UPDATE, SUBMIT_RELAY,
 };
 
 use ring_cosigner::cosigner::DirectCoSign;
@@ -610,18 +608,11 @@ impl RatedCall {
                     .ok()
                     .map(|request| request.delegate.0),
             ),
-            SUBMIT_ENROLLMENT => write(params.parse::<SubmitEnrollmentRequest>().ok().and_then(
-                |request| {
-                    EnrollmentWrite::parse(&request.write.0)
-                        .ok()
-                        .map(|(write, _)| *write.owner)
-                },
-            )),
-            SUBMIT_VAULT_ENROLLMENT => write(
+            SUBMIT_ENROLLMENT => write(
                 params
-                    .parse::<SignedVaultEnrollment>()
+                    .parse::<SubmitEnrollmentRequest>()
                     .ok()
-                    .map(|request| request.enrollment.manager.0),
+                    .map(|request| request.owner.0),
             ),
             SUBMIT_RELAY => write(
                 params
@@ -635,8 +626,8 @@ impl RatedCall {
                     .ok()
                     .and_then(|request| DirectCoSign::fee_payer(&request)),
             ),
-            // The vault manager has not signed yet, the relay intent's signer sits in sealed inputs.
-            PREPARE_VAULT_ENROLLMENT | PREPARE_RELAY => write(None),
+            // Relay intent signer sits in sealed inputs.
+            PREPARE_RELAY => write(None),
             _ => Self::Unregistered,
         }
     }

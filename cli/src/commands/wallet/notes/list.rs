@@ -9,7 +9,9 @@ use zolana_ring_client::{
     OwnerListTagsRead, PolicySources, PolicyUpdate, PrivateKeyKind, SaltedOwnerCheck, SourceOwner,
     UpdatePolicy, WalletRecordUpdate,
 };
-use zolana_ring_keys::{RingAddress, RingKeyError};
+use zolana_ring_keys::{
+    ring_address::RING_PAYMENT_SCHEME, RingAddress, RingKeyError, RingPaymentRequest,
+};
 use zolana_ring_policy::{ListId, ListSet, ListWrite, ListWriteError, Member};
 
 use crate::{
@@ -31,18 +33,24 @@ pub struct MemberArgs {
     /// A mint the list screens, repeatable.
     #[arg(long = "asset", value_name = "MINT")]
     assets: Vec<Address>,
-    /// A member on a private list, its ring address or its owner key with the salt read from Ring RPC, repeatable.
-    #[arg(long = "salted-owner", value_name = "RING_ADDRESS_OR_OWNER", value_parser = parse_salted_owner)]
+    /// A member on a private list, its `zolana:` request, ring address or owner key, repeatable.
+    #[arg(long = "salted-owner", value_name = "REQUEST_OR_OWNER", value_parser = parse_salted_owner)]
     salted_owners: Vec<SaltedOwner>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaltedOwner {
+    Request(Box<RingPaymentRequest>),
     Address(Box<RingAddress>),
     Key(Address),
 }
 
 fn parse_salted_owner(text: &str) -> Result<SaltedOwner, RingKeyError> {
+    if text.starts_with(RING_PAYMENT_SCHEME) {
+        return text
+            .parse()
+            .map(|request| SaltedOwner::Request(Box::new(request)));
+    }
     match RingAddress::from_base58(text) {
         Ok(address) => Ok(SaltedOwner::Address(Box::new(address))),
         Err(refused) => text.parse().map(SaltedOwner::Key).map_err(|_| refused),
@@ -56,8 +64,6 @@ pub struct MemberList(ListId);
 pub(crate) struct Subject {
     pub member: Member,
     pub label: String,
-    /// The owner of a key under the ring salt, the writer matches it to the entry.
-    pub unregistered: Option<Address>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,48 +136,47 @@ struct ResolvedSalted {
     tags: OwnerListTags,
 }
 
+struct SubjectGroup {
+    label: String,
+    subjects: Vec<Subject>,
+}
+
 impl SubjectLookup<'_> {
-    fn resolve_salted(&self, salted: &SaltedOwner, change: ListChange) -> Result<ResolvedSalted> {
-        match salted {
-            SaltedOwner::Address(address) => {
-                ensure!(
-                    address.ring_program_id == self.ring,
-                    "a ring address of ring {} cannot name a member of ring {}",
-                    address.ring_program_id,
-                    self.ring
-                );
-                ensure!(
-                    address.list_salt != [0; 32],
-                    "a ring address with no salt has no tracking row and no private record"
-                );
-                let owner = Address::new_from_array(address.recipient.signing_pubkey.as_ed25519()?);
-                let tags = (self.read_tags)(&owner)?;
-                let ring_salt = match change {
-                    ListChange::Clear if tags.ring_list_tag != [0; 32] => {
-                        (self.read_salt)(&owner)?.ring_salt
-                    }
-                    _ => None,
-                };
-                Ok(ResolvedSalted {
-                    salts: OwnerListSalts {
-                        list_salt: Some(address.list_salt),
-                        ring_salt,
-                    },
-                    tags,
-                })
+    fn ring_owner(&self, address: &RingAddress) -> Result<Address> {
+        ensure!(
+            address.ring_program_id == self.ring,
+            "a ring address of ring {} cannot name a member of ring {}",
+            address.ring_program_id,
+            self.ring
+        );
+        Ok(Address::new_from_array(
+            address.recipient.signing_pubkey.as_ed25519()?,
+        ))
+    }
+
+    fn resolve_salted(&self, salted: &SaltedOwner) -> Result<ResolvedSalted> {
+        let (owner, explicit_salt) = match salted {
+            SaltedOwner::Request(request) => {
+                (self.ring_owner(&request.address)?, request.list_salt)
             }
-            SaltedOwner::Key(owner) => Ok(ResolvedSalted {
-                salts: (self.read_salt)(owner)?,
-                tags: (self.read_tags)(owner)?,
-            }),
-        }
+            SaltedOwner::Address(address) => (self.ring_owner(address)?, None),
+            SaltedOwner::Key(owner) => (*owner, None),
+        };
+        let tags = (self.read_tags)(&owner)?;
+        let salts = match (tags.list_tag, explicit_salt) {
+            (None, _) => OwnerListSalts::default(),
+            (Some(_), Some(list_salt)) => OwnerListSalts {
+                list_salt: Some(list_salt),
+            },
+            (Some(_), None) => (self.read_salt)(&owner)?,
+        };
+        Ok(ResolvedSalted { salts, tags })
     }
 }
 
 fn private_label(kind: PrivateKeyKind, owner: Address) -> String {
     match kind {
         PrivateKeyKind::OwnerSalted => format!("salted owner {owner}"),
-        PrivateKeyKind::RingSalted => format!("ring-salted owner {owner}"),
     }
 }
 
@@ -184,25 +189,29 @@ impl MemberArgs {
         Ok(self
             .grouped(&lookup, change)?
             .into_iter()
-            .flatten()
+            .flat_map(|group| group.subjects)
             .collect())
     }
 
     /// A private owner reads under every key a clear writes.
     pub(crate) fn show_subjects(&self, lookup: SubjectLookup<'_>) -> Result<Vec<ShowSubject>> {
-        self.grouped(&lookup, ListChange::Clear)?
+        Ok(self
+            .grouped(&lookup, ListChange::Clear)?
             .into_iter()
-            .map(|keys| {
-                let label = keys.first().context("a member with no key")?.label.clone();
-                let members = keys.iter().map(|subject| subject.member).collect();
-                Ok(ShowSubject { label, members })
+            .map(|group| ShowSubject {
+                label: group.label,
+                members: group
+                    .subjects
+                    .into_iter()
+                    .map(|subject| subject.member)
+                    .collect(),
             })
-            .collect()
+            .collect())
     }
 
     /// One group per named member, a private list reads only an owner's salted keys and a public
     /// one never does.
-    fn grouped(&self, lookup: &SubjectLookup<'_>, change: ListChange) -> Result<Vec<Vec<Subject>>> {
+    fn grouped(&self, lookup: &SubjectLookup<'_>, change: ListChange) -> Result<Vec<SubjectGroup>> {
         if !ListSet::PRIVATE_LISTS.contains(lookup.list_id) {
             ensure!(
                 self.salted_owners.is_empty(),
@@ -212,7 +221,10 @@ impl MemberArgs {
             return Ok(self
                 .public_subjects()?
                 .into_iter()
-                .map(|subject| vec![subject])
+                .map(|subject| SubjectGroup {
+                    label: subject.label.clone(),
+                    subjects: vec![subject],
+                })
                 .collect());
         }
         ensure!(
@@ -223,19 +235,23 @@ impl MemberArgs {
         self.salted_owners
             .iter()
             .map(|salted| {
-                let ResolvedSalted { salts, tags } = lookup.resolve_salted(salted, change)?;
+                let ResolvedSalted { salts, tags } = lookup.resolve_salted(salted)?;
                 let targets = match change {
                     ListChange::Set => vec![salts.write_member(&tags)?],
                     ListChange::Clear => salts.revocation_members(&tags)?,
                 };
-                Ok(targets
+                let subjects: Vec<Subject> = targets
                     .into_iter()
                     .map(|target| Subject {
                         member: target.member,
                         label: private_label(target.kind, target.owner),
-                        unregistered: target.unregistered_owner(),
                     })
-                    .collect())
+                    .collect();
+                let label = subjects.first().map_or_else(
+                    || private_label(PrivateKeyKind::OwnerSalted, tags.owner),
+                    |subject| subject.label.clone(),
+                );
+                Ok(SubjectGroup { label, subjects })
             })
             .collect()
     }
@@ -245,14 +261,12 @@ impl MemberArgs {
             Ok(Subject {
                 member: owner_record_key(tag.as_array())?,
                 label: format!("owner {tag}"),
-                unregistered: None,
             })
         });
         let assets = self.assets.iter().map(|mint| {
             Ok(Subject {
                 member: Member::asset(mint)?,
                 label: format!("asset {mint}"),
-                unregistered: None,
             })
         });
         owners.chain(assets).collect()
@@ -401,23 +415,27 @@ impl EntryArgs {
 
     fn check_salted_addresses(&self, ctx: &Context) -> Result<()> {
         for salted in &self.members.salted_owners {
-            let SaltedOwner::Address(address) = salted else {
-                continue;
+            let (address, list_salt) = match salted {
+                SaltedOwner::Request(request) => (&request.address, request.list_salt),
+                SaltedOwner::Address(address) => (address.as_ref(), None),
+                SaltedOwner::Key(_) => continue,
             };
-            ctx.zolana
-                .block_on(
-                    SaltedOwnerCheck {
-                        ring: ctx.ring,
-                        address,
-                    }
-                    .run(ctx.zolana.as_async()),
+            let check = SaltedOwnerCheck {
+                ring: ctx.ring,
+                address,
+            };
+            let resolved = match list_salt {
+                Some(list_salt) => ctx
+                    .zolana
+                    .block_on(check.run_with_salt(list_salt, ctx.zolana.as_async())),
+                None => ctx.zolana.block_on(check.run(ctx.zolana.as_async())),
+            };
+            resolved.with_context(|| {
+                format!(
+                    "the address of {} does not reach a list entry",
+                    address.to_base58()
                 )
-                .with_context(|| {
-                    format!(
-                        "the salt of {} does not reach a list entry",
-                        address.to_base58()
-                    )
-                })?;
+            })?;
         }
         Ok(())
     }
@@ -509,24 +527,18 @@ impl ListUpdate<'_> {
             },
         )?;
         let mut writes = Vec::new();
-        let mut unregistered = Vec::new();
         let mut outcomes = Vec::with_capacity(self.subjects.len());
         for (subject, read) in self.subjects.iter().zip(&reads) {
             if read.listed(list_id) == self.change.present() {
                 outcomes.push("already there");
             } else {
                 writes.push(subject.member);
-                if let Some(owner) = subject.unregistered {
-                    if !unregistered.contains(&owner) {
-                        unregistered.push(owner);
-                    }
-                }
                 outcomes.push(self.change.outcome());
             }
         }
         if !writes.is_empty() {
             let change = self.change.write(list_id)?;
-            ctx.apply_authority_update(ctx.record_update_target()?, &unregistered, |update| {
+            ctx.apply_authority_update(ctx.record_update_target()?, |update| {
                 Ok(writes
                     .into_iter()
                     .try_fold(update, |update, member| update.with_write(member, change))?)
@@ -624,14 +636,17 @@ mod tests {
     }
 
     const RING: Address = Address::new_from_array([0x11; 32]);
-    const RING_SALT: [u8; 32] = [0x2b; 32];
 
-    fn enrolled(seed: u8) -> RingAddress {
+    fn enrolled(seed: u8) -> (RingAddress, [u8; 32]) {
+        use zolana_ring_keys::ListSaltHolder;
+
         let wallet = spr_keypair::ShieldedKeypair::from_keypair(
             spr_keypair::SigningKey::from_ed25519_bytes(&[seed; 32]),
         )
         .unwrap();
-        RingAddress::enrolled(&wallet, RING).unwrap()
+        let address = RingAddress::enrolled(&wallet, RING).unwrap();
+        let list_salt = wallet.list_salt(&RING).unwrap();
+        (address, list_salt)
     }
 
     fn owner_of(address: &RingAddress) -> Address {
@@ -645,9 +660,7 @@ mod tests {
     /// The chain and the service as one owner's lookup reads them.
     struct World {
         list_tag: Option<[u8; 32]>,
-        ring_list_tag: [u8; 32],
         list_salt: Option<[u8; 32]>,
-        ring_salt: Option<[u8; 32]>,
     }
 
     impl World {
@@ -688,7 +701,6 @@ mod tests {
         fn salts(&self) -> Result<OwnerListSalts> {
             Ok(OwnerListSalts {
                 list_salt: self.list_salt,
-                ring_salt: self.ring_salt,
             })
         }
 
@@ -696,67 +708,66 @@ mod tests {
             Ok(OwnerListTags {
                 owner: *owner,
                 list_tag: self.list_tag,
-                ring_list_tag: self.ring_list_tag,
             })
         }
     }
 
-    fn both_forms(address: &RingAddress) -> [SaltedOwner; 2] {
+    fn all_forms(address: &RingAddress, list_salt: [u8; 32]) -> [SaltedOwner; 4] {
         [
             SaltedOwner::Key(owner_of(address)),
             SaltedOwner::Address(Box::new(address.clone())),
+            SaltedOwner::Request(Box::new(RingPaymentRequest::new(address.clone()))),
+            SaltedOwner::Request(Box::new(RingPaymentRequest {
+                list_salt: Some(list_salt),
+                ..RingPaymentRequest::new(address.clone())
+            })),
         ]
     }
 
     #[test]
-    fn a_private_list_writes_the_salted_key_and_refuses_a_plain_owner() {
-        let address = enrolled(7);
+    fn a_private_list_writes_the_salted_key_and_refuses_unenrolled_or_plain_owners() {
+        let (address, salt) = enrolled(7);
         let owner = owner_of(&address);
         let owner_tag = Member::owner_tag(owner.as_array()).unwrap();
         let row = World {
-            list_tag: Some(list_tag(&address.list_salt)),
-            ring_list_tag: list_tag(&RING_SALT),
-            list_salt: Some(address.list_salt),
-            ring_salt: Some(RING_SALT),
+            list_tag: Some(list_tag(&salt)),
+            list_salt: Some(salt),
         };
-        for salted in both_forms(&address) {
+        for salted in all_forms(&address, salt) {
             let added = row
                 .subjects(&salted, ListId::PrivateBlock, ListChange::Set)
                 .unwrap();
             assert_eq!(added.len(), 1);
-            assert_eq!(
-                added[0].member,
-                Member::salted(&owner_tag, &address.list_salt).unwrap()
-            );
-            assert_eq!(added[0].unregistered, None);
+            assert_eq!(added[0].member, Member::salted(&owner_tag, &salt).unwrap());
         }
-        // An owner with no row keys its entry under the ring salt and names itself to the writer.
+        // A payment request carrying its list salt writes without reading Ring RPC.
+        let with_request_salt = SaltedOwner::Request(Box::new(RingPaymentRequest {
+            list_salt: Some(salt),
+            ..RingPaymentRequest::new(address.clone())
+        }));
+        let no_rpc_salt = World {
+            list_tag: Some(list_tag(&salt)),
+            list_salt: None,
+        };
+        assert_eq!(
+            no_rpc_salt
+                .subjects(&with_request_salt, ListId::PrivateBlock, ListChange::Set)
+                .unwrap()[0]
+                .member,
+            Member::salted(&owner_tag, &salt).unwrap()
+        );
+        // An owner with no tracking row cannot be added to a private list.
         let no_row = World {
             list_tag: None,
             list_salt: None,
-            ..row
         };
-        let by_key = SaltedOwner::Key(owner);
-        let unregistered = no_row
-            .subjects(&by_key, ListId::PrivateBlock, ListChange::Set)
-            .unwrap();
-        assert_eq!(
-            unregistered[0].member,
-            Member::ring_salted(&owner_tag, &RING_SALT).unwrap()
-        );
-        assert_eq!(unregistered[0].unregistered, Some(owner));
-        // A service naming the ring salt as the owner's salt keys no entry a proof reads.
-        let mislabeled = World {
-            list_salt: Some(RING_SALT),
-            ring_salt: None,
-            ..no_row
-        };
-        assert!(mislabeled
-            .subjects(&by_key, ListId::PrivateBlock, ListChange::Set)
-            .is_err());
-
+        for salted in all_forms(&address, salt) {
+            assert!(no_row
+                .subjects(&salted, ListId::PrivateBlock, ListChange::Set)
+                .is_err());
+        }
         let by_address = SaltedOwner::Address(Box::new(address));
-        assert!(no_row
+        assert!(row
             .subjects(&by_address, ListId::Block, ListChange::Set)
             .is_err());
         let plain = MemberArgs {
@@ -778,22 +789,23 @@ mod tests {
             .args(&by_address)
             .subjects(lookup(ListId::PrivateBlock, foreign_ring), ListChange::Set)
             .is_err());
+        assert!(row
+            .args(&with_request_salt)
+            .subjects(lookup(ListId::PrivateBlock, foreign_ring), ListChange::Set)
+            .is_err());
     }
 
     #[test]
-    fn a_private_clear_writes_every_key_the_circuit_reads_or_refuses() {
-        let address = enrolled(9);
+    fn a_private_clear_and_show_require_the_matching_owner_salt_when_enrolled() {
+        let (address, salt) = enrolled(9);
         let owner = owner_of(&address);
         let owner_tag = Member::owner_tag(owner.as_array()).unwrap();
-        let expected_owner = Member::salted(&owner_tag, &address.list_salt).unwrap();
-        let expected_ring = Member::ring_salted(&owner_tag, &RING_SALT).unwrap();
+        let expected_owner = Member::salted(&owner_tag, &salt).unwrap();
         let committed = || World {
-            list_tag: Some(list_tag(&address.list_salt)),
-            ring_list_tag: list_tag(&RING_SALT),
-            list_salt: Some(address.list_salt),
-            ring_salt: Some(RING_SALT),
+            list_tag: Some(list_tag(&salt)),
+            list_salt: Some(salt),
         };
-        for salted in both_forms(&address) {
+        for salted in all_forms(&address, salt) {
             for list_id in [
                 ListId::PrivateAllow,
                 ListId::PrivateBlock,
@@ -802,110 +814,54 @@ mod tests {
                 let cleared = committed()
                     .subjects(&salted, list_id, ListChange::Clear)
                     .unwrap();
-                assert_eq!(cleared.len(), 2);
+                assert_eq!(cleared.len(), 1);
                 assert_eq!(cleared[0].member, expected_owner);
-                assert_eq!(cleared[0].unregistered, None);
-                assert_eq!(cleared[1].member, expected_ring);
-                assert_eq!(cleared[1].unregistered, Some(owner));
             }
-            // A service at an older revision, a faulty one or a hostile one yields no one-key clear.
-            for ring_salt in [None, Some([0x1d; 32]), Some(address.list_salt)] {
-                let withheld = World {
-                    ring_salt,
-                    ..committed()
-                };
-                assert!(withheld
-                    .subjects(&salted, ListId::PrivateBlock, ListChange::Clear)
-                    .is_err());
-                assert!(withheld.show(&salted).is_err());
-            }
-            let zero_tag = World {
-                ring_list_tag: [0; 32],
-                ..committed()
-            };
-            let cleared = zero_tag
-                .subjects(&salted, ListId::PrivateBlock, ListChange::Clear)
-                .unwrap();
-            assert_eq!(cleared.len(), 1);
-            assert_eq!(cleared[0].member, expected_owner);
-            assert_eq!(cleared[0].unregistered, None);
-        }
-        let no_owner_salt = World {
-            list_salt: None,
-            ..committed()
-        };
-        assert!(no_owner_salt
-            .subjects(
-                &SaltedOwner::Key(owner),
-                ListId::PrivateBlock,
-                ListChange::Clear
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn show_detects_an_enrolled_owner_listed_only_under_ring_salted() {
-        let address = enrolled(10);
-        let owner = owner_of(&address);
-        let owner_tag = Member::owner_tag(owner.as_array()).unwrap();
-        let expected_owner = Member::salted(&owner_tag, &address.list_salt).unwrap();
-        let expected_ring = Member::ring_salted(&owner_tag, &RING_SALT).unwrap();
-        let world = World {
-            list_tag: Some(list_tag(&address.list_salt)),
-            ring_list_tag: list_tag(&RING_SALT),
-            list_salt: Some(address.list_salt),
-            ring_salt: Some(RING_SALT),
-        };
-
-        for salted in both_forms(&address) {
-            let subjects = world.show(&salted).unwrap();
+            let shown = committed().show(&salted).unwrap();
             assert_eq!(
-                subjects,
+                shown,
                 vec![ShowSubject {
                     label: format!("salted owner {owner}"),
-                    members: vec![expected_owner, expected_ring],
+                    members: vec![expected_owner],
                 }]
             );
-
-            let ring_only_listed = aggregate_show_rows(
-                &subjects,
-                &[
-                    KeyRead {
-                        listed: false,
-                        record_present: false,
-                    },
-                    KeyRead {
-                        listed: true,
-                        record_present: true,
-                    },
-                ],
+            let listed = aggregate_show_rows(
+                &shown,
+                &[KeyRead {
+                    listed: true,
+                    record_present: true,
+                }],
             )
             .unwrap();
             assert_eq!(
-                ring_only_listed,
+                listed,
                 vec![ShowRow {
                     label: format!("salted owner {owner}"),
                     listed: true,
                     record_present: true,
                 }]
             );
-
-            let neither_listed = aggregate_show_rows(
-                &subjects,
-                &[
-                    KeyRead {
-                        listed: false,
-                        record_present: false,
-                    },
-                    KeyRead {
-                        listed: false,
-                        record_present: false,
-                    },
-                ],
-            )
-            .unwrap();
+        }
+        // Without a tracking row, clear writes no key and show reports absent.
+        let unenrolled = World {
+            list_tag: None,
+            list_salt: None,
+        };
+        for salted in all_forms(&address, salt) {
+            assert!(unenrolled
+                .subjects(&salted, ListId::PrivateBlock, ListChange::Clear)
+                .unwrap()
+                .is_empty());
+            let shown = unenrolled.show(&salted).unwrap();
             assert_eq!(
-                neither_listed,
+                shown,
+                vec![ShowSubject {
+                    label: format!("salted owner {owner}"),
+                    members: Vec::new(),
+                }]
+            );
+            assert_eq!(
+                aggregate_show_rows(&shown, &[]).unwrap(),
                 vec![ShowRow {
                     label: format!("salted owner {owner}"),
                     listed: false,
@@ -913,14 +869,56 @@ mod tests {
                 }]
             );
         }
+        // A missing or mismatched salt fails clear and show for an enrolled owner.
+        for bad_salt in [None, Some([0x1d; 32])] {
+            let bad = World {
+                list_salt: bad_salt,
+                ..committed()
+            };
+            for salted in [
+                SaltedOwner::Key(owner),
+                SaltedOwner::Address(Box::new(address.clone())),
+            ] {
+                assert!(bad
+                    .subjects(&salted, ListId::PrivateBlock, ListChange::Clear)
+                    .is_err());
+                assert!(bad.show(&salted).is_err());
+            }
+        }
+        let wrong_request = SaltedOwner::Request(Box::new(RingPaymentRequest {
+            list_salt: Some([0x1d; 32]),
+            ..RingPaymentRequest::new(address.clone())
+        }));
+        assert!(committed()
+            .subjects(&wrong_request, ListId::PrivateBlock, ListChange::Clear)
+            .is_err());
+        assert!(committed().show(&wrong_request).is_err());
+    }
+
+    #[test]
+    fn salted_owner_parses_request_address_or_key() {
+        let (address, salt) = enrolled(11);
+        let owner = owner_of(&address);
+        let request = RingPaymentRequest {
+            list_salt: Some(salt),
+            ..RingPaymentRequest::new(address.clone())
+        };
+        assert_eq!(
+            parse_salted_owner(&request.to_string()),
+            Ok(SaltedOwner::Request(Box::new(request)))
+        );
+        assert_eq!(
+            parse_salted_owner(&address.to_base58()),
+            Ok(SaltedOwner::Address(Box::new(address)))
+        );
+        assert_eq!(
+            parse_salted_owner(&owner.to_string()),
+            Ok(SaltedOwner::Key(owner))
+        );
     }
 
     fn subject(member: Member, label: String) -> Subject {
-        Subject {
-            member,
-            label,
-            unregistered: None,
-        }
+        Subject { member, label }
     }
 
     #[test]

@@ -109,15 +109,20 @@ impl Context {
             .context("the ring has no config, run `zolana-ring init` first")
     }
 
+    pub(crate) fn fee_payer_or_sender(&self) -> Result<&Keypair> {
+        cached(&self.fee_payer, || match &self.fee_payer_keypair {
+            Some(path) => file::read_keypair(&self.expanded_path(path)?),
+            None => self.sender(),
+        })
+    }
+
     /// An anonymous ring's member operations take `--fee-payer-keypair`, apart from the hidden owner.
     pub(crate) fn member_payer(&self, mode: RingMode, owner: Address) -> Result<&Keypair> {
-        let payer = cached(&self.fee_payer, || match &self.fee_payer_keypair {
-            Some(path) => file::read_keypair(&self.expanded_path(path)?),
-            None if mode == RingMode::Anonymous => {
-                bail!("an anonymous ring requires --fee-payer-keypair")
-            }
-            None => self.sender(),
-        })?;
+        ensure!(
+            mode != RingMode::Anonymous || self.fee_payer_keypair.is_some(),
+            "an anonymous ring requires --fee-payer-keypair"
+        );
+        let payer = self.fee_payer_or_sender()?;
         ensure!(
             mode != RingMode::Anonymous || payer.pubkey() != owner,
             "the fee payer {owner} is the hidden owner, paying would publish it"
@@ -258,6 +263,18 @@ impl Context {
     }
 
     fn compute_units(&self, instruction: &Instruction) -> u32 {
+        if instruction.program_id == custom_ring_interface::STORAGE_PROGRAM_ID
+            && matches!(
+                instruction.data.as_slice(),
+                [
+                    custom_ring_interface::storage_instruction::tag::SUBMIT_ENROLLMENT_INTENT,
+                    custom_ring_interface::storage_instruction::enrollment_kind::ENROLL,
+                    ..
+                ]
+            )
+        {
+            return zolana_ring_client::PROOF_UNITS;
+        }
         instruction
             .data
             .first()
@@ -397,5 +414,48 @@ pub(crate) mod tests {
                 .to_string();
             assert!(!error.contains("secret"), "{error}");
         }
+    }
+
+    #[test]
+    fn compute_units_budgets_enroll_intent_proofs_and_revoke_delegate() {
+        let ctx = open_with_urls(
+            "http://127.0.0.1:8899",
+            "http://127.0.0.1:8786",
+            "http://127.0.0.1:3001",
+        )
+        .unwrap();
+        let enroll_intent = Instruction {
+            program_id: custom_ring_interface::STORAGE_PROGRAM_ID,
+            accounts: Vec::new(),
+            data: vec![
+                custom_ring_interface::storage_instruction::tag::SUBMIT_ENROLLMENT_INTENT,
+                custom_ring_interface::storage_instruction::enrollment_kind::ENROLL,
+            ],
+        };
+        let rotate_intent = Instruction {
+            program_id: custom_ring_interface::STORAGE_PROGRAM_ID,
+            accounts: Vec::new(),
+            data: vec![
+                custom_ring_interface::storage_instruction::tag::SUBMIT_ENROLLMENT_INTENT,
+                custom_ring_interface::storage_instruction::enrollment_kind::ROTATE,
+            ],
+        };
+        let revoke = zolana_ring_client::RevokeDelegate {
+            ring: ctx.ring,
+            authority: Address::default(),
+        }
+        .instruction();
+        assert_eq!(
+            ctx.compute_units(&enroll_intent),
+            zolana_ring_client::PROOF_UNITS
+        );
+        assert_eq!(
+            ctx.compute_units(&rotate_intent),
+            ComputeBudgetConfig::for_instruction_count(1).cu_limit
+        );
+        assert_eq!(
+            ctx.compute_units(&revoke),
+            compute_unit_limit(InstructionTag::RevokeDelegate)
+        );
     }
 }

@@ -36,6 +36,8 @@ pub mod cosign;
 pub mod disclosure;
 #[path = "proof/domain.rs"]
 pub mod domain;
+#[path = "accounts/enrollment_intent.rs"]
+pub mod enrollment_intent;
 pub mod error;
 #[path = "instructions/instruction.rs"]
 pub mod instruction;
@@ -49,10 +51,6 @@ pub mod merge;
 pub mod output;
 #[path = "accounts/owner_grant.rs"]
 pub mod owner_grant;
-#[path = "proof/owner_signature.rs"]
-pub mod owner_signature;
-#[path = "instructions/pda_enrollment.rs"]
-pub mod pda_enrollment;
 #[path = "proof/ring_keys.rs"]
 pub mod ring_keys;
 #[path = "codec/spp.rs"]
@@ -69,6 +67,7 @@ pub mod storage_instruction;
 pub mod stream;
 #[path = "accounts/tracking.rs"]
 pub mod tracking;
+pub use enrollment_intent::{EnrollmentIntent, EnrollmentIntentBody, NewEnrollmentIntent};
 pub use owner_grant::OwnerGrant;
 #[path = "instructions/transact.rs"]
 pub mod transact;

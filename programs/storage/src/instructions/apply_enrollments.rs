@@ -1,37 +1,25 @@
-//! Applies a batch of owner-signed writes to a ring's tracking tree.
-//!
-//! A PDA can authorize one write through CPI.
-//!
-//! Guarantees:
-//! 1. Each insertion requires owner consent and a verified `RegisterKey` seal.
-//! 2. The new root and next index follow from the current ones by exactly the batch's entries in write order, and the next index stays within `TRACKING_CAPACITY`.
-//! 3. The outgoing root keeps its full grace. An apply that would evict an unexpired root refuses.
-//! 4. An `EnrollmentsApplied` event carrying every write follows only a verified proof.
-//!
-//! Relies on:
-//! 1. `ApplyEnrollmentsCircuit` keeps the tree sorted, inserts only proven entries of absent owners and moves only the viewing hash of a present owner.
-//! 2. The ring signs as authority only for its `EnrollmentWriter` and pins the registry by address.
-//! 3. The runtime refuses a transaction whose precompile signature fails.
-
 use custom_ring_interface::{
     chain_link,
     key_catalog::RingCircuit,
     storage::StorageError,
     storage_instruction::{
-        ApplyEnrollmentsRequest, EnrollmentChange, EnrollmentsAppliedEvent, StorageEvent,
+        ApplyEnrollmentsRequest, EnrollmentEventEntry, EnrollmentsAppliedEvent, StorageEvent,
+        ENROLLMENT_BATCH,
     },
     tracking::{tracking_chain_start, TrackingRootUpdate},
-    verifying_key, ApplyEnrollmentsStatement, RegisterKeyCheck, RingProof,
+    verifying_key, ApplyEnrollmentsStatement, RingProof,
 };
 use pinocchio::{
-    error::ProgramError,
     sysvars::{clock::Clock, Sysvar},
     AccountView, Address, ProgramResult,
 };
 
 use crate::{
     emit_event,
-    loader::{check_signer, check_storage_program, load_tracking_registry_mut, EnrollmentOwners},
+    loader::{
+        check_signer, check_storage_program, close_into, load_enrollment_intent,
+        load_tracking_registry_mut, EnrollmentIntentPda,
+    },
 };
 
 pub fn process_apply_enrollments_ix(
@@ -41,85 +29,107 @@ pub fn process_apply_enrollments_ix(
 ) -> ProgramResult {
     let request = ApplyEnrollmentsRequest::parse(data)?;
     let ix = request.ix;
-    let [authority_account, registry_account, owner_authorization, program_account, ..] = accounts
-    else {
+    let count = usize::from(ix.count);
+    let [authority_account, registry_account, program_account, remaining @ ..] = accounts else {
         return Err(StorageError::MissingAccounts.into());
     };
-    // 1. Only the registry's authority writes, the ring signs as it for its `EnrollmentWriter` alone.
+    if remaining.len() < 2 * count {
+        return Err(StorageError::MissingAccounts.into());
+    }
+    if remaining.len() > 2 * count {
+        return Err(StorageError::InvalidInstructionData.into());
+    }
     check_signer(authority_account)?;
     check_storage_program(program_id, program_account)?;
     let registry_address = *registry_account.address();
-    let mut registry = load_tracking_registry_mut(program_id, registry_account)?;
-    if authority_account.address() != &registry.authority {
-        return Err(StorageError::Unauthorized.into());
-    }
-    let owners = EnrollmentOwners {
-        account: owner_authorization,
-        registry: &registry_address,
-        authority: &registry.authority,
+    let (old_root, old_next_index, new_revision) = {
+        let mut registry = load_tracking_registry_mut(program_id, registry_account)?;
+        if authority_account.address() != &registry.authority {
+            return Err(StorageError::Unauthorized.into());
+        }
+        let old_root = registry.roots[0].hash;
+        let old_next_index = registry.next_index();
+        registry.update(TrackingRootUpdate {
+            revision: ix.revision,
+            slot: Clock::get()?.slot,
+            new_root: ix.new_root,
+            new_next_index: ix.new_next_index(),
+        })?;
+        (old_root, old_next_index, registry.newest().revision)
     };
     let chain_start = tracking_chain_start(&registry_address, ix.revision)?;
-    let chain_end = owners.authorize(request.writes.len(), |authorization| {
-        request.writes.iter().enumerate().try_fold(
-            chain_start,
-            |chain, (index, write)| -> Result<[u8; 32], ProgramError> {
-                write.check()?;
-                let entry_hash = authorization.entry_hash(index, write)?;
-                if let EnrollmentChange::Enroll { ix: record, proof } = write.change {
-                    RegisterKeyCheck {
-                        ring_id: &registry.ring_id,
-                        auditor_pubkey: &registry.auditor_pubkey,
-                        owner: write.owner,
-                        ix: record,
-                        proof,
-                    }
-                    .verify()?;
-                }
-                Ok(chain_link(&chain, &entry_hash).map_err(|_| StorageError::HashingFailed)?)
-            },
-        )
-    })?;
-    // 3. The statement's old values come from the account, and a stale revision fails ahead of the proof.
-    let count = u64::from(ix.count);
-    let (old_root, old_next_index) = (registry.roots[0].hash, registry.next_index());
-    registry.update(TrackingRootUpdate {
-        revision: ix.revision,
-        slot: Clock::get()?.slot,
-        new_root: ix.new_root,
-        new_next_index: ix.new_next_index(),
-    })?;
-    // 4. A failed proof reverts the root.
+    let mut chain = chain_start;
+    let mut entries = Vec::with_capacity(count);
+    let mut seen_intents = [Address::default(); ENROLLMENT_BATCH];
+    let mut pairs = &*remaining;
+    let mut index = 0;
+    while let [intent_account, payer_account, rest @ ..] = pairs {
+        pairs = rest;
+        let intent_address = *intent_account.address();
+        if seen_intents[..index].contains(&intent_address) {
+            return Err(StorageError::InvalidInstructionData.into());
+        }
+        seen_intents[index] = intent_address;
+        index += 1;
+        if !intent_account.is_writable() || !payer_account.is_writable() {
+            return Err(StorageError::InvalidInstructionData.into());
+        }
+        if intent_address == *payer_account.address()
+            || payer_account.address() == &registry_address
+        {
+            return Err(StorageError::InvalidInstructionData.into());
+        }
+        let intent = load_enrollment_intent(program_id, intent_account)?;
+        EnrollmentIntentPda {
+            program_id,
+            registry: &registry_address,
+            owner: &intent.owner,
+        }
+        .check(intent_account)?;
+        if payer_account.address() != &intent.payer {
+            return Err(StorageError::Unauthorized.into());
+        }
+        let entry_hash = intent
+            .tracking_entry()?
+            .hash()
+            .map_err(|_| StorageError::HashingFailed)?;
+        chain = chain_link(&chain, &entry_hash).map_err(|_| StorageError::HashingFailed)?;
+        entries.push(EnrollmentEventEntry::from_intent(&intent)?);
+    }
+    let count_u64 = u64::from(ix.count);
     let statement = ApplyEnrollmentsStatement {
         old_root,
         new_root: ix.new_root,
         old_next_index,
         new_next_index: ix.new_next_index(),
         chain_start,
-        chain_end,
-        count,
+        chain_end: chain,
+        count: count_u64,
     };
     RingProof {
         proof: &ix.proof,
         statement: statement.hash().map_err(|_| StorageError::HashingFailed)?,
-        key: RingCircuit::apply_enrollments(count)
+        key: RingCircuit::apply_enrollments(count_u64)
             .and_then(verifying_key)
             .ok_or(StorageError::UnsupportedBatch)?,
     }
     .verify()
     .map_err(|_| StorageError::ProofVerificationFailed)?;
-    // 5. The event repeats the checked writes, the tree and every sealed secret rebuild from events alone.
+    let mut pairs = remaining;
+    while let [intent_account, payer_account, rest @ ..] = pairs {
+        close_into(
+            intent_account,
+            payer_account,
+            StorageError::InvalidInstructionData,
+        )?;
+        pairs = rest;
+    }
     let header = EnrollmentsAppliedEvent {
         registry: registry_address,
-        revision: registry.newest().revision,
+        revision: new_revision,
         new_root: ix.new_root,
         new_next_index: ix.new_next_index,
         count: ix.count,
     };
-    emit_event(
-        program_id,
-        &StorageEvent {
-            header,
-            writes: request.writes,
-        },
-    )
+    emit_event(program_id, &StorageEvent { header, entries })
 }

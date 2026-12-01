@@ -1,4 +1,4 @@
-//! Sets the ring's permanent delegate, once.
+//! Sets or revokes the ring's delegate.
 //!
 //! SPP's authority rail moves notes with no owner signature. `RingConfig` opens it at creation on a pool with
 //! permissionless activation, and governance opens it per ring on any other pool.
@@ -8,7 +8,7 @@
 //! The instruction guarantees:
 //!
 //! 1. The admin and the delegate both sign, a mistyped address cannot enable the rail.
-//! 2. No instruction replaces or clears a set delegate.
+//! 2. `SetDelegate` refuses while a delegate is active, and `RevokeDelegate` clears it under admin signature.
 //! 3. The delegate stays apart from every role, and `RingPolicy::rotate_role` keeps the split.
 
 use custom_ring_interface::{CustomRingError, RingRole};
@@ -29,7 +29,6 @@ pub fn process_set_delegate_ix(
     let ring = iter.next_mut("ring")?;
     let delegate = iter.next_signer("delegate")?;
 
-    // 1. The delegate is permanent for the instructions of the deployed binary.
     let mut ring = RoleHolder {
         program_id,
         role: RingRole::Admin,
@@ -42,5 +41,29 @@ pub fn process_set_delegate_ix(
     // 2. The delegate holds no role, and the tracking rows every ring holds serve its proof the victim's key.
     ring.roles.check(Some(delegate.address()))?;
     ring.delegate = *delegate.address();
+    Ok(())
+}
+
+#[inline(never)]
+pub fn process_revoke_delegate_ix(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
+    no_data(data)?;
+    let mut iter = AccountIterator::new(accounts);
+    let admin = iter.next_signer("admin")?;
+    let ring = iter.next_mut("ring")?;
+
+    let mut ring = RoleHolder {
+        program_id,
+        role: RingRole::Admin,
+        signer: admin,
+    }
+    .load_mut(ring)?;
+    if ring.delegate().is_none() {
+        return Err(CustomRingError::DelegateDisabled.into());
+    }
+    ring.delegate = Address::default();
     Ok(())
 }

@@ -481,6 +481,7 @@ impl UpgradeAuthorityCheck<'_> {
         {
             return Err(unauthorized.into());
         }
+        // Initialize requires a live upgrade authority before binary freeze.
         let Some(UpgradeableLoaderState::ProgramData {
             upgrade_authority_address: Some(upgrade_authority),
             ..

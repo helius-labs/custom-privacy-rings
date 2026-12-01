@@ -76,13 +76,20 @@ pub struct ClearCoSigner {
     pub rent_recipient: Address,
 }
 
-/// The admin and the delegate sign, the delegate is permanent.
+/// The admin and the delegate sign.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetDelegate {
     pub ring: CustomRing,
     pub authority: Address,
     pub delegate: Address,
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevokeDelegate {
+    pub ring: CustomRing,
+    pub authority: Address,
 }
 
 /// The program loads every registry a salted list of the proposed account reads, matched by address.
@@ -105,8 +112,6 @@ pub enum PolicyUpdate<'a> {
         list_id: ListId,
         source: SourceOwner,
     },
-    /// `list_tag` of the ring salt, zero commits none.
-    RingListTag([u8; 32]),
     /// Own lists read the new records from the next transfer on.
     Records(Address),
 }
@@ -225,6 +230,15 @@ impl SetDelegate {
     }
 }
 
+impl RevokeDelegate {
+    pub fn instruction(self) -> Instruction {
+        self.ring.ix(
+            self.ring.ring_write_metas(self.authority),
+            vec![tag::REVOKE_DELEGATE],
+        )
+    }
+}
+
 impl UpdatePolicy<'_> {
     pub fn instruction(self) -> Result<Instruction, RingError> {
         let ring = self.ring;
@@ -244,7 +258,6 @@ impl UpdatePolicy<'_> {
                     source: u8::from(matches!(source, SourceOwner::Curator(_))),
                 })
             }
-            PolicyUpdate::RingListTag(tag) => UpdatePolicyIxData::RingListTag(tag),
             PolicyUpdate::Records(records) => {
                 accounts.push(AccountMeta::new_readonly(records, false));
                 UpdatePolicyIxData::Records

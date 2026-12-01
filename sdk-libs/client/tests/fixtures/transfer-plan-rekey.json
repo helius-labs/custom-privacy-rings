@@ -9,7 +9,7 @@
     "readPools": {
       "own": 0,
       "curator": 0,
-      "tracking": 13
+      "tracking": 17
     },
     "sealed": {
       "outputs": 8,
@@ -39,7 +39,7 @@
     "readPools": {
       "own": 0,
       "curator": 0,
-      "tracking": 7
+      "tracking": 11
     },
     "sealed": {
       "outputs": 2,
@@ -69,7 +69,7 @@
     "readPools": {
       "own": 0,
       "curator": 0,
-      "tracking": 7
+      "tracking": 11
     },
     "sealed": {
       "outputs": 2,

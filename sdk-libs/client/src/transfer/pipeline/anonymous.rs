@@ -18,6 +18,7 @@ use spr_transaction::{
     Mint, WalletUtxo,
 };
 use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest};
+use zolana_ring_policy::Member;
 use zolana_ring_transaction::{AnonymousPlan, ClassifiedInput, RingDelivery, SenderMemo};
 
 use super::{
@@ -31,7 +32,6 @@ use super::{
 };
 use crate::{
     client::{RingClient, RingIndexerBackend},
-    rpc::SubjectListSalt,
     viewing_history::TransferTags,
     AnonymousExitDestination, CustomRing, CustomRingConfig, RingError,
 };
@@ -57,6 +57,7 @@ pub struct RingPayment {
     pub data: UtxoData,
     /// The tag of the request it pays, the recipient's bootstrap tag without one.
     pub request_tag: Option<ViewTag>,
+    pub list_salt: Option<[u8; 32]>,
 }
 
 /// What a paid UTXO commits beside its amount, the recipient's body carries it.
@@ -134,6 +135,7 @@ impl RingPayment {
             reply: None,
             data: UtxoData::default(),
             request_tag: None,
+            list_salt: None,
         }
     }
 
@@ -149,6 +151,12 @@ impl RingPayment {
         self
     }
 
+    #[must_use = "use the updated payment"]
+    pub fn with_list_salt(mut self, list_salt: [u8; 32]) -> Self {
+        self.list_salt = Some(list_salt);
+        self
+    }
+
     /// The request's amount when it names one.
     pub fn to_request(request: &RingPaymentRequest, amount: u64) -> Self {
         Self {
@@ -157,6 +165,7 @@ impl RingPayment {
             data: UtxoData::default(),
             reply: None,
             request_tag: request.tag,
+            list_salt: request.list_salt,
         }
     }
 
@@ -415,8 +424,21 @@ impl<'a> AnonymousMove<'a> {
         };
         self.payments
             .iter()
-            .try_fold(transfer, |transfer, payment| {
-                transfer.with_payment(payment.in_asset(self.asset))
+            .try_fold(transfer, |transfer, payment| -> Result<_, RingError> {
+                let transfer = transfer.with_payment(payment.in_asset(self.asset))?;
+                match payment.list_salt {
+                    Some(list_salt) => {
+                        let member = Member::from_bytes(
+                            payment
+                                .to
+                                .recipient
+                                .signing_pubkey
+                                .owner_proof_input_hash()?,
+                        )?;
+                        Ok(transfer.with_list_salt(member, list_salt))
+                    }
+                    None => Ok(transfer),
+                }
             })?
             .with_shape(shape)
     }
@@ -588,24 +610,6 @@ fn check_payment_ring(payment: &AnonymousPayment, ring: CustomRing) -> Result<()
             ring: ring.program_id(),
         })
     }
-}
-
-pub(super) fn payment_salts(
-    payments: &[AnonymousPayment],
-) -> Result<Vec<SubjectListSalt>, RingError> {
-    payments
-        .iter()
-        .map(|payment| {
-            Ok(SubjectListSalt {
-                member: payment
-                    .to
-                    .recipient
-                    .signing_pubkey
-                    .owner_proof_input_hash()?,
-                list_salt: payment.to.list_salt,
-            })
-        })
-        .collect()
 }
 
 pub(super) struct TaggedPayments<'a> {

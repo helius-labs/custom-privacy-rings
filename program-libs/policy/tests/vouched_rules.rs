@@ -64,6 +64,7 @@ impl Transfer {
                     asset_lists: RecordLists::default(),
                     mint_policy: MintPolicy::EMPTY,
                 }],
+                has_delegate: true,
             },
         )
     }

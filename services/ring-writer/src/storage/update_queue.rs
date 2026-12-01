@@ -1,8 +1,5 @@
 use custom_ring_interface::{RecordWriteData, APPLY_BATCH};
-use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, QueryResult, TransactionTrait,
-    Value,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, QueryResult, TransactionTrait, Value};
 use solana_address::Address;
 use solana_signature::Signature;
 use zolana_ring_client::rpc::{RecordUpdateStatus, SubmitRecordUpdateRequest};
@@ -28,7 +25,7 @@ const FAILED: &str = "failed";
 const PENDING_APPROVAL_COLUMNS: &str = "id, signer, member, writes, awaited, valid_until_slot";
 const HEAD_COLUMNS: &str =
     "u.seq, u.id, u.ring, u.registry, u.writes, u.signer, u.role, u.queued_slot, \
-                            u.valid_until_slot, u.unregistered";
+                            u.valid_until_slot";
 /// One update past a full batch, the planner reads whether more wallet updates wait behind it.
 const OLDEST_HEADS: usize = APPLY_BATCH + 1;
 const EXPIRY_HEADS_PER_STATUS: usize = APPLY_BATCH;
@@ -105,56 +102,6 @@ impl<'a> UpdateQueue<'a> {
         Ok(self.query_one(sql, vec![bytes(id)]).await?.is_some())
     }
 
-    pub(crate) async fn merge_unregistered(
-        &self,
-        id: &[u8; 32],
-        owners: &[Address],
-    ) -> Result<(), DbErr> {
-        if owners.is_empty() {
-            return Ok(());
-        }
-        let transaction = self.db.begin().await?;
-        let select = match transaction.get_database_backend() {
-            DatabaseBackend::Postgres => {
-                "SELECT unregistered FROM records_updates WHERE id=$1 AND status IN ($2,$3) FOR UPDATE"
-            }
-            _ => "SELECT unregistered FROM records_updates WHERE id=$1 AND status IN ($2,$3)",
-        };
-        let Some(row) = sql::Query::new(
-            select,
-            vec![bytes(id), QUEUED.into(), PENDING_APPROVAL.into()],
-        )
-        .one(&transaction)
-        .await?
-        else {
-            return transaction.commit().await;
-        };
-        let mut merged = stored_owners(&row)?;
-        let before = merged.len();
-        for owner in owners {
-            if !merged.contains(owner) {
-                merged.push(*owner);
-            }
-        }
-        if merged.len() != before {
-            let encoded: Vec<u8> = merged.iter().flat_map(|owner| owner.to_bytes()).collect();
-            let update =
-                "UPDATE records_updates SET unregistered=$2 WHERE id=$1 AND status IN ($3,$4)";
-            sql::Query::new(
-                update,
-                vec![
-                    bytes(id),
-                    encoded.into(),
-                    QUEUED.into(),
-                    PENDING_APPROVAL.into(),
-                ],
-            )
-            .execute(&transaction)
-            .await?;
-        }
-        transaction.commit().await
-    }
-
     /// A resubmitted update keeps its first row.
     pub async fn insert(&self, new: NewUpdate<'_>) -> Result<(), DbErr> {
         let request =
@@ -189,12 +136,7 @@ impl<'a> UpdateQueue<'a> {
             status.into(),
             integer(awaited)?,
             member,
-            new.request
-                .unregistered_owners
-                .iter()
-                .flat_map(|owner| owner.0.to_bytes())
-                .collect::<Vec<u8>>()
-                .into(),
+            Vec::<u8>::new().into(),
         ];
         let inserted: Option<i64> = sql::Query::new(sql, values)
             .one(&transaction)
@@ -408,7 +350,6 @@ impl<'a> UpdateQueue<'a> {
                     registry: scope.registry,
                     joined: members,
                     writes,
-                    unregistered: stored_owners(row)?,
                     signer: update_signer(row)?,
                     queued_slot: read_integer(row, "queued_slot")?,
                     valid_until_slot: read_integer(row, "valid_until_slot")?,
@@ -744,21 +685,6 @@ fn update_signer(row: &QueryResult) -> Result<UpdateSigner, DbErr> {
     }
 }
 
-fn stored_owners(row: &QueryResult) -> Result<Vec<Address>, DbErr> {
-    let stored = row
-        .try_get::<Option<Vec<u8>>>("", "unregistered")?
-        .unwrap_or_default();
-    let (owners, rest) = stored.as_chunks::<32>();
-    if !rest.is_empty() {
-        return Err(corrupt("unregistered"));
-    }
-    Ok(owners
-        .iter()
-        .copied()
-        .map(Address::new_from_array)
-        .collect())
-}
-
 fn stored_writes(row: &QueryResult) -> Result<Vec<RecordWriteData>, DbErr> {
     bytemuck::try_cast_slice::<u8, RecordWriteData>(&row.try_get::<Vec<u8>>("", "writes")?)
         .map(<[RecordWriteData]>::to_vec)
@@ -818,7 +744,6 @@ mod tests {
                     },
                     signer: signer.address().into(),
                     signature: Signature::default().into(),
-                    unregistered_owners: Vec::new(),
                 },
                 update: CheckedUpdate {
                     id: RecordUpdateId(Hash(id)),

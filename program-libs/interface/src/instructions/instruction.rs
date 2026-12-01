@@ -57,6 +57,7 @@ instruction_tags! {
     UpdatePolicy = UPDATE_POLICY: 54,
     /// Signed by the enrollment writer, one storage CPI checks every owner signature and proof.
     EnrollBatch = ENROLL_BATCH: 66,
+    RevokeDelegate = REVOKE_DELEGATE: 67,
 }
 
 /// Fixed for the ring's life.
@@ -174,9 +175,6 @@ pub enum UpdatePolicyIxData {
     /// One trailing records registry under any authority.
     #[wincode(tag = 2)]
     Records,
-    /// `list_tag` of the ring salt, zero commits none.
-    #[wincode(tag = 3)]
-    RingListTag([u8; 32]),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]

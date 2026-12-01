@@ -81,7 +81,6 @@ async fn the_anonymous_rail_proves_a_wallet_payment_only_under_cores_signature()
     let to = RingAddress {
         recipient: paid.shielded_address().unwrap(),
         ring_program_id: ring().program_id(),
-        list_salt: [7; 32],
     };
     let payee = RingPaymentRequest::new(to.clone());
     let tags = fresh_wallet_tags(&owner);
