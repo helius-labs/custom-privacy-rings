@@ -51,13 +51,6 @@ func (k Key) KeyFile() string {
 	return strings.ReplaceAll(string(k.Circuit), "-", "_") + ".key"
 }
 
-func frameWide(shape transfer.Shape) bool {
-	if shape.Entry {
-		return shape.Outputs == 8 && shape.Inputs == 8 && shape.Withdrawals == 32 && shape.Owners == 8
-	}
-	return shape.Wide
-}
-
 func keys() []Key {
 	var keys []Key
 	add := func(key Key) {
@@ -77,7 +70,7 @@ func keys() []Key {
 			Owners:      shape.Owners,
 			Entry:       shape.Entry,
 			Wide:        shape.Wide,
-			FrameWide:   frameWide(shape),
+			FrameWide:   shape.FrameWide,
 			Tracking:    shape.Tracking,
 			Records:     shape.Records,
 			Pools: &PoolCapacity{

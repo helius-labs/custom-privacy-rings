@@ -19,6 +19,8 @@ type Shape struct {
 	Entry                                bool
 	// Wide fits a public record and the owner salted record.
 	Wide bool
+	// FrameWide mirrors FrameKey.wide and stays clear on narrow entry keys.
+	FrameWide bool
 	// Standard format excludes input and public slot assets.
 	Tracking, Records int
 }
@@ -29,10 +31,10 @@ var Shapes = [...]Shape{
 	{Inputs: 32, Outputs: 2, Withdrawals: 4, Owners: 9, Tracking: 15, Records: 26},
 	{Inputs: 24, Outputs: 4, Withdrawals: 4, Owners: 4, Tracking: 12, Records: 16},
 	{Inputs: 16, Outputs: 8, Withdrawals: 4, Owners: 4, Tracking: 16, Records: 26},
-	{Inputs: 24, Outputs: 8, Withdrawals: 32, Owners: 13, Wide: true, Tracking: 42, Records: 72},
+	{Inputs: 24, Outputs: 8, Withdrawals: 32, Owners: 13, Wide: true, FrameWide: true, Tracking: 42, Records: 72},
 	{Inputs: 8, Outputs: 4, Withdrawals: 4, Owners: 8, Entry: true, Wide: true, Tracking: 16, Records: 36},
 	{Inputs: 4, Outputs: 8, Withdrawals: 4, Owners: 4, Entry: true, Wide: true, Tracking: 16, Records: 40},
-	{Inputs: 8, Outputs: 8, Withdrawals: 32, Owners: 8, Entry: true, Wide: true, Tracking: 41, Records: 83},
+	{Inputs: 8, Outputs: 8, Withdrawals: 32, Owners: 8, Entry: true, Wide: true, FrameWide: true, Tracking: 41, Records: 83},
 }
 
 // Keyed returns the catalog row with the widths of shape.
@@ -46,7 +48,7 @@ func Keyed(shape Shape) (Shape, error) {
 }
 
 func (s Shape) widths() Shape {
-	s.Tracking, s.Records = 0, 0
+	s.FrameWide, s.Tracking, s.Records = false, 0, 0
 	return s
 }
 

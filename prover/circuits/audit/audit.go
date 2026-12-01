@@ -104,7 +104,7 @@ func (w AuditWires) OpenEnvelope(api frontend.API, rc frontend.Rangechecker) Env
 	}
 }
 
-// AssertClamped pins the RFC 7748 clamped encoding, the one byte string per X25519 key.
+// AssertClamped enforces RFC 7748 clamping and admits twin scalars sharing one X25519 public key.
 func AssertClamped(api frontend.API, secret [32]frontend.Variable) {
 	low := api.ToBinary(secret[0], 8)
 	high := api.ToBinary(secret[31], 8)

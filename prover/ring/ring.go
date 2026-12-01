@@ -70,14 +70,14 @@ func unsized[C any](struct{}) (*C, error) {
 
 // request decodes strictly on the server's encoding/json path.
 type request[P headed] struct {
-	key    Key
-	build  func() (frontend.Circuit, error)
-	check  func(*P, Key) error
-	params *P
+	key        Key
+	build      func() (frontend.Circuit, error)
+	check      func(*P, Key) error
+	assignment frontend.Circuit
 }
 
 func (r *request[P]) UnmarshalJSON(data []byte) error {
-	r.params = nil
+	r.assignment = nil
 	var params P
 	if err := Unmarshal(data, &params); err != nil {
 		return err
@@ -90,7 +90,15 @@ func (r *request[P]) UnmarshalJSON(data []byte) error {
 			return err
 		}
 	}
-	r.params = &params
+	// Validate witness shape before the server loads a proving key.
+	assignment, err := r.build()
+	if err != nil {
+		return err
+	}
+	if err := assign(assignment, &params); err != nil {
+		return err
+	}
+	r.assignment = assignment
 	return nil
 }
 
@@ -230,14 +238,9 @@ func poolIndex(name string, index uint32, size int) error {
 	return nil
 }
 
-// Assignment fails for a request that leaves a circuit value unset or sizes a slice off the key's shape.
 func (r *request[P]) Assignment() (frontend.Circuit, error) {
-	if r.params == nil {
+	if r.assignment == nil {
 		return nil, errors.New("missing proof request")
 	}
-	assignment, err := r.build()
-	if err != nil {
-		return nil, err
-	}
-	return assignment, assign(assignment, r.params)
+	return r.assignment, nil
 }

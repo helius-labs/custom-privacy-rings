@@ -7,6 +7,8 @@
 package ringgadget
 
 import (
+	"fmt"
+
 	"github.com/consensys/gnark/frontend"
 
 	"github.com/helius-labs/zolana/prover/server/circuits/gadget"
@@ -26,5 +28,9 @@ func (BoundedBytes) Check(frontend.Variable, int) {}
 // UintBytesBE fails the decomposition for a value at or above 2^(8n).
 // Up to n = 31 the bits' sum stays below q, the bytes are the integer itself with no alias value + q. A wider field value goes through FieldToBytesBEWith.
 func UintBytesBE(api frontend.API, value frontend.Variable, n int) []frontend.Variable {
+	maxBytes := (api.Compiler().Field().BitLen() - 1) / byteBits
+	if n < 1 || n > maxBytes {
+		panic(fmt.Sprintf("UintBytesBE width %d outside 1 to %d bytes", n, maxBytes))
+	}
 	return gadget.BitsToBytesBE(api, api.ToBinary(value, byteBits*n))
 }
