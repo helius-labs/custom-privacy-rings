@@ -63,7 +63,7 @@ import {
   mergeRequestDigest,
 } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import type { RelayIntent, RelayQuote } from "../../protocol/ring-rpc/ring-rpc-types.js";
-import { PreparedRelay } from "../../rpc/relay.js";
+import { createPreparedRelay, type PreparedRelay } from "../../rpc/relay.js";
 import type { RingMergeClient, TrackingReader } from "../../rpc/ports.js";
 import { relayRequestAttestation, type RingServiceTarget } from "../../rpc/ring-rpc.js";
 import { ringAuthAddress, ringPolicyAddress } from "../../protocol/pda/index.js";
@@ -93,7 +93,8 @@ import {
 import { newestTrackingRoot } from "../../rpc/tracking-resolver.js";
 import type { TrackingOpening } from "../../protocol/membership/tracking.js";
 import {
-  RingTransactionSubmission,
+  createSubmissionFromBuilder,
+  type RingTransactionSubmission,
   checkRetainedEntries,
   type RingSubmissionAttempt,
   type RingSubmissionBuildState,
@@ -202,7 +203,7 @@ export async function prepareRingMergeRelay(params: RingMergeRelayParams): Promi
         details: { length: signature instanceof Uint8Array ? signature.length : -1 },
       });
     const ownerSignature = getBase58Decoder().decode(signature) as Signature;
-    return new PreparedRelay({
+    return createPreparedRelay({
       ring: params.ringProgramId,
       quote: params.quote,
       intent: {
@@ -231,7 +232,7 @@ export function createRingMergeSubmission(
   params: RingMergeTransactionParams,
   context?: RequestContext,
 ): Promise<RingTransactionSubmission> {
-  return RingTransactionSubmission.fromBuilder(
+  return createSubmissionFromBuilder(
     {
       wallet: params.wallet,
       build: (retry, context) => buildRingMerge(params, retry, context),

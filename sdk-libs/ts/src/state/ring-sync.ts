@@ -42,8 +42,19 @@ import {
 } from "../rpc/history.js";
 import { isPendingNote } from "./ring-wallet.js";
 import type { SenderClaim } from "./anonymous-sync.js";
-import type { AnonymousWallet, FoundTag, SyncCommit } from "./anonymous-wallet.js";
-import type { RingViewingKeyEntry, ViewingHistory } from "./viewing-history.js";
+import {
+  anonymousWalletInternal,
+  type AnonymousWallet,
+  type FoundTag,
+  type SyncCommit,
+} from "./anonymous-wallet.js";
+import {
+  streamCounterInternal,
+  viewingHistoryInternal,
+  viewingKeyEntryInternal,
+  type RingViewingKeyEntry,
+  type ViewingHistory,
+} from "./viewing-history.js";
 import { RingError } from "../protocol/error.js";
 import { defined } from "../protocol/defined.js";
 import {
@@ -153,7 +164,7 @@ export async function syncRingWallet(
     const promoted = ring
       .pendingOpenings()
       .filter((note) => !isPendingNote(staging.registry, note));
-    const retries = ring._mergeRetries();
+    const retries = anonymousWalletInternal.mergeRetries(ring);
     const read = new Set<string>();
     const owner = keys.address();
     const chunkSize = input.config?.queryChunk ?? DEFAULT_NULLIFIER_CHUNK;
@@ -190,7 +201,8 @@ export async function syncRingWallet(
     const opened = new Set(fresh.map(outputKey));
     let storedUtxos = 0;
     if (ring.history() !== history) throw new RingError("RING_SCAN_PROGRESS_MOVED");
-    ring._absorbSync(
+    anonymousWalletInternal.absorbSync(
+      ring,
       {
         notes: fresh,
         spentNullifiers,
@@ -377,13 +389,13 @@ class TagListing {
         bootstrap.tags.push(bootstrapSlotTag(viewingPublicKey.u()));
         bootstrap.deposits.push(viewingPublicKey.u());
       }
-      for (const [stream, counter] of entry._streams()) {
+      for (const [stream, counter] of viewingKeyEntryInternal.streams(entry)) {
         const bound = `${bytesKey(viewingPublicKey.toBytes())}:${stream}`;
         const start = this.#bounds.get(bound) ?? 0n;
-        const { end } = counter._listed();
+        const { end } = streamCounterInternal.listed(counter);
         this.#bounds.set(bound, end);
         // A later round lists only tags no sync read.
-        const readBefore = first ? counter._readBefore().end : 0n;
+        const readBefore = first ? streamCounterInternal.readBefore(counter).end : 0n;
         const upper = readBefore < end ? readBefore : end;
         const split = upper > start ? upper : start;
         const parts = [
@@ -637,7 +649,12 @@ class RingReads {
         listing.observe(row, this.#openedUnder);
       }
       for (const found of listing.takeMatches()) {
-        counted = counted._withFound(found.viewingPublicKey, found.stream, found.index);
+        counted = viewingHistoryInternal.withFound(
+          counted,
+          found.viewingPublicKey,
+          found.stream,
+          found.index,
+        );
         foundTags.push(found);
       }
     }

@@ -147,6 +147,7 @@ import {
   RingReadRequest,
   checkedReadCursor,
   checkedReadAuth,
+  checkedReaderBytes,
   signedReadParams,
   type SignedRingRead,
   checkedSignedRead,
@@ -738,6 +739,7 @@ export class RingRpc
     context?: RequestContext,
   ): Promise<RingSpendCoverage> {
     const target = checkedReadTarget(input.target);
+    const authority = requestAddress(input.authority.address, "authority");
     const timestamp = timestampOrNow(input.timestamp);
     const nonce = freshNonce();
     const cursor = input.cursor === undefined ? undefined : checkedReadCursor(input.cursor);
@@ -745,7 +747,7 @@ export class RingRpc
       input.authority,
       spendCoverageAttestation({
         target,
-        authority: input.authority.address,
+        authority,
         timestamp,
         nonce,
         ...defined({ cursor }),
@@ -756,7 +758,7 @@ export class RingRpc
         "getSpendCoverage",
         {
           ring: target.ringProgramId,
-          authority: input.authority.address,
+          authority,
           timestamp: Number(timestamp),
           nonce: base64Decoder.decode(nonce),
           ...(cursor === undefined ? {} : { cursor: base64Decoder.decode(cursor) }),
@@ -1088,27 +1090,25 @@ export class RingRpc
     if (release && cursor === undefined) throw invalidRequest("cursor");
     const stamp = { target, timestamp, nonce, ...defined({ cursor }) };
     if (call.kind === "wallet") {
+      const reader = checkedReaderBytes(call.input.signer.reader);
       const base = { ...stamp, wallet: call.input.wallet };
       const message =
         release && cursor !== undefined
           ? walletSnapshotReleaseAttestation({ ...base, cursor })
           : walletStatusAttestation(base);
       const signature = await call.input.signer.sign(message);
-      return this.#call(
-        method,
-        signedReadParams({
-          ringProgramId: target.ringProgramId,
-          wallet: call.input.wallet,
-          reader: call.input.signer.reader,
-          timestamp,
-          nonce,
-          signature,
-          ...defined({ cursor }),
-        }),
-        context,
-      );
+      const auth = checkedReadAuth({
+        ringProgramId: target.ringProgramId,
+        wallet: call.input.wallet,
+        reader,
+        timestamp,
+        nonce,
+        signature,
+      });
+      return this.#call(method, signedReadParams({ ...auth, ...defined({ cursor }) }), context);
     }
-    const base = { ...stamp, delegate: call.input.delegate.address, owner: call.input.owner };
+    const delegate = requestAddress(call.input.delegate.address, "delegate");
+    const base = { ...stamp, delegate, owner: call.input.owner };
     const message =
       release && cursor !== undefined
         ? delegateSnapshotReleaseAttestation({ ...base, cursor })
@@ -1118,7 +1118,7 @@ export class RingRpc
       method,
       {
         ring: target.ringProgramId,
-        delegate: call.input.delegate.address,
+        delegate,
         owner: call.input.owner,
         timestamp: Number(timestamp),
         nonce: base64Decoder.decode(nonce),

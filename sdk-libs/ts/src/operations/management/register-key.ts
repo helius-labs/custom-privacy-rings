@@ -126,25 +126,30 @@ export function encryptNullifierKeyWith(
   listSalt: Bytes32,
   auditorPublicKey: X25519PublicKey,
 ): NullifierKeyEnvelope {
-  const secret = nullifierKey.secretBytes();
-  const aligned = rightAlign(secret);
-  const plaintext = concatBytes(aligned, listSalt);
-  aligned.fill(0);
+  let secret: Uint8Array | undefined;
+  let aligned: Bytes32 | undefined;
+  let plaintext: Uint8Array | undefined;
   let dh: Bytes32 | undefined;
   let shared: Bytes32 | undefined;
   try {
+    secret = nullifierKey.secretBytes();
+    aligned = rightAlign(secret);
+    plaintext = concatBytes(aligned, listSalt);
+    aligned.fill(0);
     const ephemeralPublicKey = ephemeral.publicKey();
+    const nullifierPublicKey = nullifierKey.publicKey();
     dh = ephemeral.ecdh(auditorPublicKey);
     shared = auditSharedSecret(dh, ephemeralPublicKey, auditorPublicKey);
     const ciphertext = symmetricAuditApply(shared, KEY_STREAM, plaintext) as Bytes64;
     return Object.freeze({
       ephemeralSecret: ephemeral.secretBytes(),
       sealed: Object.freeze({ ephemeralPublicKey, ciphertext }),
-      nullifierPublicKey: nullifierKey.publicKey(),
+      nullifierPublicKey,
     });
   } finally {
-    secret.fill(0);
-    plaintext.fill(0);
+    secret?.fill(0);
+    aligned?.fill(0);
+    plaintext?.fill(0);
     dh?.fill(0);
     shared?.fill(0);
   }

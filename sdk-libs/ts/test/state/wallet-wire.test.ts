@@ -4,7 +4,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { expect, it } from "vitest";
 
 import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
-import { ViewingHistory } from "../../src/state/viewing-history.js";
+import { viewingHistoryInternal } from "../../src/state/viewing-history.js";
 import { ASSETS, ScanWallet } from "../helpers/ring-scan.js";
 
 it("requires the claimed viewing key to be a tagged hex string", async () => {
@@ -37,7 +37,7 @@ it("requires the claimed viewing key to be a tagged hex string", async () => {
 
 it("requires stored history fields to belong to the record", () => {
   const inherited: unknown = Object.create({ viewingHistory: [] });
-  expect(() => ViewingHistory._fromValue(inherited)).toThrow(
+  expect(() => viewingHistoryInternal.fromValue(inherited)).toThrow(
     expect.objectContaining({
       code: "RING_VIEWING_HISTORY_INVALID",
       details: { reason: "history names other fields" },

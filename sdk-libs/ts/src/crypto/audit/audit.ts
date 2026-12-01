@@ -75,12 +75,16 @@ export interface AuditorMessage {
   readonly exitRecords: readonly Uint8Array[];
 }
 
+const AUDIT_SCHEDULE_TOKEN = Symbol("AuditSchedule");
+
 /** One label and secret fix one schedule, each region applies it at its own counter. */
 export class AuditSchedule {
   readonly #key: Uint8Array;
   readonly #nonce: Uint8Array;
 
-  private constructor(key: Uint8Array, nonce: Uint8Array) {
+  private constructor(token: symbol, key: Uint8Array, nonce: Uint8Array) {
+    if (token !== AUDIT_SCHEDULE_TOKEN)
+      throw new TypeError("AuditSchedule constructor is internal");
     this.#key = key;
     this.#nonce = nonce;
   }
@@ -99,7 +103,7 @@ export class AuditSchedule {
       const key = new Uint8Array(32);
       key.set(head.subarray(1), 0);
       key[31] = tail[19] ?? 0;
-      return new AuditSchedule(key, tail.slice(20));
+      return new AuditSchedule(AUDIT_SCHEDULE_TOKEN, key, tail.slice(20));
     } finally {
       tag.fill(0);
       head?.fill(0);

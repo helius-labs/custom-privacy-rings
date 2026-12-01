@@ -14,7 +14,7 @@ import type { RecoverySession } from "../recovery-session.js";
 import type { RingKeys } from "../ring-keys.js";
 import type { FinalizedHistorySource } from "../ring-sync.js";
 import { RingError } from "../../protocol/error.js";
-import type { ViewingHistory } from "../viewing-history.js";
+import { viewingHistoryInternal, type ViewingHistory } from "../viewing-history.js";
 
 /** How a scan found a note. */
 export type AnonymousStream =
@@ -111,14 +111,15 @@ export function consumeScan(
   scan: AnonymousScan,
   history: ViewingHistory,
   wallet: AnonymousWallet,
+  current: Readonly<{ revision: bigint; coreRevision: number }>,
 ): RecoverySession | null | undefined {
   const original = issuedScans.get(scan);
   if (original === undefined) throw new RingError("RING_SCAN_CONSUMED");
-  if (!history._progressMatches(original.history)) throw new RingError("RING_SCAN_HISTORY_CHANGED");
+  if (!viewingHistoryInternal.progressMatches(history, original.history))
+    throw new RingError("RING_SCAN_HISTORY_CHANGED");
   if (original.wallet === undefined && scan.status === "Paused")
     throw new RingError("RING_SYNC_INCOMPLETE");
   if (original.wallet !== undefined) {
-    const current = wallet._recoveryState();
     if (
       original.wallet !== wallet ||
       current.revision !== original.revision ||

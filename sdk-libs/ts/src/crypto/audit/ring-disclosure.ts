@@ -213,15 +213,16 @@ function openSlotBody(slotSecret: Bytes32, body: Uint8Array, form: RecordForm): 
 
 /** Wipes `recovered`, the circuit seals the clamped encoding and an alias is refused. */
 export function canonicalViewingKey(recovered: Bytes32): ViewingKey {
-  const canonical = clampViewingSecret(recovered);
+  let canonical: Bytes32 | undefined;
   try {
+    canonical = clampViewingSecret(recovered);
     let difference = 0;
     for (let index = 0; index < ENVELOPE_KEY_LEN; index++)
       difference |= (recovered[index] ?? 0) ^ (canonical[index] ?? 0);
     if (difference !== 0) throw new RingError("RING_AUDIT_NONCANONICAL_KEY");
     return ViewingKey.fromBytes(recovered);
   } finally {
-    canonical.fill(0);
+    canonical?.fill(0);
     recovered.fill(0);
   }
 }

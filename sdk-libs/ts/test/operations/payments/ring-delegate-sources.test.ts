@@ -65,6 +65,7 @@ import {
   expectedDelegate,
   frameOutputRecords,
 } from "../../../src/rpc/relay-message.js";
+import { sourceSpendsInternal } from "../../../src/rpc/relay-message/expected.js";
 import { BLOCKHASH, kitReads } from "../../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
 import {
   noteInput,
@@ -391,7 +392,19 @@ describe("delegate sources", () => {
 
       const unchecked = {
         checkSources: () => undefined,
-        checkSpends: () => ({ debit: () => undefined, checkChange: () => undefined }),
+        checkSpends: () => {
+          const spends = sourceSpendsInternal.create(new Map());
+          sourceSpendsInternal.credit(
+            spends,
+            {
+              ownerKey: member.shieldedAddress().signingPublicKey.confidentialViewTag(),
+              nullifierPk: member.shieldedAddress().nullifierPublicKey,
+            },
+            SOL_MINT,
+            1n << 64n,
+          );
+          return spends;
+        },
       } as unknown as AllowedNullifiers;
       const outputsOnly = await expectedDelegate({ ...asked, allowed: unchecked });
       expect(checkRelayMessage(outputsOnly, message, delegate as never).signer).toBe(delegate);
@@ -1044,6 +1057,43 @@ describe("delegate sources", () => {
     );
     expect(() => new AllowedNullifiers().admit(source, [stolen])).toThrow(
       expect.objectContaining({ details: { reason: "foreignNote", index: 0 } }),
+    );
+  });
+
+  it("rejects duplicate non-zero nullifiers in checkSpends while keeping zero padding", () => {
+    const [member, foreign] = [ShieldedKeypair.generate(), ShieldedKeypair.generate()];
+    const first = noteInput(member, 5n);
+    const second = noteInput(member, 7n);
+    const rogue = noteInput(foreign, 100n);
+    const allowed = new AllowedNullifiers().admit(
+      { address: member.shieldedAddress(), nullifierKey: member.nullifierKey() },
+      [first, second],
+    );
+    expect(() => allowed.checkSpends(2, [first.nullifier(), first.nullifier()])).toThrow(
+      expect.objectContaining({
+        code: "RING_RELAY_MESSAGE_INVALID",
+        details: { mismatch: "SpendsUnrequestedNote" },
+      }),
+    );
+    expect(() =>
+      allowed.checkSpends(2, [first.nullifier(), first.nullifier(), rogue.nullifier()]),
+    ).toThrow(
+      expect.objectContaining({
+        code: "RING_RELAY_MESSAGE_INVALID",
+        details: { mismatch: "SpendsUnrequestedNote" },
+      }),
+    );
+    const zero = new Uint8Array(32) as Bytes32;
+    const spends = allowed.checkSpends(1, [first.nullifier(), zero, zero]);
+    const spendSource = {
+      ownerKey: member.shieldedAddress().signingPublicKey.confidentialViewTag(),
+      nullifierPk: member.shieldedAddress().nullifierPublicKey,
+    };
+    sourceSpendsInternal.debit(spends, spendSource, SOL_MINT, 5n);
+    expect(() => sourceSpendsInternal.checkChange(spends)).not.toThrow();
+    sourceSpendsInternal.debit(spends, spendSource, SOL_MINT, 1n);
+    expect(() => sourceSpendsInternal.checkChange(spends)).toThrow(
+      expect.objectContaining({ details: { mismatch: "ChangeExceedsSpend" } }),
     );
   });
 

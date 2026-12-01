@@ -658,7 +658,7 @@ async function confidentialRequest(
     sender.shieldedAddress(),
     [noteInput(sender, 1_000n, fixture.ringProgramId)],
     fixture.authority,
-  );
+  ).withRingProgramId(fixture.ringProgramId);
   transfer.send(recipient.shieldedAddress(), SOL_MINT, 400n);
   const rail = RingTransfer.confidential({
     ringProgramId: fixture.ringProgramId,
@@ -763,6 +763,30 @@ describe("ring prover requests of the rails", () => {
           withdrawals: [{ ...leg, amount }, ...rest],
         }),
       ).toThrow();
+  });
+
+  it("encodes 64-bit list bitmasks past 2^53 - 1 without floating-point truncation", async () => {
+    const bit60 = 1n << 60n;
+    const u64Max = 0xffff_ffff_ffff_ffffn;
+    const policyReq = await confidentialRequest({ policy: true });
+    const [firstRecord, ...restRecords] = policyReq.ownPool.records;
+    if (firstRecord === undefined) throw new Error("expected policy record");
+    const withLists = (lists: bigint): TransferProofRequest => ({
+      ...policyReq,
+      ownPool: {
+        ...policyReq.ownPool,
+        records: [{ ...firstRecord, lists }, ...restRecords],
+      },
+    });
+    expect(JSON.stringify(ringProofRequestBody(withLists(bit60)))).toContain(
+      `"lists":${bit60.toString()}`,
+    );
+    expect(JSON.stringify(ringProofRequestBody(withLists(u64Max)))).toContain(
+      `"lists":${u64Max.toString()}`,
+    );
+    for (const bad of [-1n, 1n << 64n]) {
+      expect(() => ringProofRequestBody(withLists(bad))).toThrow();
+    }
   });
 
   it("refuses a request no key serves or the strict decoder would refuse", () => {
@@ -1071,7 +1095,7 @@ function checkTransferStatement(typed: TransferProofRequest): void {
 function expectReencoded(item: Json): void {
   const typed = request(item);
   const body = ringProofRequestBody(typed);
-  expect(body).toEqual(item);
+  expect(JSON.parse(JSON.stringify(body))).toEqual(item);
   expect(ringCircuitType(ringProofCircuit(typed))).toBe(text(item["circuitType"]));
 }
 

@@ -19,6 +19,7 @@ import {
   MAX_TRANSACT_INPUTS,
   ownerSolanaAccount,
   withdrawalIntentRecipient,
+  addressBytes,
   equalBytes,
   resolveShieldedRecipient,
 } from "@heliuslabs/spr/internal";
@@ -30,7 +31,7 @@ import type {
   Transaction,
   TransactWithdrawal,
 } from "@heliuslabs/spr/interface";
-import { ShieldedAddress, type NullifierKey } from "@heliuslabs/spr/keypair";
+import { ShieldedAddress, solanaOwnerIdentity, type NullifierKey } from "@heliuslabs/spr/keypair";
 import { SOL_MINT, ConfidentialTransfer, type PreparedTransfer } from "@heliuslabs/spr/transaction";
 import {
   approveRingUnattended,
@@ -60,6 +61,7 @@ import type { ProvenRingTransfer } from "../workflow/pipeline.js";
 import type { CircuitWidth } from "../workflow/transfer-plan.js";
 import {
   RingTransfer,
+  ringTransferInternal,
   type AnonymousTransferClient,
   type CustomRingTransferClient,
   type CustomRingTransferInput,
@@ -76,7 +78,8 @@ import {
   selectFunding,
 } from "../workflow/selection.js";
 import {
-  RingTransactionSubmission,
+  createSubmissionFromBuilder,
+  type RingTransactionSubmission,
   checkRetainedEntries,
   provenComputeUnitLimit,
   provenRingAttempt,
@@ -448,7 +451,7 @@ function createSpendSubmission<Spend extends RingSpendParams, Resolved>(
   operation: SpendOperation<Spend & SendRails, Resolved>,
   context: RequestContext | undefined,
 ): Promise<RingTransactionSubmission> {
-  return RingTransactionSubmission.fromBuilder(
+  return createSubmissionFromBuilder(
     {
       wallet: params.wallet,
       registry: params.client,
@@ -784,11 +787,16 @@ async function relayRingSpend<S, R extends RingRelayRail>(
     // `R` holds `anonymous` exactly when the spend returns a viewing history.
     if (anonymous === undefined)
       return Object.freeze({
-        relay: await staged.rail
-          .withInProofOwner(spend.signer)
-          .prepareRelayApproved(params.client, relayInput, approval, context),
+        relay: await ringTransferInternal.prepareRelayApproved(
+          staged.rail.withInProofOwner(spend.signer),
+          params.client,
+          relayInput,
+          approval,
+          context,
+        ),
       }) as PreparedSpendRelay;
-    return (await anonymousTransfer(staged, anonymous).prepareRelayApproved(
+    return (await ringTransferInternal.prepareRelayApproved(
+      anonymousTransfer(staged, anonymous),
       params.client,
       relayInput,
       approval,
@@ -821,13 +829,18 @@ function proveDirect(
       (tagged, payment) => tagged.withPayment(payment),
       tags === undefined ? named : named.withTags(tags),
     );
-    return paying.proveApproved(input.client, approval, context);
+    return ringTransferInternal.proveApproved(paying, input.client, approval, context);
   }
   if (rail.anonymous !== undefined)
-    return anonymousTransfer(staged, rail.anonymous).proveApproved(rail.client, approval, context);
+    return ringTransferInternal.proveApproved(
+      anonymousTransfer(staged, rail.anonymous),
+      rail.client,
+      approval,
+      context,
+    );
   const owner =
     rail.inProofOwner === undefined ? staged.rail : staged.rail.withInProofOwner(rail.inProofOwner);
-  return owner.proveApproved(input.client, approval, context);
+  return ringTransferInternal.proveApproved(owner, input.client, approval, context);
 }
 
 function anonymousTransfer(
@@ -903,7 +916,9 @@ async function stageRingSpend<R>(
     owner,
     inputs: await ringProofInputs(selected, () => owner, params.client, context),
     feePayer: input.feePayer,
-  }).withOutputTreeId(outputTree.treeId);
+  })
+    .withOutputTreeId(outputTree.treeId)
+    .withRingProgramId(params.ringProgramId);
   const anonymousPayments: AnonymousPayment[] = [];
   const plan = strategy.configure({
     transfer,
@@ -996,7 +1011,7 @@ function spendListSalts(params: SpendBase): readonly RingListSalt[] {
       : "recipient" in params
         ? [
             {
-              recipient: params.recipient,
+              recipient: (params as RingTransferTransactionParams).recipient,
               listSalt: (params as RingTransferTransactionParams).listSalt,
             },
           ]
@@ -1004,6 +1019,8 @@ function spendListSalts(params: SpendBase): readonly RingListSalt[] {
   return [
     ...(params.listSalts ?? []),
     ...payments.flatMap(({ recipient, listSalt }) => {
+      const fromRequest = recipient instanceof RingPaymentRequest ? recipient.listSalt : undefined;
+      if (fromRequest === undefined && listSalt === undefined) return [];
       const address =
         recipient instanceof RingPaymentRequest
           ? recipient.address
@@ -1015,9 +1032,10 @@ function spendListSalts(params: SpendBase): readonly RingListSalt[] {
           ? address.recipient.signingPublicKey.ownerProofInputHash()
           : recipient instanceof ShieldedAddress
             ? recipient.signingPublicKey.ownerProofInputHash()
-            : undefined;
+            : typeof recipient === "string"
+              ? (solanaOwnerIdentity(addressBytes(recipient)) as Bytes32)
+              : undefined;
       if (owner === undefined) return [];
-      const fromRequest = recipient instanceof RingPaymentRequest ? recipient.listSalt : undefined;
       return [
         ...(fromRequest === undefined ? [] : [{ owner, salt: fromRequest }]),
         ...(listSalt === undefined ? [] : [{ owner, salt: listSalt }]),
@@ -1133,13 +1151,7 @@ export type RingTransfersInput = Readonly<{
   listSalts?: readonly RingListSalt[];
 }>;
 
-type RingPaymentRail = Readonly<{
-  proveApproved(
-    client: RingTransferClient,
-    approval: RingTransferApproval,
-    context?: RequestContext,
-  ): Promise<ProvenRingTransfer>;
-}>;
+type RingPaymentRail = RingTransfer<"confidential" | "anonymous">;
 
 /** `take` refuses a transfer another line wrote into ahead of any write, the request's transfer serves one call. */
 function ringTransfers(
@@ -1157,11 +1169,14 @@ function ringTransfers(
     proveRingTransfer: async (request, context) => {
       const { treeId } = await resolveRingOutputTree(client, undefined, context);
       const take = (): RingTransfer<"confidential"> =>
-        RingTransfer.confidential({
-          ...ring,
-          keys: request.keys,
-          transfer: request.transfer,
-        }).withOutputTree(treeId);
+        ringTransferInternal.withOutputTree(
+          RingTransfer.confidential({
+            ...ring,
+            keys: request.keys,
+            transfer: request.transfer,
+          }),
+          treeId,
+        );
       let authorized: PreparedOwnerSignature | undefined;
       const approval: RingTransferApproval = {
         transaction: {},
@@ -1180,7 +1195,8 @@ function ringTransfers(
                 return authorized.ownerSignature;
               },
             };
-      const proven = await rail(take, request, ring, signer).proveApproved(
+      const proven = await ringTransferInternal.proveApproved(
+        rail(take, request, ring, signer),
         client,
         approval,
         context,
@@ -1196,7 +1212,7 @@ function ringTransfers(
 /** Rust `OwnerRingTransfers`, an `owner` signing inside the proof is refused on default-ring inputs. */
 export function ownerRingTransfers(input: RingTransfersInput): RingTransfers {
   return ringTransfers(input, (take, { payment }, _ring, signer) => {
-    const rail = take().withOutput(payment);
+    const rail = ringTransferInternal.withOutput(take(), payment);
     return signer === undefined ? rail : rail.withInProofOwner(signer);
   });
 }

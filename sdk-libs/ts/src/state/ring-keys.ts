@@ -78,6 +78,8 @@ export function ringWalletKeys<K extends ShieldedKeys>(keys: K, ring: RingKeys):
   });
 }
 
+const LOCAL_RING_KEYS_TOKEN = Symbol("LocalRingKeys");
+
 export class LocalRingKeys implements RingKeys {
   readonly #keys: LocalShieldedKeys;
   readonly #tags: ViewingKeyHolder;
@@ -87,11 +89,14 @@ export class LocalRingKeys implements RingKeys {
   #destroyed = false;
 
   private constructor(
+    token: symbol,
     keys: LocalShieldedKeys,
     viewing: readonly ViewingKey[],
     listRoot: ViewingKey,
     nullifier: NullifierKey,
   ) {
+    if (token !== LOCAL_RING_KEYS_TOKEN)
+      throw new TypeError("LocalRingKeys constructor is internal");
     this.#keys = keys;
     this.#tags = new ViewingKeyHolder(viewing);
     this.#listRoot = listRoot;
@@ -101,6 +106,7 @@ export class LocalRingKeys implements RingKeys {
   /** Copies the keypair's roles, the keypair stays the caller's. */
   static fromKeypair(keypair: ShieldedKeypair): LocalRingKeys {
     return new LocalRingKeys(
+      LOCAL_RING_KEYS_TOKEN,
       LocalShieldedKeys.fromKeypair(keypair),
       [keypair.viewingKey()],
       keypair.viewingKey(),
@@ -119,6 +125,7 @@ export class LocalRingKeys implements RingKeys {
     }>,
   ): LocalRingKeys {
     return new LocalRingKeys(
+      LOCAL_RING_KEYS_TOKEN,
       LocalShieldedKeys.fromKeys(input),
       input.viewingKeys.map((key) => key.clone()),
       input.listRoot.clone(),

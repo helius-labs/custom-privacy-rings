@@ -35,18 +35,44 @@ export function isPendingNote(assets: AssetRegistry, note: WalletUtxo): boolean 
   return registeredMint(assets, note.utxo.asset) === undefined;
 }
 
+const RING_WALLET_TOKEN = Symbol("RingWallet");
+
+/** @internal */
+export interface RingWalletInternal {
+  absorb(
+    wallet: RingWallet,
+    delta: NoteDelta,
+    base: Wallet,
+    write: (commit: NoteCommit) => void,
+  ): readonly WalletUtxo[];
+  documentFields(wallet: RingWallet): Readonly<{ wallet: string; pending: string }>;
+  fromDocument(wallet: unknown, pending: unknown): RingWallet;
+}
+
+let ringWalletOps!: RingWalletInternal;
+
 export class RingWallet {
   /** Holds the spendable notes and spends, a transfer selects from it. */
   readonly wallet: Wallet;
   readonly #pending: Wallet;
 
-  private constructor(wallet: Wallet, pending: Wallet) {
+  private constructor(token: symbol, wallet: Wallet, pending: Wallet) {
+    if (token !== RING_WALLET_TOKEN) throw new TypeError("RingWallet constructor is internal");
     this.wallet = wallet;
     this.#pending = pending;
   }
 
+  static {
+    ringWalletOps = Object.freeze<RingWalletInternal>({
+      absorb: (ringWallet, delta, base, write) => ringWallet.#absorb(delta, base, write),
+      documentFields: (ringWallet) => ringWallet.#documentFields(),
+      fromDocument: (wallet, pending) => RingWallet.#fromDocument(wallet, pending),
+    });
+  }
+
   static create(wallet: Wallet): RingWallet {
     return new RingWallet(
+      RING_WALLET_TOKEN,
       wallet,
       new Wallet({ identity: wallet.identity, registry: wallet.registry }),
     );
@@ -60,19 +86,13 @@ export class RingWallet {
   /** The pending notes the wallet's registry now names, moved into the spendable notes. */
   promotePending(): Promise<readonly WalletUtxo[]> {
     return this.wallet._withSyncLock(async () =>
-      this._absorb({ notes: [], spentNullifiers: [] }, this.wallet, (commit) =>
+      this.#absorb({ notes: [], spentNullifiers: [] }, this.wallet, (commit) =>
         this.wallet._replace({ ...this.wallet._state(), ...commit }),
       ),
     );
   }
 
-  /**
-   * Lands a delta on `base` and returns the pending notes it promoted. The caller holds the sync lock.
-   *
-   * `base` is the wallet or a staged copy holding newer core rows, its registry decides every note.
-   * `write` stores the wallet fields and the cursor together. A refusal there leaves both wallets unchanged.
-   */
-  _absorb(
+  #absorb(
     delta: NoteDelta,
     base: Wallet,
     write: (commit: NoteCommit) => void,
@@ -101,22 +121,23 @@ export class RingWallet {
     return promoted;
   }
 
-  /** @internal */
-  _documentFields(): Readonly<{ wallet: string; pending: string }> {
+  #documentFields(): Readonly<{ wallet: string; pending: string }> {
     return { wallet: serializeWallet(this.wallet), pending: serializeWallet(this.#pending) };
   }
 
-  /** @internal Promotion moves pending notes into the wallet, both must hold one identity. */
-  static _fromDocument(wallet: unknown, pending: unknown): RingWallet {
+  static #fromDocument(wallet: unknown, pending: unknown): RingWallet {
     if (typeof wallet !== "string" || typeof pending !== "string")
       throw invalid("wallet or pending is not a stored wallet");
     const notes = deserializeWallet(wallet);
     const waiting = deserializeWallet(pending);
     if (bytesKey(notes.identity.toBytes()) !== bytesKey(waiting.identity.toBytes()))
       throw invalid("pending notes name another identity");
-    return new RingWallet(notes, waiting);
+    return new RingWallet(RING_WALLET_TOKEN, notes, waiting);
   }
 }
+
+/** @internal */
+export const ringWalletInternal: RingWalletInternal = ringWalletOps;
 
 function invalid(reason: string): RingError {
   return new RingError("RING_WALLET_DOCUMENT", { details: { reason } });

@@ -62,20 +62,28 @@ export interface SignedAuditedUtxosRead {
   readonly signature: Uint8Array | WebAuthnSignature;
 }
 
+const RING_AUDITED_UTXOS_REQUEST_TOKEN = Symbol("RingAuditedUtxosRequest");
+
 /** Mirrors Rust `AuditedUtxosRequest`, one to `RING_AUDITED_UTXOS_LIMIT` hashes. */
 export class RingAuditedUtxosRequest extends AttestationRequest {
   readonly #target: RingReadTarget;
   readonly #utxoHashes: readonly Bytes32[];
   #wallet?: Address;
 
-  private constructor(target: RingReadTarget, utxoHashes: readonly Bytes32[]) {
+  private constructor(token: symbol, target: RingReadTarget, utxoHashes: readonly Bytes32[]) {
+    if (token !== RING_AUDITED_UTXOS_REQUEST_TOKEN)
+      throw new TypeError("RingAuditedUtxosRequest constructor is internal");
     super();
     this.#target = checkedReadTarget(target);
     this.#utxoHashes = utxoHashes;
   }
 
   static read(target: RingReadTarget, utxoHashes: readonly Bytes32[]): RingAuditedUtxosRequest {
-    return new RingAuditedUtxosRequest(target, checkedUtxoHashes(utxoHashes));
+    return new RingAuditedUtxosRequest(
+      RING_AUDITED_UTXOS_REQUEST_TOKEN,
+      target,
+      checkedUtxoHashes(utxoHashes),
+    );
   }
 
   withWallet(wallet: Address): this {

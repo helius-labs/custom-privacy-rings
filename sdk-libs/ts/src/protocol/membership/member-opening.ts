@@ -133,11 +133,15 @@ export function verifyRecordOpening(
   });
 }
 
+const MEMBER_OPENING_READ_TOKEN = Symbol("MemberOpeningRead");
+
 /** A member's record, or the low record bracketing its absence, read under one root, Rust `MemberOpeningRead`. */
 export class MemberOpeningRead {
   readonly opening: RingMemberOpening;
 
-  private constructor(opening: RingMemberOpening) {
+  private constructor(token: symbol, opening: RingMemberOpening) {
+    if (token !== MEMBER_OPENING_READ_TOKEN)
+      throw new TypeError("MemberOpeningRead constructor is internal");
     this.opening = opening;
     Object.freeze(this);
   }
@@ -145,7 +149,7 @@ export class MemberOpeningRead {
   /** `member`'s opening under `root`, refused unless its path reaches the root. */
   static verify(opening: RingMemberOpening, root: Bytes32, member: Bytes32): MemberOpeningRead {
     verifyRecordOpening(opening, root, member);
-    return new MemberOpeningRead(opening);
+    return new MemberOpeningRead(MEMBER_OPENING_READ_TOKEN, opening);
   }
 
   static verifyPool(
@@ -167,7 +171,7 @@ export class MemberOpeningRead {
       hashRecord: memberRecordHash,
       checkMember,
       refuse: invalid,
-    }).map(({ opening }) => new MemberOpeningRead(opening));
+    }).map(({ opening }) => new MemberOpeningRead(MEMBER_OPENING_READ_TOKEN, opening));
   }
 
   /** `undefined` for an absent member. */

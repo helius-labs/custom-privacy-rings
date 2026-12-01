@@ -1,6 +1,6 @@
 import { getProgramDerivedAddress, type Address, type ProgramDerivedAddress } from "@solana/kit";
 
-import type { ChainReader } from "@heliuslabs/spr/client";
+import type { ChainReader, RpcAccount } from "@heliuslabs/spr/client";
 import { decodeRingConfig, SHIELDED_POOL_PROGRAM_ID } from "@heliuslabs/spr/interface";
 import { addressBytes, SYSTEM_PROGRAM } from "@heliuslabs/spr/internal";
 import type { RequestContext } from "@heliuslabs/spr/interface";
@@ -59,14 +59,19 @@ export async function fetchStorageRegistry(
   return state;
 }
 
+export function presentAccount(account: RpcAccount | undefined): RpcAccount | undefined {
+  return account === undefined || (account.owner === SYSTEM_PROGRAM && account.data.length === 0)
+    ? undefined
+    : account;
+}
+
 export async function findStorageRegistry(
   client: AccountReader,
   registry: Address,
   context?: RequestContext,
 ): Promise<StorageRegistry | undefined> {
-  const stored = await client.getAccount(registry, context);
-  if (stored === undefined || (stored.owner === SYSTEM_PROGRAM && stored.data.length === 0))
-    return undefined;
+  const stored = presentAccount(await client.getAccount(registry, context));
+  if (stored === undefined) return undefined;
   if (stored.owner !== STORAGE_PROGRAM_ID)
     throw new RingError("RING_MEMBER_REGISTRY_INVALID", {
       details: { registry, owner: stored.owner },
@@ -82,7 +87,7 @@ export async function fetchRingCoSignerRecord(
   context?: RequestContext,
 ): Promise<RingCoSigner | undefined> {
   const [address, bump] = await ringCoSignerPda(ringProgramId, signer);
-  const stored = await client.getAccount(address, context);
+  const stored = presentAccount(await client.getAccount(address, context));
   if (stored === undefined) return undefined;
   const record = stored.owner === ringProgramId ? decodeRingCoSigner(stored.data) : undefined;
   if (record?.bump !== bump || record.signer !== signer)
@@ -107,7 +112,7 @@ export async function fetchSppRingConfig(
   context?: RequestContext,
 ): Promise<SppRingConfig | undefined> {
   const address = await ringAuthAddress(ringProgramId);
-  const account = await rpc.getAccount(address, context);
+  const account = presentAccount(await rpc.getAccount(address, context));
   if (account === undefined) return undefined;
   if (account.owner !== SHIELDED_POOL_PROGRAM_ID)
     throw new RingError("RING_CONFIG_INVALID", { details: { ringProgramId, address } });
@@ -153,7 +158,7 @@ async function readRingAccount<A extends Readonly<{ bump: number }>>(
   }>,
 ): Promise<A> {
   const [address, bump] = await account.pda(ringProgramId);
-  const stored = await client.getAccount(address, context);
+  const stored = presentAccount(await client.getAccount(address, context));
   if (stored === undefined)
     throw new RingError(account.missing, {
       details: { ringProgramId, address },

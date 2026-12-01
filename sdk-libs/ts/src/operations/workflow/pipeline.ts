@@ -258,6 +258,13 @@ export interface RingBoundState {
   readonly policy?: BoundPolicy;
 }
 
+const PROVEN_RING_TRANSFER_TOKEN = Symbol("ProvenRingTransfer");
+type ProvenRingTransferFields = Omit<
+  ProvenRingTransfer,
+  "instruction" | "approveTransfer" | "approvedTransfer"
+>;
+let createProvenRingTransfer!: (fields: ProvenRingTransferFields) => ProvenRingTransfer;
+
 /** A proven transfer, its compact data, accounts and the chain values its proofs bind, Rust `ProvenRingTransfer`. */
 export class ProvenRingTransfer {
   readonly ringProgramId: Address;
@@ -275,10 +282,9 @@ export class ProvenRingTransfer {
   /** Per owner and asset, a composed payment can charge an owner whose funds return to it. */
   readonly chargedOutflows: readonly OwnerDebit[];
 
-  /** @internal */
-  constructor(
-    fields: Omit<ProvenRingTransfer, "instruction" | "approveTransfer" | "approvedTransfer">,
-  ) {
+  private constructor(token: symbol, fields: ProvenRingTransferFields) {
+    if (token !== PROVEN_RING_TRANSFER_TOKEN)
+      throw new TypeError("ProvenRingTransfer constructor is internal");
     this.ringProgramId = fields.ringProgramId;
     this.data = fields.data;
     this.accounts = fields.accounts;
@@ -290,6 +296,11 @@ export class ProvenRingTransfer {
     if (fields.approvalOpening !== undefined) this.approvalOpening = fields.approvalOpening;
     this.chargedOutflows = fields.chargedOutflows;
     Object.freeze(this);
+  }
+
+  static {
+    createProvenRingTransfer = (fields) =>
+      new ProvenRingTransfer(PROVEN_RING_TRANSFER_TOKEN, fields);
   }
 
   instruction(): Promise<Instruction> {
@@ -473,8 +484,9 @@ function sealedSlots(sealed: SealedTransfer): readonly Readonly<{
     const owner = output.ownerAddress;
     const published = proofInputs.externalData.outputs[slot];
     if (published === undefined) return [];
+    const exit = !output.isDummy() && output.ringProgramId === undefined;
     const { ownerTag } = published;
-    const tagged = ownerTag.kind === "inline" ? { tag: ownerTag.value } : {};
+    const tagged = !exit && ownerTag.kind === "inline" ? { tag: ownerTag.value } : {};
     return [
       {
         opening: Object.freeze({
@@ -944,7 +956,7 @@ async function proveAssembled(
     publishedInputs: inputs.length,
     proof,
   });
-  return new ProvenRingTransfer({
+  return createProvenRingTransfer({
     ringProgramId,
     data,
     accounts: assembled.accounts,

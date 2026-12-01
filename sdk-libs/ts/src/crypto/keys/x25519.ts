@@ -28,7 +28,7 @@ export function checkedViewingU(viewingU: Bytes32): Bytes32 {
   const value = bytesToBigInt(
     Uint8Array.from(checkedBytes<Bytes32>(viewingU, 32, "viewing key")).reverse(),
   );
-  if (value === 0n || value >= ed25519.Point.Fp.ORDER)
+  if (value === 0n || value >= ed25519.Point.Fp.ORDER || isSmallOrder(x25519FromU(viewingU)))
     throw new RingError("RING_NONCANONICAL_VIEWING_KEY");
   return viewingU;
 }

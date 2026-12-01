@@ -2,7 +2,7 @@ import { address, getBase58Decoder, generateKeyPairSigner, type Address } from "
 import { describe, expect, it } from "vitest";
 
 import type { Bytes31, Bytes32 } from "@heliuslabs/spr/interface";
-import { ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
+import { addressBytes, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import { NullifierKey } from "@heliuslabs/spr/keypair";
 
 import {
@@ -47,7 +47,7 @@ function capture(result: unknown) {
 }
 
 const reader: RingReadSigner = {
-  reader: Uint8Array.of(1, 0, ...new Uint8Array(32).fill(3)),
+  reader: Uint8Array.of(1, ...addressBytes(WALLET), 0),
   sign: async () => new Uint8Array(64).fill(8),
 };
 
@@ -459,6 +459,38 @@ describe("delegate snapshots", () => {
     await expect(
       rpc.getDelegateNotes({ target: TARGET, delegate, owner: WALLET }),
     ).rejects.toMatchObject({ code: "RING_RPC", details: { path: "nullifierSecret" } });
+  });
+
+  it("refuses malformed snapshot auth parameters and spend-coverage authority before calling RPC", async () => {
+    const { rpc, bodies } = capture(snapshotPage());
+    const badReader: RingReadSigner = {
+      reader: Uint8Array.of(1, ...addressBytes(WALLET), 1),
+      sign: async () => new Uint8Array(64).fill(8),
+    };
+    await expect(
+      rpc.getWalletStatus({ target: TARGET, signer: badReader, wallet: WALLET }),
+    ).rejects.toMatchObject({ code: "RING_READER_KEY" });
+
+    const shortSigReader: RingReadSigner = {
+      reader: Uint8Array.of(1, ...addressBytes(WALLET), 0),
+      sign: async () => new Uint8Array(63).fill(8),
+    };
+    await expect(
+      rpc.getWalletStatus({ target: TARGET, signer: shortSigReader, wallet: WALLET }),
+    ).rejects.toMatchObject({ code: "RING_RPC", details: { field: "signature" } });
+
+    const badDelegate = {
+      address: "not-a-valid-address" as Address,
+      signMessages: async () => [],
+    };
+    await expect(
+      rpc.getDelegateNotes({ target: TARGET, delegate: badDelegate, owner: WALLET }),
+    ).rejects.toMatchObject({ code: "RING_RPC", details: { field: "delegate" } });
+
+    await expect(
+      rpc.getSpendCoverage({ target: TARGET, authority: badDelegate }),
+    ).rejects.toMatchObject({ code: "RING_RPC", details: { field: "authority" } });
+    expect(bodies).toHaveLength(0);
   });
 });
 

@@ -51,6 +51,7 @@ import { ANONYMOUS_PARTIES } from "../transaction/transact.js";
 import { RING_RULE_SLOTS, RING_SOURCE_SLOTS } from "../codec/ring-codecs.js";
 import { ENROLLMENT_BATCH } from "../ring-rpc/enrollment-write.js";
 import { N_PUBLIC_SLOTS } from "../transaction/spp.js";
+import { isUnsignedBigint, toU64, type RawJson } from "../wire-primitives.js";
 
 /** Go `Opening`, one transaction slot as the ring circuits open it. */
 export interface RingSlotOpening {
@@ -868,9 +869,9 @@ function trackingWriteJson(write: TrackingWriteProofInput, name: string): Json {
 
 /** Go `uint64`, a next index stops at the tree's capacity. */
 function nextIndexJson(value: bigint, capacity: bigint, name: string): number {
-  if (value > capacity)
+  if (!isUnsignedBigint(value, capacity))
     throw new ClientError("CLIENT_INVALID_INTEGER", { details: { field: name, length: 8 } });
-  return u64(value, name);
+  return Number(value);
 }
 
 function recordWriteJson(entry: RecordWrite, name: string): Json {
@@ -965,11 +966,10 @@ function integer(value: number, name: string, minimum: number, maximum: number):
   return value;
 }
 
-/** Go `uint64`, sent as a JSON number, so above the safe range no JSON number is exact. */
-function u64(value: bigint, name: string): number {
-  if (typeof value !== "bigint" || value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER))
+function u64(value: bigint, name: string): RawJson {
+  if (!isUnsignedBigint(value))
     throw new ClientError("CLIENT_INVALID_INTEGER", { details: { field: name, length: 8 } });
-  return Number(value);
+  return toU64(value, name);
 }
 
 function flag(value: boolean): boolean {

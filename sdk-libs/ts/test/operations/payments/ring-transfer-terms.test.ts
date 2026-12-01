@@ -438,7 +438,7 @@ describe("relay transfer terms", () => {
         owner: sender.shieldedAddress(),
         inputs: notes,
         feePayer: fixture.authority,
-      });
+      }).withRingProgramId(fixture.ringProgramId);
       const confidential = RingTransfer.confidential({
         ringProgramId: fixture.ringProgramId,
         keys: walletKeys(sender),
@@ -493,7 +493,7 @@ describe("relay transfer terms", () => {
           owner: sender.shieldedAddress(),
           inputs: [note],
           feePayer: fixture.authority,
-        });
+        }).withRingProgramId(fixture.ringProgramId);
         const deposit = { kind: "sol", funder } as const;
         transfer.deposit(SOL_MINT, 3n, deposit);
         const ring = RingTransfer.confidential({

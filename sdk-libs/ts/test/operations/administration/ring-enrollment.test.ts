@@ -443,6 +443,40 @@ describe("enrollment requests", () => {
       { trackingRegistry: REGISTRY, owner: OWNER },
     );
     expect(fetched).toMatchObject({ kind: "enroll", owner: OWNER, payer });
+
+    const dusted = await fetchEnrollmentIntent(
+      {
+        getAccount: async (account) =>
+          account === intent
+            ? { owner: SYSTEM_PROGRAM, lamports: 1n, data: new Uint8Array(0) }
+            : undefined,
+      },
+      { trackingRegistry: REGISTRY, owner: OWNER },
+    );
+    expect(dusted).toBeUndefined();
+
+    const wrongOwnerBytes = new Writer()
+      .u8(ENROLLMENT_INTENT_DISCRIMINATOR, "discriminator")
+      .u8(EnrollmentKind.enroll, "kind")
+      .bytes(addressBytes(payer, "owner"), 32, "owner")
+      .bytes(addressBytes(payer, "payer"), 32, "payer")
+      .bytes(
+        encodeEnrollmentRecord({ ...SEAL, viewingU: VIEWING_U }),
+        ENROLLMENT_INTENT_PAYLOAD_LEN,
+        "payload",
+      )
+      .finish();
+    await expect(
+      fetchEnrollmentIntent(
+        {
+          getAccount: async (account) =>
+            account === intent
+              ? { owner: STORAGE_PROGRAM_ID, lamports: 1n, data: wrongOwnerBytes }
+              : undefined,
+        },
+        { trackingRegistry: REGISTRY, owner: OWNER },
+      ),
+    ).rejects.toMatchObject({ code: "RING_STORAGE_WRITE_INVALID" });
   });
 
   it("checks the owner's leaf under the newest root before the owner signs", async () => {
@@ -471,18 +505,28 @@ describe("enrollment requests", () => {
 
   it("refuses a noncanonical viewing key and a proof off its length", async () => {
     const client = await ringClient();
-    await expect(
-      enrollmentRequest(
-        {
-          ringProgramId: RING,
-          owner: OWNER,
-          seal: SEAL,
-          viewingU: new Uint8Array(32).fill(0xff) as Bytes32,
-          proof: PROOF,
-        },
-        client,
-      ),
-    ).rejects.toMatchObject({ code: "RING_NONCANONICAL_VIEWING_KEY" });
+    const order8 = Uint8Array.from(
+      Buffer.from("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", "hex"),
+    ) as Bytes32;
+    for (const badViewingU of [
+      new Uint8Array(32).fill(0xff) as Bytes32,
+      new Uint8Array(32) as Bytes32,
+      Uint8Array.of(1, ...new Uint8Array(31)) as Bytes32,
+      order8,
+    ]) {
+      await expect(
+        enrollmentRequest(
+          {
+            ringProgramId: RING,
+            owner: OWNER,
+            seal: SEAL,
+            viewingU: badViewingU,
+            proof: PROOF,
+          },
+          client,
+        ),
+      ).rejects.toMatchObject({ code: "RING_NONCANONICAL_VIEWING_KEY" });
+    }
     await expect(
       enrollmentRequest(
         {

@@ -2,14 +2,16 @@ import {
   type AccountMeta,
   AccountRole,
   type Address,
+  assertIsTransactionWithinSizeLimit,
   decompileTransactionMessage,
   getBase58Decoder,
   getCompiledTransactionMessageDecoder,
   getCompiledTransactionMessageEncoder,
+  getTransactionDecoder,
+  getTransactionLifetimeConstraintFromCompiledTransactionMessage,
   type Instruction,
   isSignerRole,
   isWritableRole,
-  type TransactionMessageBytes,
   type TransactionPartialSigner,
 } from "@solana/kit";
 import {
@@ -70,6 +72,7 @@ import {
 } from "../../protocol/proof/transfer-shapes.js";
 import {
   mismatch,
+  sourceSpendsInternal,
   type ExpectedRelayMessage,
   type ExpectedFrame,
   withMismatch,
@@ -88,27 +91,38 @@ import { mintInputSpends } from "./mint-inputs.js";
 
 const base58 = getBase58Decoder();
 const VERIFIED = Symbol("verified relay message");
+let createVerifiedRelayMessage!: (signer: Address, bytes: Uint8Array) => VerifiedRelayMessage;
 
 /** Rust `VerifiedMessage`, only a check builds one, over the private copy that check read. */
 export class VerifiedRelayMessage {
   readonly signer: Address;
   readonly #bytes: Uint8Array;
 
-  /** @internal */
-  constructor(token: typeof VERIFIED, signer: Address, bytes: Uint8Array) {
+  private constructor(token: symbol, signer: Address, bytes: Uint8Array) {
     if (token !== VERIFIED) throw mismatch("Unrequested");
     this.signer = signer;
     this.#bytes = bytes;
     Object.freeze(this);
   }
 
+  static {
+    createVerifiedRelayMessage = (signer, bytes) =>
+      new VerifiedRelayMessage(VERIFIED, signer, bytes);
+  }
+
   async sign(signer: TransactionPartialSigner, context?: RequestContext): Promise<Signature> {
     if (signer.address !== this.signer) throw mismatch("Signer");
-    const transaction = {
-      messageBytes: this.#bytes as unknown as TransactionMessageBytes,
-      // A kit keypair signs only an address the transaction lists.
-      signatures: { [signer.address]: null },
-    } as unknown as Parameters<TransactionPartialSigner["signTransactions"]>[0][number];
+    const compiled = withMismatch("Undecodable", () =>
+      getCompiledTransactionMessageDecoder().decode(this.#bytes),
+    );
+    if (compiled.version !== 1) throw mismatch("NotV1");
+    const wire = new Uint8Array(this.#bytes.length + compiled.header.numSignerAccounts * 64);
+    wire.set(this.#bytes);
+    const decoded = withMismatch("Undecodable", () => getTransactionDecoder().decode(wire));
+    const lifetimeConstraint =
+      await getTransactionLifetimeConstraintFromCompiledTransactionMessage(compiled);
+    const transaction = { ...decoded, lifetimeConstraint };
+    assertIsTransactionWithinSizeLimit(transaction);
     const [signatures] = await signer.signTransactions(
       [transaction],
       context?.signal === undefined ? undefined : { abortSignal: context.signal },
@@ -129,7 +143,7 @@ export function checkRelayMessage(
   const envelope = frameEnvelope(expected, signer, frameTag(expected));
   const { data, accounts } = open(envelope, snapshot);
   checkFrame(expected, envelope, data, accounts);
-  return new VerifiedRelayMessage(VERIFIED, envelope.signer, snapshot);
+  return createVerifiedRelayMessage(envelope.signer, snapshot);
 }
 
 function frameTag(expected: ExpectedFrame): RingInstructionTag {
@@ -390,7 +404,7 @@ function checkMoved(
     if (paid >= 0) return swapRemove(unpaid, paid);
     const source = expected.sources.find((owner) => owns(owner, record) && sealedTo(owner));
     if (source === undefined) throw mismatch("Recipients");
-    spends.debit(source, record.mint, record.amount);
+    sourceSpendsInternal.debit(spends, source, record.mint, record.amount);
     // An anonymous source finds its change by the note it spent.
     if (anonymous) return;
     // A confidential source finds its change by the tag.
@@ -398,7 +412,7 @@ function checkMoved(
       throw mismatch("Recipients");
   });
   if (unpaid.length !== 0) throw mismatch("Recipients");
-  spends.checkChange();
+  sourceSpendsInternal.checkChange(spends);
 }
 
 /** Rust `swap_remove`, the order decides the equal payment a later record takes. */
@@ -436,8 +450,12 @@ function checkTransactionKey(txViewingKey: Bytes32, frame: RingTransactData): vo
   const key = withMismatch("TransactionKey", () =>
     canonicalViewingKey(txViewingKey.slice() as Bytes32),
   );
-  const published = key.publicKey().u();
-  key.destroy();
+  let published: Bytes32;
+  try {
+    published = key.publicKey().u();
+  } finally {
+    key.destroy();
+  }
   if (!equalBytes(frame.txViewingU, published)) throw mismatch("TransactionKey");
 }
 
@@ -459,8 +477,12 @@ function openStream(
       },
     });
     const { envelope } = opened;
-    canonicalViewingKey(envelope.txViewingSecret.slice() as Bytes32).destroy();
-    envelope.txViewingSecret.fill(0);
+    try {
+      canonicalViewingKey(envelope.txViewingSecret.slice() as Bytes32).destroy();
+      if (!equalBytes(envelope.txViewingSecret, txViewingKey)) throw mismatch("TransactionKey");
+    } finally {
+      envelope.txViewingSecret.fill(0);
+    }
     if (
       envelope.evidence.kind === "entry" &&
       !envelope.evidence.inputs.every(
@@ -565,7 +587,8 @@ function checkPublished<Slot extends Readonly<{ tag?: Bytes32 }>>(
   slots.forEach((named, slot) => {
     const published = frame.outputs[slot];
     if (published === undefined) throw mismatch("Recipients");
-    const exit = published.body.kind === "exit";
+    const exit = named.tag === undefined;
+    if ((published.body.kind === "exit") !== exit) throw mismatch("Recipients");
     const hash = withMismatch("Recipients", () => commitment(named, exit));
     const tagged = named.tag !== undefined && equalBytes(named.tag, published.ownerTag);
     if (!equalBytes(hash, published.hash) || (!exit && !tagged)) throw mismatch("Recipients");
@@ -679,7 +702,10 @@ function checkFunder(
 }
 
 export function openingHash(opening: SlotOpening, ring: Address | undefined): Bytes32 {
-  if (opening.owner === SYSTEM_PROGRAM) return dummyOpeningHash(opening);
+  if (opening.owner === SYSTEM_PROGRAM) {
+    if (ring === undefined) throw mismatch("Recipients");
+    return dummyOpeningHash(opening);
+  }
   return new Utxo({
     owner: ShieldedPublicKey.fromEd25519(addressBytes(opening.owner) as Bytes32),
     asset: opening.mint,

@@ -9,6 +9,12 @@ import {
   ringProvingKey,
 } from "../../../src/protocol/proof/proving-keys.js";
 import { RingError, wrapRingError } from "../../../src/protocol/error.js";
+import { ShieldedKeypair } from "@heliuslabs/spr/keypair";
+import { AssetRegistry, Wallet } from "@heliuslabs/spr/transaction";
+import { AuditSchedule } from "../../../src/crypto/audit/audit.js";
+import { AnonymousPlan } from "../../../src/protocol/transaction/anonymous-plan.js";
+import { RingWallet } from "../../../src/state/ring-wallet.js";
+import { AllowedNullifiers } from "../../../src/rpc/relay-message.js";
 import * as entry from "../../../src/index.js";
 import * as advanced from "../../../src/ring-advanced.js";
 
@@ -71,7 +77,8 @@ describe("relayer-free wallet surface", () => {
 
   it("opens a sealed nullifier key only against its tracking record", () => {
     expect(entry).not.toHaveProperty("openNullifierKey");
-    expect(typeof entry.decryptNullifierKey).toBe("function");
+    expect(entry).not.toHaveProperty("decryptNullifierKey");
+    expect(typeof advanced.decryptNullifierKey).toBe("function");
   });
 });
 
@@ -158,21 +165,28 @@ describe("public package surface", () => {
       import("../../../src/ring-advanced.js"),
     ]);
     for (const name of [
-      "ringPolicyAddress",
-      "initializeRingInstruction",
-      "ringTransactInstruction",
       "RingTransfer",
-      "updateRingPolicyInstruction",
-      "updateRingAuthorityInstruction",
       "buildRingUpdatePolicyTransaction",
       "deployRingProgram",
       "proveEnrollment",
       "recoverRingMemberNotes",
       "createCustomRingClient",
       "buildRingDepositTransaction",
-      "enrollmentRequest",
     ] as const) {
       expect(root[name]).toBeTypeOf("function");
+    }
+    for (const name of [
+      "ringPolicyAddress",
+      "initializeRingInstruction",
+      "ringTransactInstruction",
+      "updateRingPolicyInstruction",
+      "updateRingAuthorityInstruction",
+      "enrollmentRequest",
+      "publicListKey",
+      "delegateNoteKey",
+    ] as const) {
+      expect(root).not.toHaveProperty(name);
+      expect(advanced[name]).toBeTypeOf("function");
     }
     expect(client.createCustomRingClient).toBe(root.createCustomRingClient);
     expect(client.ringInputOpening).toBeTypeOf("function");
@@ -180,7 +194,142 @@ describe("public package surface", () => {
     expect(advanced.encryptRingDisclosure).toBeTypeOf("function");
     expect(advanced.encryptOutputSlot).toBeTypeOf("function");
     expect(advanced.publicMember).toBeTypeOf("function");
-    expect(root.publicListKey).toBeTypeOf("function");
-    expect(root.delegateNoteKey).toBeTypeOf("function");
+  });
+
+  it("refuses direct runtime construction of sealed internal classes", () => {
+    const sealed = [
+      ["UnsignedRelay", entry.UnsignedRelay],
+      ["PreparedRelay", entry.PreparedRelay],
+      ["PendingRelaySignature", entry.PendingRelaySignature],
+      ["SourceSpends", entry.SourceSpends],
+      ["TransferTags", entry.TransferTags],
+      ["VerifiedRelayMessage", entry.VerifiedRelayMessage],
+      ["ProgramPlan", advanced.ProgramPlan],
+      ["ProvenRingTransfer", entry.ProvenRingTransfer],
+      ["AnonymousWallet", entry.AnonymousWallet],
+      ["RingWallet", RingWallet],
+      ["ViewingHistory", entry.ViewingHistory],
+      ["RingViewingKeyEntry", advanced.RingViewingKeyEntry],
+      ["StreamCounter", advanced.StreamCounter],
+      ["PreparedRingDeposit", entry.PreparedRingDeposit],
+      ["RingTransfer", entry.RingTransfer],
+      ["RingRecoveryProgress", entry.RingRecoveryProgress],
+      ["AnonymousSync", entry.AnonymousSync],
+      ["LocalRingKeys", entry.LocalRingKeys],
+      ["MemberOpeningRead", advanced.MemberOpeningRead],
+      ["P256ReaderKey", entry.P256ReaderKey],
+      ["AnonymousPlan", AnonymousPlan],
+      ["RingProgramBinary", advanced.RingProgramBinary],
+      ["AuditSchedule", AuditSchedule],
+      ["RingReadRequest", entry.RingReadRequest],
+      ["RingAuditedUtxosRequest", entry.RingAuditedUtxosRequest],
+      ["RingAuditorKeyRequest", entry.RingAuditorKeyRequest],
+      ["RingAuthorityTransferRequest", entry.RingAuthorityTransferRequest],
+      ["RingListSaltRequest", entry.RingListSaltRequest],
+      ["RingReaderGrantRequest", entry.RingReaderGrantRequest],
+      ["RingMergeSettingsRequest", advanced.RingMergeSettingsRequest],
+    ] as const;
+    for (const [name, ctor] of sealed) {
+      const target = ctor as unknown as new (...args: unknown[]) => unknown;
+      expect(() => new target(), `${name} empty`).toThrow();
+      expect(() => new target(Symbol(name), {}), `${name} forged symbol`).toThrow();
+    }
+  });
+
+  it("exposes no underscore mutators or leaked internal helpers on sealed classes and barrels", async () => {
+    const owner = ShieldedKeypair.generate();
+    const assets = new AssetRegistry();
+    const history = entry.ViewingHistory.create(owner.viewingKey().publicKey(), 1n);
+    const wallet = entry.AnonymousWallet.create(
+      new Wallet({ identity: owner.shieldedAddress(), registry: assets }),
+      history,
+    );
+    const ringWallet = RingWallet.create(
+      new Wallet({ identity: owner.shieldedAddress(), registry: assets }),
+    );
+    const spends = new AllowedNullifiers().checkSpends(0, []);
+
+    const instances: readonly [string, object, Function][] = [
+      ["AnonymousWallet", wallet, entry.AnonymousWallet],
+      ["RingWallet", ringWallet, RingWallet],
+      ["ViewingHistory", history, entry.ViewingHistory],
+      ["RingViewingKeyEntry", history.current(), advanced.RingViewingKeyEntry],
+      ["StreamCounter", history.current().tx, advanced.StreamCounter],
+      ["SourceSpends", spends, entry.SourceSpends],
+    ];
+    for (const [name, instance, ctor] of instances) {
+      const ownNames = [
+        ...Object.getOwnPropertyNames(instance),
+        ...Object.getOwnPropertyNames(ctor.prototype),
+        ...Object.getOwnPropertyNames(ctor),
+      ];
+      expect(
+        ownNames.filter((key) => key.startsWith("_")),
+        name,
+      ).toEqual([]);
+      expect(Object.getOwnPropertySymbols(instance), name).toEqual([]);
+      expect(Object.getOwnPropertySymbols(ctor.prototype), name).toEqual([]);
+      expect(Object.getOwnPropertySymbols(ctor), name).toEqual([]);
+    }
+
+    for (const forbidden of [
+      "_absorbSync",
+      "_mergeRetries",
+      "_recoveryState",
+      "_recoveryMinimumSlot",
+    ])
+      expect(forbidden in wallet, forbidden).toBe(false);
+    for (const forbidden of ["_absorb", "_documentFields"])
+      expect(forbidden in ringWallet, forbidden).toBe(false);
+    expect("_fromDocument" in RingWallet).toBe(false);
+    for (const forbidden of [
+      "_ringReads",
+      "_withRingCheckpoint",
+      "_withTagPosition",
+      "_withScanProgress",
+      "_withFound",
+      "_progressMatches",
+      "_takeSender",
+      "_takeRequest",
+    ])
+      expect(forbidden in history, forbidden).toBe(false);
+    expect("_fromValue" in entry.ViewingHistory).toBe(false);
+    for (const forbidden of ["credit", "debit", "checkChange"])
+      expect(forbidden in spends, forbidden).toBe(false);
+    for (const forbidden of [
+      "withOutputTree",
+      "withOutput",
+      "proveApproved",
+      "prepareRelayApproved",
+      "depositRelay",
+    ])
+      expect(forbidden in entry.RingTransfer.prototype, forbidden).toBe(false);
+    for (const forbidden of ["proveTransfer", "intent"])
+      expect(forbidden in entry.PreparedRingDeposit.prototype, forbidden).toBe(false);
+    expect("fromBuilder" in entry.RingTransactionSubmission).toBe(false);
+
+    const barrels = await Promise.all([
+      import("../../../src/index.js"),
+      import("../../../src/ring-advanced.js"),
+      import("../../../src/client/index.js"),
+      import("../../../src/keypair/index.js"),
+    ]);
+    const internalExports = [
+      "anonymousWalletInternal",
+      "ringWalletInternal",
+      "viewingHistoryInternal",
+      "streamCounterInternal",
+      "viewingKeyEntryInternal",
+      "sourceSpendsInternal",
+      "ringTransferInternal",
+      "createUnsignedRelay",
+      "createPreparedRelay",
+      "createPendingRelaySignature",
+      "createProgramPlan",
+      "createSubmissionFromBuilder",
+    ];
+    for (const barrel of barrels) {
+      for (const name of internalExports) expect(barrel, name).not.toHaveProperty(name);
+    }
   });
 });

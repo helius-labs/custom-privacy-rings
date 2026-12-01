@@ -32,7 +32,7 @@ import {
   type ServedTrackingOpening,
   type TrackingSeal,
 } from "../../protocol/indexer/tracking-codec.js";
-import { fetchRingPolicy } from "../../protocol/membership/config.js";
+import { fetchRingPolicy, presentAccount } from "../../protocol/membership/config.js";
 import { checkedViewingU } from "../../crypto/keys/x25519.js";
 import { memberOfTag } from "../../protocol/membership/policy.js";
 import { verifyTrackingOpening, type TrackingRecord } from "../../protocol/membership/tracking.js";
@@ -55,7 +55,7 @@ import type { RingProver, TrackingReader } from "../../rpc/ports.js";
 import { fetchTrackingRegistry, readTrackingOpenings } from "../../rpc/tracking-resolver.js";
 import { readerKeyBytes, type ReaderKey } from "../../protocol/membership/reader-access.js";
 import { isZeroNullifierPk } from "../../state/exposed-notes.js";
-import { encryptNullifierKey } from "./register-key.js";
+import { encryptNullifierKey, type NullifierKeyEnvelope } from "./register-key.js";
 
 export const APPLY_ENROLLMENTS_TAG = 7;
 export const OWNER_GRANT_TAG = 8;
@@ -169,11 +169,14 @@ export async function proveEnrollment(
   const auditor = X25519PublicKey.fromBytes(registry.auditorPubkey);
   const member = memberOfTag(addressBytes(input.owner, "owner"));
   const nullifierKey = await input.holder.nullifierKey();
-  const secret = nullifierKey.secretBytes();
-  const nullifierSecret = rightAlign(secret);
-  secret.fill(0);
-  const envelope = encryptNullifierKey(nullifierKey, input.listSalt, auditor);
+  let secret: Uint8Array | undefined;
+  let nullifierSecret: Bytes32 | undefined;
+  let envelope: NullifierKeyEnvelope | undefined;
   try {
+    secret = nullifierKey.secretBytes();
+    nullifierSecret = rightAlign(secret);
+    secret.fill(0);
+    envelope = encryptNullifierKey(nullifierKey, input.listSalt, auditor);
     const seal: EnrollmentSeal = Object.freeze({
       nullifierPk: envelope.nullifierPublicKey,
       listTag: listTagOf(input.listSalt),
@@ -203,8 +206,9 @@ export async function proveEnrollment(
     );
     return Object.freeze({ seal, proof: checkedCustomRingProof(proof) });
   } finally {
-    nullifierSecret.fill(0);
-    envelope.ephemeralSecret.fill(0);
+    secret?.fill(0);
+    nullifierSecret?.fill(0);
+    envelope?.ephemeralSecret.fill(0);
     nullifierKey.destroy();
   }
 }
@@ -302,13 +306,18 @@ export async function fetchEnrollmentIntent(
   context?: RequestContext,
 ): Promise<EnrollmentIntent | undefined> {
   const address = await enrollmentIntentAddress(input.trackingRegistry, input.owner);
-  const account = await client.getAccount(address, context);
+  const account = presentAccount(await client.getAccount(address, context));
   if (account === undefined) return undefined;
   if (account.owner !== STORAGE_PROGRAM_ID)
     throw new RingError("RING_STORAGE_WRITE_INVALID", {
       details: { reason: "owner", intent: address, owner: account.owner },
     });
-  return decodeEnrollmentIntent(account.data);
+  const intent = decodeEnrollmentIntent(account.data);
+  if (intent.owner !== input.owner)
+    throw new RingError("RING_STORAGE_WRITE_INVALID", {
+      details: { reason: "intentOwner", intent: address, owner: intent.owner },
+    });
+  return intent;
 }
 
 export async function submitEnrollmentIntentInstruction(

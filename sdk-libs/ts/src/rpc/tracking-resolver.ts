@@ -1,7 +1,7 @@
 import type { Address } from "@solana/kit";
 
 import type { ChainReader } from "@heliuslabs/spr/client";
-import { equalBytes, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
+import { equalBytes, isCanonicalField, isZero, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import type { Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey } from "@heliuslabs/spr/keypair";
 
@@ -78,6 +78,7 @@ export async function resolveRingRecipient(
   context?: RequestContext,
 ): Promise<ResolvedRecipient> {
   const { client, trackingRegistry, to } = input;
+  const listSalt = input.listSalt === undefined ? undefined : checkedListSalt(input.listSalt);
   const member = to.recipient.signingPublicKey.ownerProofInputHash();
   const read = await readTrackingOpenings({ client, trackingRegistry, members: [member] }, context);
   const root = boundRootOf({
@@ -105,7 +106,7 @@ export async function resolveRingRecipient(
     throw new RingError("RING_ADDRESS_MISMATCH", {
       details: { field: "nullifierPk" },
     });
-  if (input.listSalt !== undefined && !equalBytes(row.listTag, listTagOf(input.listSalt)))
+  if (listSalt !== undefined && !equalBytes(row.listTag, listTagOf(listSalt)))
     throw new RingError("RING_ADDRESS_MISMATCH", {
       details: { field: "listSalt" },
     });
@@ -192,6 +193,17 @@ export async function fetchTrackingRegistry(
       details: { reason: "owner", registry: address, owner: account.owner },
     });
   return decodeTrackingRegistry(account.data);
+}
+
+function checkedListSalt(salt: Bytes32): Bytes32 {
+  if (
+    !(salt instanceof Uint8Array) ||
+    salt.length !== 32 ||
+    !isCanonicalField(salt) ||
+    isZero(salt)
+  )
+    throw new RingError("RING_ADDRESS_MISMATCH", { details: { field: "listSalt" } });
+  return salt;
 }
 
 /** A present leaf names the current viewing key, the address may predate a rotation. */

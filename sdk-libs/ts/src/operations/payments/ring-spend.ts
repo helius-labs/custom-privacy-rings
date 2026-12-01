@@ -93,12 +93,36 @@ function completedRequest(
   request: IndexedProofInputs,
   held: readonly NullifierKey[],
 ): IndexedProofInputs {
-  if (request.circuit === "merge") return request;
-  const payload = request.payload as Readonly<{ inputs: readonly TransferSlot[] }>;
-  return {
-    ...request,
-    payload: { ...payload, inputs: payload.inputs.map((slot) => completed(slot, held)) },
-  } as unknown as IndexedProofInputs;
+  switch (request.circuit) {
+    case "merge":
+      return request;
+    case "transfer":
+    case "transferRing":
+    case "transferRingAuthority":
+      return {
+        ...request,
+        payload: {
+          ...request.payload,
+          inputs: request.payload.inputs.map((slot) => completed(slot, held)),
+        },
+      };
+    case "transferConfidentialEddsa":
+      return {
+        ...request,
+        payload: {
+          ...request.payload,
+          inputs: request.payload.inputs.map((slot) => completed(slot, held)),
+        },
+      };
+    case "transferAnonymousRingEddsa":
+      return {
+        ...request,
+        payload: {
+          ...request.payload,
+          inputs: request.payload.inputs.map((slot) => completed(slot, held)),
+        },
+      };
+  }
 }
 
 /** Every input outside the sender's signing key needs its owner's secret before any proof. */

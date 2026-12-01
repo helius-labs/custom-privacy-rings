@@ -31,23 +31,25 @@ import {
   type Bytes32,
   type ClientError,
 } from "@heliuslabs/spr";
-import { type RuleTable } from "../../src/ring/advanced.js";
+import {
+  RingProgramBinary,
+  enrollmentIntentInstruction,
+  enrollmentRequest,
+  initializeRingInstruction,
+  ringAuthAddress,
+  type RuleTable,
+} from "../../src/ring/advanced.js";
 import {
   RingError,
-  RingProgramBinary,
   RingReaderGrantRequest,
   RingRpc,
   deployRingProgram,
-  enrollmentIntentInstruction,
   enrollmentNotifyRequest,
-  enrollmentRequest,
   enrollmentState,
   fetchRingPolicy,
-  initializeRingInstruction,
   proveEnrollment,
   LocalRingKeys,
   messageSignerReader,
-  ringAuthAddress,
   ringWalletKeys,
   AnonymousWallet,
   ViewingHistory,

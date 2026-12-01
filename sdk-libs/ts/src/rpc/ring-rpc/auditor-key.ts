@@ -65,12 +65,16 @@ export interface SignedAuditorKeyRequest {
   readonly signature: Bytes64;
 }
 
+const RING_AUDITOR_KEY_REQUEST_TOKEN = Symbol("RingAuditorKeyRequest");
+
 /** Mirrors Rust `AuditorKeyRequest`. */
 export class RingAuditorKeyRequest extends AttestationRequest {
   readonly #ringProgramId: Address;
   readonly #genesisHash: Bytes32;
 
-  private constructor(ringProgramId: Address, genesisHash: Bytes32) {
+  private constructor(token: symbol, ringProgramId: Address, genesisHash: Bytes32) {
+    if (token !== RING_AUDITOR_KEY_REQUEST_TOKEN)
+      throw new TypeError("RingAuditorKeyRequest constructor is internal");
     super();
     this.#ringProgramId = ringProgramId;
     this.#genesisHash = genesisHash;
@@ -78,6 +82,7 @@ export class RingAuditorKeyRequest extends AttestationRequest {
 
   static forRing(ringProgramId: Address, genesisHash: Bytes32): RingAuditorKeyRequest {
     return new RingAuditorKeyRequest(
+      RING_AUDITOR_KEY_REQUEST_TOKEN,
       requestAddress(ringProgramId, "ringProgramId"),
       copyBytes(genesisHash, 32, "genesisHash") as Bytes32,
     );

@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 
-import { NoteLedger } from "../../src/state/anonymous-sync.js";
+import { NoteLedger } from "../../src/state/anonymous-sync/note-ledger.js";
 import { ScanWallet } from "../helpers/ring-scan.js";
 
 // Counts every hash comparison and every hash key the ledger takes.

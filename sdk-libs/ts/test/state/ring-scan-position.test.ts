@@ -19,7 +19,7 @@ import { bootstrapSlotTag, txKeySlotSecret } from "../../src/crypto/derivation/r
 import { AnonymousSync } from "../../src/state/anonymous-sync.js";
 import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
 import { LocalRingKeys } from "../../src/state/ring-keys.js";
-import { ViewingHistory } from "../../src/state/viewing-history.js";
+import { ViewingHistory, viewingHistoryInternal } from "../../src/state/viewing-history.js";
 import { ClientError } from "@heliuslabs/spr/client";
 import {
   ASSETS,
@@ -142,7 +142,12 @@ describe("ring scan position", () => {
 
     const replica = new ScanIndexer();
     replica.contexts.push(12n);
-    const raised = bob.fresh()._withRingCheckpoint(RING, bob.viewingKey, 30n);
+    const raised = viewingHistoryInternal.withRingCheckpoint(
+      bob.fresh(),
+      RING,
+      bob.viewingKey,
+      30n,
+    );
     const lower = await limited.fetch(replica.client(), raised);
     expect(position(lower.history)).toBe(30n);
   });
@@ -492,9 +497,13 @@ describe("viewing keys", () => {
   it("adds missing ring positions without changing an existing checkpoint", () => {
     const bob = new ScanWallet(2);
     const added = keypair(5).viewingKey();
-    const history = ViewingHistory.create(bob.viewingKey, 0n)
-      .withRotatedKey(added.publicKey(), 5n)
-      ._withRingCheckpoint(RING, added.publicKey(), 30n)
+    const history = viewingHistoryInternal
+      .withRingCheckpoint(
+        ViewingHistory.create(bob.viewingKey, 0n).withRotatedKey(added.publicKey(), 5n),
+        RING,
+        added.publicKey(),
+        30n,
+      )
       .withRing(RING, 10n);
     expect(history.entries.map((entry) => entry.ringPosition(RING))).toEqual([10n, 30n]);
   });
@@ -533,9 +542,12 @@ describe("viewing keys", () => {
   it("scans an imported older key from the ring's start, the current key stays last", async () => {
     const bob = new ScanWallet(2);
     const imported = ViewingKey.generate();
-    const synced = ViewingHistory.create(bob.viewingKey, 9n)
-      .withRing(RING)
-      ._withRingCheckpoint(RING, bob.viewingKey, 50n);
+    const synced = viewingHistoryInternal.withRingCheckpoint(
+      ViewingHistory.create(bob.viewingKey, 9n).withRing(RING),
+      RING,
+      bob.viewingKey,
+      50n,
+    );
     const history = synced.withImportedKey(imported.publicKey(), 2n);
     expect(history.entry(imported.publicKey())?.ringPosition(RING)).toBeNull();
     expect(history.current().viewingPublicKey.equals(bob.viewingKey)).toBe(true);
