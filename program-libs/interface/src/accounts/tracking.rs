@@ -34,8 +34,8 @@ use crate::{
     domain,
     member_registry::GRACE_SLOTS,
     storage::{
-        advance_roots, chain_start_under, root_at, storage_account, Retirement, Revision, Root,
-        StorageError,
+        advance_roots, chain_start_under, check_advance_roots, root_at, storage_account,
+        Retirement, Revision, Root, StorageError,
     },
     storage_instruction::{EnrollIxData, InitializeTrackingIxData},
     TAGGED_X25519_KEY_LEN,
@@ -88,6 +88,7 @@ pub struct TrackingEntry {
 
 /// A proven application of a batch of entries.
 #[must_use]
+#[derive(Clone, Copy)]
 pub struct TrackingRootUpdate {
     /// The revision the proof was made against.
     pub revision: Revision,
@@ -131,12 +132,25 @@ impl TrackingRegistry {
         root_at(&self.roots, revision, slot)
     }
 
-    /// Writes nothing on a refusal, a retired root stays served for its whole grace.
-    pub fn update(&mut self, update: TrackingRootUpdate) -> Result<(), StorageError> {
+    pub fn check_update(&self, update: &TrackingRootUpdate) -> Result<(), StorageError> {
         // The circuit opens no leaf past the capacity, a larger index would name a leaf no path reaches.
         if !(1..=TRACKING_CAPACITY).contains(&update.new_next_index) {
             return Err(StorageError::TrackingTreeFull);
         }
+        check_advance_roots(
+            &self.roots,
+            update.revision,
+            Retirement::Retained {
+                slot: update.slot,
+                grace_slots: TRACKING_GRACE_SLOTS,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Writes nothing on a refusal, a retired root stays served for its whole grace.
+    pub fn update(&mut self, update: TrackingRootUpdate) -> Result<(), StorageError> {
+        self.check_update(&update)?;
         advance_roots(
             &mut self.roots,
             update.revision,
@@ -290,5 +304,83 @@ mod tests {
             zero = Poseidon::hashv(&[&zero, &zero, &zero, &zero]).unwrap();
         }
         assert_eq!(node, TRACKING_EMPTY_ROOT);
+    }
+
+    #[test]
+    fn check_update_enforces_same_preconditions_as_update_without_mutation() {
+        let mut registry = TrackingRegistry::zeroed();
+        registry.init(
+            Address::new_from_array([1; 32]),
+            &InitializeTrackingIxData {
+                ring_id: [2; 32],
+                auditor_pubkey: [crate::VIEWING_PUBKEY_TAG; TAGGED_X25519_KEY_LEN],
+            },
+        );
+        let valid = TrackingRootUpdate {
+            revision: Revision::from(0),
+            slot: 10,
+            new_root: [9; 32],
+            new_next_index: 2,
+        };
+        assert_eq!(registry.check_update(&valid), Ok(()));
+        for (bad, expected) in [
+            (
+                TrackingRootUpdate {
+                    new_next_index: 0,
+                    ..valid
+                },
+                StorageError::TrackingTreeFull,
+            ),
+            (
+                TrackingRootUpdate {
+                    new_next_index: TRACKING_CAPACITY + 1,
+                    ..valid
+                },
+                StorageError::TrackingTreeFull,
+            ),
+            (
+                TrackingRootUpdate {
+                    revision: Revision::from(1),
+                    ..valid
+                },
+                StorageError::RevisionChanged,
+            ),
+        ] {
+            let before = registry;
+            assert_eq!(registry.check_update(&bad), Err(expected));
+            assert_eq!(registry.update(bad), Err(expected));
+            assert_eq!(registry, before);
+        }
+
+        let mut retained = registry;
+        retained.roots[TRACKING_ROOT_HISTORY - 1].expires_at = 20u64.to_le_bytes();
+        assert_eq!(
+            retained.check_update(&valid),
+            Err(StorageError::RootHistoryRetained)
+        );
+        assert_eq!(
+            retained.update(valid),
+            Err(StorageError::RootHistoryRetained)
+        );
+
+        let mut max_rev = registry;
+        max_rev.roots[0].revision = Revision::from(u64::MAX);
+        let overflow = TrackingRootUpdate {
+            revision: Revision::from(u64::MAX),
+            ..valid
+        };
+        assert_eq!(
+            max_rev.check_update(&overflow),
+            Err(StorageError::RevisionOverflow)
+        );
+        assert_eq!(
+            max_rev.update(overflow),
+            Err(StorageError::RevisionOverflow)
+        );
+
+        registry.update(valid).unwrap();
+        assert_eq!(registry.newest().revision, Revision::from(1));
+        assert_eq!(registry.newest().hash, [9; 32]);
+        assert_eq!(registry.next_index(), 2);
     }
 }

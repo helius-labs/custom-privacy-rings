@@ -24,7 +24,7 @@ use spr_transaction::{
         ConfidentialTransaction, ExternalData, FinalizedTransaction, Shape, SppProofInputs,
     },
     serialization::confidential::{Confidential, ConfidentialEncode, ConfidentialOutputPlaintext},
-    SppProofOutputUtxo, TransactionError, UtxoSerialization,
+    Mint, SppProofOutputUtxo, TransactionError, UtxoSerialization,
 };
 use zolana_ring_keys::bootstrap_slot_tag;
 use zolana_ring_keys::dummy_recipient_key;
@@ -95,11 +95,17 @@ impl OutputEncryptor<'_> {
                 .outputs()
                 .iter()
                 .any(|output| is_change(output, sender));
+            let spends_note = transaction.inputs().iter().any(ClassifiedInput::is_utxo);
+            let pays_ring = declared
+                .iter()
+                .any(|output| !output.is_dummy() && output.ring_program_id.is_some());
             // The last slot is padding whenever one is spare, it names the transaction's ring.
             let ring = padded
                 .outputs()
                 .last()
-                .filter(|_| !returns && declared.len() < shape.n_outputs())
+                .filter(|_| {
+                    !returns && spends_note && pays_ring && declared.len() < shape.n_outputs()
+                })
                 .and_then(|padding| padding.ring_program_id);
             if let Some(ring) = ring {
                 transaction.add_output_utxo(SppProofOutputUtxo {
@@ -113,7 +119,8 @@ impl OutputEncryptor<'_> {
         transaction.pad_utxos(shape, sender)?;
         let finalized = transaction.finalize(sender)?;
         check_compact_suffix(finalized.output_utxos())?;
-        let output_utxos = ordered_outputs(&finalized, &declared)?;
+        let mut output_utxos = ordered_outputs(&finalized, &declared)?;
+        strip_synthesized_tag_change(&declared, &mut output_utxos, sender);
         let external_data = rail.encrypt_outputs(&finalized, &output_utxos)?;
         Ok(SppProofInputs {
             input_utxos: finalized.input_utxos().to_vec(),
@@ -447,6 +454,38 @@ pub(crate) fn record_prefix(
 ) -> Result<&[u8], RingRailError> {
     body.get(..form.published_len(RecordKind::Ring))
         .ok_or(RingRailError::RingOutputFraming { slot_index })
+}
+
+/// Custom ring circuits allow zero dummy tags without a synthetic change output.
+fn strip_synthesized_tag_change(
+    declared: &[SppProofOutputUtxo],
+    outputs: &mut [SppProofOutputUtxo],
+    sender: &ShieldedAddress,
+) {
+    if !declared.iter().all(SppProofOutputUtxo::is_dummy) {
+        return;
+    }
+    let mut live = outputs
+        .iter()
+        .filter(|output| !output.is_dummy())
+        .peekable();
+    if live.peek().is_none()
+        || !live.all(|output| {
+            output.amount == 0 && output.asset == Mint::SOL && is_change(output, sender)
+        })
+    {
+        return;
+    }
+    for output in outputs {
+        if !output.is_compact() {
+            *output = SppProofOutputUtxo {
+                ring_program_id: output.ring_program_id,
+                blinding: output.blinding,
+                owner_tag: Some([0; 32]),
+                ..Default::default()
+            };
+        }
+    }
 }
 
 fn check_compact_suffix(outputs: &[SppProofOutputUtxo]) -> Result<(), RingRailError> {

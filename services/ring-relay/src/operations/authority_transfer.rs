@@ -87,7 +87,9 @@ impl From<DelegateSourceError> for RingRelayError {
             | DelegateSourceError::UnboundOpening { .. } => {
                 AuthorityTransferError::SourceNote.into()
             }
-            DelegateSourceError::SourcesMismatch | DelegateSourceError::UnrequestedInput { .. } => {
+            DelegateSourceError::SourcesMismatch
+            | DelegateSourceError::UnrequestedInput { .. }
+            | DelegateSourceError::DuplicateNullifier => {
                 AuthorityTransferError::UnrequestedInput.into()
             }
             DelegateSourceError::SealMismatch => TrackingRefusal::Sealed.into(),

@@ -4184,10 +4184,8 @@ mod public_signers {
             &co_signer,
             MessageMismatch::ApprovalOpeningLayout,
         );
-        let zero_blinder = ApprovalOpening {
-            blinder: spr_indexer_api::Hash([0; 32]),
-            ..opening.clone()
-        };
+        let mut zero_blinder = opening.clone();
+        zero_blinder.blinder = spr_indexer_api::Hash([0; 32]);
         refused(
             &pending(zero_blinder),
             &co_signer,
@@ -5300,6 +5298,378 @@ mod public_signers {
                 .commitment(&[7; 32])
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_public_owner_and_funder_refuse_in_ring_to_exit_confusion() {
+        use spr_program::instruction::{
+            TransactInterfaceTransferAccounts, TransactSolTransferAccounts,
+        };
+
+        let (sender, co_owner, payee, funder) = (keypair(1), keypair(2), keypair(3), keypair(4));
+        let client = chain(
+            RingMode::Anonymous,
+            None,
+            &[&sender, &co_owner, &payee, &funder],
+        )
+        .client();
+        let config = ring().require_config(client.spr()).await.unwrap();
+        let co_note = ring_utxo(&co_owner, Mint::SOL, 10, 5);
+        let mut tx = ConfidentialTransaction::new_with_ring(
+            vec![ring_utxo(&sender, Mint::SOL, 10, 0), co_note.clone()],
+            FEE_PAYER,
+            ring().program_id(),
+        )
+        .unwrap();
+        tx.deposit_sol(5, address(&funder)).unwrap();
+        tx.transfer_with_ring(&co_owner.shielded_address().unwrap(), Mint::SOL, 3, None)
+            .unwrap();
+        let asked = sent(
+            CustomRingTransfer::new(CustomRingTransferInput {
+                ring: ring(),
+                sender: &sender,
+                nullifier_key: Some(&sender.nullifier_key),
+                transaction: tx,
+            })
+            .with_interface_transfer_accounts(vec![TransactInterfaceTransferAccounts::Sol(
+                TransactSolTransferAccounts {
+                    recipient: address(&funder),
+                },
+            )])
+            .with_anonymous_signer(&sender.signing_key)
+            .with_co_owner(CoOwner {
+                owner: address(&co_owner),
+                nullifier_key: &co_owner.nullifier_key,
+            })
+            .with_payment(AnonymousPayment {
+                request_tag: Some([0x77; 32]),
+                ..pay(&payee, 4)
+            })
+            .unwrap()
+            .prepare_relay(client.spr(), quote())
+            .await
+            .unwrap()
+            .sign()
+            .unwrap(),
+        )
+        .await;
+        let owner_terms = asked
+            .pending
+            .transfer_terms(address(&co_owner))
+            .unwrap()
+            .clone();
+        let funder_terms = asked
+            .pending
+            .funder_terms(address(&funder))
+            .unwrap()
+            .clone();
+        let built = frame(&client, &asked.request).await;
+        let message = relay_message(&FEE_PAYER, core::slice::from_ref(&built), UNITS).0;
+        let parsed = RingTransactData::parse(&built.data[1..], RingRail::Anonymous).unwrap();
+        let exit_slot = parsed
+            .data()
+            .outputs
+            .iter()
+            .position(|output| output.is_exit())
+            .expect("exit slot");
+        let ring_slot = parsed
+            .data()
+            .outputs
+            .iter()
+            .position(|output| !output.is_exit())
+            .expect("ring slot");
+        assert!(owner_terms.slots[exit_slot].tag.is_none());
+        assert!(funder_terms.slots[exit_slot].tag.is_none());
+        assert!(owner_terms.slots[ring_slot].tag.is_some());
+        assert!(funder_terms.slots[ring_slot].tag.is_some());
+
+        let owner_pending = |terms: RelayTransferTerms| {
+            OwnerApproval {
+                relay_id: asked.relay_id.clone(),
+                message: message.clone(),
+                terms,
+                config: &config,
+                known_notes: std::slice::from_ref(&co_note),
+            }
+            .pending()
+        };
+        let funder_pending = |terms: RelayFunderTerms| {
+            FunderApproval {
+                relay_id: asked.relay_id.clone(),
+                message: message.clone(),
+                terms,
+                config: &config,
+            }
+            .pending()
+        };
+
+        signs(&owner_pending(owner_terms.clone()), &co_owner).await;
+        signs(&funder_pending(funder_terms.clone()), &funder).await;
+
+        let fake_tag = spr_indexer_api::Hash(custom_ring_interface::stream::slot_tag([0x5a; 32]));
+        let owner_tag = spr_indexer_api::Hash(address(&co_owner).to_bytes());
+        for spoofed_tag in [fake_tag, owner_tag] {
+            let mut tagged_owner = owner_terms.clone();
+            tagged_owner.slots[exit_slot].tag = Some(spoofed_tag.clone());
+            refused(
+                &owner_pending(tagged_owner),
+                &co_owner,
+                MessageMismatch::Recipients,
+            );
+            let mut tagged_funder = funder_terms.clone();
+            tagged_funder.slots[exit_slot].tag = Some(spoofed_tag);
+            refused(
+                &funder_pending(tagged_funder),
+                &funder,
+                MessageMismatch::Recipients,
+            );
+        }
+
+        let mut untagged_owner = owner_terms;
+        untagged_owner.slots[ring_slot].tag = None;
+        refused(
+            &owner_pending(untagged_owner),
+            &co_owner,
+            MessageMismatch::Recipients,
+        );
+        let mut untagged_funder = funder_terms;
+        untagged_funder.slots[ring_slot].tag = None;
+        refused(
+            &funder_pending(untagged_funder),
+            &funder,
+            MessageMismatch::Recipients,
+        );
+    }
+
+    #[tokio::test]
+    async fn decrypt_audit_stream_and_recipient_keys_reject_clamped_twin_scalar() {
+        use custom_ring_interface::AuditorMessage;
+        use num_bigint::BigUint;
+        use spr_event::MessageData;
+        use spr_keypair::ViewingKey;
+        use spr_transaction::ShieldedTransaction;
+        use zolana_ring_keys::AuditEvidence;
+
+        let mut expected_bytes = [0u8; 32];
+        expected_bytes[0] = 0x08;
+        expected_bytes[31] = 0x40;
+        let l = (BigUint::from(1u8) << 252usize)
+            + BigUint::parse_bytes(b"27742317777372353535851937790883648493", 10).unwrap();
+        let s = BigUint::from_bytes_le(&expected_bytes);
+        let twin = BigUint::from(8u8) * l - s;
+        let twin_le = twin.to_bytes_le();
+        let mut twin_bytes = [0u8; 32];
+        twin_bytes[..twin_le.len()].copy_from_slice(&twin_le);
+
+        let expected_key = ViewingKey::from_canonical_bytes(&expected_bytes).unwrap();
+        let twin_key = ViewingKey::from_canonical_bytes(&twin_bytes).unwrap();
+        assert_ne!(expected_bytes, twin_bytes);
+        assert_eq!(expected_key.pubkey().u(), twin_key.pubkey().u());
+        let auditor_pk = crate::tests::support::auditor().pubkey();
+        assert_eq!(
+            expected_key.ecdh(&auditor_pk).unwrap(),
+            twin_key.ecdh(&auditor_pk).unwrap()
+        );
+
+        let (sender, payee) = (keypair(1), keypair(2));
+        let client = chain(RingMode::Anonymous, None, &[&sender, &payee]).client();
+        let asked = sent(
+            transfer(&sender, vec![ring_utxo(&sender, Mint::SOL, 10, 0)])
+                .with_anonymous_signer(&sender.signing_key)
+                .with_payment(pay(&payee, 4))
+                .unwrap()
+                .prepare_relay(client.spr(), quote())
+                .await
+                .unwrap()
+                .sign()
+                .unwrap(),
+        )
+        .await;
+        let built = frame(&client, &asked.request).await;
+        let parsed = RingTransactData::parse(&built.data[1..], RingRail::Anonymous).unwrap();
+        let layout = parsed.audit_stream();
+        let salt = *parsed.data().salt;
+        let sealed = crate::AuditStreamEncryptor {
+            layout,
+            tx_viewing_key: &twin_key,
+            salt: &salt,
+            real_inputs: 1,
+            evidence: AuditEvidence::None,
+            recipient_keys: vec![payee.viewing_pubkey().u(); layout.outputs],
+            voucher: None,
+        }
+        .encrypt(&auditor_pk)
+        .unwrap();
+
+        let tx_u = expected_key.pubkey().u();
+        let mut data = parsed.into_data();
+        data.tx_viewing_u = &tx_u;
+        data.envelope = &sealed.envelope;
+        data.recipient_keys = &sealed.keys;
+        let encoded = data.encode().unwrap();
+        let forged = RingTransactData::parse(&encoded, RingRail::Anonymous).unwrap();
+
+        let expected_secret = crate::rpc::TxViewingSecret::from(&expected_key);
+        assert_eq!(
+            crate::relay_message::decrypt_audit_stream(&forged, &expected_secret, &auditor_pk)
+                .err(),
+            Some(MessageMismatch::TransactionKey)
+        );
+
+        let auditor_msg = AuditorMessage::data(
+            &sealed.eph_u,
+            [&sealed.envelope[..], &sealed.keys[..]].into_iter(),
+        );
+        let slot = spr_transaction::OutputSlot {
+            output_context: spr_transaction::OutputContext {
+                leaf_index: 0,
+                tree_id: crate::tests::support::TREE_ID,
+                hash: [1; 32],
+            },
+            view_tag: [0; 32],
+            payload: zolana_ring_keys::encode_ring_body_output(&[0; 105], &[]).unwrap(),
+        };
+        let tx = ShieldedTransaction {
+            tx_signature: Default::default(),
+            slot: 1,
+            event_index: Some(0),
+            tx_viewing_pk: Some(expected_key.pubkey()),
+            salt: Some(salt),
+            ring_program_id: Some(ring().program_id()),
+            nullifiers: vec![[9; 32]; layout.inputs],
+            output_slots: vec![slot; layout.outputs],
+            messages: vec![MessageData {
+                view_tag: crate::auditor_view_tag(&auditor_pk),
+                data: auditor_msg,
+            }],
+            proofless: false,
+            ring_config: None,
+        };
+        assert!(matches!(
+            crate::decrypt::EncryptedRecipientKeys {
+                transaction: &tx,
+                layout,
+                auditor_pk: &auditor_pk,
+            }
+            .decrypt(&expected_key),
+            Err(crate::AuditError::TxViewingKeyMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_relayed_funder_verifies_withdrawal_token_account_setup_without_public_owners() {
+        use spr_interface::pda;
+        use spr_program::instruction::{
+            CreateAssociatedTokenAccount, TransactInterfaceTransferAccounts,
+            TransactSolTransferAccounts, TransactSplWithdrawalAccounts,
+        };
+
+        let (sender, payee, funder, token_owner) = (keypair(1), keypair(2), keypair(4), keypair(5));
+        let spl = Mint::new(Address::new_from_array([0x33; 32]), 2);
+        let token_program = pda::spl_token_program_id();
+        let ata = pda::associated_token_address_with_program(
+            &address(&token_owner),
+            &spl.asset,
+            &token_program,
+        );
+        let mint_account = solana_account::Account {
+            lamports: 1,
+            owner: token_program,
+            ..Default::default()
+        };
+        let client = chain(
+            RingMode::Anonymous,
+            None,
+            &[&sender, &payee, &funder, &token_owner],
+        )
+        .with(spl.asset, mint_account)
+        .client();
+        let config = ring().require_config(client.spr()).await.unwrap();
+
+        let build = |setup: Vec<TokenAccountSetup>| {
+            let mut tx = ConfidentialTransaction::new_with_ring(
+                vec![ring_utxo(&sender, spl, 10, 0)],
+                FEE_PAYER,
+                ring().program_id(),
+            )
+            .unwrap();
+            tx.deposit_sol(5, address(&funder)).unwrap();
+            tx.withdraw(spl.asset, 4, ata).unwrap();
+            CustomRingTransfer::new(CustomRingTransferInput {
+                ring: ring(),
+                sender: &sender,
+                nullifier_key: Some(&sender.nullifier_key),
+                transaction: tx,
+            })
+            .with_interface_transfer_accounts(vec![
+                TransactInterfaceTransferAccounts::Sol(TransactSolTransferAccounts {
+                    recipient: address(&funder),
+                }),
+                TransactInterfaceTransferAccounts::SplWithdrawal(TransactSplWithdrawalAccounts {
+                    mint: spl.asset,
+                    spl_interface: pda::spl_interface(&spl.asset),
+                    user_token_account: ata,
+                    token_program,
+                }),
+            ])
+            .with_token_account_setup(setup)
+            .with_anonymous_signer(&sender.signing_key)
+            .with_exit_token_owner(address(&token_owner))
+            .with_payment(AnonymousPayment {
+                request_tag: Some([0x77; 32]),
+                ..pay(&payee, 5)
+            })
+            .unwrap()
+        };
+
+        let bad_setup = vec![TokenAccountSetup {
+            owner: SerializablePubkey(Address::new_from_array([0x99; 32])),
+            mint: SerializablePubkey(spl.asset),
+        }];
+        assert!(matches!(
+            build(bad_setup).prepare_relay(client.spr(), quote()).await,
+            Err(RingError::TokenAccountSetup(_))
+        ));
+
+        let setup = vec![TokenAccountSetup {
+            owner: SerializablePubkey(address(&token_owner)),
+            mint: SerializablePubkey(spl.asset),
+        }];
+        let asked = sent(
+            build(setup)
+                .prepare_relay(client.spr(), quote())
+                .await
+                .unwrap()
+                .sign()
+                .unwrap(),
+        )
+        .await;
+        let funder_terms = asked
+            .pending
+            .funder_terms(address(&funder))
+            .unwrap()
+            .clone();
+        assert_eq!(funder_terms.setup.len(), 1);
+        assert_eq!(funder_terms.setup[0].owner.0, address(&token_owner));
+        assert_eq!(funder_terms.setup[0].mint.0, spl.asset);
+
+        let create = CreateAssociatedTokenAccount {
+            payer: FEE_PAYER,
+            owner: address(&token_owner),
+            mint: spl.asset,
+            token_program,
+        }
+        .instruction();
+        let built = frame(&client, &asked.request).await;
+        let message = relay_message(&FEE_PAYER, &[create, built], UNITS).0;
+        let pending = FunderApproval {
+            relay_id: asked.relay_id,
+            message,
+            terms: funder_terms,
+            config: &config,
+        }
+        .pending();
+        signs(&pending, &funder).await;
     }
 }
 

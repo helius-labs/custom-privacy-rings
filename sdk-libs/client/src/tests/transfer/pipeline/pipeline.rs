@@ -5863,3 +5863,174 @@ async fn salted_public_rails_require_known_or_resolved_recipient_salts() {
         );
     }
 }
+
+#[tokio::test]
+async fn anonymous_delisted_asset_escapes_without_delegate_via_withdrawal_and_exit() {
+    use crate::tests::support::{keypair, Registry};
+    use spr_program::instruction::{
+        TransactInterfaceTransferAccounts, TransactSolTransferAccounts,
+    };
+    use zolana_ring_policy::{ListId, Rule, RuleRefusal, RuleTable, Subject, TransferSubject};
+
+    let sender = keypair(1);
+    let outside = keypair(2);
+    let destination = Address::new_from_array([0x77; 32]);
+    let allowed_spl = Mint::new(Address::new_from_array([0x33; 32]), 2);
+    let delisted_spl = Mint::new(Address::new_from_array([0x44; 32]), 3);
+    let rules = RuleTable::builder()
+        .rule(Rule::require(Subject::Asset, ListId::Allow))
+        .build();
+    let registry =
+        || Registry::new(&[(&sender, 1), (&outside, 1)]).with_asset_lists(allowed_spl.asset, 1);
+
+    let without_delegate = Chain::ring(RingSettings {
+        has_policy: true,
+        delegate: None,
+        ..RingSettings::new(RingMode::Anonymous)
+    })
+    .with_tracking(&[sender.shielded_address().unwrap()])
+    .with_registry(registry(), &rules);
+    let with_delegate = Chain::ring(RingSettings {
+        has_policy: true,
+        delegate: Some(Address::new_from_array([0x55; 32])),
+        ..RingSettings::new(RingMode::Anonymous)
+    })
+    .with_tracking(&[sender.shielded_address().unwrap()])
+    .with_registry(registry(), &rules);
+
+    let withdrawal = || {
+        let mut tx = ring_transaction(vec![ring_utxo(&sender, Mint::SOL, 10, 0)]);
+        tx.withdraw_sol(10, destination).unwrap();
+        owner_transfer(&sender, tx)
+            .with_interface_transfer_accounts(vec![TransactInterfaceTransferAccounts::Sol(
+                TransactSolTransferAccounts {
+                    recipient: destination,
+                },
+            )])
+            .with_anonymous_signer(&sender.signing_key)
+    };
+    let escaped = withdrawal()
+        .assemble(&without_delegate.clone().client())
+        .await
+        .unwrap();
+    assert!(escaped
+        .proof_inputs()
+        .output_utxos
+        .iter()
+        .all(|output| output.is_dummy()));
+    assert!(matches!(
+        withdrawal().assemble(&with_delegate.clone().client()).await,
+        Err(RingError::PolicyRuleUnsatisfied(RuleRefusal::Lists {
+            subject: TransferSubject::Asset(_) | TransferSubject::InputAsset(_),
+            ..
+        }))
+    ));
+
+    let wallet_exit = || {
+        let mut tx = ring_transaction(vec![ring_utxo(&sender, delisted_spl, 10, 1)]);
+        tx.transfer_with_ring(&outside.shielded_address().unwrap(), delisted_spl, 10, None)
+            .unwrap();
+        owner_transfer(&sender, tx).with_anonymous_signer(&sender.signing_key)
+    };
+    let escaped = wallet_exit()
+        .assemble(&without_delegate.clone().client())
+        .await
+        .unwrap();
+    let live: Vec<_> = escaped
+        .proof_inputs()
+        .output_utxos
+        .iter()
+        .filter(|output| !output.is_dummy())
+        .collect();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].ring_program_id, None);
+    assert!(matches!(
+        wallet_exit()
+            .assemble(&with_delegate.clone().client())
+            .await,
+        Err(RingError::PolicyRuleUnsatisfied(RuleRefusal::Lists {
+            subject: TransferSubject::Asset(_) | TransferSubject::InputAsset(_),
+            ..
+        }))
+    ));
+
+    let config = ring().require_config(&without_delegate).await.unwrap();
+    let program_note = ring_utxo(&sender, delisted_spl, 10, 2);
+    let program_exit = || {
+        let mut tx = ring_transaction(vec![program_note.clone()]);
+        tx.transfer_with_ring(&outside.shielded_address().unwrap(), delisted_spl, 10, None)
+            .unwrap();
+        owner_transfer(&sender, tx)
+            .spend_public(sender.shielded_address().unwrap().solana_address().unwrap())
+    };
+    let plan = program_exit().program_plan(&config).unwrap();
+    let escaped = program_exit()
+        .with_program(plan.commitment())
+        .assemble(&without_delegate.clone().client())
+        .await
+        .unwrap();
+    let live: Vec<_> = escaped
+        .proof_inputs()
+        .output_utxos
+        .iter()
+        .filter(|output| !output.is_dummy())
+        .collect();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].ring_program_id, None);
+    let delegated_config = ring().require_config(&with_delegate).await.unwrap();
+    let delegated_plan = program_exit().program_plan(&delegated_config).unwrap();
+    assert!(matches!(
+        program_exit()
+            .with_program(delegated_plan.commitment())
+            .assemble(&with_delegate.client())
+            .await,
+        Err(RingError::PolicyRuleUnsatisfied(RuleRefusal::Lists {
+            subject: TransferSubject::Asset(_) | TransferSubject::InputAsset(_),
+            ..
+        }))
+    ));
+
+    let sender_payer = sender.shielded_address().unwrap().solana_address().unwrap();
+    let confidential_without_delegate = Chain::ring(RingSettings {
+        has_policy: true,
+        delegate: None,
+        ..RingSettings::new(RingMode::Confidential)
+    })
+    .with_tracking(&[sender.shielded_address().unwrap()])
+    .with_registry(registry(), &rules);
+    let self_paid_tx = || {
+        let mut tx = ConfidentialTransaction::new_with_ring(
+            vec![ring_utxo(&sender, Mint::SOL, 10, 3)],
+            sender_payer,
+            ring().program_id(),
+        )
+        .unwrap()
+        .with_output_tree_id(TREE_ID)
+        .unwrap();
+        tx.withdraw_sol(10, destination).unwrap();
+        owner_transfer(&sender, tx).with_interface_transfer_accounts(vec![
+            TransactInterfaceTransferAccounts::Sol(TransactSolTransferAccounts {
+                recipient: destination,
+            }),
+        ])
+    };
+    let self_paid_anonymous = self_paid_tx()
+        .spend_public(sender_payer)
+        .assemble(&without_delegate.client())
+        .await
+        .unwrap();
+    assert!(self_paid_anonymous
+        .proof_inputs()
+        .output_utxos
+        .iter()
+        .all(|output| output.is_dummy()));
+    let self_paid_confidential = self_paid_tx()
+        .assemble(&confidential_without_delegate.client())
+        .await
+        .unwrap();
+    assert!(self_paid_confidential
+        .proof_inputs()
+        .output_utxos
+        .iter()
+        .all(|output| output.is_dummy()));
+}

@@ -1,8 +1,8 @@
 //! Curator rings a policy reads lists from, bundled per cluster and discovered on chain.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Read, path::Path, time::Duration};
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{anyhow, ensure, Context as _, Result};
 use custom_ring_interface::{RingAccount, RingPolicy};
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
@@ -15,13 +15,15 @@ use zolana_ring_client::{CustomRing, ListRegistry, PolicySources};
 use zolana_ring_policy::ListId;
 
 use crate::{
-    config::{Base58Address, PerCluster, Target},
+    config::{redact_url, Base58Address, PerCluster, Target},
     file,
     policy::{ListName, Pinned},
-    Context,
+    probe, Context,
 };
 
 const BUNDLED: &str = include_str!("../../catalogue.toml");
+const CATALOGUE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CATALOGUE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -42,20 +44,20 @@ impl Catalogue {
         toml::from_str(BUNDLED).context("the bundled catalogue does not parse")
     }
 
-    /// A path or an http(s) URL replaces the bundled file.
+    /// A path or an https URL replaces the bundled file.
     pub fn load(source: Option<&str>) -> Result<Self> {
         let Some(location) = source else {
             return Self::bundled();
         };
-        let text = if location.starts_with("http://") || location.starts_with("https://") {
-            reqwest::blocking::get(location)
-                .and_then(reqwest::blocking::Response::error_for_status)
-                .and_then(reqwest::blocking::Response::text)
-                .with_context(|| format!("cannot download the catalogue at {location}"))?
+        let (shown, text) = if location.contains("://") {
+            let shown = check_catalogue_url(location)?;
+            let client = probe::http(CATALOGUE_TIMEOUT, CATALOGUE_TIMEOUT)?;
+            let text = fetch_text(&client, location)?;
+            (shown, text)
         } else {
-            file::read(Path::new(location))?
+            (location.to_owned(), file::read(Path::new(location))?)
         };
-        toml::from_str(&text).with_context(|| format!("cannot parse the catalogue at {location}"))
+        toml::from_str(&text).with_context(|| format!("cannot parse the catalogue at {shown}"))
     }
 
     pub fn curators(&self, target: Target) -> &BTreeMap<String, Curator> {
@@ -165,6 +167,48 @@ pub fn check_curator(ctx: &Context, curator: CustomRing, list: ListId) -> Result
         list.name()
     );
     Ok(())
+}
+
+fn check_catalogue_url(location: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(location).map_err(|_| anyhow!("invalid catalogue URL"))?;
+    let shown = redact_url(location);
+    ensure!(
+        parsed.scheme() == "https",
+        "catalogue URL {shown} must use https"
+    );
+    ensure!(parsed.has_host(), "catalogue URL {shown} names no host");
+    Ok(shown)
+}
+
+fn fetch_text(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
+    let shown = redact_url(url);
+    let response = client
+        .get(url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("cannot download the catalogue at {shown}"))?;
+    ensure!(
+        response.status().is_success(),
+        "catalogue server at {shown} returned {}",
+        response.status()
+    );
+    if let Some(length) = response.content_length() {
+        ensure!(
+            length <= MAX_CATALOGUE_BYTES,
+            "catalogue at {shown} exceeds {MAX_CATALOGUE_BYTES} bytes"
+        );
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_CATALOGUE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read the catalogue at {shown}"))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_CATALOGUE_BYTES,
+        "catalogue at {shown} exceeds {MAX_CATALOGUE_BYTES} bytes"
+    );
+    String::from_utf8(bytes).with_context(|| format!("catalogue at {shown} is not valid UTF-8"))
 }
 
 #[cfg(test)]
@@ -305,5 +349,90 @@ mod tests {
             curator(RING, &["block"]),
             "a list read from another curator is not served"
         );
+    }
+
+    #[test]
+    fn catalogue_load_refuses_plaintext_http_and_scrubs_credentials() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        for url in [
+            "http://alice:hunter2@example.com/secret.toml?api-key=secret-token".to_owned(),
+            "HTTP://alice:hunter2@example.com/secret.toml?token=secret-token".to_owned(),
+            "http://alice:hunter2@127.0.0.1:8080/secret.toml?token=secret-token".to_owned(),
+            "ftp://alice:hunter2@example.com/secret.toml?token=secret-token".to_owned(),
+            format!("https://alice:hunter2@127.0.0.1:{port}/secret.toml?api-key=secret-token"),
+        ] {
+            let error = format!("{:#}", Catalogue::load(Some(&url)).expect_err(&url));
+            for secret in ["alice", "hunter2", "secret-token", "secret.toml"] {
+                assert!(!error.contains(secret), "{url} leaked {secret} in {error}");
+            }
+        }
+        let plain = Catalogue::load(Some("http://example.com/catalogue.toml"))
+            .expect_err("http refused")
+            .to_string();
+        assert!(plain.contains("must use https"), "{plain}");
+    }
+
+    #[test]
+    fn catalogue_fetch_refuses_redirects_and_oversized_bodies() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        fn serve_once(response: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+            });
+            (
+                format!("http://alice:hunter2@127.0.0.1:{port}/cat.toml?api-key=secret-token"),
+                handle,
+            )
+        }
+
+        let client = probe::http(CATALOGUE_TIMEOUT, CATALOGUE_TIMEOUT).expect("client");
+
+        let (url, server) = serve_once(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let redirect = format!("{:#}", fetch_text(&client, &url).expect_err("redirect"));
+        assert!(redirect.contains("302"), "{redirect}");
+        assert!(!redirect.contains("hunter2") && !redirect.contains("secret-token"));
+        server.join().expect("redirect server");
+
+        let oversized_header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_CATALOGUE_BYTES + 1
+        );
+        let (url, server) = serve_once(oversized_header.into_bytes());
+        let header_err = format!("{:#}", fetch_text(&client, &url).expect_err("header cap"));
+        assert!(header_err.contains("exceeds"), "{header_err}");
+        assert!(!header_err.contains("hunter2") && !header_err.contains("secret-token"));
+        server.join().expect("header server");
+
+        let mut streamed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        streamed.resize(streamed.len() + MAX_CATALOGUE_BYTES as usize + 1024, b'a');
+        let (url, server) = serve_once(streamed);
+        let stream_err = format!("{:#}", fetch_text(&client, &url).expect_err("body cap"));
+        assert!(stream_err.contains("exceeds"), "{stream_err}");
+        assert!(!stream_err.contains("hunter2") && !stream_err.contains("secret-token"));
+        server.join().expect("stream server");
+
+        let body = "[devnet]\n[localnet]\n";
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (url, server) = serve_once(ok.into_bytes());
+        assert_eq!(fetch_text(&client, &url).expect("valid body"), body);
+        server.join().expect("ok server");
     }
 }

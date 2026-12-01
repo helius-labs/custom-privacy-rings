@@ -248,7 +248,7 @@ impl<S: TransactionSource> AuditService<S> {
         held.map(|held| {
             Ok(SaltedOwner {
                 owner: Address::new_from_array(held.owner_key),
-                list_salt: held.secrets(&self.auditor)?.list_salt,
+                list_salt: *held.secrets(&self.auditor)?.list_salt,
             })
         })
         .transpose()
@@ -310,7 +310,7 @@ impl<S: TransactionSource> AuditService<S> {
         Ok(self
             .scanned_secrets(owner_key)
             .await?
-            .map(|secrets| secrets.list_salt))
+            .map(|secrets| *secrets.list_salt))
     }
 
     pub async fn enrolled_list_salt_by_member(
@@ -318,7 +318,7 @@ impl<S: TransactionSource> AuditService<S> {
         member: &[u8; 32],
     ) -> Result<Option<[u8; 32]>, RingAuditError> {
         let held = self.scanned(EnrollmentKey::Member, member).await?.known()?;
-        held.map(|held| Ok(held.secrets(&self.auditor)?.list_salt))
+        held.map(|held| Ok(*held.secrets(&self.auditor)?.list_salt))
             .transpose()
     }
 

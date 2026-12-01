@@ -234,10 +234,10 @@ pub fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
     let held = ctx.ring_keys(&sender)?;
     let recipient = ShieldedKeypair::new_ed25519()?;
     let to = match config.mode {
-        RingMode::Anonymous => Recipient::Ring(Box::new(RingPaymentRequest {
-            list_salt: Some(recipient.list_salt(&program)?),
-            ..RingPaymentRequest::new(RingAddress::enrolled(&recipient, program)?)
-        })),
+        RingMode::Anonymous => Recipient::Ring(Box::new(
+            RingPaymentRequest::new(RingAddress::enrolled(&recipient, program)?)
+                .with_list_salt(recipient.list_salt(&program)?),
+        )),
         RingMode::Confidential => Recipient::Shielded(recipient.shielded_address()?),
     };
     let mut payments = PaymentPlan::new(&[to])
@@ -700,10 +700,7 @@ impl Reply {
                 let without_reply: Vec<RingPayment> = payees
                     .iter()
                     .cloned()
-                    .map(|payment| RingPayment {
-                        reply: None,
-                        ..payment
-                    })
+                    .map(RingPayment::without_reply)
                     .collect();
                 send(&without_reply)
             }
@@ -1740,13 +1737,13 @@ mod tests {
         let refused = PaymentPlan::new(&[address(foreign)]).resolve(RingMode::Confidential, RING);
         assert!(refusal(refused).contains("the address pays ring"));
 
-        let salted = Recipient::Ring(Box::new(RingPaymentRequest {
-            list_salt: Some([7; 32]),
-            ..RingPaymentRequest::new(RingAddress {
+        let salted = Recipient::Ring(Box::new(
+            RingPaymentRequest::new(RingAddress {
                 recipient: member.shielded_address().unwrap(),
                 ring_program_id: RING,
             })
-        }));
+            .with_list_salt([7; 32]),
+        ));
         let anonymous = PaymentPlan::new(&[salted])
             .resolve(RingMode::Anonymous, RING)
             .unwrap();
@@ -2006,7 +2003,7 @@ mod tests {
         for flags in asked {
             let replies: Vec<_> = ring_payees(&paying_requests(flags))
                 .into_iter()
-                .map(|payment| payment.reply)
+                .map(|payment| payment.reply.clone())
                 .collect();
             assert_eq!(replies, [reply.clone(), reply.clone()], "{flags:?}");
         }

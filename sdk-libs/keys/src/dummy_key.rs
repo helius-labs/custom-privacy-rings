@@ -23,11 +23,11 @@ pub fn dummy_recipient_key(
     tx_viewing_secret: &[u8; 32],
     slot: u32,
 ) -> Result<X25519Pubkey, RingKeyError> {
-    let [key0, key1] = pack_be(tx_viewing_secret);
+    let packed = Zeroizing::new(pack_be::<32, 2>(tx_viewing_secret));
     let mut secret = Zeroizing::new(Poseidon::hashv(&[
         &domain::field(DUMMY_KEY_DOMAIN),
-        &key0,
-        &key1,
+        &packed[0],
+        &packed[1],
         &right_align(&slot.to_be_bytes()),
     ])?);
     // RFC 7748 clamping, the little endian scalar the multiplication reads.

@@ -55,7 +55,11 @@ pub struct Args {
     pub db_url: String,
 
     /// Solana RPC URL.
-    #[arg(long, default_value = "http://127.0.0.1:8899")]
+    #[arg(
+        long,
+        env = "RING_INDEXER_RPC_URL",
+        default_value = "http://127.0.0.1:8899"
+    )]
     pub rpc_url: String,
 
     /// Photon URL, it serves every call but the ring methods.

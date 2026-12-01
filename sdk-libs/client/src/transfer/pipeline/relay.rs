@@ -152,9 +152,9 @@ impl<'t, R: Rail> WalletRelay<'t, R> {
         let staged = &encrypted.pipeline.staged;
         let inputs = &staged.proof_inputs;
         let nullifier_key = held_owner_key(staged, RingError::MissingAnonymousSigner)?;
+        let funders = encrypted.deposit_funders(payer)?;
         let token_account_setup = self.owner.token_account_setup.clone();
-        // The relay refuses a setup naming no withdrawal, only an owner's terms read it here.
-        let setup = if staged.owner_signers.is_empty() {
+        let setup = if staged.owner_signers.is_empty() && funders.is_empty() {
             Vec::new()
         } else {
             encrypted
@@ -163,7 +163,7 @@ impl<'t, R: Rail> WalletRelay<'t, R> {
         };
         let signed = encrypted.signer_frame(payer, &setup)?;
         let terms = encrypted.transfer_terms(&signed);
-        let funders = encrypted.funder_terms(&signed)?;
+        let funders = encrypted.funder_terms(&signed, funders);
         let approval = encrypted
             .pipeline
             .approval_blinder
@@ -227,9 +227,10 @@ impl<R: Rail> RingTransfer<R> {
         let inputs = &staged.proof_inputs;
         let plan = anonymous_plan(&staged.rail);
         let nullifier_key = held_owner_key(staged, RingError::NullifierKeyMismatch)?;
+        let funders = encrypted.deposit_funders(inputs.payer)?;
         let terms = EncryptedTerms {
             owners: Vec::new(),
-            funders: encrypted.funder_terms(&encrypted.signer_frame(inputs.payer, &[])?)?,
+            funders: encrypted.funder_terms(&encrypted.signer_frame(inputs.payer, &[])?, funders),
             approval: None,
             charged_outflows: charged_outflows_of(inputs)?,
         };
@@ -302,15 +303,13 @@ impl<P: Planned> EncryptedTransfer<'_, P> {
             .zip(&inputs.external_data.outputs)
             .zip(0u32..)
             .map(|((output, published), slot)| {
+                let exit = !output.is_dummy() && output.ring_program_id.is_none();
                 let tag = match published.owner_tag {
-                    OwnerTag::Inline(tag) => Some(Hash(tag)),
-                    OwnerTag::Account(_) => None,
+                    OwnerTag::Inline(tag) if !exit => Some(Hash(tag)),
+                    _ => None,
                 };
                 Ok(EncryptedSlot {
-                    opening: SlotOpening {
-                        tag: tag.clone(),
-                        ..slot_opening(output, slot, inputs.output_tree_id)?
-                    },
+                    opening: slot_opening(output, slot, inputs.output_tree_id, tag.clone())?,
                     published: SlotCommitment {
                         hash: Hash(published.utxo_hash),
                         tag,
@@ -335,7 +334,7 @@ impl<P: Planned> EncryptedTransfer<'_, P> {
     }
 
     /// One per key funding a deposit leg, a leg the fee payer or a signing owner funds is refused.
-    fn funder_terms(&self, frame: &SignerFrame) -> Result<Vec<RelayFunderTerms>, RingError> {
+    fn deposit_funders(&self, fee_payer: Address) -> Result<Vec<Address>, RingError> {
         let staged = &self.pipeline.staged;
         let transfers = &staged.proof_inputs.external_data.interface_transfers;
         let mut funders: Vec<Address> = Vec::new();
@@ -343,15 +342,19 @@ impl<P: Planned> EncryptedTransfer<'_, P> {
             let Some(funder) = deposit_funder(&transfer.interface_transfer(), accounts) else {
                 continue;
             };
-            if funder == frame.fee_payer || staged.owner_signers.contains(&funder) {
+            if funder == fee_payer || staged.owner_signers.contains(&funder) {
                 return Err(RingError::RelayFeePayerFundsDeposit);
             }
             if !funders.contains(&funder) {
                 funders.push(funder);
             }
         }
+        Ok(funders)
+    }
+
+    fn funder_terms(&self, frame: &SignerFrame, funders: Vec<Address>) -> Vec<RelayFunderTerms> {
         let ring = self.pipeline.ring.program_id();
-        Ok(funders
+        funders
             .into_iter()
             .map(|funder| RelayFunderTerms {
                 ring: SerializablePubkey(ring),
@@ -366,7 +369,7 @@ impl<P: Planned> EncryptedTransfer<'_, P> {
                 legs: frame.legs.clone(),
                 setup: frame.setup.clone(),
             })
-            .collect())
+            .collect()
     }
 
     /// One per public owner, every published slot and its own notes.
@@ -451,6 +454,7 @@ fn slot_opening(
     output: &SppProofOutputUtxo,
     slot: u32,
     tree_id: u16,
+    tag: Option<Hash>,
 ) -> Result<SlotOpening, RingError> {
     let blinding = Hash(output.blinding);
     let Some(owner) = output.owner_address else {
@@ -464,7 +468,7 @@ fn slot_opening(
             tree_id,
             data_hash: Hash([0; 32]),
             ring_data_hash: Hash([0; 32]),
-            tag: None,
+            tag,
         });
     };
     Ok(SlotOpening {
@@ -479,7 +483,7 @@ fn slot_opening(
         tree_id,
         data_hash: Hash(output.data_hash.unwrap_or_default()),
         ring_data_hash: Hash(output.ring_data_hash.unwrap_or_default()),
-        tag: None,
+        tag,
     })
 }
 

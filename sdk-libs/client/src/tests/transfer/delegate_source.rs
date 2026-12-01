@@ -253,3 +253,37 @@ async fn a_relabeled_zero_key_opening_is_refused() {
     ));
     assert_eq!(allowed, AllowedNullifiers::default());
 }
+
+#[tokio::test]
+async fn duplicate_nullifiers_are_refused_in_spend_checks() {
+    let (owner, victim_owner) = (keypair(22), zero_key_source(23));
+    let source = owner.shielded_address().unwrap();
+    let (chain, auditor) = (
+        enrolled(source.solana_address().unwrap(), &owner.nullifier_key),
+        auditor(),
+    );
+    let enrollment = enrollment(&chain, &auditor);
+    let admitted_note = ring_utxo(&owner, Mint::SOL, 5, 0);
+    let victim_note = zero_key_note(&victim_owner, 1);
+    let mut allowed = AllowedNullifiers::default();
+    let resolved = ResolvedSource::resolve(source, &enrollment).await.unwrap();
+    allowed
+        .admit(&resolved, std::slice::from_ref(&admitted_note))
+        .unwrap();
+
+    assert!(matches!(
+        allowed.check_spends(
+            2,
+            [
+                &admitted_note.nullifier,
+                &admitted_note.nullifier,
+                &victim_note.nullifier
+            ]
+        ),
+        Err(DelegateSourceError::DuplicateNullifier)
+    ));
+    assert!(matches!(
+        allowed.check_spends(2, [&admitted_note.nullifier, &admitted_note.nullifier]),
+        Err(DelegateSourceError::DuplicateNullifier)
+    ));
+}

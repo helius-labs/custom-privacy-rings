@@ -167,7 +167,7 @@ fn a_relayed_salted_payment_resolves_recipient_list_salt_and_self_proved_uses_re
         sender,
         payer: env.payer.pubkey(),
         inputs: sender_wallet.unspent().cloned().collect(),
-        to: parsed.address,
+        to: parsed.address.clone(),
         amount: TRANSFER_AMOUNT,
     }
     .transfer()?

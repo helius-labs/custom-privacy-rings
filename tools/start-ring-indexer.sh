@@ -17,7 +17,20 @@ bin="${RING_INDEXER_BIN:-target/debug/ring-indexer}"
 
 mkdir -p "$workdir"
 workdir="$(cd "$workdir" && pwd)"
-lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null | xargs kill 2>/dev/null || true
+pid_file="$workdir/ring-indexer.pid"
+if [[ -f "$pid_file" ]]; then
+  old_pid="$(cat "$pid_file" 2>/dev/null || true)"
+  if [[ "$old_pid" =~ ^[0-9]+$ ]] && ps -o command= -p "$old_pid" 2>/dev/null | grep -q 'ring-indexer'; then
+    kill "$old_pid" 2>/dev/null || true
+  fi
+fi
+for pid in $(lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null || true); do
+  if ! ps -o command= -p "$pid" 2>/dev/null | grep -q 'ring-indexer'; then
+    echo "port $port is held by another process (pid $pid)" >&2
+    exit 1
+  fi
+  kill "$pid" 2>/dev/null || true
+done
 for _ in $(seq 1 150); do
   lsof -ti "tcp:$port" -sTCP:LISTEN >/dev/null 2>&1 || break
   sleep 0.2
@@ -31,6 +44,7 @@ nohup "$bin" --db-url "sqlite://$workdir/ring-indexer.db?mode=rwc" \
   --rpc-url "$rpc_url" --photon-url "$photon_url" --port "$port" --start-slot "$start_slot" \
   > "$workdir/ring-indexer.log" 2>&1 &
 indexer_pid=$!
+echo "$indexer_pid" > "$pid_file"
 
 printf 'waiting for ring indexer http://127.0.0.1:%s ' "$port"
 for _ in $(seq 1 600); do

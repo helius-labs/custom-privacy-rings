@@ -11,6 +11,7 @@ use custom_ring_interface::{
     SEALED_KEY_BLOCKS, SEALED_KEY_LEN, TRANSFER_RECORD_LEN,
 };
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Set in the kind byte exactly when a live record's key is `ZERO_NULLIFIER_PUBKEY`.
 pub const RECORD_ZERO_KEY_BIT: u8 = 4;
@@ -307,7 +308,7 @@ impl MergeRecord {
 }
 
 /// What the auditor reads first of a merge, the key pair that opens its record.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MergeEnvelope {
     pub eph_sk: [u8; 32],
     pub recipient_u: [u8; 32],
@@ -317,6 +318,14 @@ crate::redacted_debug!(MergeEnvelope {
     shown: [recipient_u],
     hidden: [eph_sk],
 });
+
+impl Drop for MergeEnvelope {
+    fn drop(&mut self) {
+        self.eph_sk.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MergeEnvelope {}
 
 impl MergeEnvelope {
     pub fn encode(&self) -> [u8; MERGE_ENVELOPE_LEN] {
@@ -397,6 +406,14 @@ crate::redacted_debug!(AuditCiphertext {
     shown: [real_inputs, evidence],
     hidden: [tx_viewing_secret],
 });
+
+impl Drop for AuditCiphertext {
+    fn drop(&mut self) {
+        self.tx_viewing_secret.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for AuditCiphertext {}
 
 impl AuditCiphertext {
     /// Writes the raw fields, use `decode` to check the counts and the zero records.

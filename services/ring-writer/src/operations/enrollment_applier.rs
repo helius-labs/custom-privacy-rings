@@ -325,8 +325,10 @@ impl EnrollmentApplier {
         let tracking = ring_tracking(self.chain.as_ref(), ring)
             .await?
             .ok_or(EnrollmentRefusal::RingMissing)?;
-        if !named && tracking.writer != self.payer.address() {
-            self.unregister(ring).await;
+        if tracking.writer != self.payer.address() {
+            if !named {
+                self.unregister(ring).await;
+            }
             return Err(EnrollmentRefusal::RingMissing.into());
         }
         let (intent_pda, _) = EnrollmentIntent::find_address(&tracking.registry, &owner);
@@ -334,6 +336,16 @@ impl EnrollmentApplier {
             .await?
             .ok_or(EnrollmentRefusal::InvalidIntent)?;
         let owner_bytes = owner.to_bytes();
+        let leaves = self
+            .chain
+            .tracking_leaves(tracking.registry, &[owner_bytes])
+            .await?;
+        let current = leaves
+            .get(&owner_bytes)
+            .map(|leaf| &leaf.record.viewing_hash);
+        if !entry_applies(&entry, current) {
+            return Err(EnrollmentRefusal::InvalidIntent.into());
+        }
         let state = self.ring_state(ring);
         let mut state = state.lock().await;
         if let Some(existing) = state
@@ -491,8 +503,12 @@ impl<'a> RingPass<'a> {
         let Some(tracking) = ring_tracking(self.chain, self.ring.program_id()).await? else {
             return Ok(WriterRole::Held);
         };
-        if self.registered && tracking.writer != self.payer.address() {
-            return Ok(WriterRole::Moved);
+        if tracking.writer != self.payer.address() {
+            return Ok(if self.registered {
+                WriterRole::Moved
+            } else {
+                WriterRole::Held
+            });
         }
         // 2. The program refuses a batch that would evict a root inside its grace, waiting spends no proof.
         let slot = self.chain.submit().slot().await?;
@@ -526,7 +542,7 @@ impl<'a> RingPass<'a> {
         let proven = match proven {
             Ok(proven) => proven,
             Err(error) => {
-                self.requeue(batch.writes);
+                self.restore(batch.writes);
                 return Err(error);
             }
         };
@@ -537,8 +553,43 @@ impl<'a> RingPass<'a> {
                 return Err(error);
             }
         };
-        if current.is_none_or(|current| current.account.newest().revision != proven.revision) {
-            self.requeue(batch.writes);
+        let Some(current) = current else {
+            self.restore(batch.writes);
+            return Ok(WriterRole::Held);
+        };
+        if current.writer != self.payer.address() {
+            if !self.registered {
+                self.restore(batch.writes);
+                return Ok(WriterRole::Held);
+            }
+            return Ok(WriterRole::Moved);
+        }
+        if current.registry != tracking.registry
+            || current.account.newest().revision != proven.revision
+        {
+            self.restore(batch.writes);
+            return Ok(WriterRole::Held);
+        }
+        let mut live = Vec::with_capacity(batch.writes.len());
+        let mut dropped = false;
+        for write in &batch.writes {
+            let owner = Address::new_from_array(write.owner);
+            let current_intent = match load_intent(self.chain, write.intent, owner).await {
+                Ok(intent) => intent,
+                Err(error) => {
+                    self.restore(batch.writes);
+                    return Err(error);
+                }
+            };
+            if intent_matches(current_intent.as_ref(), write) {
+                live.push(write.clone());
+            } else {
+                warn!("enrollment writer dropped a cancelled or replaced intent of {owner}");
+                dropped = true;
+            }
+        }
+        if dropped {
+            self.restore(live);
             return Ok(WriterRole::Held);
         }
         self.send(proven, batch).await?;
@@ -627,18 +678,12 @@ impl<'a> RingPass<'a> {
                     return Err(error);
                 }
             };
-            let matches = live
-                .is_some_and(|(intent, entry)| intent.payer == write.payer && entry == write.entry);
+            let matches = intent_matches(live.as_ref(), &write);
             if !matches || !seen_intents.insert(write.intent) {
                 warn!("enrollment writer dropped a cancelled or replaced intent of {owner}");
                 continue;
             }
-            let applies = if write.entry.proven {
-                !current.contains_key(&write.owner)
-            } else {
-                current.get(&write.owner) == Some(&write.entry.prior_viewing_hash)
-            };
-            if !applies {
+            if !entry_applies(&write.entry, current.get(&write.owner)) {
                 warn!("enrollment writer dropped a stale or repeated write of {owner}");
                 continue;
             }
@@ -664,6 +709,21 @@ impl<'a> RingPass<'a> {
             }
         }
     }
+}
+
+fn entry_applies(entry: &TrackingEntry, current_viewing_hash: Option<&[u8; 32]>) -> bool {
+    if entry.proven {
+        current_viewing_hash.is_none()
+    } else {
+        current_viewing_hash == Some(&entry.prior_viewing_hash)
+    }
+}
+
+fn intent_matches(
+    live: Option<&(EnrollmentIntent, TrackingEntry)>,
+    write: &QueuedEnrollment,
+) -> bool {
+    live.is_some_and(|(intent, entry)| intent.payer == write.payer && *entry == write.entry)
 }
 
 async fn load_intent(

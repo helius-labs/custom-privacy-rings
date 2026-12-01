@@ -1,5 +1,7 @@
 //! The hidden owner signs inside the AnonymousRingEddsa proof.
 
+use core::fmt;
+
 use custom_ring_interface::{
     anonymous_exit::{TokenAccountControl, TokenAccountState},
     key_catalog::{RecordPools, TransferSpend},
@@ -17,7 +19,8 @@ use spr_transaction::{
     },
     Mint, WalletUtxo,
 };
-use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest, REDACTED};
 use zolana_ring_policy::Member;
 use zolana_ring_transaction::{AnonymousPlan, ClassifiedInput, RingDelivery, SenderMemo};
 
@@ -48,7 +51,7 @@ pub struct AnonymousPayment {
     pub request_tag: Option<ViewTag>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RingPayment {
     pub to: RingAddress,
     pub amount: u64,
@@ -59,6 +62,27 @@ pub struct RingPayment {
     pub request_tag: Option<ViewTag>,
     pub list_salt: Option<[u8; 32]>,
 }
+
+impl fmt::Debug for RingPayment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RingPayment")
+            .field("to", &self.to)
+            .field("amount", &self.amount)
+            .field("reply", &self.reply)
+            .field("data", &self.data)
+            .field("request_tag", &self.request_tag)
+            .field("list_salt", &self.list_salt.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+impl Drop for RingPayment {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RingPayment {}
 
 /// What a paid UTXO commits beside its amount, the recipient's body carries it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -79,6 +103,12 @@ impl AnonymousPayment {
     #[must_use = "use the updated payment"]
     pub fn with_reply(mut self, reply: SenderMemo) -> Self {
         self.reply = Some(reply);
+        self
+    }
+
+    #[must_use = "use the updated payment"]
+    pub fn without_reply(mut self) -> Self {
+        self.reply = None;
         self
     }
 
@@ -142,6 +172,12 @@ impl RingPayment {
     #[must_use = "use the updated payment"]
     pub fn with_reply(mut self, reply: SenderMemo) -> Self {
         self.reply = Some(reply);
+        self
+    }
+
+    #[must_use = "use the updated payment"]
+    pub fn without_reply(mut self) -> Self {
+        self.reply = None;
         self
     }
 

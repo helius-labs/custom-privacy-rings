@@ -7,8 +7,9 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["verifying-keys"]
+default = []
 verifying-keys = []
+insecure-test-setup = ["verifying-keys"]
 cpi = ["dep:pinocchio"]
 
 [dependencies]

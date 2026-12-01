@@ -83,7 +83,12 @@ def main():
         )
     ts_shapes += ']);\n'
     (ROOT/'sdk-libs/ts/src/protocol/proof/ring-transfer-shapes.ts').write_text(ts_shapes)
-    rust = header+'use crate::key_catalog;\n'
+    rust = (
+        header
+        + '#[cfg(not(feature = "insecure-test-setup"))]\n'
+        + 'compile_error!("single-party verifying keys require feature insecure-test-setup until MPC ceremony keys replace them");\n'
+        + 'use crate::key_catalog;\n'
+    )
     for _, module, _, path in verifiers:
         rust += f'#[path = "{path.as_posix()}"]\npub mod {module};\n'
     rust += 'pub const PROVING_KEY_SHA256S: &[(&str, [u8;32])] = &[\n'

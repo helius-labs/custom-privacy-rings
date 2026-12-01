@@ -713,6 +713,38 @@ fn audited_utxos_are_used_only_when_they_rebuild_their_hashes() {
         full.known_utxos(ring, &[hash(0), hash(1)]),
         Err(AuditError::AuditedUtxosCount { got: 3, want: 2 })
     ));
+
+    let sol = KnownUtxo {
+        asset: spr_interface::SOL_ASSET_FIELD,
+        mint: Some(spr_transaction::SOL_MINT),
+        ..keyed
+    };
+    let sol_hash = Hash(sol.commitment(Some(ring)).unwrap().unwrap());
+    let sol_known = answer(vec![Some(view(sol, sol_hash.clone()))])
+        .known_utxos(ring, &[sol_hash])
+        .unwrap();
+    assert_eq!(
+        sol_known.get(&sol.commitment(Some(ring)).unwrap().unwrap()),
+        Some(&sol)
+    );
+
+    let usdc = Address::new_from_array([9; 32]);
+    for spoofed_mint in [usdc, spr_transaction::SOL_MINT] {
+        let spoofed = KnownUtxo {
+            mint: Some(spoofed_mint),
+            ..keyed
+        };
+        let wire: DecryptedKnownUtxo = spoofed.into();
+        assert!(matches!(
+            KnownUtxo::try_from(&wire),
+            Err(AuditError::DisclosureField)
+        ));
+        let response = answer(vec![Some(view(spoofed, hash(0)))]);
+        assert!(matches!(
+            response.known_utxos(ring, &[hash(0)]),
+            Err(AuditError::DisclosureField)
+        ));
+    }
 }
 
 /// The TypeScript encoder writes the same bytes.

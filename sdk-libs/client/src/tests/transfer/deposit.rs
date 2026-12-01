@@ -168,11 +168,12 @@ async fn a_deposit_publishes_the_wallets_sender_tag_on_the_note_to_its_own_key_a
     .unwrap();
     let assembled = assemble(&prepared, &chain).await.unwrap();
     let outputs = &assembled.proof_inputs().output_utxos;
-    for owner in [prepared.sender.shielded_address().unwrap(), recipient] {
-        assert!(outputs
-            .iter()
-            .any(|output| output.owner_address == Some(owner)));
-    }
+    assert!(outputs
+        .iter()
+        .any(|output| output.owner_address == Some(recipient)));
+    assert!(!outputs
+        .iter()
+        .any(|output| output.owner_address == Some(prepared.sender.shielded_address().unwrap())));
     for (output, published) in outputs.iter().zip(&assembled.parts().outputs) {
         assert_eq!(
             published.owner_tag == tags.sender(),
@@ -526,4 +527,109 @@ mod relay {
             Err(RingError::NotAnonymousRing)
         ));
     }
+}
+
+#[tokio::test]
+async fn an_anonymous_deposit_passes_non_sol_asset_and_owner_allowlists_without_zero_change() {
+    use crate::tests::support::Registry;
+    use spr_interface::{
+        state::{discriminator::SPL_ASSET_REGISTRY, SplAssetRegistry},
+        PROGRAM_ID_PUBKEY,
+    };
+    use zolana_ring_policy::{ListId, Rule, RuleTable, Subject};
+
+    let (member, payer) = (keypair(1), keypair(9));
+    let recipient = member.shielded_address().unwrap();
+    let usdc_mint = Address::new_from_array([0x33; 32]);
+    let user_token = Address::new_from_array([0x34; 32]);
+    let spl_registry = SplAssetRegistry {
+        discriminator: SPL_ASSET_REGISTRY,
+        mint: usdc_mint,
+        asset_id: 2,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let rules = RuleTable::builder()
+        .rule(Rule::require(Subject::Asset, ListId::Allow))
+        .rule(Rule::require(Subject::OutputOwner, ListId::Allow))
+        .build();
+    let chain = Chain::ring(RingSettings {
+        has_policy: true,
+        ..RingSettings::new(RingMode::Anonymous)
+    })
+    .with_tracking(&[recipient])
+    .with_registry(
+        Registry::new(&[(&member, 1)]).with_asset_lists(usdc_mint, 1),
+        &rules,
+    )
+    .with(
+        pda::spl_asset_registry(&usdc_mint),
+        solana_account::Account {
+            lamports: 1,
+            data: bytemuck::bytes_of(&spl_registry).to_vec(),
+            owner: PROGRAM_ID_PUBKEY,
+            ..Default::default()
+        },
+    );
+    let paid = to(&member);
+    let tags = fresh_wallet_tags(&member);
+    let prepared = RingDeposit {
+        asset: DepositAsset::Spl(crate::DepositSplAccounts {
+            mint: usdc_mint,
+            user_token,
+            token_program: pda::spl_token_program_id(),
+        }),
+        tags: Some(&tags),
+        ..deposit(
+            &payer,
+            DepositRecipient::AnonymousPayment {
+                to: &paid,
+                request_tag: None,
+            },
+        )
+    }
+    .prepare(&chain)
+    .await
+    .unwrap();
+    let assembled = assemble(&prepared, &chain).await.unwrap();
+    let live: Vec<_> = assembled
+        .proof_inputs()
+        .output_utxos
+        .iter()
+        .filter(|output| !output.is_dummy())
+        .collect();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].owner_address, Some(recipient));
+    assert_eq!(live[0].asset.asset, usdc_mint);
+}
+
+#[tokio::test]
+async fn deposit_batch_refuses_u64_overflow_across_same_asset_outputs() {
+    let payer = keypair(9);
+    let empty = Chain::default();
+    let recipient = DepositRecipient::Confidential(keypair(1).shielded_address().unwrap());
+    let batch = RingDepositBatch {
+        ring: ring(),
+        payer: &payer,
+        tree: pda::tree(TREE_ID),
+        outputs: vec![
+            DepositOutput {
+                recipient,
+                asset: DepositAsset::Sol,
+                amount: u64::MAX,
+                list_salt: None,
+            },
+            DepositOutput {
+                recipient,
+                asset: DepositAsset::Sol,
+                amount: 1,
+                list_salt: None,
+            },
+        ],
+        cosigner: None,
+        tags: None,
+    };
+    assert!(matches!(
+        batch.prepare(&empty).await,
+        Err(RingError::PaymentOverflow)
+    ));
 }

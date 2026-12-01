@@ -83,7 +83,7 @@ pub(crate) struct Indexer {
     pub readiness: Readiness,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Progress {
     CaughtUp,
     Behind,
@@ -139,9 +139,24 @@ impl Indexer {
         let db = self.db.as_ref();
         let mut cursor = self.cursor().await?;
         // Orphaned commits rewind before the scan resumes.
+        let mut finalized_slot = None;
         while let Some(tip) = &cursor.tip {
             if self.canonical(tip).await? {
                 break;
+            }
+            let finalized = match finalized_slot {
+                Some(slot) => slot,
+                None => {
+                    let slot = self.rpc.get_finalized_slot().await?;
+                    finalized_slot = Some(slot);
+                    slot
+                }
+            };
+            if tip.slot <= finalized {
+                bail!(
+                    "upstream missing finalized slot {} at finalized slot {finalized}",
+                    tip.slot
+                );
             }
             self.rewind_tip(&mut cursor).await?;
         }

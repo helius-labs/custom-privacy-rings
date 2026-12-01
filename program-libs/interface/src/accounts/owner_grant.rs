@@ -18,7 +18,9 @@ pub struct OwnerGrant {
     pub active: u8,
 }
 
-storage_account!(OwnerGrant, 5, b"owner_grant", |_: &Self| true);
+storage_account!(OwnerGrant, 5, b"owner_grant", |grant: &Self| {
+    grant.active <= 1
+});
 
 impl OwnerGrant {
     /// One account per owner per reader, the key splits because a seed holds 32 bytes.
@@ -72,6 +74,31 @@ mod tests {
                 OwnerGrantIxData { reader, active: 1 }.check(),
                 Err(StorageError::InvalidReaderKey),
                 "bad_prefix={bad_prefix:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_data_rejects_non_boolean_active_byte() {
+        for active in [0u8, 1] {
+            let mut bytes = [OwnerGrant::DISCRIMINATOR, active];
+            let expected = OwnerGrant {
+                discriminator: OwnerGrant::DISCRIMINATOR,
+                active,
+            };
+            assert_eq!(OwnerGrant::from_data(&bytes), Some(&expected));
+            assert_eq!(
+                OwnerGrant::from_data_mut(&mut bytes).copied(),
+                Some(expected)
+            );
+        }
+        for active in 2u8..=u8::MAX {
+            let mut bytes = [OwnerGrant::DISCRIMINATOR, active];
+            assert_eq!(OwnerGrant::from_data(&bytes), None, "active={active}");
+            assert_eq!(
+                OwnerGrant::from_data_mut(&mut bytes),
+                None,
+                "active={active}"
             );
         }
     }

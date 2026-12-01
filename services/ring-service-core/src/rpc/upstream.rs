@@ -588,12 +588,17 @@ impl TransactionSource for ChainSource {
     }
 
     async fn salted_list_writers(&self, ring: Address) -> Result<Vec<Address>, ClientError> {
-        let (address, _) = Address::find_program_address(&[RingPolicy::SEED], &ring);
+        let (address, bump) = Address::find_program_address(&[RingPolicy::SEED], &ring);
         let Some(account) = self.owned_account(address, ring).await? else {
             return Ok(Vec::new());
         };
-        let policy = RingPolicy::decode(&account.owner, &ring, &account.data)
-            .ok_or_else(|| ClientError::Rpc(INVALID_POLICY.to_owned()))?;
+        let policy = CanonicalAccount {
+            account: &account,
+            ring,
+            bump,
+        }
+        .decode::<RingPolicy>()
+        .ok_or_else(|| ClientError::Rpc(INVALID_POLICY.to_owned()))?;
         let mut writers = Vec::new();
         for registry in policy.salted_registries() {
             let account = self.rpc.get_account(registry).await?;
@@ -928,5 +933,52 @@ mod tests {
             let invalid = config_account(ring, invalid_key, bump);
             assert!(configuration(&invalid, bump).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn salted_list_writers_requires_canonical_policy_bump() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use jsonrpsee::{server::ServerBuilder, RpcModule};
+        use serde_json::json;
+
+        let ring = Address::new_from_array([9; 32]);
+        let (policy_pda, bump) = Address::find_program_address(&[RING_POLICY_PDA_SEED], &ring);
+        let key = spr_keypair::X25519Keypair::new().pubkey();
+        let bad_bump = config_account(ring, *key.as_bytes(), bump.wrapping_add(1));
+        let encoded = STANDARD.encode(&bad_bump.data);
+
+        let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let mut methods = RpcModule::new(());
+        methods
+            .register_method("getAccountInfo", move |params, _, _| {
+                let (requested, _): (String, serde_json::Value) = params.parse().unwrap();
+                assert_eq!(requested, policy_pda.to_string());
+                json!({
+                    "context": { "slot": 1 },
+                    "value": {
+                        "lamports": 1,
+                        "owner": ring.to_string(),
+                        "data": [encoded, "base64"],
+                        "executable": false,
+                        "rentEpoch": 0
+                    }
+                })
+            })
+            .unwrap();
+        let _server = server.start(methods);
+        let clients = Upstreams {
+            indexer_url: "http://127.0.0.1:1",
+            rpc_url: &url,
+            timeout: Duration::from_secs(2),
+        }
+        .connect()
+        .unwrap();
+        let err = clients
+            .source()
+            .salted_list_writers(ring)
+            .await
+            .expect_err("non-canonical bump must fail");
+        assert!(err.to_string().contains(INVALID_POLICY), "{err}");
     }
 }

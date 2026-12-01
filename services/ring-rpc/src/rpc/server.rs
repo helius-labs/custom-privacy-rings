@@ -1825,11 +1825,18 @@ mod tests {
         };
         for (method, params) in [
             (EDIT_CO_SIGN_LIST, serde_json::to_value(&edit)),
-            (SUBMIT_ENROLLMENT, serde_json::to_value(enrollment)),
             (CO_SIGN_TRANSACTION, serde_json::to_value(&co_sign)),
         ] {
             assert_eq!(named(method, params.expect("json")), charged, "{method}");
         }
+        assert_eq!(
+            named(
+                SUBMIT_ENROLLMENT,
+                serde_json::to_value(enrollment).expect("json")
+            ),
+            RatedCall::SignedWrite { signer: None },
+            "{SUBMIT_ENROLLMENT}"
+        );
     }
 
     /// `UPDATE_RELAY_MESSAGES=1` rewrites the vector, the TypeScript client reads it.

@@ -31,6 +31,7 @@ use spr_transaction::{
     instructions::transact::ConfidentialTransaction, AssetRegistry, Data, Mint, SppProofOutputUtxo,
     Utxo, SOL_ASSET_ID, SOL_MINT,
 };
+use zeroize::{Zeroize, ZeroizeOnDrop};
 use zolana_ring_keys::{zero_nullifier_key, RingAddress};
 use zolana_ring_policy::Member;
 
@@ -172,6 +173,14 @@ struct UtxoTerms {
     list_salt: Option<[u8; 32]>,
     request_tag: Option<ViewTag>,
 }
+
+impl Drop for UtxoTerms {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for UtxoTerms {}
 
 #[derive(Clone, Copy)]
 struct DepositLeg {
@@ -331,7 +340,7 @@ impl<'a> RingDepositBatch<'a> {
     ) -> Result<PreparedRingDeposit, RingError> {
         // 1. A frame carries at most the widest output row and one public cell per leg, refused
         // before any account read.
-        let legs = self.legs();
+        let legs = self.legs()?;
         if self.outputs.is_empty()
             || self.outputs.len() > MAX_DEPOSIT_RECIPIENTS
             || legs.len() > N_PUBLIC_SLOTS
@@ -408,15 +417,19 @@ impl<'a> RingDepositBatch<'a> {
     }
 
     /// One leg per asset source, the funder signs each.
-    fn legs(&self) -> Vec<(DepositAsset, u64)> {
+    fn legs(&self) -> Result<Vec<(DepositAsset, u64)>, RingError> {
         let mut legs: Vec<(DepositAsset, u64)> = Vec::new();
         for output in &self.outputs {
             match legs.iter_mut().find(|(asset, _)| *asset == output.asset) {
-                Some((_, amount)) => *amount = amount.saturating_add(output.amount),
+                Some((_, amount)) => {
+                    *amount = amount
+                        .checked_add(output.amount)
+                        .ok_or(RingError::PaymentOverflow)?;
+                }
                 None => legs.push((output.asset, output.amount)),
             }
         }
-        legs
+        Ok(legs)
     }
 }
 

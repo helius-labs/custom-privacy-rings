@@ -102,24 +102,14 @@ fn variant_name(error: RingKeyError) -> String {
 
 fn compute() -> RingAddressVectors {
     let bare = fixture_request();
-    let full = RingPaymentRequest {
-        amount: Some(1_500_000),
-        mint: Some(Address::new_from_array([0x33; 32])),
-        label: Some("Coffee & cake ☕ 100%".into()),
-        ..bare.clone()
-    };
-    let labelled = RingPaymentRequest {
-        label: Some("rent".into()),
-        ..bare.clone()
-    };
-    let tagged = RingPaymentRequest {
-        tag: Some(slot_tag([0x5a; 32])),
-        ..bare.clone()
-    };
-    let salted = RingPaymentRequest {
-        list_salt: Some(LIST_SALT),
-        ..bare.clone()
-    };
+    let full = bare
+        .clone()
+        .with_amount(1_500_000)
+        .with_mint(Address::new_from_array([0x33; 32]))
+        .with_label("Coffee & cake ☕ 100%");
+    let labelled = bare.clone().with_label("rent");
+    let tagged = bare.clone().with_tag(slot_tag([0x5a; 32]));
+    let salted = bare.clone().with_list_salt(LIST_SALT);
     let valid = vec![
         valid_case("bare", &bare),
         valid_case("amount_mint_label", &full),
@@ -253,10 +243,7 @@ fn a_zero_key_address_accepts_no_list_salt_on_payment_requests() {
         RingAddress::from_base58(&zero_key.to_base58()).unwrap(),
         zero_key
     );
-    let salted = RingPaymentRequest {
-        list_salt: Some(LIST_SALT),
-        ..RingPaymentRequest::new(zero_key)
-    };
+    let salted = RingPaymentRequest::new(zero_key).with_list_salt(LIST_SALT);
     assert_eq!(
         salted
             .to_string()
@@ -268,14 +255,12 @@ fn a_zero_key_address_accepts_no_list_salt_on_payment_requests() {
 
 #[test]
 fn request_round_trips_every_field() {
-    let request = RingPaymentRequest {
-        amount: Some(u64::MAX),
-        mint: Some(Address::new_from_array([0x44; 32])),
-        label: Some("a=b&c?d/é".into()),
-        tag: Some(slot_tag([0x5a; 32])),
-        list_salt: Some(LIST_SALT),
-        ..fixture_request()
-    };
+    let request = fixture_request()
+        .with_amount(u64::MAX)
+        .with_mint(Address::new_from_array([0x44; 32]))
+        .with_label("a=b&c?d/é")
+        .with_tag(slot_tag([0x5a; 32]))
+        .with_list_salt(LIST_SALT);
     assert_eq!(
         request.to_string().parse::<RingPaymentRequest>().unwrap(),
         request

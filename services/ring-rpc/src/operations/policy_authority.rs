@@ -155,6 +155,7 @@ mod tests {
     async fn applier() -> EnrollmentApplier {
         let mut policy = RingPolicy::zeroed();
         policy.discriminator = RING_POLICY;
+        policy.bump = Address::find_program_address(&[RingPolicy::SEED], &REGISTERED).1;
         policy.tracking = REGISTRY;
         policy.roles.policy = policy_key().pubkey();
         policy.roles.enrollment_writer = payer().pubkey();

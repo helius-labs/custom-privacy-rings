@@ -13,12 +13,37 @@ log="$workdir/prover.log"
 "$just_bin" check-custom-ring-keys
 keys_dir="$("$just_bin" --evaluate spp-keys-dir)"
 mkdir -p "$workdir"
-lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null | xargs kill -9 2>/dev/null || true
+pid_file="$workdir/prover.pid"
+if [[ -f "$pid_file" ]]; then
+    old_pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && ps -o command= -p "$old_pid" 2>/dev/null | grep -q 'prover-server'; then
+        kill "$old_pid" 2>/dev/null || true
+    fi
+fi
+for pid in $(lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null || true); do
+    if ! ps -o command= -p "$pid" 2>/dev/null | grep -q 'prover-server'; then
+        echo "port $port is held by another process (pid $pid)" >&2
+        exit 1
+    fi
+    kill "$pid" 2>/dev/null || true
+done
+for _ in $(seq 1 50); do
+    lsof -ti "tcp:$port" -sTCP:LISTEN >/dev/null 2>&1 || break
+    sleep 0.2
+done
+for pid in $(lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null || true); do
+    if ! ps -o command= -p "$pid" 2>/dev/null | grep -q 'prover-server'; then
+        echo "port $port is held by another process (pid $pid)" >&2
+        exit 1
+    fi
+    kill -9 "$pid" 2>/dev/null || true
+done
 sleep 1
 PROVER_INDEXER_URL="$RING_DEVNET_INDEXER_URL" nohup target/prover-server start --keys-dir "$keys_dir" \
     --prover-address "127.0.0.1:$port" --metrics-address 127.0.0.1:9998 --auto-download=true \
     ${ZOLANA_PROVER_REDIS_URL:+--redis-url "$ZOLANA_PROVER_REDIS_URL"} \
     > "$log" 2>&1 &
+echo "$!" > "$pid_file"
 printf 'waiting for prover %s ' "$url"
 for _ in $(seq 1 120); do
     if curl -sf --max-time 5 "$url/health" >/dev/null 2>&1; then

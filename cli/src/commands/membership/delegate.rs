@@ -18,6 +18,8 @@ use crate::{
     Context, DelegateMoveArgs,
 };
 
+const MAX_RECOVERY_PASSES: usize = 16;
+
 pub fn revoke(ctx: &Context) -> Result<()> {
     let current = ctx
         .ring_config()?
@@ -84,12 +86,19 @@ pub fn run_move(ctx: &Context, args: DelegateMoveArgs) -> Result<()> {
             })
     };
     let mut recovery = start();
-    let recovered = loop {
+    let mut recovered = None;
+    for _ in 0..MAX_RECOVERY_PASSES {
         match ctx.block(recovery.run(chain.indexer(), chain.rpc(), &assets))? {
-            RecoveryStep::Complete(notes) => break notes,
+            RecoveryStep::Complete(notes) => {
+                recovered = Some(notes);
+                break;
+            }
             RecoveryStep::Paused(progress) => recovery = start().with_progress(progress),
         }
-    };
+    }
+    let recovered = recovered.ok_or_else(|| {
+        anyhow!("the indexer exceeded {MAX_RECOVERY_PASSES} delegate recovery passes")
+    })?;
     resolved.check_utxos(&recovered.utxos)?;
     if !recovered.unopened.is_empty() {
         line("unopened notes", recovered.unopened.len());

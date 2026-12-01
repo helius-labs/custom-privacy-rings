@@ -31,6 +31,7 @@
 #   RING_DEVNET_VPC                     VPC id, default the account's default VPC
 #   RING_DEVNET_ORIGIN_CERT_ARN         ACM certificate ARN for TLS listeners and https-only CloudFront origins
 #   RING_DEVNET_ORIGIN_DOMAIN           custom origin domain alias matching RING_DEVNET_ORIGIN_CERT_ARN
+#   RING_DEVNET_TRUSTED_PROXIES         comma-separated proxy IPs for client rate limits, default NLB node IPs
 #   AWS_REGION                          default eu-north-1
 set -euo pipefail
 
@@ -113,6 +114,7 @@ dry_run_answer() {
         "sts get-caller-identity") echo 000000000000; return ;;
         "ec2 describe-vpcs") printf 'vpc-dry-run\t172.31.0.0/16\n'; return ;;
         "ec2 describe-subnets") printf 'subnet-dry-run-a\tsubnet-dry-run-b\n'; return ;;
+        "ec2 describe-network-interfaces") echo '172.31.0.10'; return ;;
     esac
     [[ " $* " == *" --query "* ]] || return 0
     if [[ "$command" == up ]]; then
@@ -265,7 +267,21 @@ ensure_load_balancer() {
             fi
         fi
     done
-    aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" --query 'LoadBalancers[0].DNSName' --output text
+    local dns
+    dns="$(aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" --query 'LoadBalancers[0].DNSName' --output text)"
+    echo "$arn" "$dns"
+}
+
+load_balancer_ips() {
+    local arn="$1" desc ips
+    desc="ELB ${arn#*:loadbalancer/}"
+    aws_ elbv2 wait load-balancer-available --load-balancer-arns "$arn"
+    ips="$(aws_ ec2 describe-network-interfaces \
+        --filters "Name=description,Values=$desc" \
+        --query 'NetworkInterfaces[].PrivateIpAddress' --output text \
+        | awk '{for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? "," : ""), $i}')"
+    ! absent "$ips" || die "no load balancer interface IPs found, set RING_DEVNET_TRUSTED_PROXIES"
+    echo "$ips"
 }
 
 # A distribution belongs to the stack only under its Comment and the stack tag.
@@ -509,9 +525,17 @@ register_task() {
 
 # shellcheck disable=SC2016
 photon_script='set -eu
-db="postgres://photon:$DB_PASSWORD@$DB_HOST:5432/photon?sslmode=require"
+export PGPASSWORD="$DB_PASSWORD"
 unset DB_PASSWORD
-set -- photon --port '"$photon_port"' --rpc-url "$SOLANA_RPC_URL" --db-url "$db" --max-db-conn 40 --logging-format json
+db="postgres://photon@$DB_HOST:5432/photon?sslmode=require"
+set -- photon --port '"$photon_port"' --db-url "$db" --max-db-conn 40 --logging-format json
+case "$(photon --help 2>&1 || true)" in
+    *PHOTON_RPC_URL*)
+        export PHOTON_RPC_URL="$SOLANA_RPC_URL"
+        unset SOLANA_RPC_URL ;;
+    *)
+        set -- "$@" --rpc-url "$SOLANA_RPC_URL" ;;
+esac
 if [ -n "$PHOTON_START_SLOT" ]; then set -- "$@" --start-slot "$PHOTON_START_SLOT"; fi
 if [ -n "$PHOTON_BLOCK_FETCHES" ]; then set -- "$@" --max-concurrent-block-fetches "$PHOTON_BLOCK_FETCHES"; fi
 echo "photon start_slot=$PHOTON_START_SLOT block_fetches=$PHOTON_BLOCK_FETCHES"
@@ -527,7 +551,15 @@ exec photon-migration up'
 ring_indexer_script='set -eu
 export RING_INDEXER_DB_URL="postgres://ring_indexer:$DB_PASSWORD@$DB_HOST:5432/ring_indexer?sslmode=require"
 unset DB_PASSWORD
-exec ring-indexer --rpc-url "$SOLANA_RPC_URL" --photon-url "$PHOTON_URL" --bind 0.0.0.0 --port '"$ring_indexer_port"' --start-slot "$START_SLOT"'
+set -- ring-indexer --photon-url "$PHOTON_URL" --bind 0.0.0.0 --port '"$ring_indexer_port"' --start-slot "$START_SLOT"
+case "$(ring-indexer --help 2>&1 || true)" in
+    *RING_INDEXER_RPC_URL*)
+        export RING_INDEXER_RPC_URL="$SOLANA_RPC_URL"
+        unset SOLANA_RPC_URL ;;
+    *)
+        set -- "$@" --rpc-url "$SOLANA_RPC_URL" ;;
+esac
+exec "$@"'
 
 # shellcheck disable=SC2016
 ring_rpc_script='set -eu
@@ -638,12 +670,13 @@ up() {
     publish "$root/zolana" photon "$photon_tag"
 
     log "== network, load balancer, logs, cluster"
-    local network vpc cidr subnets sg db_sg dns
+    local network vpc cidr subnets sg db_sg lb_arn dns trusted_proxies
     network="$(vpc_and_subnets)"
     read -r vpc cidr subnets <<< "$network"
     sg="$(ensure_security_group "$vpc" "$cidr")"
     db_sg="$(ensure_db_security_group "$vpc" "$sg")"
-    dns="$(ensure_load_balancer "$vpc" "$subnets")"
+    read -r lb_arn dns <<< "$(ensure_load_balancer "$vpc" "$subnets")"
+    trusted_proxies="${RING_DEVNET_TRUSTED_PROXIES:-$(load_balancer_ips "$lb_arn")}"
     absent "$(aws_ logs describe-log-groups --log-group-name-prefix "$log_group" \
         --query "logGroups[?logGroupName=='$log_group'].logGroupName | [0]" --output text)" \
         && aws_ logs create-log-group --log-group-name "$log_group" --tags "$prefix=1"
@@ -713,7 +746,6 @@ up() {
          logConfiguration: {logDriver: "awslogs",
              options: {"awslogs-group": $group, "awslogs-region": $region, "awslogs-stream-prefix": "prover"}}}
         + $no_core')"
-    # Every client arrives from a balancer node address and shares its rate buckets, ten times the defaults.
     ring_rpc="$(shell_container ring-rpc "$registry/$prefix-ring-rpc:$ring_rpc_tag" "$ring_rpc_script" \
         "$(json_object RING_RPC_CUSTODY_JSON "$custody_arn" DB_PASSWORD "$ring_rpc_password" \
             RING_RPC_SOLANA_RPC_URL "$rpc_arn")" \
@@ -727,9 +759,7 @@ up() {
             RING_RPC_ENROLLMENT_BUDGET_LAMPORTS "$enrollment_budget" \
             RING_RPC_ENROLLMENT_RING_BUDGET_LAMPORTS "$ring_budget" RING_RPC_ENROLLMENT_MAX_RINGS "$max_rings" \
             RING_RPC_ALLOW_ORIGINS "$origins" RING_RPC_WEBAUTHN_RP_ID "$rp" \
-            RING_RPC_PUBLIC_READS_PER_MINUTE 6000 RING_RPC_PUBLIC_READ_BURST 600 \
-            RING_RPC_SIGNED_READS_PER_MINUTE 1200 RING_RPC_SIGNED_READ_BURST 200 \
-            RING_RPC_SIGNED_WRITES_PER_MINUTE 300 RING_RPC_SIGNED_WRITE_BURST 100)" "$ring_rpc_port" \
+            RING_RPC_TRUSTED_PROXIES "$trusted_proxies")" "$ring_rpc_port" \
         | jq --argjson no_core "$no_core" '. + {dependsOn: [{containerName: "prover", condition: "START"}]} + $no_core')"
     ring_rpc_td="$(register_task ring-rpc "${RING_DEVNET_RING_RPC_CPU:-4096}" "${RING_DEVNET_RING_RPC_MEMORY:-16384}" \
         "[$prover,$ring_rpc]" --ephemeral-storage sizeInGiB=40 --task-role-arn "$task_role_arn")"

@@ -16,6 +16,7 @@ use spr_interface::{state::RingConfig, RING_AUTH_PDA_SEED, SHIELDED_POOL_PROGRAM
 use spr_keypair::{KeypairError, X25519Keypair, X25519Pubkey};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use zolana_ring_policy::Member;
 use zolana_secret_file::{create_new, read_private, Access, SecretFileError, Visibility};
 
 mod authority_transfer;
@@ -796,6 +797,12 @@ impl TryFrom<&DecryptedKnownUtxo> for KnownUtxo {
     type Error = AuditError;
 
     fn try_from(utxo: &DecryptedKnownUtxo) -> Result<Self, AuditError> {
+        let mint = utxo.mint.map(|mint| mint.0);
+        if let Some(mint_addr) = mint {
+            if *Member::asset(&mint_addr)?.as_bytes() != utxo.asset.0 {
+                return Err(AuditError::DisclosureField);
+            }
+        }
         let owner = match &utxo.nullifier_pk {
             Some(nullifier_pk) => UtxoOwner::Keyed {
                 nullifier_pk: nullifier_pk.0,
@@ -806,7 +813,7 @@ impl TryFrom<&DecryptedKnownUtxo> for KnownUtxo {
             owner_key: utxo.owner_key.0.to_bytes(),
             owner,
             asset: utxo.asset.0,
-            mint: utxo.mint.map(|mint| mint.0),
+            mint,
             amount: utxo.amount,
             blinding: utxo.blinding.0,
             data_hash: utxo.data_hash.as_ref().map(|hash| hash.0),

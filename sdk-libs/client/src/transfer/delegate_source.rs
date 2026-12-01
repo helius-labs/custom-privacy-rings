@@ -41,6 +41,8 @@ pub enum DelegateSourceError {
         "the move spends {spent} notes, {allowed} of them derive from a requested source opening"
     )]
     UnrequestedInput { spent: u8, allowed: usize },
+    #[error("the frame repeats a nullifier")]
+    DuplicateNullifier,
     #[error(transparent)]
     Keypair(#[from] KeypairError),
     #[error(transparent)]
@@ -333,10 +335,19 @@ impl AllowedNullifiers {
         spent: u8,
         published: impl IntoIterator<Item = &'n [u8; 32]>,
     ) -> Result<SourceSpends, DelegateSourceError> {
-        let admitted: Vec<&AllowedNote> = published
-            .into_iter()
-            .filter_map(|nullifier| self.notes.get(nullifier))
-            .collect();
+        let mut seen = BTreeSet::new();
+        let mut admitted = Vec::new();
+        for nullifier in published {
+            if *nullifier == [0; 32] {
+                continue;
+            }
+            if !seen.insert(*nullifier) {
+                return Err(DelegateSourceError::DuplicateNullifier);
+            }
+            if let Some(note) = self.notes.get(nullifier) {
+                admitted.push(note);
+            }
+        }
         if admitted.len() != usize::from(spent) {
             return Err(DelegateSourceError::UnrequestedInput {
                 spent,
