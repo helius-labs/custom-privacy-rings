@@ -95,7 +95,6 @@ describe("program transfer", () => {
       const to = new RingAddress({
         recipient: paid.shieldedAddress(),
         ringProgramId: fixture.ringProgramId,
-        listSalt: filled(1),
       });
       const note = noteInput(owner, 10n, fixture.ringProgramId);
       const transfer = () =>
@@ -237,7 +236,6 @@ describe("program transfer", () => {
     const to = new RingAddress({
       recipient: paid.shieldedAddress(),
       ringProgramId: fixture.ringProgramId,
-      listSalt: filled(1),
     });
     const note = noteInput(holder, 10n, fixture.ringProgramId);
     const transfer = () =>
@@ -305,7 +303,6 @@ describe("builder lines", () => {
         const to = new RingAddress({
           recipient: paid.shieldedAddress(),
           ringProgramId: fixture.ringProgramId,
-          listSalt: filled(1),
         });
         return { to, asset: SOL_MINT, amount: 2n, reply: null };
       };
@@ -339,12 +336,11 @@ describe("builder lines", () => {
 describe("builder steps", () => {
   beforeAll(initializePoseidon);
 
-  const address = (fixture: Fixture, paid: ShieldedKeypair, listSalt = filled(1)) => {
+  const address = (fixture: Fixture, paid: ShieldedKeypair) => {
     fixture.enroll(paid.shieldedAddress());
     return new RingAddress({
       recipient: paid.shieldedAddress(),
       ringProgramId: fixture.ringProgramId,
-      listSalt,
     });
   };
   const application = { hash: filled(0x11), bytes: Uint8Array.of(1, 2, 3) };
@@ -402,9 +398,13 @@ describe("builder steps", () => {
           data: { application: { ...application, hash: small(0) } },
         }),
       ).toThrow(ringError("RING_NOTE_DATA_UNBOUND"));
-      const salted = builder.withPayment({ ...payment, to: address(fixture, held, filled(2)) });
+      const salted = builder.withPayment({
+        ...payment,
+        to: address(fixture, held),
+        listSalt: filled(2),
+      });
       expect(() =>
-        salted.withPayment({ ...payment, to: address(fixture, held, filled(3)) }),
+        salted.withPayment({ ...payment, to: address(fixture, held), listSalt: filled(3) }),
       ).toThrow(ringError("RING_ADDRESS_MISMATCH"));
 
       const proven = await salted.withPayment(payment).prove(fixture.client);
@@ -461,7 +461,6 @@ describe("ring transfer adapters", () => {
         to: new RingAddress({
           recipient: alice.shieldedAddress(),
           ringProgramId: fixture.ringProgramId,
-          listSalt: filled(1),
         }),
         asset: SOL_MINT,
         amount: 4n,
@@ -472,7 +471,6 @@ describe("ring transfer adapters", () => {
       const payee = new RingAddress({
         recipient: bob.shieldedAddress(),
         ringProgramId: fixture.ringProgramId,
-        listSalt: filled(1),
       });
       const adapter =
         mode === "confidential"
@@ -580,8 +578,8 @@ describe("payment address list salts", () => {
           to: new RingAddress({
             recipient: paid.shieldedAddress(),
             ringProgramId: fixture.ringProgramId,
-            listSalt: paidSalt,
           }),
+          listSalt: paidSalt,
           asset: SOL_MINT,
           amount: 4n,
           reply: null,

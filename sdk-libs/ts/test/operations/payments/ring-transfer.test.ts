@@ -210,19 +210,19 @@ import type { WalletUtxo } from "@heliuslabs/spr/transaction";
 const ownNullifier = (): Bytes32 => new Uint8Array(32).fill(0x12) as Bytes32;
 
 describe("confidential rail", () => {
-  it("pays sixteen recipients in one transfer on the sixteen output key", async () => {
+  it("pays eight recipients in one transfer on the eight output key", async () => {
     const fixture = await ringFixture();
     const sender = ShieldedKeypair.generate();
-    const recipients = Array.from({ length: 16 }, () => ShieldedKeypair.generate());
+    const recipients = Array.from({ length: 8 }, () => ShieldedKeypair.generate());
     const proven = await prove(
       fixture,
       sender,
-      transferTo(fixture, sender, recipients, { amount: 6_400n, each: 400n }),
+      transferTo(fixture, sender, recipients, { amount: 3_200n, each: 400n }),
     );
     const { data } = await expanded(fixture, proven, "confidential");
-    expect([data.nIn, data.nOut, data.outputs.length]).toEqual([1, 16, 16]);
+    expect([data.nIn, data.nOut, data.outputs.length]).toEqual([1, 8, 8]);
     const request = checkTransferProof(fixture, data);
-    expect(ringCircuitType(ringProofCircuit(request))).toBe("custom-ring-transfer-16-in4-w4-s2");
+    expect(ringCircuitType(ringProofCircuit(request))).toBe("custom-ring-transfer-8-in16-w4-s4");
   });
 
   it("delivers two outputs as proven bodies each owner opens to the committed note", async () => {
@@ -822,8 +822,6 @@ describe("policy ring", () => {
       listSalt: new Uint8Array(32),
       ownSalted: 0,
       curatorSalted: 0,
-      ownRing: 0,
-      curatorRing: 0,
     });
     const digest = vouchDigest({
       ringId: request.ringId,

@@ -320,10 +320,11 @@ describe("selectFunding", () => {
     );
   });
 
-  it("caps the widest anonymous payout at the narrow sixteen output key's inputs", () => {
-    expect(MAX_RING_TRANSFER_PAYMENTS).toBe(15);
-    expect(anonymousInputCap("ring", MAX_RING_TRANSFER_PAYMENTS)).toBe(4);
-    expect(anonymousInputCap("entry", MAX_RING_TRANSFER_PAYMENTS)).toBe(0);
+  it("caps the widest anonymous payout at the eight output keys' inputs", () => {
+    expect(MAX_RING_TRANSFER_PAYMENTS).toBe(7);
+    expect(anonymousInputCap("ring", 1)).toBe(32);
+    expect(anonymousInputCap("ring", MAX_RING_TRANSFER_PAYMENTS)).toBe(24);
+    expect(anonymousInputCap("entry", MAX_RING_TRANSFER_PAYMENTS)).toBe(8);
   });
 
   it("names an asset with insufficient balance", () => {

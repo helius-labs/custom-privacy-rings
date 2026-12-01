@@ -228,17 +228,13 @@ function entry(value: unknown): PolicySubjectEntry {
 function ownerEntry(value: unknown): PolicyOwnerEntry {
   const item = record(value);
   const [curatorSalted, ...rest] = list(item["curatorSalted"]);
-  const [curatorRing, ...ringRest] = list(item["curatorRing"]);
   if (curatorSalted === undefined || rest.length !== 0) throw new Error("golden salted entry");
-  if (curatorRing === undefined || ringRest.length !== 0) throw new Error("golden ring entry");
   return {
     ...entry(item),
     tracking: count(item["tracking"]),
     listSalt: field(item["listSalt"]),
     ownSalted: count(item["ownSalted"]),
     curatorSalted: count(curatorSalted),
-    ownRing: count(item["ownRing"]),
-    curatorRing: count(curatorRing),
   };
 }
 
@@ -471,6 +467,7 @@ function request(item: Json): RingProofRequest {
       inProof: flag(item["inProof"]),
       hidden: flag(item["hidden"]),
       delegate: flag(item["delegate"]),
+      hasDelegate: item["hasDelegate"] === undefined ? false : flag(item["hasDelegate"]),
       sender: field(item["sender"]),
       delegateAsset: field(item["delegateAsset"]),
       partyIdentities: fields(item["partyIdentities"]),
@@ -706,7 +703,6 @@ async function anonymousRequest(
       to: new RingAddress({
         recipient: bob.shieldedAddress(),
         ringProgramId: fixture.ringProgramId,
-        listSalt: new Uint8Array(32).fill(1) as Bytes32,
       }),
       asset: SOL_MINT,
       amount: 400n,
@@ -1049,6 +1045,7 @@ function checkTransferStatement(typed: TransferProofRequest): void {
             delegate: typed.delegate,
             sender: typed.sender,
           },
+    hasDelegate: typed.hasDelegate,
     approvalMask: typed.approvalMask,
     approvalTotals: typed.approvalTotals ?? ZERO_32,
     noSpend: notes.length === 0,
@@ -1191,14 +1188,14 @@ describe("tracking apply requests", () => {
         ],
       }) satisfies RingProofRequest;
     const full = ringProofRequestBody(enrollments(1n << 32n));
-    // Storage caps a batch at five writes, the eight write key serves it.
+    // Storage caps a batch at eight writes, the eight write key serves it.
     const batch = (count: number) => ({
       ...enrollments(2n),
       writes: Array.from({ length: count }, () => enrollments(2n).writes[0]!),
     });
-    expect(ringCircuitType(ringProofCircuit(batch(5)))).toBe("custom-ring-apply-enrollments-8");
-    expect(() => ringProofRequestBody(batch(6))).toThrow(
-      expect.objectContaining({ details: { field: "writes", expected: 5, actual: 6 } }),
+    expect(ringCircuitType(ringProofCircuit(batch(8)))).toBe("custom-ring-apply-enrollments-8");
+    expect(() => ringProofRequestBody(batch(9))).toThrow(
+      expect.objectContaining({ details: { field: "writes", expected: 8, actual: 9 } }),
     );
     expect(ringCircuitType(ringProofCircuit(enrollments(2n)))).toBe(
       "custom-ring-apply-enrollments-1",

@@ -197,7 +197,6 @@ describe("anonymous ring", () => {
       const to = new RingAddress({
         recipient: recipient.keypair.shieldedAddress(),
         ringProgramId: ring.ringProgramId,
-        listSalt: new Uint8Array(32).fill(1) as Bytes32,
       });
       const spent = sender.wallet
         .utxos()

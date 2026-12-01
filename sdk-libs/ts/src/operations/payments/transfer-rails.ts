@@ -1,14 +1,17 @@
 /** The rails of a ring transfer, Rust `RingTransfer<Owner>`, `<Anonymous>`, `<PublicOwners>` and `<Delegated>`. */
 
+import { getMintDecoder, getMintSize, getMultisigSize, getTokenSize } from "@solana-program/token";
+
 import {
+  encodeBase58,
   equalBytes,
   isZero,
   prepareRingAuthorityTransfer,
   addressBytes,
 } from "@heliuslabs/spr/internal";
 import type { AnonymousRingTransactProver } from "../../rpc/ports.js";
-import type { ProofAuthority, Prover, WalletKeys } from "@heliuslabs/spr/client";
-import { type Shape, InstructionTag } from "@heliuslabs/spr/interface";
+import type { ProofAuthority, Prover, RpcAccount, WalletKeys } from "@heliuslabs/spr/client";
+import { SPL_TOKEN_2022_PROGRAM_ID, type Shape, InstructionTag } from "@heliuslabs/spr/interface";
 import type {
   Address,
   Bytes32,
@@ -26,6 +29,7 @@ import type {
   WalletUtxo,
 } from "@heliuslabs/spr/transaction";
 import {
+  assetField,
   createProofOutput,
   SOL_MINT,
   SppProofInputs,
@@ -33,6 +37,7 @@ import {
   type PreparedTransfer,
   type WithdrawalTarget,
 } from "@heliuslabs/spr/transaction";
+import type { RingPolicy } from "../../protocol/codec/ring-codecs.js";
 import { type RelayLeg } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import type { RelayQuote, TokenAccountSetup } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import { UnsignedRelay } from "../../rpc/relay.js";
@@ -54,11 +59,14 @@ import { saltsByOwner } from "../../proof/policy-proof.js";
 import { type RingListSalt } from "../../protocol/membership/policy.js";
 import { anonymousPartyIdentities } from "../../protocol/membership/parties.js";
 import {
+  type DelegateMint,
   type ProvenRingTransfer,
   type RingProvingClient,
   type RingTransactionFrame,
   type TransactDeposit,
 } from "../workflow/pipeline.js";
+
+export type { DelegateMint };
 import { ProgramPlan, type ProgramCommitment } from "../workflow/program-commitment.js";
 import type { CircuitWidth } from "../workflow/transfer-plan.js";
 import { declarePayment } from "./output-rail.js";
@@ -144,8 +152,6 @@ export interface CustomRingTransferInput {
   readonly coSigners?: readonly Address[];
   /** Every enrolled owner a salted list reads, the sender and the recipients alike. */
   readonly listSalts?: readonly RingListSalt[];
-  /** A direct proof reads the private lists under it on a ring that commits its tag. */
-  readonly ringSalt?: Bytes32;
   /** SPP's optional fields the frame carries through, the proof's own digests are set per attempt. */
   readonly extensions?: Omit<FrameExtensions, "approvalTotals" | "cache">;
   /** The frame carries a digest of its totals, Rust `with_exact_approval`. */
@@ -615,9 +621,11 @@ export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
 }
 
 function withPaymentSalt(owner: Owned, payment: AnonymousPayment): Owned {
-  const { recipient, listSalt } = payment.to;
-  if (isZero(listSalt)) return owner;
-  const salt = { owner: recipient.signingPublicKey.ownerProofInputHash(), salt: listSalt };
+  if (payment.listSalt === undefined) return owner;
+  const salt = {
+    owner: payment.to.recipient.signingPublicKey.ownerProofInputHash(),
+    salt: payment.listSalt,
+  };
   const listSalts = [...(owner.listSalts ?? []), salt];
   saltsByOwner(listSalts);
   return { ...owner, listSalts };
@@ -628,6 +636,74 @@ function checkPaymentRing(payment: AnonymousPayment, ringProgramId: Address): vo
     throw new RingError("RING_FOREIGN_RING", {
       details: { address: payment.to.ringProgramId, ring: ringProgramId },
     });
+}
+
+const ACCOUNT_TYPE_MINT = 1;
+const EXTENSION_PERMANENT_DELEGATE = 12;
+
+/** Token 2022 permanent delegate moves only its own mint without a ring delegate. */
+export function mintPermanentDelegate(account: RpcAccount): Address | undefined {
+  if (account.owner !== SPL_TOKEN_2022_PROGRAM_ID) return undefined;
+  const { data } = account;
+  const mintSize = getMintSize();
+  const base = getTokenSize();
+  if (data.length < mintSize || data.length === getMultisigSize()) return undefined;
+  try {
+    if (!getMintDecoder().decode(data.subarray(0, mintSize)).isInitialized) return undefined;
+  } catch {
+    return undefined;
+  }
+  if (data.length <= base || data[base] !== ACCOUNT_TYPE_MINT) return undefined;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let offset = base + 1;
+  while (offset + 4 <= data.length) {
+    const extension = view.getUint16(offset, true);
+    if (extension === 0) break;
+    const length = view.getUint16(offset + 2, true);
+    const start = offset + 4;
+    const end = start + length;
+    if (end > data.length) return undefined;
+    if (extension === EXTENSION_PERMANENT_DELEGATE) {
+      if (length !== 32) return undefined;
+      const delegate = data.subarray(start, end);
+      return isZero(delegate) ? undefined : (encodeBase58(delegate) as Address);
+    }
+    offset = end;
+  }
+  return undefined;
+}
+
+function soleMint(inputs: readonly ProofInputUtxo[]): Address | undefined {
+  let mint: Address | undefined;
+  for (const spent of inputs) {
+    if (spent.isDummy()) continue;
+    const asset = spent.utxo.asset;
+    if (asset === SOL_MINT) return undefined;
+    if (mint === undefined) mint = asset;
+    else if (mint !== asset) return undefined;
+  }
+  return mint;
+}
+
+async function resolveDelegateMint(
+  input: Readonly<{
+    client: Pick<DelegateTransferClient, "getAccount">;
+    config: RingPolicy;
+    delegate: Address;
+    inputs: readonly ProofInputUtxo[];
+  }>,
+  context: RequestContext | undefined,
+): Promise<DelegateMint | undefined> {
+  if (input.config.delegate === input.delegate) return undefined;
+  const refused = () =>
+    new RingError("RING_DELEGATE_INVALID", {
+      details: { reason: input.config.delegate === undefined ? "missing" : "unauthorized" },
+    });
+  const address = soleMint(input.inputs);
+  if (address === undefined) throw refused();
+  const account = await input.client.getAccount(address, context);
+  if (account === undefined || mintPermanentDelegate(account) !== input.delegate) throw refused();
+  return Object.freeze({ address, asset: assetField(address) });
 }
 
 async function proveDelegate(
@@ -641,10 +717,10 @@ async function proveDelegate(
     throw new RingError("RING_EXIT_PROOF_UNAVAILABLE");
   const { ringProgramId } = input;
   const config = await activeConfig(client, ringProgramId, context);
-  if (config.delegate === undefined)
-    throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "missing" } });
-  if (config.delegate !== input.delegate)
-    throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "unauthorized" } });
+  const delegateMint = await resolveDelegateMint(
+    { client, config, delegate: input.delegate, inputs: input.inputs },
+    context,
+  );
   const railKind = ringRail(RingInstructionTag.authorityTransfer, config);
   const coSources = input.coSources ?? [];
   if (
@@ -712,6 +788,7 @@ async function proveDelegate(
         spend: {
           rail: railKind,
           delegate: input.delegate,
+          ...defined({ delegateMint }),
           ...(anonymous
             ? {
                 anonymous: {

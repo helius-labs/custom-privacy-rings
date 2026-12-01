@@ -1,13 +1,5 @@
-/**
- * A nonzero key enrolls in the ring's tracking registry, Rust `zolana_ring_client::enrollment`.
- *
- * Ring RPC alone writes an enrollment on chain, batching owner-signed writes into one `EnrollBatch`.
- * A first enrollment is an Enroll write of its record and `RegisterKey` proof, the owner signs
- * the `signedWrite` message over its entry hash, and an owner's state is its leaf under the newest
- * root. A write Ring RPC holds grants nothing until a root holds the leaf. Read before
- * `viewing-rotation.ts`.
- */
-import type { Address, Instruction } from "@solana/kit";
+/** Owner opens a PDA intent with `SubmitEnrollmentIntent` for `EnrollBatch` application. */
+import type { AccountMeta, Address, Instruction } from "@solana/kit";
 
 import type { ChainReader } from "@heliuslabs/spr/client";
 import {
@@ -27,6 +19,13 @@ import { X25519PublicKey, type ShieldedKeypairLike } from "@heliuslabs/spr/keypa
 
 import { listTagOf } from "../../crypto/keys/list-salt.js";
 import { checkedCustomRingProof } from "../../protocol/codec/ring-codecs.js";
+import {
+  APPLY_ENROLLMENTS_IX_DATA_SIZE,
+  decodeEnrollmentIntent,
+  encodeApplyEnrollmentsIxData,
+  type ApplyEnrollmentsIxData,
+  type EnrollmentIntent,
+} from "../../protocol/codec/storage-writes.js";
 import { RingError } from "../../protocol/error.js";
 import {
   verifyViewingKeyHash,
@@ -37,16 +36,31 @@ import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import { checkedViewingU } from "../../crypto/keys/x25519.js";
 import { memberOfTag } from "../../protocol/membership/policy.js";
 import { verifyTrackingOpening, type TrackingRecord } from "../../protocol/membership/tracking.js";
-import { ownerGrantPda, STORAGE_PROGRAM_ID } from "../../protocol/pda/index.js";
+import {
+  enrollmentIntentAddress,
+  ownerGrantPda,
+  ringAuthAddress,
+  ringPolicyAddress,
+  STORAGE_PROGRAM_ID,
+} from "../../protocol/pda/index.js";
 import { registerKeyStatementHash } from "../../protocol/proof/statement.js";
-import type { SignedEnrollment } from "../../protocol/ring-rpc/enrollment-write.js";
+import {
+  ENROLLMENT_BATCH,
+  encodeEnrollmentChange,
+  type EnrollmentChange,
+  type PreparedEnrollment,
+} from "../../protocol/ring-rpc/enrollment-write.js";
+import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
 import type { RingProver, TrackingReader } from "../../rpc/ports.js";
 import { fetchTrackingRegistry, readTrackingOpenings } from "../../rpc/tracking-resolver.js";
 import { readerKeyBytes, type ReaderKey } from "../../protocol/membership/reader-access.js";
 import { isZeroNullifierPk } from "../../state/exposed-notes.js";
 import { encryptNullifierKey } from "./register-key.js";
 
+export const APPLY_ENROLLMENTS_TAG = 7;
 export const OWNER_GRANT_TAG = 8;
+export const SUBMIT_ENROLLMENT_INTENT_TAG = 11;
+export const CANCEL_ENROLLMENT_INTENT_TAG = 12;
 
 /** The fields a first enrollment proves, fixed once its leaf inserts. */
 export interface EnrollmentSeal {
@@ -82,7 +96,7 @@ export async function enrollmentRequest(
   input: Enroll,
   client: EnrollmentReadClient,
   context?: RequestContext,
-): Promise<SignedEnrollment> {
+): Promise<PreparedEnrollment> {
   const { ringProgramId, owner, seal } = input;
   // 1. The ring pins its tracking registry, the request names no other.
   const { tracking } = await fetchRingPolicy(client, ringProgramId, context);
@@ -96,7 +110,8 @@ export async function enrollmentRequest(
   return Object.freeze({
     ring: ringProgramId,
     registry: tracking,
-    write: Object.freeze({ owner, change: Object.freeze({ kind: "enroll", record, proof }) }),
+    owner,
+    change: Object.freeze({ kind: "enroll", record, proof }),
   });
 }
 
@@ -246,4 +261,153 @@ export async function ownerGrantInstruction(input: WriteOwnerGrant): Promise<Ins
     ],
     STORAGE_PROGRAM_ID,
   );
+}
+
+export interface SubmitEnrollmentIntent {
+  readonly payer: SignerAccount;
+  readonly owner: SignerAccount;
+  readonly trackingRegistry: Address;
+  readonly change: EnrollmentChange;
+}
+
+export interface CancelEnrollmentIntent {
+  readonly owner: SignerAccount;
+  readonly payer: Address;
+  readonly trackingRegistry: Address;
+}
+
+export interface PendingEnrollmentIntent {
+  readonly intent: Address;
+  readonly payer: Address;
+}
+
+export interface ApplyEnrollmentsInput {
+  readonly authority: SignerAccount;
+  readonly trackingRegistry: Address;
+  readonly data: ApplyEnrollmentsIxData;
+  readonly intents: readonly PendingEnrollmentIntent[];
+}
+
+export interface EnrollBatchInput {
+  readonly ringProgramId: Address;
+  readonly writer: SignerAccount;
+  readonly trackingRegistry: Address;
+  readonly data: ApplyEnrollmentsIxData;
+  readonly intents: readonly PendingEnrollmentIntent[];
+}
+
+export async function fetchEnrollmentIntent(
+  client: Pick<ChainReader, "getAccount">,
+  input: Readonly<{ trackingRegistry: Address; owner: Address }>,
+  context?: RequestContext,
+): Promise<EnrollmentIntent | undefined> {
+  const address = await enrollmentIntentAddress(input.trackingRegistry, input.owner);
+  const account = await client.getAccount(address, context);
+  if (account === undefined) return undefined;
+  if (account.owner !== STORAGE_PROGRAM_ID)
+    throw new RingError("RING_STORAGE_WRITE_INVALID", {
+      details: { reason: "owner", intent: address, owner: account.owner },
+    });
+  return decodeEnrollmentIntent(account.data);
+}
+
+export async function submitEnrollmentIntentInstruction(
+  input: SubmitEnrollmentIntent,
+): Promise<Instruction> {
+  if (input.change.kind === "enroll" && isZeroNullifierPk(input.change.record.nullifierPk))
+    throw new RingError("RING_ENROLLMENT_ZERO_KEY");
+  const body = encodeEnrollmentChange(input.change);
+  const intent = await enrollmentIntentAddress(input.trackingRegistry, signerAddress(input.owner));
+  return instruction(
+    new Writer().u8(SUBMIT_ENROLLMENT_INTENT_TAG, "tag").bytes(body, body.length, "body").finish(),
+    [
+      meta(input.payer, true, true),
+      meta(input.owner, true, false),
+      meta(input.trackingRegistry, false, false),
+      meta(intent, false, true),
+      meta(SYSTEM_PROGRAM, false, false),
+    ],
+    STORAGE_PROGRAM_ID,
+  );
+}
+
+export async function cancelEnrollmentIntentInstruction(
+  input: CancelEnrollmentIntent,
+): Promise<Instruction> {
+  const intent = await enrollmentIntentAddress(input.trackingRegistry, signerAddress(input.owner));
+  return instruction(
+    Uint8Array.of(CANCEL_ENROLLMENT_INTENT_TAG),
+    [
+      meta(input.owner, true, false),
+      meta(input.payer, false, true),
+      meta(input.trackingRegistry, false, false),
+      meta(intent, false, true),
+    ],
+    STORAGE_PROGRAM_ID,
+  );
+}
+
+export function applyEnrollmentsInstruction(input: ApplyEnrollmentsInput): Instruction {
+  const { payload, pairs } = checkedBatchPayload(input);
+  return instruction(
+    new Writer()
+      .u8(APPLY_ENROLLMENTS_TAG, "tag")
+      .bytes(payload, APPLY_ENROLLMENTS_IX_DATA_SIZE, "data")
+      .finish(),
+    [
+      meta(input.authority, true, false),
+      meta(input.trackingRegistry, false, true),
+      meta(STORAGE_PROGRAM_ID, false, false),
+      ...pairs,
+    ],
+    STORAGE_PROGRAM_ID,
+  );
+}
+
+export async function enrollBatchInstruction(input: EnrollBatchInput): Promise<Instruction> {
+  const { payload, pairs } = checkedBatchPayload(input);
+  const [ring, ringAuth] = await Promise.all([
+    ringPolicyAddress(input.ringProgramId),
+    ringAuthAddress(input.ringProgramId),
+  ]);
+  return instruction(
+    new Writer()
+      .u8(RingInstructionTag.enrollBatch, "tag")
+      .bytes(payload, APPLY_ENROLLMENTS_IX_DATA_SIZE, "data")
+      .finish(),
+    [
+      meta(input.writer, true, false),
+      meta(ring, false, false),
+      meta(ringAuth, false, false),
+      meta(input.trackingRegistry, false, true),
+      meta(STORAGE_PROGRAM_ID, false, false),
+      ...pairs,
+    ],
+    input.ringProgramId,
+  );
+}
+
+function checkedBatchPayload(
+  input: Readonly<{
+    trackingRegistry: Address;
+    data: ApplyEnrollmentsIxData;
+    intents: readonly PendingEnrollmentIntent[];
+  }>,
+): Readonly<{ payload: Uint8Array; pairs: readonly AccountMeta[] }> {
+  const { data, intents, trackingRegistry } = input;
+  if (intents.length !== data.count || intents.length < 1 || intents.length > ENROLLMENT_BATCH)
+    throw new RingError("RING_STORAGE_WRITE_INVALID", {
+      details: { reason: "count", count: data.count, intents: intents.length },
+    });
+  const seen = new Set<Address>();
+  const pairs: AccountMeta[] = [];
+  for (const { intent, payer } of intents) {
+    if (seen.has(intent) || intent === payer || payer === trackingRegistry)
+      throw new RingError("RING_STORAGE_WRITE_INVALID", {
+        details: { reason: "intentAccounts", intent, payer },
+      });
+    seen.add(intent);
+    pairs.push(meta(intent, false, true), meta(payer, false, true));
+  }
+  return { payload: encodeApplyEnrollmentsIxData(data), pairs };
 }

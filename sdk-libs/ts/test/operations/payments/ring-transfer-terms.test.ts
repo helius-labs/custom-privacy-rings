@@ -157,7 +157,6 @@ function addressOf(fixture: Fixture, owner: ShieldedKeypair): RingAddress {
   return new RingAddress({
     recipient: owner.shieldedAddress(),
     ringProgramId: fixture.ringProgramId,
-    listSalt: new Uint8Array(32).fill(1) as Bytes32,
   });
 }
 

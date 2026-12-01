@@ -38,12 +38,13 @@ import {
   RingReaderGrantRequest,
   RingRpc,
   deployRingProgram,
+  enrollmentIntentInstruction,
+  enrollmentNotifyRequest,
   enrollmentRequest,
   enrollmentState,
   fetchRingPolicy,
   initializeRingInstruction,
   proveEnrollment,
-  signEnrollment,
   LocalRingKeys,
   messageSignerReader,
   ringAuthAddress,
@@ -244,7 +245,7 @@ export async function readableRing(
 /** A ring note spends only under an applied tracking row. */
 export async function enroll(input: Readonly<{ ring: ReadableRing; owner: Actor }>): Promise<void> {
   const { ring, owner } = input;
-  const { client, ringProgramId, ringRpc } = ring;
+  const { client, ringProgramId } = ring;
   const { tracking: trackingRegistry } = await fetchRingPolicy(client, ringProgramId);
   const { seal, proof } = await proveEnrollment({
     holder: owner.keypair,
@@ -254,7 +255,7 @@ export async function enroll(input: Readonly<{ ring: ReadableRing; owner: Actor 
     client,
     prover: client,
   });
-  const signed = await enrollmentRequest(
+  const prepared = await enrollmentRequest(
     {
       ringProgramId,
       owner: owner.signer.address,
@@ -264,7 +265,13 @@ export async function enroll(input: Readonly<{ ring: ReadableRing; owner: Actor 
     },
     client,
   );
-  await ringRpc.submitEnrollment(await signEnrollment(signed, owner.signer));
+  const intent = await enrollmentIntentInstruction({
+    payer: ring.authority,
+    owner: owner.signer,
+    enrollment: prepared,
+  });
+  await sendInstruction(client, intent, [ring.authority, owner.signer], 1_400_000);
+  await ring.ringRpc.submitEnrollment(enrollmentNotifyRequest(prepared));
   await poll(() => enrollmentState({ trackingRegistry, owner: owner.signer.address }, client), {
     timeoutMs: SETTLE_MS,
     intervalMs: 200,

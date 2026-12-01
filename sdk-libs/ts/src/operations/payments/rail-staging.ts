@@ -562,7 +562,6 @@ export async function proveRail(
       ...suppliedCoSigners(owner.coSigners),
       listSalts: owner.listSalts ?? [],
       ...suppliedVoucher(owner),
-      ...ringSalted(owner.ringSalt),
       ...approvedStage(approval, stage.prepared),
     }),
     context,
@@ -1039,10 +1038,6 @@ function leafIndexOf(input: ProofInputUtxo, notes: readonly WalletUtxo[]): bigin
   if (note === undefined)
     throw new RingError("RING_RELAY_PROOF_INPUTS", { details: { reason: "leafIndex" } });
   return note.outputContext.leafIndex;
-}
-
-function ringSalted(ringSalt: Bytes32 | undefined): Readonly<{ ringSalt?: Bytes32 }> {
-  return ringSalt === undefined ? {} : { ringSalt };
 }
 
 function prepareBaseTransfer(

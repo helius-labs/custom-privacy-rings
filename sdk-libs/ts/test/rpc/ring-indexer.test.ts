@@ -66,7 +66,7 @@ describe("ring member registry wire", () => {
       ),
     );
     expect(MAX_RING_MEMBER_BATCH).toBe(widest);
-    expect(MAX_RING_MEMBER_BATCH).toBeGreaterThan(100);
+    expect(MAX_RING_MEMBER_BATCH).toBe(99);
     const wire = getStorageRecordPoolMethod.encodeRequest({
       registry: REGISTRY,
       expectedRoot: zero,
@@ -149,7 +149,12 @@ describe("ring member registry wire", () => {
   });
 
   it("decodes contiguous member pages", async () => {
-    const request = { registry: REGISTRY, expectedRoot: zero, startIndex: 1, limit: 100 };
+    const request = {
+      registry: REGISTRY,
+      expectedRoot: zero,
+      startIndex: 1,
+      limit: MAX_RING_MEMBER_BATCH,
+    };
     const page = {
       context: CONTEXT,
       root: { ...root, nextIndex: 3 },

@@ -6,6 +6,11 @@ The custom ring surface of `@heliuslabs/zolana` 0.4.0-alpha moves into `@heliusl
 
 Breaking
 
+- `RingAddress` drops `listSalt` and encodes 137 bytes. Interactive `RingPaymentRequest` carries optional `list_salt` for self proved sends on private list rings.
+- `ringSalt`, `ringListTag`, `unregisteredOwners`, `RingRpcRefusal.ringSaltNotCommitted`, and `RingRpcRefusal.unregisteredOwnerUnmatched` are removed. Private lists read enrolled owner salts only.
+- Enrollment uses two steps through `SubmitEnrollmentIntent` and `CancelEnrollmentIntent` PDAs up to `ENROLLMENT_BATCH` 8. `SubmitEnrollmentRequest` takes `{ ring, owner }`, `EnrollmentWrite` and `SignedEnrollment` are removed, and `RingRpcRefusal` renames `-32182` to `invalidEnrollmentIntent` and drops `registerKeyProof` and `enrollmentInFlight`.
+- `TransferStatement` adds `hasDelegate` after the rail bits for 45 statement elements. Rings without a delegate exempt exits and withdrawals from asset rules.
+- The transfer key catalog ships 8 keys up to 8 outputs (`MAX_RING_TRANSFER_PAYMENTS` 7) and 32 inputs, and `MAX_RING_MEMBER_BATCH` is 99.
 - Pass the trusted `storageAuthority` to `createRingRecords`. Pass the authenticated tracking entry to `openListSalt(entry, auditor)` to check its salt commitment.
 - Public owners and funders require `externalDataHash` from the wallet that sealed the transfer. `signMintTransfer` supplies mint delegates with the selected input openings → upgrade the SDK and Ring RPC together.
 - `syncRingWallet` and every `AnonymousSync` scan keep a ring note or spend only from finalized Solana history, read no slot past the finalized slot, and fail with `RING_FINALITY_BEHIND` when `requireSlot` is past it → supply a history-capable `solanaRpc` or implement `finalizedHistory` on the client, and wait for finality before a sync that requires a slot.
@@ -66,6 +71,9 @@ Breaking
 
 Added
 
+- `revokeDelegateInstruction` and `buildRingRevokeDelegateTransaction` clear a ring delegate under admin signature.
+- `RingTransfer.delegate` supports Token 2022 permanent delegates by passing `mint` and binding `delegateAsset`.
+- `enrollmentIntentAddress`, `decodeEnrollmentIntent`, `submitEnrollmentIntentInstruction`, `cancelEnrollmentIntentInstruction`, `buildSubmitEnrollmentIntentTransaction`, `buildCancelEnrollmentIntentTransaction`, and `enrollmentNotifyRequest` support the two step enrollment intent PDA flow.
 - `signRegisterEnrollmentRingRequest` signs a ring's registration with the enrollment writer `RingRpc.health` names, `RingRpc.registerEnrollmentRing` sends it under the ring's policy authority so Ring RPC writes the ring's enrollments, and `RingRpcRefusal` names `enrollmentRingsFull` at -32186.
 - `RingRpcRefusal` names `enrollmentInFlight` at -32187, the refusal of a vault enrollment while the ring has a transaction in flight.
 - `RingRpcRefusal` names the rate limit refusals `rateLimitPublicReads` at -32250, `rateLimitSignedReads` at -32251, `rateLimitSignedWrites` at -32252 and `rateLimitSigningKey` at -32253, and `unknownApiKey` at -32254.

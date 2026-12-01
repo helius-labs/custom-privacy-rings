@@ -225,8 +225,20 @@ export {
 export { historyCursor, historyCursorToken, type HistoryStream } from "../rpc/history.js";
 
 export {
+  APPLY_ENROLLMENTS_IX_DATA_SIZE,
+  ENROLLMENT_INTENT_DISCRIMINATOR,
+  ENROLLMENT_INTENT_PAYLOAD_LEN,
+  ENROLLMENT_INTENT_SIZE,
+  decodeApplyEnrollmentsIxData,
+  decodeEnrollmentIntent,
   decodeStorageWrites,
+  encodeApplyEnrollmentsIxData,
   encodeStorageWrites,
+  enrollmentIntentEntry,
+  type ApplyEnrollmentsIxData,
+  type EnrollmentIntent,
+  type EnrollmentIntentBody,
+  type EnrollmentIntentKind,
   type StorageWrite,
 } from "../protocol/codec/storage-writes.js";
 
@@ -304,10 +316,13 @@ export type {
 } from "../protocol/indexer/indexer-types.js";
 export { isRingAuthorityShape } from "../protocol/transaction/spp.js";
 export type {
+  InputAssetSubject,
+  InputAssetSubjects,
   ListWriter,
   Member,
   OutflowLimit,
   OutputSubjects,
+  PaymentSubjects,
   PinnedPolicy,
   PolicySource,
   PolicySources,

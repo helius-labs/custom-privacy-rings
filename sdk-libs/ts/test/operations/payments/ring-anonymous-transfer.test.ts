@@ -251,7 +251,6 @@ async function addressOf(fixture: Fixture, owner: ShieldedKeypair): Promise<Ring
   return new RingAddress({
     recipient: owner.shieldedAddress(),
     ringProgramId: fixture.ringProgramId,
-    listSalt: new Uint8Array(32).fill(1) as Bytes32,
   });
 }
 
@@ -707,7 +706,6 @@ describe("anonymous ring payment", () => {
         X25519PublicKey.fromBytes(Uint8Array.of(4, ...new Uint8Array(32))),
       ),
       ringProgramId: fixture.ringProgramId,
-      listSalt: new Uint8Array(32).fill(1) as Bytes32,
     });
     await expect(
       rail({ fixture, sender, transfer: spend(fixture, sender) })
@@ -1338,19 +1336,19 @@ describe("anonymous ring exits and entries", () => {
     noProofs(fixture);
   });
 
-  it("proves a sixteen output frame, change and fifteen payments, on the sixteen output key", async () => {
+  it("proves an eight output frame, change and seven payments, on the eight output key", async () => {
     const fixture = await anonymousRing();
     const sender = anonymousSender();
     const payments = await Promise.all(
-      Array.from({ length: 15 }, () => addressOf(fixture, ShieldedKeypair.generate())),
+      Array.from({ length: 7 }, () => addressOf(fixture, ShieldedKeypair.generate())),
     );
     const paying = payments.reduce(
       (transfer, to) => transfer.withPayment({ to, asset: SOL_MINT, amount: 1n, reply: null }),
       rail({ fixture, sender, transfer: spend(fixture, sender) }),
     );
     const { data } = await expanded(fixture, await paying.prove(fixture.client), "anonymous");
-    expect([data.nOut, data.outputs.length]).toEqual([16, 16]);
-    expect(anonymousTransfer(fixture).circuit).toBe("custom-ring-transfer-16-in4-w4-s2");
+    expect([data.nOut, data.outputs.length]).toEqual([8, 8]);
+    expect(anonymousTransfer(fixture).circuit).toBe("custom-ring-transfer-8-in16-w4-s4");
   });
 
   describe("a payment carrying data", () => {
@@ -1464,7 +1462,6 @@ describe("anonymous ring exits and entries", () => {
     const unenrolled = new RingAddress({
       recipient: bob.shieldedAddress(),
       ringProgramId: fixture.ringProgramId,
-      listSalt: new Uint8Array(32).fill(1) as Bytes32,
     });
     const pay = (enrolled: boolean, to: RingAddress) =>
       rail({ fixture, sender, transfer: spend(fixture, sender), enrolled })
@@ -2203,14 +2200,14 @@ describe("anonymous ring relay", () => {
   });
 
   it("spends the widest commitment class and refuses a payment past it before approval", async () => {
-    const widest = await anonymousSpend({ notes: 40, amount: 395n });
-    expect((await payload(await widest.relay)).inputs).toHaveLength(40);
+    const widest = await anonymousSpend({ notes: 32, amount: 315n });
+    expect((await payload(await widest.relay)).inputs).toHaveLength(32);
     expect(widest.requests).toHaveLength(1);
-    const wider = await anonymousSpend({ notes: 41, amount: 405n });
+    const wider = await anonymousSpend({ notes: 33, amount: 325n });
     await expect(wider.relay).rejects.toMatchObject({
       code: "RING_BUILD_TRANSFER",
       causeCode: "RING_TOO_MANY_INPUTS",
-      cause: { details: { maximum: 40 } },
+      cause: { details: { maximum: 32 } },
     });
     expect(wider.requests).toEqual([]);
     noProofs(wider.fixture);
@@ -3006,17 +3003,18 @@ describe("ring payment adapters", () => {
     expect(ringIntentHash(anonymous)).not.toEqual(intentHash(deposit));
   });
 
-  it("refuses no signer, the hidden owner as payer, an unknown enrolled payee and an in-proof owner on default notes", async () => {
+  it("refuses no signer, the hidden owner as payer and an in-proof owner on default notes", async () => {
     for (const [options, code] of [
       [{ signer: false }, "RING_ANONYMOUS_SIGNER_REQUIRED"],
       [{ ring: "confidential" }, "RING_IN_PROOF_DEFAULT_RING_INPUT"],
       [{ payer: "owner" }, "RING_ANONYMOUS_SIGNER_LINKS_OWNER"],
-      [{ payee: "unknown" }, "KEYPAIR_INVALID_RING_ADDRESS_LIST_SALT"],
     ] as const) {
       const { fixture, proved } = await payment(options);
       await expect(proved).rejects.toMatchObject({ cause: { code } });
       noProofs(fixture);
     }
+    const { proved } = await payment({ payee: "unknown" });
+    await expect(proved).resolves.toBeDefined();
   });
 
   it("leaves the caller transfer unmutated and grows shape when payments exceed base.shape", async () => {

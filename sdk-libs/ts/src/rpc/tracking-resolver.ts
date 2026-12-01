@@ -72,6 +72,8 @@ export async function resolveRingRecipient(
     client: RingRecipientClient;
     trackingRegistry: Address;
     to: RingAddress;
+    /** Checked against the enrolled leaf `listTag` when supplied. */
+    listSalt?: Bytes32;
   }>,
   context?: RequestContext,
 ): Promise<ResolvedRecipient> {
@@ -103,7 +105,7 @@ export async function resolveRingRecipient(
     throw new RingError("RING_ADDRESS_MISMATCH", {
       details: { field: "nullifierPk" },
     });
-  if (!equalBytes(row.listTag, listTagOf(to.listSalt)))
+  if (input.listSalt !== undefined && !equalBytes(row.listTag, listTagOf(input.listSalt)))
     throw new RingError("RING_ADDRESS_MISMATCH", {
       details: { field: "listSalt" },
     });

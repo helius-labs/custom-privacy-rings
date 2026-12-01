@@ -158,11 +158,11 @@ describe("ring deposit", () => {
     const to = new RingAddress({
       recipient: recipient.shieldedAddress(),
       ringProgramId: fixture.ringProgramId,
-      listSalt: SALT,
     });
     const request = new RingPaymentRequest({
       address: to,
       tag: new Uint8Array(32).fill(0x5a) as Bytes32,
+      listSalt: SALT,
     });
     const tags = await freshWalletTags(ShieldedKeypair.generate());
     const client = depositClient(fixture);
@@ -244,7 +244,6 @@ describe("ring deposit", () => {
     const foreign = new RingAddress({
       recipient: owner.shieldedAddress(),
       ringProgramId: randomAddress(),
-      listSalt: SALT,
     });
     await expect(
       attempt(anonymous, { kind: "anonymousPayment", to: foreign }),
@@ -427,17 +426,17 @@ describe("ring deposit", () => {
       address: new RingAddress({
         recipient: alice.shieldedAddress(),
         ringProgramId: fixture.ringProgramId,
-        listSalt: SALT,
       }),
       tag: new Uint8Array(32).fill(0x5a) as Bytes32,
+      listSalt: SALT,
     });
     const reqB = new RingPaymentRequest({
       address: new RingAddress({
         recipient: bob.shieldedAddress(),
         ringProgramId: fixture.ringProgramId,
-        listSalt: SALT,
       }),
       tag: new Uint8Array(32).fill(0x6b) as Bytes32,
+      listSalt: SALT,
     });
     const client = depositClient(fixture);
     const prepared = await PreparedRingDeposit.prepare({

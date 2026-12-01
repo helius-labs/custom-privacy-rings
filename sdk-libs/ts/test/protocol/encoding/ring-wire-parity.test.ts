@@ -176,6 +176,7 @@ describe("transfer_statement.json", () => {
               publicOwners: vector.public_owners,
               delegate: vector.delegate,
             },
+      hasDelegate: (vector as Readonly<{ has_delegate?: boolean }>).has_delegate ?? false,
       approvalMask: vector.approval_mask,
       approvalTotals: field(vector.approval_totals),
       noSpend: vector.no_spend,

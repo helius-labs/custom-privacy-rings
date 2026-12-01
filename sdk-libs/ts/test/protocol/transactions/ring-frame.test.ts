@@ -49,6 +49,7 @@ function binding(signers: readonly Bytes32[] = [], slots = 24): TransferBinding 
   return {
     ringId: field(21),
     auditorPubkey: AUDITOR,
+    hasDelegate: false,
     sender: field(22),
     partyIdentities: Array.from({ length: ANONYMOUS_PARTIES }, () => ZERO),
     signers: signerCommitment(signers, slots),
@@ -533,7 +534,7 @@ describe("the ring frame", () => {
 });
 
 describe("the transfer statement", () => {
-  const STATEMENT_LENGTH = 44;
+  const STATEMENT_LENGTH = 45;
 
   it("binds the voucher's sealed key in the stream digest and zero off a vouched frame", () => {
     const envelope = new Uint8Array(33).fill(3);
@@ -578,23 +579,24 @@ describe("the transfer statement", () => {
     expect(elements[7]).toEqual(
       envelopeDigest(frame.envelope, frame.recipientKeys, RingTransactData.auditLayout(frame)),
     );
-    expect(bigint(elements[13])).toBe(3n);
-    expect(bigint(elements[14])).toBe(0n);
-    expect(bigint(elements[15])).toBe(1n);
-    expect(bigint(elements[16])).toBe(2n);
+    expect(bigint(elements[13])).toBe(0n);
+    expect(bigint(elements[14])).toBe(3n);
+    expect(bigint(elements[15])).toBe(0n);
+    expect(bigint(elements[16])).toBe(1n);
+    expect(bigint(elements[17])).toBe(2n);
     // Each cell binds the frame's exit claim, clear on a recipient slot.
-    expect(elements[17]).toEqual(
+    expect(elements[18]).toEqual(
       hashChain4(
         frame.outputs.map((output) => poseidon([field(0), hashBytes(output.record)]) as Bytes32),
       ) as Bytes32,
     );
-    expect(bigint(elements[18])).toBe(2n);
-    expect(elements[19]).toEqual(frame.privateTxHash);
-    expect(bigint(elements[27])).toBe(1n);
+    expect(bigint(elements[19])).toBe(2n);
+    expect(elements[20]).toEqual(frame.privateTxHash);
+    expect(bigint(elements[28])).toBe(1n);
     expect(bigint(elements.at(-1))).toBe(BigInt(elements.length));
     const disclosed: Frame = { ...frame, extensions: { approvalTotals: field(88) } };
     expect(
-      transferStatementElements(ringTransferStatement(disclosed, binding([field(31)])))[14],
+      transferStatementElements(ringTransferStatement(disclosed, binding([field(31)])))[15],
     ).toEqual(field(88));
   });
 

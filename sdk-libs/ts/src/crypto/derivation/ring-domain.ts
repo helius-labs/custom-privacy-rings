@@ -20,7 +20,6 @@ export const RingDomain = Object.freeze({
   applyEnrollments: 0x4352_5441,
   listTag: 0x4352_5054,
   listPosition: 0x4352_504c,
-  ringListPosition: 0x4352_5052, // "CRPR"
   vouch: 0x4352_5643, // "CRVC"
   /** Rust `zolana_ring_keys::DUMMY_KEY_DOMAIN`. */
   dummyKey: 0x4352_444b, // "CRDK"
