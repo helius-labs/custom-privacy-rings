@@ -32,7 +32,7 @@ pub(crate) use enroll_batch::process_enroll_batch_ix;
 pub(crate) use initialize::process_initialize_ix;
 pub(crate) use merge::process_merge_ix;
 pub(crate) use set_cosigner::{process_clear_cosigner_ix, process_set_cosigner_ix};
-pub(crate) use set_delegate::process_set_delegate_ix;
+pub(crate) use set_delegate::{process_revoke_delegate_ix, process_set_delegate_ix};
 pub(crate) use set_paused::process_set_paused_ix;
 pub(crate) use transfer::{process_approve_transfer_ix, process_transfer_ix};
 pub(crate) use update_authority::process_update_authority_ix;

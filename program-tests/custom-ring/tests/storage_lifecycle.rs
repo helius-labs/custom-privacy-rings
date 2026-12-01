@@ -1,22 +1,22 @@
 use bytemuck::Zeroable;
 use custom_ring_interface::{
+    enrollment_intent::EnrollmentIntent,
     key_catalog::{ApplyMode, RingCircuit},
     mint_policy_write,
     owner_grant::OwnerGrant,
-    owner_signature::Ed25519Signatures,
     storage::{RegistryId, Revision, RootUpdate, StorageError, StorageRegistry},
     storage_instruction::{
-        tag, ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, EnrollIxData, EnrollmentChange,
-        EnrollmentWrite, InitializeIxData, InitializeTrackingIxData, OwnerGrantIxData,
-        StorageUpdateIxData, ENROLLMENT_BATCH,
+        tag, ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, EnrollIxData, InitializeIxData,
+        InitializeTrackingIxData, OwnerGrantIxData, StorageUpdateIxData,
+        SubmitEnrollmentIntentRequest, ENROLLMENT_BATCH,
     },
     tagged_x25519,
     tracking::{
         TrackingRegistry, TRACKING_CAPACITY, TRACKING_EMPTY_ROOT, TRACKING_ROOT_HISTORY,
         ZERO_NULLIFIER_PUBKEY,
     },
-    verifying_key, ApplyRecordsIxData, CustomRingProof, PlainGroth16Proof, RecordWriteData,
-    WriteRecordsIxData, READER_KEY_ED25519, ROOT_HISTORY, TAGGED_X25519_KEY_LEN,
+    verifying_key, ApplyRecordsIxData, CustomRingProof, PlainGroth16Proof, RecordWrite,
+    RecordWriteData, WriteRecordsIxData, READER_KEY_ED25519, ROOT_HISTORY, TAGGED_X25519_KEY_LEN,
     VIEWING_PUBKEY_TAG,
 };
 use litesvm::LiteSVM;
@@ -30,14 +30,12 @@ use spr_client::{
     prover::{Proof, ProofCompressed},
     sign_transaction, ComputeBudgetConfig,
 };
-use zolana_ring_client::EnrollmentRequestEncode;
-use zolana_ring_client::OwnerGrantHost;
-use zolana_ring_client::OwnerSignature;
-use zolana_ring_client::SignatureInstruction;
-use zolana_ring_client::StorageRegistryAddress;
-use zolana_ring_client::StorageUpdateCodec;
-use zolana_ring_client::TrackingRegistryHost;
-use zolana_ring_policy::{ListId, ListSet};
+use zolana_ring_client::{
+    EnrollmentIntentHost, OwnerGrantHost, StorageRegistryAddress, StorageUpdateCodec,
+    TrackingRegistryHost,
+};
+use zolana_ring_member_registry::{MemberRecord, QuadPath, RecordWriteProofInput};
+use zolana_ring_policy::{ListId, ListSet, MintPolicy};
 
 const PROGRAM: Address = custom_ring_interface::STORAGE_PROGRAM_ID;
 const GRACE: u64 = 10;
@@ -72,15 +70,6 @@ struct Store {
     registry: Address,
     tracking: Address,
     proofs: Value,
-}
-
-/// One `ApplyEnrollments` and the precompile instruction ahead of it, `signers[i]` signs `writes[i]` over `registry`.
-struct Batch<'a> {
-    registry: Address,
-    revision: u64,
-    new_next_index: u64,
-    writes: &'a [EnrollmentWrite<'a>],
-    signers: &'a [&'a Keypair],
 }
 
 impl Store {
@@ -195,57 +184,77 @@ impl Store {
         self.svm.set_account(address, account).unwrap();
     }
 
-    /// The writes signed into the precompile at index 0, the apply at index 1 under the store's authority.
-    fn apply_batch(&self, batch: Batch<'_>) -> [Instruction; 2] {
-        let signed: Vec<_> = batch
-            .writes
-            .iter()
-            .zip(batch.signers)
-            .map(|(write, signer)| {
-                let message = write.signed(&batch.registry).unwrap().message;
-                let signature = <[u8; 64]>::from(signer.sign_message(&message));
-                (signer.pubkey(), signature, message)
-            })
-            .collect();
-        let signatures: Vec<_> = signed
-            .iter()
-            .map(|(owner, signature, message)| OwnerSignature {
-                owner,
-                signature,
-                message,
-            })
-            .collect();
+    fn submit_intent(
+        &self,
+        owner: &Address,
+        request: &SubmitEnrollmentIntentRequest<'_>,
+    ) -> Instruction {
+        self.submit_intent_for(self.payer.pubkey(), owner, self.tracking, request)
+    }
+
+    fn submit_intent_for(
+        &self,
+        payer: Address,
+        owner: &Address,
+        registry: Address,
+        request: &SubmitEnrollmentIntentRequest<'_>,
+    ) -> Instruction {
+        let intent = EnrollmentIntent::find_address(&registry, owner).0;
+        Instruction {
+            program_id: PROGRAM,
+            accounts: vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new_readonly(*owner, true),
+                AccountMeta::new_readonly(registry, false),
+                AccountMeta::new(intent, false),
+                AccountMeta::new_readonly(SYSTEM, false),
+            ],
+            data: request.encode_instruction(),
+        }
+    }
+
+    fn cancel_intent(&self, owner: &Address, payer: Address, registry: Address) -> Instruction {
+        let intent = EnrollmentIntent::find_address(&registry, owner).0;
+        Instruction {
+            program_id: PROGRAM,
+            accounts: vec![
+                AccountMeta::new_readonly(*owner, true),
+                AccountMeta::new(payer, false),
+                AccountMeta::new_readonly(registry, false),
+                AccountMeta::new(intent, false),
+            ],
+            data: vec![tag::CANCEL_ENROLLMENT_INTENT],
+        }
+    }
+
+    fn apply_enrollments(
+        &self,
+        revision: u64,
+        new_next_index: u64,
+        intents: &[(Address, Address)],
+    ) -> Instruction {
         let header = ApplyEnrollmentsIxData {
-            revision: batch.revision.into(),
+            revision: revision.into(),
             proof: CustomRingProof::zeroed(),
             new_root: [8; 32],
-            new_next_index: batch.new_next_index.to_le_bytes(),
-            count: batch.writes.len() as u8,
+            new_next_index: new_next_index.to_le_bytes(),
+            count: intents.len() as u8,
         };
-        let request = ApplyEnrollmentsRequest {
-            ix: &header,
-            writes: batch.writes.to_vec(),
-        };
-        [
-            Instruction {
-                program_id: solana_sdk_ids::ed25519_program::ID,
-                accounts: Vec::new(),
-                data: Ed25519Signatures::encode(&signatures).unwrap(),
-            },
-            Instruction {
-                program_id: PROGRAM,
-                accounts: vec![
-                    AccountMeta::new_readonly(self.authority.pubkey(), true),
-                    AccountMeta::new(self.tracking, false),
-                    AccountMeta::new_readonly(
-                        pinocchio::sysvars::instructions::INSTRUCTIONS_ID,
-                        false,
-                    ),
-                    AccountMeta::new_readonly(PROGRAM, false),
-                ],
-                data: [vec![tag::APPLY_ENROLLMENTS], request.encode()].concat(),
-            },
-        ]
+        let request = ApplyEnrollmentsRequest { ix: &header };
+        let mut accounts = vec![
+            AccountMeta::new_readonly(self.authority.pubkey(), true),
+            AccountMeta::new(self.tracking, false),
+            AccountMeta::new_readonly(PROGRAM, false),
+        ];
+        for &(intent, payer) in intents {
+            accounts.push(AccountMeta::new(intent, false));
+            accounts.push(AccountMeta::new(payer, false));
+        }
+        Instruction {
+            program_id: PROGRAM,
+            accounts,
+            data: [&[tag::APPLY_ENROLLMENTS], request.encode()].concat(),
+        }
     }
 
     fn grant(&self, owner: &Address, reader: [u8; 34], active: u8) -> Instruction {
@@ -387,12 +396,6 @@ impl Store {
         self.send_all(&[instruction], signers)
     }
 
-    /// An apply batch under the store's authority.
-    fn send_batch(&mut self, instructions: &[Instruction]) -> Result<(), TransactionError> {
-        let authority = self.authority.insecure_clone();
-        self.send_all(instructions, &[&authority])
-    }
-
     fn send_all(
         &mut self,
         instructions: &[Instruction],
@@ -474,32 +477,20 @@ fn allow_write() -> RecordWriteData {
 }
 
 fn refusal(code: impl Into<pinocchio::error::ProgramError>) -> Result<(), TransactionError> {
-    refusal_at(0, code)
-}
-
-/// `index` names the refusing instruction, an apply batch's sits after its precompile.
-fn refusal_at(
-    index: u8,
-    code: impl Into<pinocchio::error::ProgramError>,
-) -> Result<(), TransactionError> {
     let pinocchio::error::ProgramError::Custom(code) = code.into() else {
         panic!("expected a custom error");
     };
     Err(TransactionError::InstructionError(
-        index,
+        0,
         InstructionError::Custom(code),
     ))
 }
 
-/// Every check the program runs on a rotation passes, the circuit alone reads its prior key.
-fn rotation<'a>(owner: &'a Address, viewing_u: &'a [u8; 32]) -> EnrollmentWrite<'a> {
-    EnrollmentWrite {
-        owner,
-        change: EnrollmentChange::Rotate {
-            viewing_u,
-            prior_viewing_u: &[8; 32],
-            prior_seq: &[0; 8],
-        },
+fn rotation(viewing_u: &[u8; 32]) -> SubmitEnrollmentIntentRequest<'_> {
+    SubmitEnrollmentIntentRequest::Rotate {
+        viewing_u,
+        prior_viewing_u: &[8; 32],
+        prior_seq: &[0; 8],
     }
 }
 
@@ -566,7 +557,7 @@ fn authority_rotates_and_the_old_authority_is_refused() {
 fn unknown_tags_are_refused() {
     let mut store = Store::new();
     store.initialize(GRACE);
-    for unknown in [2, 3, 5, 6, 11] {
+    for unknown in [2, 3, 5, 6, 13] {
         let mut instruction = store.zero_proof_update(0, ListId::Block);
         instruction.data[0] = unknown;
         assert_eq!(
@@ -689,157 +680,281 @@ fn a_tracking_registry_pins_ring_and_auditor_at_its_canonical_address() {
 
 const VIEWING: [u8; 32] = [9; 32];
 
-/// The chain and the applied revision run ahead of the proof, past them only a key is missing.
-fn past_every_apply_check(store: &mut Store, batch: &[Instruction], count: u64) {
+fn past_every_apply_check(store: &mut Store, instruction: Instruction, count: u64) {
     let expected = key_refusal(RingCircuit::apply_enrollments(count));
-    assert_eq!(store.send_batch(batch), refusal_at(1, expected));
+    assert_eq!(store.send_as_authority(instruction), refusal(expected));
 }
 
-/// Two owners and their rotations, a batch past every check but the apply proof.
-struct Owners {
-    keys: [Keypair; 2],
-    addresses: [Address; 2],
-}
-
-impl Owners {
-    fn new() -> Self {
-        let keys = [Keypair::new(), Keypair::new()];
-        let addresses = keys.each_ref().map(|key| key.pubkey());
-        Self { keys, addresses }
-    }
-
-    fn rotations(&self) -> [EnrollmentWrite<'_>; 2] {
-        self.addresses
-            .each_ref()
-            .map(|owner| rotation(owner, &VIEWING))
-    }
-
-    fn signers(&self) -> [&Keypair; 2] {
-        self.keys.each_ref()
-    }
-}
-
-#[test]
-fn signed_rotations_reach_the_apply_proof_under_the_registry_authority() {
-    let mut store = Store::new();
-    store.initialize_tracking();
-    let owners = Owners::new();
-    let batch = store.apply_batch(Batch {
-        registry: store.tracking,
-        revision: 0,
-        new_next_index: 1,
-        writes: &owners.rotations(),
-        signers: &owners.signers(),
-    });
-    past_every_apply_check(&mut store, &batch, 2);
-    assert_eq!(store.tracking_registry().newest().hash, TRACKING_EMPTY_ROOT);
-}
-
-#[test]
-fn a_batch_applies_only_what_each_owner_signed_over_its_registry() {
-    let mut store = Store::new();
-    store.initialize_tracking();
-    let other = store.initialize_other_tracking();
-    let owners = Owners::new();
-    let writes = owners.rotations();
-    let batch = |store: &Store, registry: Address, signers: &[&Keypair]| {
-        store.apply_batch(Batch {
-            registry,
-            revision: 0,
-            new_next_index: 1,
-            writes: &writes,
-            signers,
+fn submit_rotations(store: &mut Store, count: usize) -> Vec<(Address, Address)> {
+    let payer = store.payer.pubkey();
+    let request = rotation(&VIEWING);
+    (0..count)
+        .map(|_| {
+            let owner = Keypair::new();
+            let ix = store.submit_intent(&owner.pubkey(), &request);
+            store.send(ix, &[&owner]).unwrap();
+            let intent = EnrollmentIntent::find_address(&store.tracking, &owner.pubkey()).0;
+            (intent, payer)
         })
-    };
-    let [first, second] = owners.signers();
-    let signed = batch(&store, store.tracking, &[first, second]);
-    // 1. No precompile ahead of the apply, or one naming another count of signatures.
-    assert_eq!(
-        store.send_batch(&signed[1..]),
-        refusal(StorageError::InvalidSignatureInstruction)
-    );
-    let short = store.apply_batch(Batch {
-        registry: store.tracking,
-        revision: 0,
-        new_next_index: 1,
-        writes: &writes[..1],
-        signers: &[first],
-    });
-    assert_eq!(
-        store.send_batch(&[short[0].clone(), signed[1].clone()]),
-        refusal_at(1, StorageError::InvalidSignatureInstruction)
-    );
-    // 2. A valid signature of another owner, or of the owner over another registry.
-    for forged in [
-        batch(&store, store.tracking, &[second, first]),
-        batch(&store, other, &[first, second]),
-    ] {
-        assert_eq!(
-            store.send_batch(&[forged[0].clone(), signed[1].clone()]),
-            refusal_at(1, StorageError::OwnerSignatureMismatch)
-        );
-    }
-    // 3. A signature that does not verify fails the precompile ahead of the program.
-    let mut broken = signed.clone();
-    let signature_at = 2 + 2 * 14;
-    broken[0].data[signature_at] ^= 1;
-    assert!(matches!(
-        store.send_batch(&broken),
-        Err(TransactionError::InstructionError(0, _))
-    ));
+        .collect()
 }
 
-/// The owner signs the enrollment text, a signature over the binary `CRING/enr` message is refused.
 #[test]
-fn an_owner_signs_the_enrollment_text_and_a_binary_message_is_refused() {
+fn enrollment_intents_open_cancel_and_refund_payer_rent() {
     let mut store = Store::new();
+    store.initialize(GRACE);
     store.initialize_tracking();
-    let owners = Owners::new();
-    let writes = owners.rotations();
-    let text = store.apply_batch(Batch {
-        registry: store.tracking,
-        revision: 0,
-        new_next_index: 1,
-        writes: &writes,
-        signers: &owners.signers(),
-    });
-    let message = writes[0].signed(&store.tracking).unwrap().message;
-    assert!(std::str::from_utf8(&message)
+    let owner = Keypair::new();
+    let rent_payer = Keypair::new();
+    store.svm.airdrop(&rent_payer.pubkey(), 10_000_000).unwrap();
+    let rent = store
+        .svm
+        .minimum_balance_for_rent_exemption(EnrollmentIntent::SIZE);
+    let valid = rotation(&VIEWING);
+
+    let mut unsigned_owner =
+        store.submit_intent_for(rent_payer.pubkey(), &owner.pubkey(), store.tracking, &valid);
+    unsigned_owner.accounts[1].is_signer = false;
+    assert_eq!(
+        store.send(unsigned_owner, &[&rent_payer]),
+        refusal(StorageError::MissingSignature)
+    );
+    let mut unsigned_payer =
+        store.submit_intent_for(rent_payer.pubkey(), &owner.pubkey(), store.tracking, &valid);
+    unsigned_payer.accounts[0].is_signer = false;
+    assert_eq!(
+        store.send(unsigned_payer, &[&owner]),
+        refusal(StorageError::MissingSignature)
+    );
+    let mut bad_system =
+        store.submit_intent_for(rent_payer.pubkey(), &owner.pubkey(), store.tracking, &valid);
+    bad_system.accounts[4].pubkey = PROGRAM;
+    assert_eq!(
+        store.send(bad_system, &[&rent_payer, &owner]),
+        refusal(StorageError::InvalidSystemProgram)
+    );
+    let zero_viewing = rotation(&[0; 32]);
+    assert_eq!(
+        store.send(
+            store.submit_intent(&owner.pubkey(), &zero_viewing),
+            &[&owner]
+        ),
+        refusal(StorageError::NonCanonicalViewingKey)
+    );
+    let max_seq = u64::MAX.to_le_bytes();
+    let overflow = SubmitEnrollmentIntentRequest::Rotate {
+        viewing_u: &VIEWING,
+        prior_viewing_u: &[8; 32],
+        prior_seq: &max_seq,
+    };
+    assert_eq!(
+        store.send(store.submit_intent(&owner.pubkey(), &overflow), &[&owner]),
+        refusal(StorageError::InvalidInstructionData)
+    );
+    let zero_key = EnrollIxData {
+        nullifier_pk: ZERO_NULLIFIER_PUBKEY,
+        ..enroll_ix(VIEWING)
+    };
+    let proof = CustomRingProof::zeroed();
+    let enroll_zero = SubmitEnrollmentIntentRequest::Enroll {
+        ix: &zero_key,
+        proof: &proof,
+    };
+    assert_eq!(
+        store.send(
+            store.submit_intent(&owner.pubkey(), &enroll_zero),
+            &[&owner]
+        ),
+        refusal(StorageError::ZeroNullifierKey)
+    );
+    let sealed = enroll_ix(VIEWING);
+    let enroll_bad_proof = SubmitEnrollmentIntentRequest::Enroll {
+        ix: &sealed,
+        proof: &proof,
+    };
+    assert_eq!(
+        store.send(
+            store.submit_intent(&owner.pubkey(), &enroll_bad_proof),
+            &[&owner]
+        ),
+        refusal(StorageError::ProofVerificationFailed)
+    );
+    let mut wrong_pda = store.submit_intent(&owner.pubkey(), &valid);
+    wrong_pda.accounts[3].pubkey = Address::new_unique();
+    assert_eq!(
+        store.send(wrong_pda, &[&owner]),
+        refusal(StorageError::InvalidInstructionData)
+    );
+    let mut wrong_registry = store.submit_intent(&owner.pubkey(), &valid);
+    wrong_registry.accounts[2].pubkey = store.registry;
+    assert_eq!(
+        store.send(wrong_registry, &[&owner]),
+        refusal(StorageError::InvalidTrackingRegistry)
+    );
+
+    let before_balance = store
+        .svm
+        .get_account(&rent_payer.pubkey())
         .unwrap()
-        .starts_with("zolana/ring-enrollment\nregistry: "));
-    past_every_apply_check(&mut store, &text, 2);
-    let binary: Vec<_> = writes
-        .iter()
-        .zip(owners.signers())
-        .map(|(write, signer)| {
-            let entry = write.signed(&store.tracking).unwrap().entry_hash;
-            let message = [
-                &b"CRING/enr"[..],
-                store.tracking.as_ref(),
-                write.owner.as_ref(),
-                &entry,
-            ]
-            .concat();
-            let signature = <[u8; 64]>::from(signer.sign_message(&message));
-            (*write.owner, signature, message)
-        })
-        .collect();
-    let signatures: Vec<_> = binary
-        .iter()
-        .map(|(owner, signature, message)| OwnerSignature {
-            owner,
-            signature,
-            message,
-        })
-        .collect();
-    let precompile = Instruction {
-        data: Ed25519Signatures::encode(&signatures).unwrap(),
-        ..text[0].clone()
-    };
+        .lamports;
+    store
+        .send(
+            store.submit_intent_for(rent_payer.pubkey(), &owner.pubkey(), store.tracking, &valid),
+            &[&rent_payer, &owner],
+        )
+        .unwrap();
+    let intent_pda = EnrollmentIntent::find_address(&store.tracking, &owner.pubkey()).0;
+    let account = store.svm.get_account(&intent_pda).unwrap();
+    assert_eq!(account.lamports, rent);
     assert_eq!(
-        store.send_batch(&[precompile, text[1].clone()]),
-        refusal_at(1, StorageError::OwnerSignatureMismatch)
+        store
+            .svm
+            .get_account(&rent_payer.pubkey())
+            .unwrap()
+            .lamports,
+        before_balance - rent
     );
+    let decoded = EnrollmentIntent::decode(&account.owner, &account.data).unwrap();
+    assert_eq!(decoded.owner, owner.pubkey());
+    assert_eq!(decoded.payer, rent_payer.pubkey());
+    assert_eq!(decoded.rotate_data(), Some((&VIEWING, &[8; 32], 0)));
+
+    assert_eq!(
+        store.send(
+            store.submit_intent_for(rent_payer.pubkey(), &owner.pubkey(), store.tracking, &valid),
+            &[&rent_payer, &owner]
+        ),
+        refusal(StorageError::AlreadyInitialized)
+    );
+
+    let mut trailing = store.cancel_intent(&owner.pubkey(), rent_payer.pubkey(), store.tracking);
+    trailing.data.push(1);
+    assert_eq!(
+        store.send(trailing, &[&owner]),
+        refusal(StorageError::InvalidInstructionData)
+    );
+    let mut unsigned_cancel =
+        store.cancel_intent(&owner.pubkey(), rent_payer.pubkey(), store.tracking);
+    unsigned_cancel.accounts[0].is_signer = false;
+    assert_eq!(
+        store.send(unsigned_cancel, &[]),
+        refusal(StorageError::MissingSignature)
+    );
+    let mut bad_cancel_registry =
+        store.cancel_intent(&owner.pubkey(), rent_payer.pubkey(), store.tracking);
+    bad_cancel_registry.accounts[2].pubkey = store.registry;
+    assert_eq!(
+        store.send(bad_cancel_registry, &[&owner]),
+        refusal(StorageError::InvalidTrackingRegistry)
+    );
+    let stranger = Keypair::new();
+    assert_eq!(
+        store.send(
+            store.cancel_intent(&owner.pubkey(), stranger.pubkey(), store.tracking),
+            &[&owner]
+        ),
+        refusal(StorageError::Unauthorized)
+    );
+
+    store
+        .send(
+            store.cancel_intent(&owner.pubkey(), rent_payer.pubkey(), store.tracking),
+            &[&owner],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .svm
+            .get_account(&intent_pda)
+            .map_or(0, |closed| closed.lamports),
+        0
+    );
+    assert_eq!(
+        store
+            .svm
+            .get_account(&rent_payer.pubkey())
+            .unwrap()
+            .lamports,
+        before_balance
+    );
+
+    store
+        .send(
+            store.submit_intent_for(rent_payer.pubkey(), &owner.pubkey(), store.tracking, &valid),
+            &[&rent_payer, &owner],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_program_owner_submits_and_cancels_enrollment_intent_through_cpi() {
+    let mut store = Store::new();
+    store.initialize_tracking();
+    let owner = store.add_cpi_owner();
+    let rent_payer = Keypair::new();
+    store.svm.airdrop(&rent_payer.pubkey(), 10_000_000).unwrap();
+    let before_balance = store
+        .svm
+        .get_account(&rent_payer.pubkey())
+        .unwrap()
+        .lamports;
+    let rent = store
+        .svm
+        .minimum_balance_for_rent_exemption(EnrollmentIntent::SIZE);
+    let request = rotation(&VIEWING);
+
+    let submit = store.submit_intent_for(rent_payer.pubkey(), &owner, store.tracking, &request);
+    store
+        .send(through_cpi_owner(submit), &[&rent_payer])
+        .unwrap();
+    let intent_pda = EnrollmentIntent::find_address(&store.tracking, &owner).0;
+    let account = store.svm.get_account(&intent_pda).unwrap();
+    let decoded = EnrollmentIntent::decode(&account.owner, &account.data).unwrap();
+    assert_eq!(decoded.owner, owner);
+    assert_eq!(decoded.payer, rent_payer.pubkey());
+    assert_eq!(
+        store
+            .svm
+            .get_account(&rent_payer.pubkey())
+            .unwrap()
+            .lamports,
+        before_balance - rent
+    );
+
+    let cancel = store.cancel_intent(&owner, rent_payer.pubkey(), store.tracking);
+    store.send(through_cpi_owner(cancel), &[]).unwrap();
+    assert_eq!(
+        store
+            .svm
+            .get_account(&intent_pda)
+            .map_or(0, |closed| closed.lamports),
+        0
+    );
+    assert_eq!(
+        store
+            .svm
+            .get_account(&rent_payer.pubkey())
+            .unwrap()
+            .lamports,
+        before_balance
+    );
+}
+
+#[test]
+fn submitted_intents_reach_the_apply_proof_under_the_registry_authority() {
+    let mut store = Store::new();
+    store.initialize_tracking();
+    let pair = submit_rotations(&mut store, 2);
+    let apply_two = store.apply_enrollments(0, 1, &pair);
+    past_every_apply_check(&mut store, apply_two, 2);
+    assert_eq!(store.tracking_registry().newest().hash, TRACKING_EMPTY_ROOT);
+    assert!(store.svm.get_account(&pair[0].0).is_some());
+
+    let mut full = pair;
+    full.extend(submit_rotations(&mut store, ENROLLMENT_BATCH - 2));
+    assert_eq!(full.len(), ENROLLMENT_BATCH);
+    let apply_full = store.apply_enrollments(0, 1, &full);
+    past_every_apply_check(&mut store, apply_full, ENROLLMENT_BATCH as u64);
 }
 
 #[test]
@@ -847,106 +962,139 @@ fn an_apply_needs_the_registry_authority_and_the_storage_program() {
     let mut store = Store::new();
     store.initialize(GRACE);
     store.initialize_tracking();
-    let owners = Owners::new();
-    let signed = store.apply_batch(Batch {
-        registry: store.tracking,
-        revision: 0,
-        new_next_index: 1,
-        writes: &owners.rotations(),
-        signers: &owners.signers(),
-    });
+    let intents = submit_rotations(&mut store, 2);
+    let apply = store.apply_enrollments(0, 1, &intents);
     let edited = |edit: &dyn Fn(&mut Instruction)| {
-        let mut batch = signed.clone();
-        edit(&mut batch[1]);
-        batch
+        let mut instruction = apply.clone();
+        edit(&mut instruction);
+        instruction
     };
-    let mut unsigned = edited(&|apply| apply.accounts[0].is_signer = false);
+    let unsigned = edited(&|ix| ix.accounts[0].is_signer = false);
     assert_eq!(
-        store.send_all(&unsigned, &[]),
-        refusal_at(1, StorageError::MissingSignature)
+        store.send(unsigned, &[]),
+        refusal(StorageError::MissingSignature)
     );
     let payer = store.payer.pubkey();
-    unsigned = edited(&|apply| apply.accounts[0].pubkey = payer);
+    let wrong_authority = edited(&|ix| ix.accounts[0].pubkey = payer);
     assert_eq!(
-        store.send_all(&unsigned, &[]),
-        refusal_at(1, StorageError::Unauthorized)
+        store.send(wrong_authority, &[]),
+        refusal(StorageError::Unauthorized)
     );
     let registry = store.registry;
-    for (batch, refused) in [
+    for (instruction, refused) in [
         (
-            edited(&|apply| apply.accounts[3].pubkey = SYSTEM),
+            edited(&|ix| ix.accounts[2].pubkey = SYSTEM),
             StorageError::InvalidStorageProgram,
         ),
         (
-            edited(&|apply| apply.accounts[1].pubkey = registry),
+            edited(&|ix| ix.accounts[1].pubkey = registry),
             StorageError::InvalidTrackingRegistry,
         ),
     ] {
-        assert_eq!(store.send_batch(&batch), refusal_at(1, refused));
+        assert_eq!(store.send_as_authority(instruction), refusal(refused));
     }
 }
 
 #[test]
-fn an_apply_refuses_a_write_no_proof_or_signature_binds() {
+fn an_apply_validates_intent_accounts_and_batch_bounds() {
     let mut store = Store::new();
     store.initialize_tracking();
-    let owners = Owners::new();
-    let [first, second] = owners.signers();
-    let send = |store: &mut Store, writes: &[EnrollmentWrite<'_>], revision: u64| {
-        let batch = store.apply_batch(Batch {
-            registry: store.tracking,
-            revision,
-            new_next_index: 1,
-            writes,
-            signers: &[first, second][..writes.len()],
-        });
-        store.send_batch(&batch)
-    };
-    // 1. The count, then each write's own checks, run ahead of every proof.
-    let mut empty = store.apply_batch(Batch {
-        registry: store.tracking,
-        revision: 0,
-        new_next_index: 1,
-        writes: &owners.rotations()[..1],
-        signers: &[first],
-    });
-    empty[1].data[ApplyEnrollmentsIxData::SIZE] = 0;
+    let other_tracking = store.initialize_other_tracking();
+    let intents = submit_rotations(&mut store, 2);
+    let base = store.apply_enrollments(0, 1, &intents);
+
+    let mut empty = base.clone();
+    empty.data[ApplyEnrollmentsIxData::SIZE] = 0;
     assert_eq!(
-        store.send_batch(&empty),
-        refusal_at(1, StorageError::NoEnrollmentsNamed)
+        store.send_as_authority(empty),
+        refusal(StorageError::NoEnrollmentsNamed)
     );
-    let mut wide = empty.clone();
-    wide[1].data[ApplyEnrollmentsIxData::SIZE] = ENROLLMENT_BATCH as u8 + 1;
+    let mut wide = base.clone();
+    wide.data[ApplyEnrollmentsIxData::SIZE] = ENROLLMENT_BATCH as u8 + 1;
     assert_eq!(
-        store.send_batch(&wide),
-        refusal_at(1, StorageError::BatchTooLarge)
+        store.send_as_authority(wide),
+        refusal(StorageError::BatchTooLarge)
     );
+    let mut short = base.clone();
+    short.accounts.pop();
     assert_eq!(
-        send(&mut store, &[rotation(&owners.addresses[0], &[0; 32])], 0),
-        refusal_at(1, StorageError::NonCanonicalViewingKey)
+        store.send_as_authority(short),
+        refusal(StorageError::MissingAccounts)
     );
-    let zero_key = EnrollIxData {
-        nullifier_pk: ZERO_NULLIFIER_PUBKEY,
-        ..enroll_ix(VIEWING)
-    };
-    let proof = CustomRingProof::zeroed();
-    let enroll = |ix| EnrollmentWrite {
-        owner: &owners.addresses[0],
-        change: EnrollmentChange::Enroll { ix, proof: &proof },
-    };
+    let mut extra = base.clone();
+    extra
+        .accounts
+        .push(AccountMeta::new_readonly(Address::new_unique(), false));
     assert_eq!(
-        send(&mut store, &[enroll(&zero_key)], 0),
-        refusal_at(1, StorageError::ZeroNullifierKey)
+        store.send_as_authority(extra),
+        refusal(StorageError::InvalidInstructionData)
     );
-    // 2. A `RegisterKey` proof the pairing refuses fails ahead of the stale revision a rotation meets.
-    let sealed = enroll_ix(VIEWING);
+    let dup = store.apply_enrollments(0, 1, &[intents[0], intents[0]]);
     assert_eq!(
-        send(&mut store, &[enroll(&sealed)], 1),
-        refusal_at(1, StorageError::ProofVerificationFailed)
+        store.send_as_authority(dup),
+        refusal(StorageError::InvalidInstructionData)
     );
+    let wrong_payer = store.apply_enrollments(0, 1, &[(intents[0].0, Address::new_unique())]);
     assert_eq!(
-        send(&mut store, &owners.rotations()[..1], 1),
-        refusal_at(1, StorageError::RevisionChanged)
+        store.send_as_authority(wrong_payer),
+        refusal(StorageError::Unauthorized)
+    );
+    let mut ro_intent = base.clone();
+    ro_intent.accounts[3].is_writable = false;
+    assert_eq!(
+        store.send_as_authority(ro_intent),
+        refusal(StorageError::InvalidInstructionData)
+    );
+    let rent_payer = Keypair::new();
+    store
+        .svm
+        .airdrop(&rent_payer.pubkey(), 100_000_000)
+        .unwrap();
+    let ro_owner = Keypair::new();
+    let ro_request = rotation(&VIEWING);
+    store
+        .send(
+            store.submit_intent_for(
+                rent_payer.pubkey(),
+                &ro_owner.pubkey(),
+                store.tracking,
+                &ro_request,
+            ),
+            &[&rent_payer, &ro_owner],
+        )
+        .unwrap();
+    let ro_intent_pda = EnrollmentIntent::find_address(&store.tracking, &ro_owner.pubkey()).0;
+    let mut ro_payer = store.apply_enrollments(0, 1, &[(ro_intent_pda, rent_payer.pubkey())]);
+    ro_payer.accounts[4].is_writable = false;
+    assert_eq!(
+        store.send_as_authority(ro_payer),
+        refusal(StorageError::InvalidInstructionData)
+    );
+
+    let foreign_owner = Keypair::new();
+    let request = rotation(&VIEWING);
+    store
+        .send(
+            store.submit_intent_for(
+                store.payer.pubkey(),
+                &foreign_owner.pubkey(),
+                other_tracking,
+                &request,
+            ),
+            &[&foreign_owner],
+        )
+        .unwrap();
+    let foreign_pda = EnrollmentIntent::find_address(&other_tracking, &foreign_owner.pubkey()).0;
+    let foreign = store.apply_enrollments(0, 1, &[(foreign_pda, store.payer.pubkey())]);
+    assert_eq!(
+        store.send_as_authority(foreign),
+        refusal(StorageError::InvalidInstructionData)
+    );
+
+    let stale = store.apply_enrollments(1, 1, &intents[..1]);
+    assert_eq!(
+        store.send_as_authority(stale),
+        refusal(StorageError::RevisionChanged)
     );
 }
 
@@ -954,26 +1102,20 @@ fn an_apply_refuses_a_write_no_proof_or_signature_binds() {
 fn an_apply_over_unexpired_roots_waits_until_the_oldest_expires() {
     let mut store = Store::new();
     store.initialize_tracking();
-    let owners = Owners::new();
+    let intents = submit_rotations(&mut store, 2);
     let expiry = store.svm.get_sysvar::<solana_clock::Clock>().slot + 10;
     let mut registry = store.tracking_registry();
     registry.roots[TRACKING_ROOT_HISTORY - 1].hash = [5; 32];
     registry.roots[TRACKING_ROOT_HISTORY - 1].expires_at = expiry.to_le_bytes();
     store.set_tracking_registry(&registry);
-    let batch = store.apply_batch(Batch {
-        registry: store.tracking,
-        revision: 0,
-        new_next_index: 1,
-        writes: &owners.rotations(),
-        signers: &owners.signers(),
-    });
+    let apply = store.apply_enrollments(0, 1, &intents);
     assert_eq!(
-        store.send_batch(&batch),
-        refusal_at(1, StorageError::RootHistoryRetained)
+        store.send_as_authority(apply.clone()),
+        refusal(StorageError::RootHistoryRetained)
     );
     assert_eq!(store.tracking_registry(), registry);
     store.svm.warp_to_slot(expiry);
-    past_every_apply_check(&mut store, &batch, 2);
+    past_every_apply_check(&mut store, apply, 2);
     assert_eq!(store.tracking_registry(), registry);
 }
 
@@ -982,24 +1124,15 @@ fn an_apply_over_unexpired_roots_waits_until_the_oldest_expires() {
 fn an_apply_past_two_to_the_thirty_two_leaves_is_refused() {
     let mut store = Store::new();
     store.initialize_tracking();
-    let owners = Owners::new();
+    let intents = submit_rotations(&mut store, 2);
     let before = store.tracking_registry();
-    let batch = |store: &Store, new_next_index| {
-        store.apply_batch(Batch {
-            registry: store.tracking,
-            revision: 0,
-            new_next_index,
-            writes: &owners.rotations(),
-            signers: &owners.signers(),
-        })
-    };
     assert_eq!(
-        store.send_batch(&batch(&store, TRACKING_CAPACITY + 1)),
-        refusal_at(1, StorageError::TrackingTreeFull)
+        store.send_as_authority(store.apply_enrollments(0, TRACKING_CAPACITY + 1, &intents)),
+        refusal(StorageError::TrackingTreeFull)
     );
     assert_eq!(store.tracking_registry(), before);
-    let full = batch(&store, TRACKING_CAPACITY);
-    past_every_apply_check(&mut store, &full, 2);
+    let full = store.apply_enrollments(0, TRACKING_CAPACITY, &intents);
+    past_every_apply_check(&mut store, full, 2);
 }
 
 fn reader(byte: u8) -> [u8; 34] {
@@ -1433,4 +1566,121 @@ fn each_mode_reaches_its_own_apply_key() {
         refusal(private_key_refusal())
     );
     assert_eq!(store.svm.get_account(&registry).unwrap(), before);
+}
+
+#[test]
+fn private_allow_addition_preserves_root_history_while_denies_and_revokes_wipe_it() {
+    let write_input = |old_lists: u64, list: ListId, present: bool| RecordWriteProofInput {
+        entry: RecordWrite {
+            member: [1; 32],
+            mask: list.record_bit(),
+            value: if present { list.record_bit() } else { 0 },
+            mint_policy: None,
+        },
+        exists: old_lists != 0,
+        old_next: [0; 32],
+        old_lists,
+        old_mint_policy: MintPolicy::EMPTY,
+        slot: QuadPath::default(),
+        low: MemberRecord::default(),
+        low_path: QuadPath::default(),
+    };
+    assert!(!write_input(0, ListId::PrivateAllow, true).restricts());
+    assert!(write_input(
+        ListId::PrivateAllow.record_bit(),
+        ListId::PrivateAllow,
+        false
+    )
+    .restricts());
+    assert!(write_input(0, ListId::PrivateBlock, true).restricts());
+    assert!(write_input(0, ListId::PrivateFrozen, true).restricts());
+
+    let mut store = Store::new();
+    let registry_address = store.initialize_pinned(PRIVATE_ID, RING_ID);
+    store.initialize_tracking();
+    let mut projected: StorageRegistry =
+        *bytemuck::from_bytes(&store.svm.get_account(&registry_address).unwrap().data);
+    let initial_root = projected.newest().hash;
+    let apply_private = |registry: &mut StorageRegistry,
+                         revision: u64,
+                         slot: u64,
+                         new_root: [u8; 32],
+                         list: ListId,
+                         present: bool,
+                         restrictive: bool| {
+        let write = RecordWriteData {
+            member: [1; 32],
+            lists: WriteRecordsIxData {
+                mask: list.record_bit().to_le_bytes(),
+                value: if present { list.record_bit() } else { 0 }.to_le_bytes(),
+            },
+            mint_policy: mint_policy_write(None),
+        };
+        let apply = ApplyRecordsIxData {
+            new_root,
+            new_next_index: 2u64.to_le_bytes(),
+            restrictive: u8::from(restrictive),
+            ..ApplyRecordsIxData::zeroed()
+        };
+        let data = StorageUpdateIxData {
+            revision: revision.into(),
+            writes: &[write],
+            asset_writes: &[],
+            tracking_revision: Some(Revision::default()),
+            apply: &apply,
+        };
+        registry.update(RootUpdate { slot, data: &data }).unwrap();
+    };
+
+    apply_private(
+        &mut projected,
+        0,
+        1,
+        [2; 32],
+        ListId::PrivateAllow,
+        true,
+        false,
+    );
+    assert_eq!(projected.root(Revision::from(0), 1), Ok(initial_root));
+    assert_eq!(projected.root(Revision::from(1), 1), Ok([2; 32]));
+
+    apply_private(
+        &mut projected,
+        1,
+        2,
+        [3; 32],
+        ListId::PrivateAllow,
+        false,
+        true,
+    );
+    assert_eq!(
+        projected.root(Revision::from(1), 2),
+        Err(StorageError::RootExpired)
+    );
+    assert_eq!(projected.root(Revision::from(2), 2), Ok([3; 32]));
+
+    apply_private(
+        &mut projected,
+        2,
+        3,
+        [4; 32],
+        ListId::PrivateAllow,
+        true,
+        false,
+    );
+    assert_eq!(projected.root(Revision::from(2), 3), Ok([3; 32]));
+
+    apply_private(
+        &mut projected,
+        3,
+        4,
+        [5; 32],
+        ListId::PrivateBlock,
+        true,
+        true,
+    );
+    assert_eq!(
+        projected.root(Revision::from(3), 4),
+        Err(StorageError::RootExpired)
+    );
 }

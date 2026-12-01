@@ -172,7 +172,7 @@ const SALTED: RuleTable = RuleTable::builder()
     .rule(Rule::forbid(Subject::Sender, ListId::PrivateBlock))
     .build();
 /// One apply proof per batch, width one is the configured actors' own.
-const ENROLLMENT_BATCHES: [usize; 7] = [5, 5, 5, 5, 4, 4, 2];
+const ENROLLMENT_BATCHES: [usize; 5] = [8, 8, 8, 4, 2];
 const RECORD_BATCHES: [usize; 5] = [1, 2, 4, 8, 16];
 /// Payees ahead of the legs' destinations, each owner its own tracking row.
 const SALTED_RECIPIENTS: usize = 15;
@@ -343,22 +343,19 @@ impl KeyCase {
 
 const CONFIDENTIAL_KEY_CASES: &[KeyCase] = &[
     KeyCase::of(narrow(2, 24, 4, 4), Shape::IN1_OUT2, 1, 0),
+    KeyCase::of(narrow(2, 32, 4, 9), Shape::IN32_OUT2, 1, 0),
     KeyCase::of(narrow(4, 24, 4, 4), Shape::IN1_OUT4, 1, 0),
     KeyCase::of(narrow(8, 16, 4, 4), Shape::IN1_OUT8, 1, 0),
-    KeyCase::of(wide(2, 40, 4, 9), Shape::IN32_OUT2, 1, 0),
-    KeyCase::of(narrow(16, 4, 4, 2), Shape::IN1_OUT16, 1, 0),
-    KeyCase::of(narrow(16, 4, 4, 2), Shape::IN2_OUT16, 2, 0),
 ];
 const WIDE_LEG_KEY_CASES: &[KeyCase] = &[KeyCase::of(wide(8, 24, 32, 13), Shape::IN1_OUT8, 1, 5)];
 const ANONYMOUS_KEY_CASES: &[KeyCase] = &[
     KeyCase::of(entry(4, 8, 4, 8), Shape::IN1_OUT4, 1, 0),
-    KeyCase::of(entry(8, 2, 4, 2), Shape::IN1_OUT8, 1, 0),
-    KeyCase::of(entry(8, 5, 4, 4), Shape::IN3_OUT8, 3, 0),
+    KeyCase::of(entry(8, 4, 4, 4), Shape::IN1_OUT8, 1, 0),
+    KeyCase::of(entry(8, 4, 4, 4), Shape::IN4_OUT8, 4, 0),
     // Five legs pass every smaller entry key.
     KeyCase::of(entry(8, 8, 32, 8), Shape::IN1_OUT2, 1, 5),
-    KeyCase::of(entry(8, 8, 32, 8), Shape::IN6_OUT8, 6, 0),
+    KeyCase::of(entry(8, 8, 32, 8), Shape::IN5_OUT8, 5, 0),
     KeyCase::of(entry(8, 8, 32, 8), Shape::IN8_OUT8, 8, 0),
-    KeyCase::of(narrow(16, 4, 4, 2), Shape::IN2_OUT16, 2, 0),
 ];
 /// One owner, seven payees and four destinations fill the narrow row's twelve tracking rows.
 const SALTED_KEY_CASES: &[KeyCase] = &[KeyCase::of(narrow(8, 16, 4, 4), Shape::IN1_OUT8, 1, 4)];
@@ -368,18 +365,13 @@ const CONFIDENTIAL_POLICY_CAPACITY: &[KeyCase] = &[
     KeyCase::of(narrow(4, 24, 4, 4), Shape::IN24_OUT4, 24, 4),
     KeyCase::of(narrow(8, 16, 4, 4), Shape::IN16_OUT8, 16, 4),
 ];
-/// An audit only ring opens no record and takes the fewest accounts. Forty notes leave room for
-/// three legs, the key's fourth leg fits only at thirty two.
-const CONFIDENTIAL_CAPACITY: &[KeyCase] = &[
-    KeyCase::of(wide(2, 40, 4, 9), Shape::IN40_OUT2, 40, 3),
-    KeyCase::of(wide(2, 40, 4, 9), Shape::IN32_OUT2, 32, 4),
-];
+const CONFIDENTIAL_CAPACITY: &[KeyCase] =
+    &[KeyCase::of(narrow(2, 32, 4, 9), Shape::IN32_OUT2, 32, 4)];
 /// Every leg of a hidden sender names one destination, each entry case at the most inputs its legs leave inline.
 const ANONYMOUS_POLICY_CAPACITY: &[KeyCase] = &[
     KeyCase::of(wide(8, 24, 32, 13), Shape::IN8_OUT8, 8, 32),
     KeyCase::of(entry(4, 8, 4, 8), Shape::IN6_OUT4, 6, 4),
-    KeyCase::of(entry(8, 2, 4, 2), Shape::IN2_OUT8, 2, 4),
-    KeyCase::of(entry(8, 5, 4, 4), Shape::IN3_OUT8, 3, 4),
+    KeyCase::of(entry(8, 4, 4, 4), Shape::IN4_OUT8, 4, 4),
     KeyCase::of(entry(8, 8, 32, 8), Shape::IN8_OUT2, 8, 32),
     KeyCase::of(entry(8, 8, 32, 8), Shape::IN1_OUT8, 1, 32),
 ];
@@ -577,12 +569,6 @@ impl Coverage {
 fn key_owner(circuit: RingCircuit) -> Column {
     match circuit {
         RingCircuit::Transfer { entry: true, .. } | RingCircuit::Merge => Column::Anonymous,
-        RingCircuit::Transfer {
-            wide: true,
-            outputs: 16,
-            inputs: 5,
-            ..
-        } => Column::Salted,
         RingCircuit::ApplyEnrollments { writes: 2.. } => Column::Salted,
         RingCircuit::Transfer {
             wide: true,
@@ -1080,13 +1066,6 @@ impl ShapeRing<'_> {
                         }
                     }
                 }
-                // An SPL leg's accounts can carry an anonymous sixteen output frame past the byte ceiling.
-                if spend.rail() == RingRail::Anonymous
-                    && shape.outputs == 16
-                    && kind == LegKind::Spl
-                {
-                    continue;
-                }
                 ensure!(
                     settled_legs != 0,
                     "{family:?} {kind:?} {} outputs capacity {most} settles no leg",
@@ -1153,6 +1132,16 @@ impl ShapeRing<'_> {
     /// Each delivered capacity holds the in-proof owner's spent note once.
     fn in_proof_owners(&self, coverage: &mut Coverage) -> Result<()> {
         for outputs in TRANSFER_OUTPUT_CAPACITIES {
+            let key = FrameKey {
+                rail: RingRail::Confidential,
+                inputs: 1,
+                outputs,
+                spends_default_ring: false,
+                wide: false,
+            };
+            if key.shape().is_none() {
+                continue;
+            }
             restart_prover()?;
             let transfer = ShapeTransfer {
                 shape: Shape::new(1, outputs),

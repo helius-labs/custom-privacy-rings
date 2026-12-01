@@ -287,7 +287,6 @@ impl Case {
             to: RingAddress {
                 recipient: to,
                 ring_program_id: RING_PROGRAM,
-                list_salt: [7; 32],
             },
             asset: self.mint,
             amount,

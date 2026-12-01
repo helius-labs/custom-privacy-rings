@@ -208,10 +208,27 @@ impl SaltedOwnerCheck<'_> {
         self,
         rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
     ) -> Result<ResolvedRecipient, RingError> {
+        self.resolve(None, rpc).await
+    }
+
+    pub async fn run_with_salt(
+        self,
+        list_salt: [u8; 32],
+        rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
+    ) -> Result<ResolvedRecipient, RingError> {
+        self.resolve(Some(list_salt), rpc).await
+    }
+
+    async fn resolve(
+        self,
+        list_salt: Option<[u8; 32]>,
+        rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
+    ) -> Result<ResolvedRecipient, RingError> {
         let policy = self.ring.require_policy(rpc).await?;
         let tracking = BoundRoot::tracking(&policy, rpc).await?;
         let resolved = RecipientResolver {
             address: self.address,
+            list_salt,
             registry: tracking.registry,
             root: tracking.root,
         }
@@ -231,14 +248,12 @@ impl SaltedOwnerCheck<'_> {
     }
 }
 
-/// The on-chain tags an owner's private list keys open against.
+/// The on-chain tag an owner's private list key opens against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerListTags {
     pub owner: Address,
     /// `None` while the owner holds no tracking row.
     pub list_tag: Option<[u8; 32]>,
-    /// Zero while the policy commits no ring salt.
-    pub ring_list_tag: [u8; 32],
 }
 
 #[must_use]
@@ -264,7 +279,6 @@ impl OwnerListTagsRead {
         Ok(OwnerListTags {
             owner: self.owner,
             list_tag,
-            ring_list_tag: policy.ring_list_tag,
         })
     }
 }
@@ -329,7 +343,6 @@ impl OutputKey<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrivateKeyKind {
     OwnerSalted,
-    RingSalted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,55 +352,39 @@ pub struct PrivateListMember {
     pub owner: Address,
 }
 
-impl PrivateListMember {
-    pub const fn unregistered_owner(self) -> Option<Address> {
-        match self.kind {
-            PrivateKeyKind::OwnerSalted => None,
-            PrivateKeyKind::RingSalted => Some(self.owner),
-        }
-    }
-}
-
-/// Salts as a service or an address supplied them, a key exists only under a salt opening its on-chain tag.
 #[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct OwnerListSalts {
     pub list_salt: Option<[u8; 32]>,
-    pub ring_salt: Option<[u8; 32]>,
 }
 
 zolana_ring_keys::redacted_debug!(OwnerListSalts {
-    present: [list_salt, ring_salt],
+    present: [list_salt],
 });
 
 impl OwnerListSalts {
     pub fn from_response(response: &GetListSaltResponse) -> Self {
         Self {
             list_salt: response.list_salt.as_ref().map(|salt| salt.0),
-            ring_salt: response.ring_salt.as_ref().map(|salt| salt.0),
         }
     }
 
-    /// An enrolled owner is listed under its own salt, any other owner under the ring salt.
     pub fn write_member(&self, tags: &OwnerListTags) -> Result<PrivateListMember, RingError> {
         match tags.list_tag {
             Some(list_tag) => self.owner_salted(tags.owner, &list_tag),
-            None => self.ring_salted(tags),
+            None => Err(RingError::SaltedOwnerUnregistered {
+                member: *Member::owner_tag(tags.owner.as_array())?.as_bytes(),
+            }),
         }
     }
 
-    /// Every key `resolveOwner` in `prover/circuits/policy/subjects.go` reads, a clear of fewer leaves the entry in force.
     pub fn revocation_members(
         &self,
         tags: &OwnerListTags,
     ) -> Result<Vec<PrivateListMember>, RingError> {
         let Some(list_tag) = tags.list_tag else {
-            return Ok(vec![self.ring_salted(tags)?]);
+            return Ok(Vec::new());
         };
-        let mut members = vec![self.owner_salted(tags.owner, &list_tag)?];
-        if tags.ring_list_tag != [0; 32] {
-            members.push(self.ring_salted(tags)?);
-        }
-        Ok(members)
+        Ok(vec![self.owner_salted(tags.owner, &list_tag)?])
     }
 
     fn owner_salted(
@@ -408,23 +405,6 @@ impl OwnerListSalts {
             member: Member::salted(&owner_tag, list_salt)?,
             kind: PrivateKeyKind::OwnerSalted,
             owner,
-        })
-    }
-
-    fn ring_salted(&self, tags: &OwnerListTags) -> Result<PrivateListMember, RingError> {
-        let ring_salt = self
-            .ring_salt
-            .as_ref()
-            .filter(|_| tags.ring_list_tag != [0; 32])
-            .ok_or(RingError::RingSaltUnknown)?;
-        if domain::list_tag(ring_salt)? != tags.ring_list_tag {
-            return Err(RingError::RingSaltUnknown);
-        }
-        let owner_tag = Member::owner_tag(tags.owner.as_array())?;
-        Ok(PrivateListMember {
-            member: Member::ring_salted(&owner_tag, ring_salt)?,
-            kind: PrivateKeyKind::RingSalted,
-            owner: tags.owner,
         })
     }
 }

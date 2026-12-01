@@ -66,7 +66,7 @@ async fn the_policy_role_registers_a_ring_that_names_the_writer() {
     chain.enrolled([3]);
     let applier = applier(&chain).await;
     assert_eq!(
-        refusal(applier.submit(rotation_in(REGISTERED, 3)).await),
+        refusal(applier.submit(chain.rotate_intent_in(REGISTERED, 3)).await),
         EnrollmentRefusal::NotServed
     );
     register(&applier, REGISTERED).await.expect("registered");
@@ -74,7 +74,7 @@ async fn the_policy_role_registers_a_ring_that_names_the_writer() {
         .await
         .expect("registered once");
     applier
-        .submit(rotation_in(REGISTERED, 3))
+        .submit(chain.rotate_intent_in(REGISTERED, 3))
         .await
         .expect("held");
     applier.flush().await;
@@ -118,7 +118,7 @@ async fn a_signer_other_than_the_policy_role_is_refused() {
         "{refused:?}"
     );
     assert_eq!(
-        refusal(applier.submit(rotation_in(REGISTERED, 3)).await),
+        refusal(applier.submit(chain.rotate_intent_in(REGISTERED, 3)).await),
         EnrollmentRefusal::NotServed
     );
 }
@@ -143,7 +143,7 @@ async fn a_ring_that_names_another_writer_is_refused() {
         EnrollmentRefusal::RingMissing
     );
     assert_eq!(
-        refusal(applier.submit(rotation_in(ELSEWHERE, 3)).await),
+        refusal(applier.submit(chain.rotate_intent_in(ELSEWHERE, 3)).await),
         EnrollmentRefusal::NotServed
     );
 }
@@ -153,7 +153,7 @@ async fn one_ring_spends_only_its_share_of_the_budget() {
     let chain = registered_chain();
     chain.enrolled([3, 4]);
     let applier = EnrollmentApplierParts {
-        ring_budget_lamports: signature_fees(2),
+        ring_budget_lamports: signature_fees(1),
         ..parts(&chain).await
     }
     .applier()
@@ -161,17 +161,17 @@ async fn one_ring_spends_only_its_share_of_the_budget() {
     .expect("applier");
     register(&applier, REGISTERED).await.expect("registered");
     applier
-        .submit(rotation_in(REGISTERED, 3))
+        .submit(chain.rotate_intent_in(REGISTERED, 3))
         .await
         .expect("held");
     applier.flush().await;
     assert_eq!(chain.sent.lock().unwrap().len(), 1);
     assert_eq!(
-        refusal(applier.submit(rotation_in(REGISTERED, 4)).await),
+        refusal(applier.submit(chain.rotate_intent_in(REGISTERED, 4)).await),
         EnrollmentRefusal::Budget
     );
     applier
-        .submit(rotation(4))
+        .submit(chain.rotate_intent(4))
         .await
         .expect("another ring's share");
 }
@@ -185,12 +185,16 @@ async fn a_registered_ring_survives_a_new_applier_over_the_same_store() {
     drop(first);
     let reopened = stored(&chain, &url, payer()).await;
     reopened
-        .submit(rotation_in(REGISTERED, 3))
+        .submit(chain.rotate_intent_in(REGISTERED, 3))
         .await
         .expect("held after a restart");
     let other_writer = stored(&chain, &url, owner(1)).await;
     assert_eq!(
-        refusal(other_writer.submit(rotation_in(REGISTERED, 3)).await),
+        refusal(
+            other_writer
+                .submit(chain.rotate_intent_in(REGISTERED, 3))
+                .await
+        ),
         EnrollmentRefusal::NotServed
     );
     let _ = std::fs::remove_dir_all(directory);
@@ -204,19 +208,19 @@ async fn a_batch_pass_drops_a_registered_ring_whose_policy_names_another_writer(
     let applier = stored(&chain, &url, payer()).await;
     register(&applier, REGISTERED).await.expect("registered");
     applier
-        .submit(rotation_in(REGISTERED, 3))
+        .submit(chain.rotate_intent_in(REGISTERED, 3))
         .await
         .expect("held");
     ring_naming(&chain, REGISTERED, owner(1).pubkey());
     applier.flush().await;
     assert!(chain.proved().is_empty());
     assert_eq!(
-        refusal(applier.submit(rotation_in(REGISTERED, 3)).await),
+        refusal(applier.submit(chain.rotate_intent_in(REGISTERED, 3)).await),
         EnrollmentRefusal::NotServed
     );
     let reopened = stored(&chain, &url, payer()).await;
     assert_eq!(
-        refusal(reopened.submit(rotation_in(REGISTERED, 3)).await),
+        refusal(reopened.submit(chain.rotate_intent_in(REGISTERED, 3)).await),
         EnrollmentRefusal::NotServed
     );
     let _ = std::fs::remove_dir_all(directory);

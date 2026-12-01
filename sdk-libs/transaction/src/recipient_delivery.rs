@@ -29,7 +29,7 @@ use crate::{RingAssets, RingRailError};
 /// `viewing_u || owner_key || nullifier_pk`.
 const REPLY_HEAD_LEN: usize = 3 * 32;
 
-/// Opt in per frame, the statement binds its bytes and proves nothing about its meaning.
+/// Untrusted wallet hint, circuit proofs never constrain sender memo or reply metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SenderMemo {
     pub viewing_key: X25519Pubkey,

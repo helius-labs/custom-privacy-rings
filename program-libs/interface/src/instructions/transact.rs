@@ -465,7 +465,7 @@ impl SlotBody<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingOutput<'a> {
     pub hash: &'a [u8; 32],
-    /// SPP binds an exit's tag to its owner, any other is a slot tag.
+    /// Unproved discovery hint for nonexit slots including static bootstrap tags by design.
     pub owner_tag: [u8; 32],
     pub body: SlotBody<'a>,
     /// A recipient body's leading bytes, an exit's own section of the auditor message, [`SlotBody::record_len`] long.
@@ -508,7 +508,7 @@ impl<'a> RingOutput<'a> {
     }
 }
 
-/// Every reply of a frame, one length so a hidden dummy matches a recipient.
+/// Unauthenticated `sender_memo` reply bytes carried intentionally outside proof verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Replies<'a> {
     /// `reply_len`, at least [`MIN_REPLY_LEN`].
@@ -607,6 +607,7 @@ impl<'a> ParsedTransact<'a> {
                 layout: data.audit_layout(),
             },
             family,
+            has_delegate: binding.has_delegate,
             approval_mask: data.approval,
             approval_totals: data.extensions.approval_totals.unwrap_or(&ZERO_FIELD),
             no_spend: data.no_spend,
@@ -631,6 +632,7 @@ pub struct TransferBinding<'a> {
     /// `hash_bytes` of the ring program id.
     pub ring_id: &'a [u8; 32],
     pub auditor_pubkey: &'a [u8; TAGGED_X25519_KEY_LEN],
+    pub has_delegate: bool,
     /// The in-proof owner identity, otherwise zero.
     pub sender: &'a [u8; 32],
     pub delegate_asset: &'a [u8; 32],

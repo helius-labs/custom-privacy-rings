@@ -11,8 +11,8 @@ use zolana_ring_client::{
     compute_unit_limit,
     rpc::{RelayMergeInputs, RelayProofInputs, RelayRail},
     written_tree_fees, AllowedNullifiers, CustomRing, DelegateMove, DelegatePayment,
-    DelegateSource, DelegateWithdrawal, RelayedTransferInput, RingClient, RingIndexerBackend,
-    RingTransfer,
+    DelegateSource, DelegateWithdrawal, ListSaltResolver, RelayedTransferInput, RingClient,
+    RingIndexerBackend, RingTransfer,
 };
 
 use crate::{
@@ -28,8 +28,7 @@ pub struct RelayProofRequest<'a> {
     pub payload: &'a RelayPayload,
     /// Verified over `SppProofInputs::message_hash`, the anonymous and confidential proofs take it.
     pub owner_signature: Option<[u8; 64]>,
-    /// Every owner reads the private lists under it.
-    pub(crate) ring_salt: Option<[u8; 32]>,
+    pub(crate) salt_resolver: Option<Arc<dyn ListSaltResolver>>,
 }
 
 /// Source UTXOs decrypt under the enrolled key while the source signs nothing.
@@ -203,8 +202,8 @@ impl<R: AsyncRpc + 'static, I: RingIndexerBackend + 'static> SdkRelayProver<R, I
         for co_signer in &request.parties.co_signers {
             transfer = transfer.with_co_signer(*co_signer);
         }
-        if let Some(ring_salt) = request.ring_salt {
-            transfer = transfer.with_ring_salt(ring_salt);
+        if let Some(resolver) = &request.salt_resolver {
+            transfer = transfer.with_list_salt_resolver(Arc::clone(resolver));
         }
         let proven = transfer
             .prove(&self.client)

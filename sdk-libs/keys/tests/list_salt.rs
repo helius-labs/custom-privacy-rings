@@ -4,7 +4,8 @@ use solana_address::Address;
 use spr_hasher::primitives::is_canonical_bn254_scalar_be;
 use spr_keypair::{NullifierKey, ShieldedKeypair, SigningKey, ViewingKey};
 use zolana_ring_keys::{
-    zero_nullifier_key, ListSaltHolder, RingAddress, RingKeyError, RotatingRingKeys,
+    zero_nullifier_key, ListSaltHolder, RingAddress, RingKeyError, RingPaymentRequest,
+    RotatingRingKeys,
 };
 
 const VECTOR: &str = concat!(
@@ -103,14 +104,19 @@ fn a_rotation_keeps_the_salt_a_final_tag_holds() {
 }
 
 #[test]
-fn an_enrolled_address_carries_the_wallet_salt_and_a_zero_secret_has_none() {
+fn an_enrolled_address_pairs_with_wallet_salt_only_for_a_keyed_owner() {
     let mut owner = wallet(7);
     let address = RingAddress::enrolled(&owner, RING).unwrap();
     assert_eq!(address.recipient, owner.shielded_address().unwrap());
-    assert_eq!(address.list_salt, owner.list_salt(&RING).unwrap());
-    owner.nullifier_key = zero_nullifier_key();
+    let salt = owner.list_salt(&RING).unwrap();
     assert_eq!(
-        RingAddress::enrolled(&owner, RING).err(),
-        Some(RingKeyError::InvalidRingAddressListSalt)
+        RingPaymentRequest::check_list_salt(&address.recipient, &salt),
+        Ok(())
+    );
+    owner.nullifier_key = zero_nullifier_key();
+    let zero_address = RingAddress::enrolled(&owner, RING).unwrap();
+    assert_eq!(
+        RingPaymentRequest::check_list_salt(&zero_address.recipient, &salt),
+        Err(RingKeyError::InvalidRingAddressListSalt)
     );
 }

@@ -1,11 +1,13 @@
 use custom_ring_interface::{
-    pda_enrollment::{PdaEnrollment, VaultEnrollmentPolicy},
+    storage_instruction::{tag as storage_tag, SubmitEnrollmentIntentRequest},
     tag,
     transfer_cpi::RingTransferCpi,
+    STORAGE_PROGRAM_ID,
 };
 use pinocchio::{
-    cpi::{Seed, Signer},
+    cpi::{invoke_signed, Seed, Signer},
     error::ProgramError,
+    instruction::{InstructionAccount, InstructionView},
     AccountView, Address, ProgramResult,
 };
 
@@ -47,38 +49,102 @@ pub fn process_instruction(
     let bump = [bump];
     let seeds = [Seed::from(OWNER_SEED), Seed::from(&bump)];
     let signer = Signer::from(seeds.as_slice());
-    // A ring transfer leads with its tag, an enrollment with `ENROLL_PDA`.
-    if data.first() == Some(&tag::TRANSFER) {
-        let [manager, vault, ring, transfer @ ..] = &*accounts else {
-            return Err(ProgramError::NotEnoughAccountKeys);
-        };
-        let state = VaultState::load(program_id, vault)?;
-        if !manager.is_signer() {
-            return Err(ProgramError::MissingRequiredSignature);
+    match data.first().copied() {
+        Some(tag::TRANSFER) => {
+            let [manager, vault, ring, transfer @ ..] = &*accounts else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+            let state = VaultState::load(program_id, vault)?;
+            if !manager.is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            if manager.address() != &state.manager
+                || vault.address() != &owner
+                || ring.address() != &state.ring
+            {
+                return Err(ProgramError::InvalidArgument);
+            }
+            RingTransferCpi {
+                ring_program: &state.ring,
+                owner: &owner,
+                accounts: transfer,
+                data,
+            }
+            .invoke_signed(signer)
         }
-        if manager.address() != &state.manager
-            || vault.address() != &owner
-            || ring.address() != &state.ring
-        {
-            return Err(ProgramError::InvalidArgument);
+        Some(storage_tag::SUBMIT_ENROLLMENT_INTENT) => {
+            let [payer, manager, vault, tracking_registry, intent, system_program, storage_program] =
+                &*accounts
+            else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+            let state = VaultState::load(program_id, vault)?;
+            if !manager.is_signer() || !payer.is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            if manager.address() != &state.manager
+                || vault.address() != &owner
+                || payer.address() == &owner
+                || tracking_registry.address() != &state.tracking
+                || storage_program.address() != &STORAGE_PROGRAM_ID
+            {
+                return Err(ProgramError::InvalidArgument);
+            }
+            let _ = SubmitEnrollmentIntentRequest::parse_instruction(data)?;
+            let metas = [
+                InstructionAccount::writable_signer(payer.address()),
+                InstructionAccount::readonly_signer(vault.address()),
+                InstructionAccount::readonly(tracking_registry.address()),
+                InstructionAccount::writable(intent.address()),
+                InstructionAccount::readonly(system_program.address()),
+            ];
+            let instruction = InstructionView {
+                program_id: &STORAGE_PROGRAM_ID,
+                accounts: &metas,
+                data,
+            };
+            invoke_signed(
+                &instruction,
+                &[payer, vault, tracking_registry, intent, system_program],
+                &[signer],
+            )
         }
-        return RingTransferCpi {
-            ring_program: &state.ring,
-            owner: &owner,
-            accounts: transfer,
-            data,
+        Some(storage_tag::CANCEL_ENROLLMENT_INTENT) => {
+            if data.len() != 1 {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            let [manager, payer, vault, tracking_registry, intent, storage_program] = &*accounts
+            else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+            let state = VaultState::load(program_id, vault)?;
+            if !manager.is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            if manager.address() != &state.manager
+                || vault.address() != &owner
+                || tracking_registry.address() != &state.tracking
+                || storage_program.address() != &STORAGE_PROGRAM_ID
+            {
+                return Err(ProgramError::InvalidArgument);
+            }
+            let metas = [
+                InstructionAccount::readonly_signer(vault.address()),
+                InstructionAccount::writable(payer.address()),
+                InstructionAccount::readonly(tracking_registry.address()),
+                InstructionAccount::writable(intent.address()),
+            ];
+            let instruction = InstructionView {
+                program_id: &STORAGE_PROGRAM_ID,
+                accounts: &metas,
+                data,
+            };
+            invoke_signed(
+                &instruction,
+                &[vault, payer, tracking_registry, intent],
+                &[signer],
+            )
         }
-        .invoke_signed(signer);
+        _ => Err(ProgramError::InvalidInstructionData),
     }
-    let enrollment = PdaEnrollment::parse(accounts, data)?;
-    let state = VaultState::load(program_id, enrollment.vault())?;
-    enrollment.invoke_signed(
-        VaultEnrollmentPolicy {
-            manager: &state.manager,
-            vault: &owner,
-            ring: &state.ring,
-            tracking_registry: &state.tracking,
-        },
-        signer,
-    )
 }

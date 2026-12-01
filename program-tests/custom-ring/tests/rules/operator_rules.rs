@@ -1,9 +1,10 @@
 //! Ring account and policy writes, their roles and their declared budgets.
 
 use custom_ring_interface::{
+    enrollment_intent::EnrollmentIntent,
     storage::StorageError,
     storage_instruction::{
-        ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, EnrollmentChange, EnrollmentWrite,
+        tag as storage_tag, ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, ENROLLMENT_BATCH,
     },
     tag,
     tracking::TrackingRegistry,
@@ -17,14 +18,14 @@ use solana_keypair::{Keypair, Signer};
 use solana_transaction_error::TransactionError;
 use spr_account_checks::AccountError;
 use spr_interface::state::RingConfig;
-use zolana_ring_client::EnrollmentRequestEncode;
+use zolana_ring_client::EnrollmentIntentHost;
 use zolana_ring_policy::{ring_id_field, EncodedRuleTable, ListId, ListSet, Rule, Subject};
 
 use crate::common::{
     allow_list_table, auditor_pubkey, co_signer_record, list_table, policy_pda, program_data_of,
-    refused, refused_with, ring_auth, root, rules_write, set_co_signer, set_delegate,
-    tracking_registry, within_budget, ClearCoSignerIx, InitializeIx, Ring, Sent, SetCoSignerIx,
-    Setup, UpdateAuthorityIx, UpdatePolicyIx, PROGRAM, RECORDS, SYSTEM,
+    refused, refused_with, revoke_delegate, ring_auth, root, rules_write, set_co_signer,
+    set_delegate, tracking_registry, within_budget, ClearCoSignerIx, InitializeIx, Ring, Sent,
+    SetCoSignerIx, Setup, UpdateAuthorityIx, UpdatePolicyIx, PROGRAM, RECORDS, SYSTEM,
 };
 use crate::transact_rules::SPP;
 
@@ -299,8 +300,13 @@ fn appoint(ring: &mut Ring, delegate: &Keypair) -> Sent {
     )
 }
 
+fn revoke(ring: &mut Ring) -> Sent {
+    let admin = ring.holder(RingRole::Admin);
+    ring.send(revoke_delegate(&admin.pubkey()), &[&admin])
+}
+
 #[test]
-fn the_delegate_is_permanent_and_any_ring_takes_one() {
+fn any_ring_takes_one_delegate_while_active() {
     let delegate = Keypair::new();
     let mut ring = Ring::new(Setup::Policy);
     let pauser = ring.holder(RingRole::Pauser);
@@ -326,6 +332,52 @@ fn the_delegate_is_permanent_and_any_ring_takes_one() {
         let account: RingPolicy = ring.read(&policy_pda());
         assert_eq!(account.mode(), Ok(mode));
     }
+}
+
+#[test]
+fn admin_revokes_delegate_and_non_admin_or_disabled_is_refused() {
+    let mut ring = Ring::new(Setup::Policy);
+    refused(revoke(&mut ring), CustomRingError::DelegateDisabled);
+
+    let delegate = Keypair::new();
+    within_budget(InstructionTag::SetDelegate, appoint(&mut ring, &delegate));
+
+    let admin = ring.holder(RingRole::Admin);
+    let mut trailing = revoke_delegate(&admin.pubkey());
+    trailing.data.push(1);
+    refused(
+        ring.send(trailing, &[&admin]),
+        CustomRingError::InvalidInstructionData,
+    );
+
+    let stranger = Keypair::new();
+    for caller in [
+        ring.holder(RingRole::Policy),
+        ring.holder(RingRole::Pauser),
+        delegate.insecure_clone(),
+        stranger,
+    ] {
+        refused(
+            ring.send(revoke_delegate(&caller.pubkey()), &[&caller]),
+            CustomRingError::UnauthorizedAuthority,
+        );
+    }
+    let account: RingPolicy = ring.read(&policy_pda());
+    assert_eq!(account.delegate(), Some(&delegate.pubkey()));
+
+    within_budget(InstructionTag::RevokeDelegate, revoke(&mut ring));
+    let account: RingPolicy = ring.read(&policy_pda());
+    assert_eq!(account.delegate(), None);
+
+    refused(revoke(&mut ring), CustomRingError::DelegateDisabled);
+
+    let replacement = Keypair::new();
+    within_budget(
+        InstructionTag::SetDelegate,
+        appoint(&mut ring, &replacement),
+    );
+    let account: RingPolicy = ring.read(&policy_pda());
+    assert_eq!(account.delegate(), Some(&replacement.pubkey()));
 }
 
 #[test]
@@ -768,7 +820,7 @@ struct RoleWrite {
     instruction: fn(&Ring, &Address, &Keypair) -> Instruction,
 }
 
-const ROLE_WRITES: [RoleWrite; 8] = [
+const ROLE_WRITES: [RoleWrite; 9] = [
     RoleWrite {
         role: RingRole::Admin,
         signer_slot: 0,
@@ -785,6 +837,11 @@ const ROLE_WRITES: [RoleWrite; 8] = [
         role: RingRole::Admin,
         signer_slot: 0,
         instruction: |_, signer, other| set_delegate(signer, &other.pubkey()),
+    },
+    RoleWrite {
+        role: RingRole::Admin,
+        signer_slot: 0,
+        instruction: |_, signer, _| revoke_delegate(signer),
     },
     RoleWrite {
         role: RingRole::Policy,
@@ -1101,35 +1158,27 @@ fn a_table_write_decodes_and_counts_its_generation_on_the_policy() {
     );
 }
 
-/// One rotation, storage reaches its signature check only past the ring's role and pin.
-fn enroll_batch(writer: &Address, tracking: Address) -> Instruction {
-    let header = ApplyEnrollmentsIxData {
-        count: 1,
-        ..bytemuck::Zeroable::zeroed()
-    };
-    let owner = Address::new_unique();
-    let request = ApplyEnrollmentsRequest {
-        ix: &header,
-        writes: vec![EnrollmentWrite {
-            owner: &owner,
-            change: EnrollmentChange::Rotate {
-                viewing_u: &[9; 32],
-                prior_viewing_u: &[8; 32],
-                prior_seq: &[0; 8],
-            },
-        }],
-    };
+fn enroll_batch(
+    writer: &Address,
+    tracking: Address,
+    apply_data: &[u8],
+    intents: &[(Address, Address)],
+) -> Instruction {
+    let mut accounts = vec![
+        AccountMeta::new_readonly(*writer, true),
+        AccountMeta::new_readonly(policy_pda(), false),
+        AccountMeta::new_readonly(ring_auth(), false),
+        AccountMeta::new(tracking, false),
+        AccountMeta::new_readonly(STORAGE_PROGRAM_ID, false),
+    ];
+    for &(intent, payer) in intents {
+        accounts.push(AccountMeta::new(intent, false));
+        accounts.push(AccountMeta::new(payer, false));
+    }
     Instruction {
         program_id: PROGRAM,
-        accounts: vec![
-            AccountMeta::new_readonly(*writer, true),
-            AccountMeta::new_readonly(policy_pda(), false),
-            AccountMeta::new_readonly(ring_auth(), false),
-            AccountMeta::new(tracking, false),
-            AccountMeta::new_readonly(pinocchio::sysvars::instructions::INSTRUCTIONS_ID, false),
-            AccountMeta::new_readonly(STORAGE_PROGRAM_ID, false),
-        ],
-        data: [&[tag::ENROLL_BATCH][..], &request.encode()].concat(),
+        accounts,
+        data: [&[tag::ENROLL_BATCH][..], apply_data].concat(),
     }
 }
 
@@ -1138,24 +1187,48 @@ fn only_the_enrollment_writer_reaches_storage_through_the_ring_pda() {
     let mut ring = Ring::new(Setup::AuditOnly);
     let writer = ring.roles.enrollment_writer.pubkey();
     let policy = ring.roles.policy.pubkey();
+    let header = ApplyEnrollmentsIxData {
+        count: 1,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let request = ApplyEnrollmentsRequest { ix: &header };
+    let apply_data = request.encode();
     refused(
-        ring.role_send(RingRole::Policy, enroll_batch(&policy, tracking_registry())),
+        ring.role_send(
+            RingRole::Policy,
+            enroll_batch(&policy, tracking_registry(), apply_data, &[]),
+        ),
         CustomRingError::UnauthorizedAuthority,
     );
     refused(
         ring.role_send(
             RingRole::EnrollmentWriter,
-            enroll_batch(&writer, Address::new_unique()),
+            enroll_batch(&writer, Address::new_unique(), apply_data, &[]),
         ),
         CustomRingError::InvalidTrackingRegistry,
     );
-    // Storage accepts `ring_auth` as the registry's authority and stops at the missing owner signature.
+    let too_many: Vec<_> = (0..=ENROLLMENT_BATCH)
+        .map(|_| (Address::new_unique(), Address::new_unique()))
+        .collect();
+    refused(
+        ring.role_send(
+            RingRole::EnrollmentWriter,
+            enroll_batch(&writer, tracking_registry(), apply_data, &too_many),
+        ),
+        CustomRingError::TooManyAccounts,
+    );
+    let mut trailing = enroll_batch(&writer, tracking_registry(), apply_data, &[]);
+    trailing.data.push(0);
+    refused(
+        ring.role_send(RingRole::EnrollmentWriter, trailing),
+        CustomRingError::InvalidInstructionData,
+    );
     refused_with(
         ring.role_send(
             RingRole::EnrollmentWriter,
-            enroll_batch(&writer, tracking_registry()),
+            enroll_batch(&writer, tracking_registry(), apply_data, &[]),
         ),
-        InstructionError::Custom(StorageError::InvalidSignatureInstruction as u32),
+        InstructionError::Custom(StorageError::MissingAccounts as u32),
     );
 }
 
@@ -1168,74 +1241,31 @@ fn pda_enrollment_vectors() -> serde_json::Value {
     .unwrap()
 }
 
-#[test]
-fn pda_enrollment_requires_one_owner_signature_per_invocation() {
-    let mut ring = Ring::new(Setup::AuditOnly);
-    let writer = ring.roles.enrollment_writer.pubkey();
-    let program = PDA_OWNER_PROGRAM;
-    let owner = Address::find_program_address(&[b"owner"], &program).0;
-    ring.install_owner_program(program, "storage_cpi_owner.so");
-    let vector = pda_enrollment_vectors();
-    let mut apply = enroll_batch(&writer, tracking_registry());
-    apply.data = hex::decode(vector["enroll"].as_str().unwrap()).unwrap();
-    let send = |ring: &mut Ring, ix| ring.role_send(RingRole::EnrollmentWriter, ix);
-    for (authorization, error) in [
-        (owner, StorageError::MissingSignature),
-        (writer, StorageError::OwnerSignatureMismatch),
-    ] {
-        apply.accounts[4].pubkey = authorization;
-        refused_with(
-            send(&mut ring, apply.clone()),
-            InstructionError::Custom(error as u32),
-        );
-    }
-    for signer in [writer, ring_auth()] {
-        let mut alias = apply.clone();
-        alias.accounts[4].pubkey = signer;
-        let mut request = ApplyEnrollmentsRequest::parse(&apply.data[1..]).unwrap();
-        request.writes[0].owner = &signer;
-        alias.data = [&[tag::ENROLL_BATCH][..], &request.encode()].concat();
-        refused_with(
-            send(&mut ring, alias),
-            InstructionError::Custom(StorageError::OwnerSignatureMismatch as u32),
-        );
-    }
-    apply.program_id = program;
-    apply.accounts[4].pubkey = owner;
-    apply
-        .accounts
-        .push(AccountMeta::new_readonly(PROGRAM, false));
-    let mut other_owner = apply.clone();
-    let mut request = ApplyEnrollmentsRequest::parse(&apply.data[1..]).unwrap();
-    request.writes[0].owner = &writer;
-    other_owner.data = [&[tag::ENROLL_BATCH][..], &request.encode()].concat();
-    refused_with(
-        send(&mut ring, other_owner),
-        InstructionError::Custom(StorageError::OwnerSignatureMismatch as u32),
-    );
-    let rotation = hex::decode(vector["rotate"].as_str().unwrap()).unwrap();
-    let mut batch = ApplyEnrollmentsRequest::parse(&rotation[1..]).unwrap();
-    let header = ApplyEnrollmentsIxData {
-        count: 2,
-        ..*batch.ix
-    };
-    batch.ix = &header;
-    batch.writes.push(batch.writes[0]);
-    apply.data = [&[tag::ENROLL_BATCH][..], &batch.encode()].concat();
-    refused_with(
-        send(&mut ring, apply.clone()),
-        InstructionError::Custom(StorageError::UnsupportedBatch as u32),
-    );
+fn split_pda_vector(
+    vector: &serde_json::Value,
+    action: &str,
+    owner: &Address,
+) -> (Vec<u8>, Vec<u8>) {
+    let raw = hex::decode(vector[action].as_str().unwrap()).unwrap();
+    let apply_end = 1 + ApplyEnrollmentsIxData::SIZE;
+    let owner_end = apply_end + 32;
+    assert_eq!(&raw[apply_end..owner_end], owner.as_ref());
+    (raw[1..apply_end].to_vec(), raw[owner_end..].to_vec())
 }
 
 #[test]
-fn pda_enrollment_and_rotation_require_the_vault_manager() {
+fn pda_enrollment_intent_cancel_and_apply_through_vault_cpi() {
     let mut ring = Ring::new(Setup::AuditOnly);
     let program = PDA_OWNER_PROGRAM;
     let owner = Address::find_program_address(&[b"owner"], &program).0;
+    let intent_pda = EnrollmentIntent::find_address(&tracking_registry(), &owner).0;
     let vector = pda_enrollment_vectors();
     ring.install_owner_program(program, "enrollment_vault.so");
     let manager = Keypair::new();
+    let rent_payer = Keypair::new();
+    ring.fund(&rent_payer.pubkey(), 10_000_000);
+    let start_balance = ring.lamports(&rent_payer.pubkey());
+    let rent = ring.minimum_rent(EnrollmentIntent::SIZE);
     let writer = ring.holder(RingRole::EnrollmentWriter);
     ring.store(
         owner,
@@ -1247,36 +1277,116 @@ fn pda_enrollment_and_rotation_require_the_vault_manager() {
         ]
         .concat(),
     );
-    let mut apply = enroll_batch(&writer.pubkey(), tracking_registry());
-    apply.program_id = program;
-    apply.accounts[4].pubkey = owner;
-    apply
-        .accounts
-        .push(AccountMeta::new_readonly(PROGRAM, false));
-    apply
-        .accounts
-        .insert(0, AccountMeta::new_readonly(manager.pubkey(), true));
+
+    let vault_submit = |payer: &Address, signer: &Address, intent_body: &[u8]| Instruction {
+        program_id: program,
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(*signer, true),
+            AccountMeta::new_readonly(owner, false),
+            AccountMeta::new_readonly(tracking_registry(), false),
+            AccountMeta::new(intent_pda, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::new_readonly(STORAGE_PROGRAM_ID, false),
+        ],
+        data: [&[storage_tag::SUBMIT_ENROLLMENT_INTENT][..], intent_body].concat(),
+    };
+    let vault_cancel = |signer: &Address, payer: &Address| Instruction {
+        program_id: program,
+        accounts: vec![
+            AccountMeta::new_readonly(*signer, true),
+            AccountMeta::new(*payer, false),
+            AccountMeta::new_readonly(owner, false),
+            AccountMeta::new_readonly(tracking_registry(), false),
+            AccountMeta::new(intent_pda, false),
+            AccountMeta::new_readonly(STORAGE_PROGRAM_ID, false),
+        ],
+        data: vec![storage_tag::CANCEL_ENROLLMENT_INTENT],
+    };
+
+    let (_, enroll_body) = split_pda_vector(&vector, "enroll", &owner);
+    let impostor = Keypair::new();
+    refused_with(
+        ring.send(
+            vault_submit(&rent_payer.pubkey(), &impostor.pubkey(), &enroll_body),
+            &[&rent_payer, &impostor],
+        ),
+        InstructionError::InvalidArgument,
+    );
+
+    ring.send(
+        vault_submit(&rent_payer.pubkey(), &manager.pubkey(), &enroll_body),
+        &[&rent_payer, &manager],
+    )
+    .unwrap();
+    assert_eq!(ring.owner(&intent_pda), Some(STORAGE_PROGRAM_ID));
+    assert_eq!(ring.lamports(&rent_payer.pubkey()), start_balance - rent);
+
+    refused_with(
+        ring.send(
+            vault_cancel(&impostor.pubkey(), &rent_payer.pubkey()),
+            &[&impostor],
+        ),
+        InstructionError::InvalidArgument,
+    );
+    let stranger = Keypair::new();
+    refused_with(
+        ring.send(
+            vault_cancel(&manager.pubkey(), &stranger.pubkey()),
+            &[&manager],
+        ),
+        InstructionError::Custom(StorageError::Unauthorized as u32),
+    );
+    ring.send(
+        vault_cancel(&manager.pubkey(), &rent_payer.pubkey()),
+        &[&manager],
+    )
+    .unwrap();
+    assert_eq!(ring.lamports(&intent_pda), 0);
+    assert_eq!(ring.lamports(&rent_payer.pubkey()), start_balance);
+
     for (action, revision) in [("enroll", 1), ("rotate", 2)] {
-        let inner = hex::decode(vector[action].as_str().unwrap()).unwrap();
-        let payload = &inner[1..];
-        apply.data = [
-            custom_ring_interface::pda_enrollment::ENROLL_PDA.as_slice(),
-            &inner,
-        ]
-        .concat();
-        let expected = ApplyEnrollmentsRequest::parse(payload).unwrap().ix.new_root;
-        let impostor = Keypair::new();
-        let mut unauthorized = apply.clone();
-        unauthorized.accounts[0].pubkey = impostor.pubkey();
+        let (apply_data, intent_body) = split_pda_vector(&vector, action, &owner);
+        let expected = ApplyEnrollmentsRequest::parse(&apply_data)
+            .unwrap()
+            .ix
+            .new_root;
+        ring.send(
+            vault_submit(&rent_payer.pubkey(), &manager.pubkey(), &intent_body),
+            &[&rent_payer, &manager],
+        )
+        .unwrap();
+        assert_eq!(ring.lamports(&rent_payer.pubkey()), start_balance - rent);
+
         refused_with(
-            ring.send(unauthorized, &[&writer, &impostor]),
+            ring.send(
+                enroll_batch(
+                    &writer.pubkey(),
+                    tracking_registry(),
+                    &apply_data,
+                    &[(intent_pda, stranger.pubkey())],
+                ),
+                &[&writer],
+            ),
             InstructionError::Custom(StorageError::Unauthorized as u32),
         );
-        ring.send(apply.clone(), &[&writer, &manager]).unwrap();
+
+        ring.send(
+            enroll_batch(
+                &writer.pubkey(),
+                tracking_registry(),
+                &apply_data,
+                &[(intent_pda, rent_payer.pubkey())],
+            ),
+            &[&writer],
+        )
+        .unwrap();
         let registry = ring.read::<TrackingRegistry>(&tracking_registry());
         assert_eq!(registry.newest().hash, expected);
         assert_eq!(registry.newest().revision.value(), revision);
         assert_eq!(registry.next_index(), 2);
+        assert_eq!(ring.lamports(&intent_pda), 0);
+        assert_eq!(ring.lamports(&rent_payer.pubkey()), start_balance);
     }
 }
 

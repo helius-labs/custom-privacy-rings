@@ -365,6 +365,7 @@ impl RingOutputRail {
                         None => {
                             let body =
                                 self.encrypt_output(output, &first_nullifier, index, form)?;
+                            // Static bootstrap tags are intentional, payment requests supply a fresh tag to hide recipient discovery.
                             let tag = bootstrap_slot_tag(self.recipient_key(output, index)?.u());
                             (
                                 EncryptedOutput {

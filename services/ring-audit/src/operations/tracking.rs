@@ -43,7 +43,7 @@ use ring_service_core::{
 
 use crate::{error::RingAuditError, spent_index::ProjectionWriter, utxos::AuditStore};
 
-const TRACKING_PAGE_ROWS: u64 = 100;
+const TRACKING_PAGE_ROWS: u64 = zolana_ring_indexer::rpc::MAX_RING_MEMBER_PAGE_LIMIT;
 /// The next refresh resumes from the cursor the cap leaves.
 pub(crate) const MAX_TRACKING_PAGES: usize = 64;
 

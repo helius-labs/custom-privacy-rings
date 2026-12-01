@@ -63,7 +63,6 @@ fn ring_address(owner: &ShieldedKeypair) -> RingAddress {
     RingAddress {
         recipient: owner.shielded_address().unwrap(),
         ring_program_id: ring().program_id(),
-        list_salt: [7; 32],
     }
 }
 
@@ -712,13 +711,13 @@ async fn an_anonymous_move_stops_at_the_widest_inline_class() {
         payer: payer(),
     };
     let pay = |amount| owner.anonymous_move(&utxos, vec![RingPayment::new(paid.clone(), amount)]);
-    assert!(pay(40).select(&client).await.is_ok());
+    assert!(pay(32).select(&client).await.is_ok());
     assert!(matches!(
-        pay(41).select(&client).await,
+        pay(33).select(&client).await,
         Err(RingError::Transaction(
             spr_transaction::TransactionError::SpendNeedsMerge {
-                amount: 41,
-                max_inputs: 40,
+                amount: 33,
+                max_inputs: 32,
             }
         ))
     ));
@@ -3174,10 +3173,10 @@ fn a_shape_past_a_confidential_class_is_unkeyed() {
     use crate::shape_keyed;
     use custom_ring_interface::key_catalog::{RecordPools, TransferSpend};
     use spr_client::Shape;
-    assert!(shape_keyed(RingRail::Confidential, Shape::IN40_OUT2));
+    assert!(shape_keyed(RingRail::Confidential, Shape::IN32_OUT2));
     assert!(shape_keyed(RingRail::Confidential, Shape::IN16_OUT8));
-    assert!(shape_keyed(RingRail::Confidential, Shape::new(4, 16)));
-    for (inputs, outputs) in [(41, 2), (25, 4), (25, 8), (5, 16)] {
+    assert!(!shape_keyed(RingRail::Confidential, Shape::new(4, 16)));
+    for (inputs, outputs) in [(33, 2), (25, 4), (25, 8), (1, 16)] {
         let spend = TransferSpend {
             rail: RingRail::Confidential,
             inputs,
@@ -3938,7 +3937,6 @@ async fn a_zero_key_payment_to_an_enrolled_owner_fails_after_viewing_key_resolut
             ..current
         },
         ring_program_id: ring().program_id(),
-        list_salt: [0; 32],
     };
     let paying = |recipient: &spr_keypair::ShieldedAddress| {
         let mut transaction = ring_transaction(vec![ring_utxo(&sender, Mint::SOL, 10, 0)]);
@@ -4285,33 +4283,28 @@ async fn a_salted_owner_passes_under_its_rows_tag_alone() {
     let owner = keypair(1);
     let salt = [7; 32];
     let address = ring_address(&owner);
-    assert_eq!(address.list_salt, salt);
     let enrolled = [address.recipient];
     let chain = Chain::ring(RingSettings::new(RingMode::Confidential))
         .with_tracking_tag(&enrolled, domain::list_tag(&salt).unwrap());
     let client = &chain;
-    let read = |address| async move {
+    let read = |address, list_salt| async move {
         SaltedOwnerCheck {
             ring: ring(),
             address,
         }
-        .run(client)
+        .run_with_salt(list_salt, client)
         .await
     };
-    assert!(read(&address).await.is_ok());
+    assert!(read(&address, salt).await.is_ok());
 
-    let forged = RingAddress {
-        list_salt: [8; 32],
-        ..address.clone()
-    };
     assert!(matches!(
-        read(&forged).await,
+        read(&address, [8; 32]).await,
         Err(RingError::Resolve(ResolveError::ListTagMismatch))
     ));
 
     let unenrolled = ring_address(&keypair(2));
     assert!(matches!(
-        read(&unenrolled).await,
+        read(&unenrolled, salt).await,
         Err(RingError::SaltedOwnerUnregistered { member })
             if member == unenrolled.recipient.signing_pubkey.owner_proof_input_hash().unwrap()
     ));
@@ -4804,7 +4797,7 @@ async fn distinct_zero_value_input_assets_fit_each_input_capacity() {
             .unwrap();
         owner_transfer(&sender, transaction)
     };
-    for (unmatched, expected_wide) in [(23, false), (39, true)] {
+    for (unmatched, expected_wide) in [(23, false), (31, false)] {
         let assembled = key_of(unmatched).assemble(&client).await.unwrap();
         let RingCircuit::Transfer {
             inputs,
@@ -5788,16 +5781,34 @@ async fn every_pinned_transfer_seals_to_the_plan_both_sdks_share() {
     assert_eq!(pinned, built);
 }
 
-/// The address alone carries the recipient's salt, no rail asks for it a second time.
 #[tokio::test]
-async fn a_payment_address_gives_its_list_salt_to_the_policy_read_on_every_public_rail() {
-    use crate::tests::support::{keypair, Registry};
+async fn salted_public_rails_require_known_or_resolved_recipient_salts() {
+    use std::sync::Arc;
+
+    use crate::{
+        tests::support::{keypair, Registry},
+        ListSaltResolver,
+    };
     use custom_ring_interface::domain;
     use zolana_ring_policy::{ListId, Rule, RuleTable, Subject};
+
+    struct StaticSaltResolver {
+        member: [u8; 32],
+        salt: [u8; 32],
+    }
+
+    #[async_trait::async_trait]
+    impl ListSaltResolver for StaticSaltResolver {
+        async fn list_salt(&self, member: [u8; 32]) -> Result<Option<[u8; 32]>, RingError> {
+            Ok((member == self.member).then_some(self.salt))
+        }
+    }
+
     let sender = keypair(1);
     let recipient = keypair(2);
     let wallet = sender.shielded_address().unwrap();
     let paid = ring_address(&recipient);
+    let salt = [7; 32];
     let member = |address: &ShieldedAddress| {
         Member::from_bytes(address.signing_pubkey.owner_proof_input_hash().unwrap()).unwrap()
     };
@@ -5807,39 +5818,41 @@ async fn a_payment_address_gives_its_list_salt_to_the_policy_read_on_every_publi
     for mode in [RingMode::Confidential, RingMode::Anonymous] {
         let chain = Chain::ring(RingSettings::new(mode))
             .with_registry(Registry::new(&[(&sender, 0), (&recipient, 0)]), &rules)
-            .with_tracking_tag(
-                &[wallet, paid.recipient],
-                domain::list_tag(&paid.list_salt).unwrap(),
-            );
+            .with_tracking_tag(&[wallet, paid.recipient], domain::list_tag(&salt).unwrap());
         let config = ring().require_config(&chain).await.unwrap();
         let client = chain.clone().client();
         let note = ring_utxo(&sender, Mint::SOL, 10, 0);
-        let transfer = || {
+        let base = || {
             owner_transfer(&sender, ring_transaction(vec![note.clone()]))
                 .spend_public(wallet.solana_address().unwrap())
                 .with_payment(payment(&paid, 4))
                 .unwrap()
-                .with_list_salt(member(&wallet), paid.list_salt)
+                .with_list_salt(member(&wallet), salt)
         };
-        let direct = transfer();
-        let prepared = direct.prepare(&chain).await.ok().unwrap();
         assert!(
-            prepared
-                .pipeline
-                .staged
-                .list_salts
-                .contains(&SubjectListSalt {
-                    member: *member(&paid.recipient).as_bytes(),
-                    list_salt: paid.list_salt,
-                }),
+            matches!(
+                base().assemble(&client).await.err(),
+                Some(RingError::ListSaltUnknown { member: missing })
+                    if missing == *member(&paid.recipient).as_bytes()
+            ),
             "{mode:?}"
         );
-        assert!(direct.assemble(&client).await.is_ok(), "{mode:?}");
-        let plan = transfer().program_plan(&config).unwrap();
-        let called = transfer().with_program(plan.commitment());
+        let resolved = base().with_list_salt_resolver(Arc::new(StaticSaltResolver {
+            member: *member(&paid.recipient).as_bytes(),
+            salt,
+        }));
+        assert!(
+            resolved.assemble(&client).await.is_ok(),
+            "{mode:?} resolver"
+        );
+
+        let explicit = || base().with_list_salt(member(&paid.recipient), salt);
+        assert!(explicit().assemble(&client).await.is_ok(), "{mode:?}");
+        let plan = explicit().program_plan(&config).unwrap();
+        let called = explicit().with_program(plan.commitment());
         assert!(called.assemble(&client).await.is_ok(), "{mode:?} program");
 
-        let disagreeing = transfer().with_list_salt(member(&paid.recipient), [9; 32]);
+        let disagreeing = explicit().with_list_salt(member(&paid.recipient), [9; 32]);
         assert!(
             matches!(
                 disagreeing.assemble(&client).await.err(),

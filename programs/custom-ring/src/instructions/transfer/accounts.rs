@@ -106,6 +106,7 @@ impl TransferPrefix for LivePrefix<'_> {
         if self.ring.delegate() == Some(delegate_signer.address()) {
             return Ok(false);
         }
+        // A Token 2022 permanent delegate bypasses ring policy intentionally and stays scoped to its own mint.
         self.delegate_asset = load_mint_delegate_asset(
             accounts
                 .get(signer + 1)

@@ -96,6 +96,7 @@ pub fn process_instruction(
         InstructionTag::SetCoSigner => process_set_cosigner_ix(program_id, accounts, ix_data),
         InstructionTag::ClearCoSigner => process_clear_cosigner_ix(program_id, accounts, ix_data),
         InstructionTag::SetDelegate => process_set_delegate_ix(program_id, accounts, ix_data),
+        InstructionTag::RevokeDelegate => process_revoke_delegate_ix(program_id, accounts, ix_data),
         InstructionTag::ApproveTransfer => {
             process_approve_transfer_ix(program_id, accounts, ix_data)
         }

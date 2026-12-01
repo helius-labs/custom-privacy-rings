@@ -1,4 +1,249 @@
 {
+  "description": "Per ring rail, the SPP shapes a transfer key serves when every shape input is spent, each list in the cost order of SPP_SUPPORTED_SHAPES. confidential_ring is the signer and in-proof rails, anonymous_ring the anonymous rail over ring notes, anonymous_entry_ring the anonymous rail spending a default-ring note, ring_authority the RingAuthority rail. transfer_shapes lists every transfer key, mirrored by prover/circuits/transfer. Produced by sdk-libs/client/tests/keyed_shapes.rs.",
+  "confidential_ring": [
+    [
+      1,
+      2
+    ],
+    [
+      1,
+      4
+    ],
+    [
+      1,
+      8
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      2,
+      4
+    ],
+    [
+      2,
+      8
+    ],
+    [
+      3,
+      2
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      3,
+      8
+    ],
+    [
+      4,
+      2
+    ],
+    [
+      4,
+      4
+    ],
+    [
+      4,
+      8
+    ],
+    [
+      5,
+      2
+    ],
+    [
+      5,
+      4
+    ],
+    [
+      5,
+      8
+    ],
+    [
+      6,
+      2
+    ],
+    [
+      6,
+      4
+    ],
+    [
+      6,
+      8
+    ],
+    [
+      8,
+      2
+    ],
+    [
+      8,
+      4
+    ],
+    [
+      8,
+      8
+    ],
+    [
+      12,
+      2
+    ],
+    [
+      12,
+      4
+    ],
+    [
+      12,
+      8
+    ],
+    [
+      16,
+      2
+    ],
+    [
+      16,
+      4
+    ],
+    [
+      16,
+      8
+    ],
+    [
+      24,
+      2
+    ],
+    [
+      24,
+      4
+    ],
+    [
+      32,
+      2
+    ]
+  ],
+  "anonymous_ring": [
+    [
+      1,
+      2
+    ],
+    [
+      1,
+      4
+    ],
+    [
+      1,
+      8
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      2,
+      4
+    ],
+    [
+      2,
+      8
+    ],
+    [
+      3,
+      2
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      3,
+      8
+    ],
+    [
+      4,
+      2
+    ],
+    [
+      4,
+      4
+    ],
+    [
+      4,
+      8
+    ],
+    [
+      5,
+      2
+    ],
+    [
+      5,
+      4
+    ],
+    [
+      5,
+      8
+    ],
+    [
+      6,
+      2
+    ],
+    [
+      6,
+      4
+    ],
+    [
+      6,
+      8
+    ],
+    [
+      8,
+      2
+    ],
+    [
+      8,
+      4
+    ],
+    [
+      8,
+      8
+    ],
+    [
+      12,
+      2
+    ],
+    [
+      12,
+      4
+    ],
+    [
+      12,
+      8
+    ],
+    [
+      16,
+      2
+    ],
+    [
+      16,
+      4
+    ],
+    [
+      16,
+      8
+    ],
+    [
+      24,
+      2
+    ],
+    [
+      24,
+      4
+    ],
+    [
+      32,
+      2
+    ]
+  ],
   "anonymous_entry_ring": [
     [
       1,
@@ -85,283 +330,6 @@
       8
     ]
   ],
-  "anonymous_ring": [
-    [
-      1,
-      2
-    ],
-    [
-      1,
-      4
-    ],
-    [
-      1,
-      8
-    ],
-    [
-      2,
-      2
-    ],
-    [
-      2,
-      4
-    ],
-    [
-      1,
-      16
-    ],
-    [
-      2,
-      8
-    ],
-    [
-      3,
-      2
-    ],
-    [
-      3,
-      4
-    ],
-    [
-      2,
-      16
-    ],
-    [
-      3,
-      8
-    ],
-    [
-      4,
-      2
-    ],
-    [
-      4,
-      4
-    ],
-    [
-      4,
-      8
-    ],
-    [
-      5,
-      2
-    ],
-    [
-      5,
-      4
-    ],
-    [
-      4,
-      16
-    ],
-    [
-      5,
-      8
-    ],
-    [
-      6,
-      2
-    ],
-    [
-      6,
-      4
-    ],
-    [
-      6,
-      8
-    ],
-    [
-      8,
-      2
-    ],
-    [
-      8,
-      4
-    ],
-    [
-      8,
-      8
-    ],
-    [
-      12,
-      2
-    ],
-    [
-      12,
-      4
-    ],
-    [
-      12,
-      8
-    ],
-    [
-      16,
-      2
-    ],
-    [
-      16,
-      4
-    ],
-    [
-      16,
-      8
-    ],
-    [
-      24,
-      2
-    ],
-    [
-      24,
-      4
-    ],
-    [
-      32,
-      2
-    ],
-    [
-      40,
-      2
-    ]
-  ],
-  "confidential_ring": [
-    [
-      1,
-      2
-    ],
-    [
-      1,
-      4
-    ],
-    [
-      1,
-      8
-    ],
-    [
-      2,
-      2
-    ],
-    [
-      2,
-      4
-    ],
-    [
-      1,
-      16
-    ],
-    [
-      2,
-      8
-    ],
-    [
-      3,
-      2
-    ],
-    [
-      3,
-      4
-    ],
-    [
-      2,
-      16
-    ],
-    [
-      3,
-      8
-    ],
-    [
-      4,
-      2
-    ],
-    [
-      4,
-      4
-    ],
-    [
-      4,
-      8
-    ],
-    [
-      5,
-      2
-    ],
-    [
-      5,
-      4
-    ],
-    [
-      4,
-      16
-    ],
-    [
-      5,
-      8
-    ],
-    [
-      6,
-      2
-    ],
-    [
-      6,
-      4
-    ],
-    [
-      6,
-      8
-    ],
-    [
-      8,
-      2
-    ],
-    [
-      8,
-      4
-    ],
-    [
-      8,
-      8
-    ],
-    [
-      12,
-      2
-    ],
-    [
-      12,
-      4
-    ],
-    [
-      12,
-      8
-    ],
-    [
-      16,
-      2
-    ],
-    [
-      16,
-      4
-    ],
-    [
-      16,
-      8
-    ],
-    [
-      24,
-      2
-    ],
-    [
-      24,
-      4
-    ],
-    [
-      32,
-      2
-    ],
-    [
-      40,
-      2
-    ]
-  ],
-  "description": "Per ring rail, the SPP shapes a transfer key serves when every shape input is spent, each list in the cost order of SPP_SUPPORTED_SHAPES. confidential_ring is the signer and in-proof rails, anonymous_ring the anonymous rail over ring notes, anonymous_entry_ring the anonymous rail spending a default-ring note, ring_authority the RingAuthority rail. transfer_shapes lists every transfer key, mirrored by prover/circuits/transfer. Produced by sdk-libs/client/tests/keyed_shapes.rs.",
   "ring_authority": [
     [
       2,
@@ -374,84 +342,68 @@
   ],
   "transfer_shapes": [
     {
-      "entry": false,
-      "inputs": 24,
       "outputs": 2,
-      "owners": 4,
-      "wide": false,
-      "withdrawals": 4
-    },
-    {
-      "entry": false,
       "inputs": 24,
-      "outputs": 4,
+      "withdrawals": 4,
       "owners": 4,
-      "wide": false,
-      "withdrawals": 4
+      "entry": false,
+      "wide": false
     },
     {
-      "entry": false,
-      "inputs": 16,
-      "outputs": 8,
-      "owners": 4,
-      "wide": false,
-      "withdrawals": 4
-    },
-    {
-      "entry": false,
-      "inputs": 4,
-      "outputs": 16,
-      "owners": 2,
-      "wide": false,
-      "withdrawals": 4
-    },
-    {
-      "entry": false,
-      "inputs": 24,
-      "outputs": 8,
-      "owners": 13,
-      "wide": true,
-      "withdrawals": 32
-    },
-    {
-      "entry": false,
-      "inputs": 40,
       "outputs": 2,
+      "inputs": 32,
+      "withdrawals": 4,
       "owners": 9,
-      "wide": true,
-      "withdrawals": 4
+      "entry": false,
+      "wide": false
     },
     {
-      "entry": true,
-      "inputs": 8,
       "outputs": 4,
-      "owners": 8,
-      "wide": true,
-      "withdrawals": 4
-    },
-    {
-      "entry": true,
-      "inputs": 2,
-      "outputs": 8,
-      "owners": 2,
-      "wide": true,
-      "withdrawals": 4
-    },
-    {
-      "entry": true,
-      "inputs": 5,
-      "outputs": 8,
+      "inputs": 24,
+      "withdrawals": 4,
       "owners": 4,
-      "wide": true,
-      "withdrawals": 4
+      "entry": false,
+      "wide": false
     },
     {
-      "entry": true,
-      "inputs": 8,
       "outputs": 8,
+      "inputs": 16,
+      "withdrawals": 4,
+      "owners": 4,
+      "entry": false,
+      "wide": false
+    },
+    {
+      "outputs": 8,
+      "inputs": 24,
+      "withdrawals": 32,
+      "owners": 13,
+      "entry": false,
+      "wide": true
+    },
+    {
+      "outputs": 4,
+      "inputs": 8,
+      "withdrawals": 4,
       "owners": 8,
-      "wide": true,
-      "withdrawals": 32
+      "entry": true,
+      "wide": true
+    },
+    {
+      "outputs": 8,
+      "inputs": 4,
+      "withdrawals": 4,
+      "owners": 4,
+      "entry": true,
+      "wide": true
+    },
+    {
+      "outputs": 8,
+      "inputs": 8,
+      "withdrawals": 32,
+      "owners": 8,
+      "entry": true,
+      "wide": true
     }
   ]
 }

@@ -24,8 +24,9 @@ use custom_ring_interface::{
 use pinocchio::{cpi::invoke, instruction::InstructionView, AccountView, Address, ProgramResult};
 
 use instructions::{
-    process_apply_enrollments_ix, process_initialize_ix, process_initialize_tracking_ix,
-    process_owner_grant_ix, process_update_authority_ix, process_update_ix,
+    process_apply_enrollments_ix, process_cancel_enrollment_intent_ix, process_initialize_ix,
+    process_initialize_tracking_ix, process_owner_grant_ix, process_submit_enrollment_intent_ix,
+    process_update_authority_ix, process_update_ix,
 };
 
 #[cfg(feature = "bpf-entrypoint")]
@@ -60,6 +61,12 @@ pub fn process_instruction(
         tag::INITIALIZE_TRACKING => process_initialize_tracking_ix(program_id, accounts, data),
         // Forged events pass here, `StorageEvent` names the trusted parents.
         tag::EMIT_EVENT => Ok(()),
+        tag::SUBMIT_ENROLLMENT_INTENT => {
+            process_submit_enrollment_intent_ix(program_id, accounts, data)
+        }
+        tag::CANCEL_ENROLLMENT_INTENT => {
+            process_cancel_enrollment_intent_ix(program_id, accounts, data)
+        }
         _ => Err(StorageError::InvalidInstructionData.into()),
     }
 }

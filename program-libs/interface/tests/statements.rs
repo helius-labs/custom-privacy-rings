@@ -83,6 +83,7 @@ struct TransferCase {
     in_proof: Option<bool>,
     public_owners: Option<bool>,
     delegate: bool,
+    has_delegate: bool,
     approval_mask: u8,
     no_spend: bool,
     first_nullifier: String,
@@ -297,6 +298,7 @@ fn transfer_case(statement: &TransferStatement<'_>) -> TransferCase {
         in_proof,
         public_owners,
         delegate,
+        has_delegate: statement.has_delegate,
         approval_mask: statement.approval_mask.bits(),
         no_spend: statement.no_spend,
         first_nullifier: hex::encode(head.first_nullifier),
@@ -385,6 +387,7 @@ fn compute_vectors() -> StatementVectors {
         family: TransferFamily::Confidential {
             sender: ConfidentialSender::Signer,
         },
+        has_delegate: true,
         approval_mask: ApprovalMask::OUTFLOW,
         approval_totals: &[0; 32],
         no_spend: false,
@@ -401,6 +404,7 @@ fn compute_vectors() -> StatementVectors {
         withdrawal_hash: &no_withdrawals,
     };
     let signer_thresholds = TransferStatement {
+        has_delegate: false,
         approval_mask: ApprovalMask::WITHDRAWAL,
         roots: &thresholds_roots,
         ..signer_policy
@@ -425,6 +429,7 @@ fn compute_vectors() -> StatementVectors {
         family: TransferFamily::Confidential {
             sender: ConfidentialSender::Authority,
         },
+        has_delegate: true,
         approval_mask: ApprovalMask::default(),
         outputs: &two,
         output_capacity: 2,
@@ -436,6 +441,7 @@ fn compute_vectors() -> StatementVectors {
         ..signer_policy
     };
     let mint_delegate_move = TransferStatement {
+        has_delegate: false,
         delegate_asset: &values.fields[5],
         ..delegate_move
     };
@@ -450,6 +456,7 @@ fn compute_vectors() -> StatementVectors {
             public_owners: false,
             delegate: false,
         },
+        has_delegate: false,
         approval_mask: ApprovalMask::default(),
         outputs: &four,
         output_capacity: 4,
@@ -471,6 +478,7 @@ fn compute_vectors() -> StatementVectors {
             public_owners: false,
             delegate: true,
         },
+        has_delegate: true,
         signers: SignerSet::default(),
         roots: &tracking_roots,
         public_assets: &no_slots,
@@ -571,7 +579,7 @@ fn compute_vectors() -> StatementVectors {
                       random salt and layout = vouched | entry << 1 | data << 2 | ring_data << 3, no case is vouched or carries a data hash. \
                       digest(ct) = Poseidon(u32 len(ct), HashChain4(pack_left31(ct))). Each \
                       envelope and key region has the length of its stream layout. The transfer statements are HashChain4 over the \
-                      audit head under CRTX, in_proof, hidden, delegate, \
+                      audit head under CRTX, in_proof, hidden, delegate, has_delegate, \
                       approval_mask, approval_totals, no_spend, output_count, record_chain \
                       HashChain4(Poseidon(exit_i, hash_bytes(record_i))) with each output's exit claim, input_count, private_tx_hash, the sender, delegate_asset, the \
                       party identities, signer_count, signer_chain, policy_hash, own_root, \
@@ -667,7 +675,7 @@ fn ring_statements_vector() {
         .iter()
         .map(|case| case.elements.len())
         .collect();
-    assert!(transfer.iter().all(|len| *len == 44));
+    assert!(transfer.iter().all(|len| *len == 45));
 }
 
 #[test]
@@ -814,8 +822,8 @@ fn the_element_count_follows_the_family_alone() {
         class: 16,
         entry: false,
     };
-    // Head, rail bits, mask, totals digest, no_spend, m, record chain, n, private_tx_hash, sender, delegate asset, parties, signer count and chain, four roots, nine public cells, withdrawals and length.
-    let cells = AUDIT_HEAD_ELEMENTS + 3 + 3 + 2 + 2 + 2 + ANONYMOUS_PARTIES + 2 + 4 + 9 + 1 + 1;
+    // Head, rail bits, has_delegate, mask, totals digest, no_spend, m, record chain, n, private_tx_hash, sender, delegate asset, parties, signer count and chain, four roots, nine public cells, withdrawals and length.
+    let cells = AUDIT_HEAD_ELEMENTS + 4 + 3 + 2 + 2 + 2 + ANONYMOUS_PARTIES + 2 + 4 + 9 + 1 + 1;
     for capacity in [2usize, 4, 8] {
         for published in [1, capacity] {
             let statement = TransferStatement {
@@ -826,6 +834,7 @@ fn the_element_count_follows_the_family_alone() {
                 family: TransferFamily::Confidential {
                     sender: ConfidentialSender::Signer,
                 },
+                has_delegate: false,
                 approval_mask: ApprovalMask::default(),
                 approval_totals: &[0; 32],
                 no_spend: false,
@@ -846,7 +855,7 @@ fn the_element_count_follows_the_family_alone() {
             let elements = statement.elements().unwrap();
             assert_eq!(elements.len(), expected);
             assert_eq!(
-                elements[AUDIT_HEAD_ELEMENTS + 6],
+                elements[AUDIT_HEAD_ELEMENTS + 7],
                 right_aligned(published as u64)
             );
             assert_eq!(elements[elements.len() - 1], right_aligned(expected as u64));
@@ -894,6 +903,7 @@ fn the_anonymous_transfer_statement_follows_the_contract_order() {
             public_owners: true,
             delegate: false,
         },
+        has_delegate: true,
         approval_mask: ApprovalMask::WITHDRAWAL,
         approval_totals: &[0; 32],
         no_spend: true,
@@ -964,6 +974,7 @@ fn the_anonymous_transfer_statement_follows_the_contract_order() {
         right_aligned(0),
         right_aligned(0),
         right_aligned(0),
+        right_aligned(1),
         right_aligned(2),
         zero,
         right_aligned(1),
@@ -1018,6 +1029,7 @@ fn delivery_bytes_stay_outside_the_statement() {
             public_owners: false,
             delegate: false,
         },
+        has_delegate: false,
         approval_mask: ApprovalMask::default(),
         approval_totals: &[0; 32],
         no_spend: false,

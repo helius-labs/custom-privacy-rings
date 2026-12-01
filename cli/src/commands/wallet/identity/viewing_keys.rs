@@ -96,8 +96,8 @@ pub fn rotate(ctx: &Context) -> Result<()> {
     );
     match prepared {
         Some(rotation) => {
-            ctx.ring_rpc()?.submit_enrollment(rotation.sign(&owner)?)?;
-            line("tracking rotation", "held by ring rpc");
+            crate::member::submit_enrollment(ctx, &rotation, &owner)?;
+            line("tracking rotation", "submitted");
         }
         None => line("tracking leaf", "already current"),
     }

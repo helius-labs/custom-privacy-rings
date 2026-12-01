@@ -4,7 +4,7 @@ use bytemuck::Zeroable;
 use custom_ring_interface::{
     key_catalog::{ApplyMode, RingCircuit},
     mint_policy_write,
-    storage::{RegistryId, RootUpdate, StorageError, StorageRegistry},
+    storage::{RegistryId, Revision, RootUpdate, StorageError, StorageRegistry},
     storage_instruction::{AssetWrite, InitializeIxData, StorageUpdateIxData},
     ApplyRecordsIxData, PrivateWrites, RecordWrite, RecordWriteData, WriteRecordsIxData, FIELD_MAX,
     MEMBER_REGISTRY_EMPTY_ROOT, QUAD_CAPACITY,
@@ -492,6 +492,55 @@ fn public_statements_select_the_public_key_and_bind_no_tracking_root() {
     assert_eq!(statement.elements().len(), 9);
 }
 
+fn apply_single_write(
+    tree: MemberRegistryTree,
+    state: &mut StorageRegistry,
+    entry: RecordWrite,
+    tracking: RecordTracking,
+    tracking_revision: Option<Revision>,
+) -> (MemberRegistryTree, bool, bool) {
+    let AppliedTree { tree: next, proof } = tree.apply([0; 32], &[entry]).unwrap();
+    let restricts = proof.writes[0].restricts();
+    let statement = proof
+        .statement(RecordStatementContext {
+            registry: state,
+            asset_writes: &[],
+            tracking,
+        })
+        .unwrap();
+    assert_eq!(statement.restrictive, restricts, "{entry:?}");
+    let apply = ApplyRecordsIxData {
+        new_root: statement.new_root,
+        new_next_index: statement.new_next_index.to_le_bytes(),
+        restrictive: u8::from(statement.restrictive),
+        ..ApplyRecordsIxData::zeroed()
+    };
+    let revision = state.newest().revision;
+    let writes = [RecordWriteData {
+        member: entry.member,
+        lists: WriteRecordsIxData {
+            mask: entry.mask.to_le_bytes(),
+            value: entry.value.to_le_bytes(),
+        },
+        mint_policy: mint_policy_write(entry.mint_policy),
+    }];
+    let data = StorageUpdateIxData {
+        revision,
+        writes: &writes,
+        asset_writes: &[],
+        tracking_revision,
+        apply: &apply,
+    };
+    state
+        .update(RootUpdate {
+            slot: 1,
+            data: &data,
+        })
+        .unwrap();
+    let served = state.root(revision, 1).is_ok();
+    (next, restricts, served)
+}
+
 #[test]
 fn only_a_tightening_write_retires_the_served_root() {
     let mint = |policy: MintPolicy| RecordWrite {
@@ -523,43 +572,46 @@ fn only_a_tightening_write_retires_the_served_root() {
         (mint(capped(200)), true),
         (mint(capped(0)), true),
     ] {
-        let AppliedTree { tree: next, proof } = tree.apply([0; 32], &[entry]).unwrap();
-        let statement = proof
-            .statement(RecordStatementContext {
-                registry: &state,
-                asset_writes: &[],
-                tracking: RecordTracking::Public,
-            })
-            .unwrap();
-        let apply = ApplyRecordsIxData {
-            new_root: statement.new_root,
-            new_next_index: statement.new_next_index.to_le_bytes(),
-            restrictive: u8::from(statement.restrictive),
-            ..ApplyRecordsIxData::zeroed()
-        };
-        let revision = state.newest().revision;
-        let writes = [RecordWriteData {
-            member: entry.member,
-            lists: WriteRecordsIxData {
-                mask: entry.mask.to_le_bytes(),
-                value: entry.value.to_le_bytes(),
-            },
-            mint_policy: mint_policy_write(entry.mint_policy),
-        }];
-        let data = StorageUpdateIxData {
-            revision,
-            writes: &writes,
-            asset_writes: &[],
-            tracking_revision: None,
-            apply: &apply,
-        };
-        state
-            .update(RootUpdate {
-                slot: 1,
-                data: &data,
-            })
-            .unwrap();
-        assert_eq!(state.root(revision, 1).is_ok(), served, "{entry:?}");
+        let (next, _, actual_served) =
+            apply_single_write(tree, &mut state, entry, RecordTracking::Public, None);
+        assert_eq!(actual_served, served, "{entry:?}");
+        tree = next;
+    }
+}
+
+#[test]
+fn private_list_writes_restrict_only_when_tightening() {
+    let private_allow = ListId::PrivateAllow.record_bit();
+    let private_block = ListId::PrivateBlock.record_bit();
+    let private_frozen = ListId::PrivateFrozen.record_bit();
+    let mut tree = MemberRegistryTree::new().unwrap();
+    let mut state = StorageRegistry::new(
+        Address::new_from_array([0x52; 32]),
+        &InitializeIxData {
+            registry_id: RegistryId::default(),
+            grace_slots: 10u64.to_le_bytes(),
+            ring_id: [0; 32],
+            tracking_registry: Address::new_from_array(member(9)),
+        },
+    );
+    let tracking = RecordTracking::Private {
+        tracking_root: member(7),
+    };
+    for (entry, restrictive) in [
+        (write(4, private_allow, private_allow), false),
+        (write(4, private_allow, private_allow), false),
+        (write(4, private_allow, 0), true),
+        (write(4, private_allow, 0), false),
+        (write(4, private_block, private_block), true),
+        (write(4, private_block, private_block), false),
+        (write(4, private_block, 0), false),
+        (write(4, private_frozen, private_frozen), true),
+        (write(4, private_frozen, 0), false),
+    ] {
+        let (next, actual_restrictive, served) =
+            apply_single_write(tree, &mut state, entry, tracking, Some(Revision::from(0)));
+        assert_eq!(actual_restrictive, restrictive, "{entry:?}");
+        assert_eq!(served, !restrictive, "{entry:?}");
         tree = next;
     }
 }

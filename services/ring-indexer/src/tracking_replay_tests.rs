@@ -1,20 +1,18 @@
-use bytemuck::Zeroable;
 use custom_ring_interface::{
     storage_instruction::{
-        tag, EnrollIxData, EnrollmentChange, EnrollmentWrite, EnrollmentsAppliedEvent,
-        InitializeTrackingIxData, StorageEvent,
+        tag, EnrollIxData, EnrollmentEventChange, EnrollmentEventEntry, EnrollmentsAppliedEvent,
+        InitializeTrackingIxData, StorageEvent, ENROLLMENT_BATCH,
     },
     tracking::{
         tracking_chain_start, viewing_hash, TrackingEntry, TrackingRegistry, TrackingRootUpdate,
         TRACKING_EMPTY_ROOT,
     },
-    CustomRingProof, STORAGE_PROGRAM_ID, VIEWING_PUBKEY_TAG,
+    STORAGE_PROGRAM_ID, VIEWING_PUBKEY_TAG,
 };
 use sea_orm::TransactionTrait;
 use solana_address::Address;
 use solana_signature::Signature;
 use spr_indexer_api::Hash;
-use zolana_ring_client::StorageEventDecode;
 use zolana_ring_client::TrackingRegistryHost;
 use zolana_ring_indexer::tracking::{
     GetTrackingApplyProofInputsRequest, GetTrackingOpeningsRequest, GetTrackingRecordPoolRequest,
@@ -45,11 +43,6 @@ struct Ledger {
     registry: Address,
 }
 
-/// Zero, storage verified the proof before the event the projection reads.
-static PROOF: std::sync::LazyLock<CustomRingProof> =
-    std::sync::LazyLock::new(CustomRingProof::zeroed);
-
-/// One write as the test owns it, borrowed into an `EnrollmentWrite` for the codec.
 #[derive(Clone, Copy)]
 enum Write {
     Enroll(Address, EnrollIxData),
@@ -87,20 +80,20 @@ fn instruction(
 }
 
 impl Write {
-    fn borrowed(&self) -> EnrollmentWrite<'_> {
-        match self {
-            Self::Enroll(owner, ix) => EnrollmentWrite {
+    fn event_entry(&self) -> EnrollmentEventEntry {
+        match *self {
+            Self::Enroll(owner, ix) => EnrollmentEventEntry {
                 owner,
-                change: EnrollmentChange::Enroll { ix, proof: &PROOF },
+                change: EnrollmentEventChange::Enroll(ix),
             },
             Self::Rotate {
                 owner,
                 viewing_u,
                 prior_viewing_u,
                 prior_seq,
-            } => EnrollmentWrite {
+            } => EnrollmentEventEntry {
                 owner,
-                change: EnrollmentChange::Rotate {
+                change: EnrollmentEventChange::Rotate {
                     viewing_u,
                     prior_viewing_u,
                     prior_seq,
@@ -110,7 +103,7 @@ impl Write {
     }
 
     fn entry(&self) -> TrackingEntry {
-        self.borrowed().entry().unwrap()
+        self.event_entry().tracking_entry().unwrap()
     }
 }
 
@@ -184,17 +177,14 @@ impl Ledger {
         writes: &[Write],
         header: EnrollmentsAppliedEvent,
     ) -> (Instruction, Instruction) {
-        let borrowed: Vec<_> = writes.iter().map(Write::borrowed).collect();
+        let entries: Vec<_> = writes.iter().map(Write::event_entry).collect();
         let parent = instruction(
             STORAGE_PROGRAM_ID,
             vec![WRITER, self.registry],
             vec![tag::APPLY_ENROLLMENTS],
             1,
         );
-        let event = StorageEvent {
-            header,
-            writes: borrowed,
-        };
+        let event = StorageEvent { header, entries };
         let event = instruction(STORAGE_PROGRAM_ID, vec![], event.encode(), 2);
         (parent, event)
     }
@@ -520,7 +510,7 @@ async fn apply_proof_inputs_take_the_writer_entries_and_reach_the_root_the_progr
         registry: registry.into(),
         entries,
     };
-    for count in [0, 6] {
+    for count in [0, ENROLLMENT_BATCH + 1] {
         assert!(matches!(
             api::tracking_apply_proof_inputs(
                 db.as_ref(),

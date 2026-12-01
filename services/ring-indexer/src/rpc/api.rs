@@ -806,48 +806,80 @@ mod tests {
     #[test]
     fn member_and_opening_limits_agree_on_widest_pool() {
         let member = Hash(field(1));
+        let storage_widest = TRANSFER_SHAPES
+            .iter()
+            .map(|shape| StorageRegistry::pool_width(shape.pools))
+            .max()
+            .unwrap();
+        let tracking_widest = TRANSFER_SHAPES
+            .iter()
+            .map(|shape| TrackingRegistry::pool_width(shape.pools))
+            .max()
+            .unwrap();
+        assert_eq!(MAX_RING_MEMBER_PAGE_LIMIT, storage_widest as u64);
         assert!(matches!(
             check_members(&[]),
             Err(RingApiError::InvalidRequest(_))
         ));
-        for count in [1usize, 100, 101, 142] {
+        for count in [
+            1usize,
+            storage_widest / 2,
+            storage_widest - 1,
+            storage_widest,
+        ] {
             let members = vec![member.clone(); count];
             assert_eq!(check_members(&members), Ok(()));
             assert_eq!(
-                check_openings(&members, 142, StorageRegistry::pool_width),
+                check_openings(&members, storage_widest as u64, StorageRegistry::pool_width),
                 Ok(())
             );
         }
-        let too_many = vec![member.clone(); 143];
+        let too_many = vec![member.clone(); storage_widest + 1];
         assert!(matches!(
             check_members(&too_many),
             Err(RingApiError::InvalidRequest(_))
         ));
-        let storage_max = vec![member.clone(); 142];
+        let storage_max = vec![member.clone(); storage_widest];
         assert!(matches!(
-            check_openings(&storage_max, 143, StorageRegistry::pool_width),
+            check_openings(
+                &storage_max,
+                storage_widest as u64 + 1,
+                StorageRegistry::pool_width,
+            ),
             Err(RingApiError::InvalidRequest(_))
         ));
         assert!(matches!(
-            check_openings(&storage_max, 141, StorageRegistry::pool_width),
+            check_openings(
+                &storage_max,
+                storage_widest as u64 - 1,
+                StorageRegistry::pool_width,
+            ),
             Err(RingApiError::InvalidRequest(_))
         ));
-        let tracking_max = vec![member; 42];
+        let tracking_max = vec![member; tracking_widest];
         assert_eq!(
-            check_openings(&tracking_max, 42, TrackingRegistry::pool_width),
+            check_openings(
+                &tracking_max,
+                tracking_widest as u64,
+                TrackingRegistry::pool_width,
+            ),
             Ok(())
         );
         assert!(matches!(
-            check_openings(&tracking_max, 43, TrackingRegistry::pool_width),
+            check_openings(
+                &tracking_max,
+                tracking_widest as u64 + 1,
+                TrackingRegistry::pool_width,
+            ),
             Err(RingApiError::InvalidRequest(_))
         ));
         assert!(matches!(
             check_page_limit(0),
             Err(RingApiError::InvalidRequest(_))
         ));
-        assert_eq!(check_page_limit(142), Ok(()));
+        assert_eq!(check_page_limit(MAX_RING_MEMBER_PAGE_LIMIT), Ok(()));
         assert!(matches!(
-            check_page_limit(143),
+            check_page_limit(MAX_RING_MEMBER_PAGE_LIMIT + 1),
             Err(RingApiError::InvalidRequest(_))
         ));
     }

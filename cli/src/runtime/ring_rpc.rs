@@ -749,17 +749,15 @@ mod tests {
     }
 
     #[test]
-    fn list_salt_keeps_both_owner_and_ring_salt_when_present() {
+    fn list_salt_returns_owner_salt_when_present() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let owner_salt = [0x11; 32];
-        let ring_salt = [0x22; 32];
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "result": GetListSaltResponse {
                 list_salt: Some(Hash(owner_salt)),
-                ring_salt: Some(Hash(ring_salt)),
             }
         })
         .to_string();
@@ -779,7 +777,6 @@ mod tests {
             salt,
             OwnerListSalts {
                 list_salt: Some(owner_salt),
-                ring_salt: Some(ring_salt),
             }
         );
     }

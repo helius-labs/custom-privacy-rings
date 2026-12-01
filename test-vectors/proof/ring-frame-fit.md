@@ -255,38 +255,38 @@ Every row is one transaction. fits: the row clears the transaction and CPI ceili
 | 2x4 | anonymous entry | full+data+ring | yes | 2793 | 16 | 2 | - | 2069 | 2107 | yes |  |
 | 2x4 | delegate | - | - | - | - | - | - | - | - | no | rail |
 | 2x4 | anonymous delegate | - | - | - | - | - | - | - | - | no | rail |
-| 1x16 | confidential signer | min | yes | 3738 | 9 | 1 | - | 3322 | 3839 | yes |  |
-| 1x16 | confidential signer | full | yes | 4397 | 19 | 3 | none | 3513 | 3988 | no | 301 B |
-| 1x16 | confidential signer | full+spl | yes | 4765 | 26 | 3 | - | 3645 | 3992 | no | 669 B |
-| 1x16 | confidential signer | full+data | yes | 5006 | 19 | 3 | - | 4122 | 4565 | no | 910 B |
-| 1x16 | confidential signer | full+reply | yes | 4397 | 19 | 3 | - | 3513 | 3988 | no | 301 B |
-| 1x16 | confidential signer | full+2tree | yes | 4435 | 20 | 3 | - | 3518 | 3992 | no | 339 B |
-| 1x16 | confidential signer | full+data+ring | yes | 5486 | 19 | 3 | - | 4602 | 5045 | no | 1390 B |
-| 1x16 | confidential signer | full+data+program | yes | 4973 | 16 | 2 | - | 4086 | 4529 | no | 877 B |
-| 1x16 | confidential signer | full+data+ring+program | yes | 5453 | 16 | 2 | - | 4566 | 5009 | no | 1357 B |
-| 1x16 | confidential in-proof | min | yes | 3833 | 9 | 1 | - | 3418 | 3936 | yes |  |
-| 1x16 | confidential in-proof | full | yes | 4396 | 18 | 2 | none | 3609 | 4085 | no | 300 B |
-| 1x16 | confidential in-proof | full+spl | yes | 4764 | 25 | 2 | - | 3741 | 4089 | no | 668 B |
-| 1x16 | confidential in-proof | full+data | yes | 5005 | 18 | 2 | - | 4218 | 4662 | no | 909 B |
-| 1x16 | confidential in-proof | full+reply | yes | 4396 | 18 | 2 | - | 3609 | 4085 | no | 300 B |
-| 1x16 | confidential in-proof | full+2tree | yes | 4434 | 19 | 2 | - | 3614 | 4089 | no | 338 B |
-| 1x16 | confidential in-proof | full+data+ring | yes | 5485 | 18 | 2 | - | 4698 | 5142 | no | 1389 B |
-| 1x16 | anonymous hidden | min | yes | 3801 | 9 | 1 | - | 3386 | 3936 | yes |  |
-| 1x16 | anonymous hidden | full | yes | 4268 | 15 | 2 | none | 3577 | 4085 | no | 172 B |
-| 1x16 | anonymous hidden | full+spl | yes | 4636 | 22 | 2 | - | 3709 | 4089 | no | 540 B |
-| 1x16 | anonymous hidden | full+data | yes | 4877 | 15 | 2 | - | 4186 | 4662 | no | 781 B |
-| 1x16 | anonymous hidden | full+reply | yes | 5725 | 15 | 2 | - | 5034 | 5540 | no | 1629 B |
-| 1x16 | anonymous hidden | full+2tree | yes | 4306 | 16 | 2 | - | 3582 | 4089 | no | 210 B |
-| 1x16 | anonymous hidden | full+data+ring | yes | 5357 | 15 | 2 | - | 4666 | 5142 | no | 1261 B |
-| 1x16 | anonymous public owners | min | yes | 3738 | 9 | 1 | - | 3322 | 3839 | yes |  |
-| 1x16 | anonymous public owners | full | yes | 4397 | 19 | 3 | none | 3513 | 3988 | no | 301 B |
-| 1x16 | anonymous public owners | full+spl | yes | 4765 | 26 | 3 | - | 3645 | 3992 | no | 669 B |
-| 1x16 | anonymous public owners | full+data | yes | 5006 | 19 | 3 | - | 4122 | 4565 | no | 910 B |
-| 1x16 | anonymous public owners | full+reply | yes | 5854 | 19 | 3 | - | 4970 | 5443 | no | 1758 B |
-| 1x16 | anonymous public owners | full+2tree | yes | 4435 | 20 | 3 | - | 3518 | 3992 | no | 339 B |
-| 1x16 | anonymous public owners | full+data+ring | yes | 5486 | 19 | 3 | - | 4602 | 5045 | no | 1390 B |
-| 1x16 | anonymous public owners | full+data+program | yes | 4973 | 16 | 2 | - | 4086 | 4529 | no | 877 B |
-| 1x16 | anonymous public owners | full+data+ring+program | yes | 5453 | 16 | 2 | - | 4566 | 5009 | no | 1357 B |
+| 1x16 | confidential signer | min | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential signer | full | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential signer | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential signer | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential signer | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential signer | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential signer | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential signer | full+data+program | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential signer | full+data+ring+program | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential in-proof | min | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential in-proof | full | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential in-proof | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential in-proof | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential in-proof | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential in-proof | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | confidential in-proof | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous hidden | min | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous hidden | full | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous hidden | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous hidden | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous hidden | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous hidden | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous hidden | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | min | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | full | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | full+data+program | none | - | - | - | - | - | - | no | catalog key |
+| 1x16 | anonymous public owners | full+data+ring+program | none | - | - | - | - | - | - | no | catalog key |
 | 1x16 | confidential entry | min | none | - | - | - | - | - | - | no | catalog key |
 | 1x16 | confidential entry | full | none | - | - | - | - | - | - | no | catalog key |
 | 1x16 | confidential entry | full+spl | none | - | - | - | - | - | - | no | catalog key |
@@ -447,38 +447,38 @@ Every row is one transaction. fits: the row clears the transaction and CPI ceili
 | 3x4 | anonymous entry | full+data+ring | yes | 2994 | 17 | 2 | - | 2237 | 2276 | yes |  |
 | 3x4 | delegate | - | - | - | - | - | - | - | - | no | rail |
 | 3x4 | anonymous delegate | - | - | - | - | - | - | - | - | no | rail |
-| 2x16 | confidential signer | min | yes | 3803 | 10 | 1 | - | 3354 | 3872 | yes |  |
-| 2x16 | confidential signer | full | yes | 4462 | 20 | 3 | none | 3545 | 4021 | no | 366 B |
-| 2x16 | confidential signer | full+spl | yes | 4830 | 27 | 3 | - | 3677 | 4025 | no | 734 B |
-| 2x16 | confidential signer | full+data | yes | 5071 | 20 | 3 | - | 4154 | 4598 | no | 975 B |
-| 2x16 | confidential signer | full+reply | yes | 4462 | 20 | 3 | - | 3545 | 4021 | no | 366 B |
-| 2x16 | confidential signer | full+2tree | yes | 4500 | 21 | 3 | - | 3550 | 4025 | no | 404 B |
-| 2x16 | confidential signer | full+data+ring | yes | 5551 | 20 | 3 | - | 4634 | 5078 | no | 1455 B |
-| 2x16 | confidential signer | full+data+program | yes | 5038 | 17 | 2 | - | 4118 | 4562 | no | 942 B |
-| 2x16 | confidential signer | full+data+ring+program | yes | 5518 | 17 | 2 | - | 4598 | 5042 | no | 1422 B |
-| 2x16 | confidential in-proof | min | yes | 3898 | 10 | 1 | - | 3450 | 3969 | yes |  |
-| 2x16 | confidential in-proof | full | yes | 4461 | 19 | 2 | none | 3641 | 4118 | no | 365 B |
-| 2x16 | confidential in-proof | full+spl | yes | 4829 | 26 | 2 | - | 3773 | 4122 | no | 733 B |
-| 2x16 | confidential in-proof | full+data | yes | 5070 | 19 | 2 | - | 4250 | 4695 | no | 974 B |
-| 2x16 | confidential in-proof | full+reply | yes | 4461 | 19 | 2 | - | 3641 | 4118 | no | 365 B |
-| 2x16 | confidential in-proof | full+2tree | yes | 4499 | 20 | 2 | - | 3646 | 4122 | no | 403 B |
-| 2x16 | confidential in-proof | full+data+ring | yes | 5550 | 19 | 2 | - | 4730 | 5175 | no | 1454 B |
-| 2x16 | anonymous hidden | min | yes | 3866 | 10 | 1 | - | 3418 | 3969 | yes |  |
-| 2x16 | anonymous hidden | full | yes | 4333 | 16 | 2 | none | 3609 | 4118 | no | 237 B |
-| 2x16 | anonymous hidden | full+spl | yes | 4701 | 23 | 2 | - | 3741 | 4122 | no | 605 B |
-| 2x16 | anonymous hidden | full+data | yes | 4942 | 16 | 2 | - | 4218 | 4695 | no | 846 B |
-| 2x16 | anonymous hidden | full+reply | yes | 5790 | 16 | 2 | - | 5066 | 5573 | no | 1694 B |
-| 2x16 | anonymous hidden | full+2tree | yes | 4371 | 17 | 2 | - | 3614 | 4122 | no | 275 B |
-| 2x16 | anonymous hidden | full+data+ring | yes | 5422 | 16 | 2 | - | 4698 | 5175 | no | 1326 B |
-| 2x16 | anonymous public owners | min | yes | 3803 | 10 | 1 | - | 3354 | 3872 | yes |  |
-| 2x16 | anonymous public owners | full | yes | 4462 | 20 | 3 | none | 3545 | 4021 | no | 366 B |
-| 2x16 | anonymous public owners | full+spl | yes | 4830 | 27 | 3 | - | 3677 | 4025 | no | 734 B |
-| 2x16 | anonymous public owners | full+data | yes | 5071 | 20 | 3 | - | 4154 | 4598 | no | 975 B |
-| 2x16 | anonymous public owners | full+reply | yes | 5919 | 20 | 3 | - | 5002 | 5476 | no | 1823 B |
-| 2x16 | anonymous public owners | full+2tree | yes | 4500 | 21 | 3 | - | 3550 | 4025 | no | 404 B |
-| 2x16 | anonymous public owners | full+data+ring | yes | 5551 | 20 | 3 | - | 4634 | 5078 | no | 1455 B |
-| 2x16 | anonymous public owners | full+data+program | yes | 5038 | 17 | 2 | - | 4118 | 4562 | no | 942 B |
-| 2x16 | anonymous public owners | full+data+ring+program | yes | 5518 | 17 | 2 | - | 4598 | 5042 | no | 1422 B |
+| 2x16 | confidential signer | min | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential signer | full | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential signer | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential signer | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential signer | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential signer | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential signer | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential signer | full+data+program | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential signer | full+data+ring+program | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential in-proof | min | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential in-proof | full | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential in-proof | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential in-proof | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential in-proof | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential in-proof | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | confidential in-proof | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous hidden | min | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous hidden | full | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous hidden | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous hidden | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous hidden | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous hidden | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous hidden | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | min | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | full | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | full+data+program | none | - | - | - | - | - | - | no | catalog key |
+| 2x16 | anonymous public owners | full+data+ring+program | none | - | - | - | - | - | - | no | catalog key |
 | 2x16 | confidential entry | min | none | - | - | - | - | - | - | no | catalog key |
 | 2x16 | confidential entry | full | none | - | - | - | - | - | - | no | catalog key |
 | 2x16 | confidential entry | full+spl | none | - | - | - | - | - | - | no | catalog key |
@@ -795,38 +795,38 @@ Every row is one transaction. fits: the row clears the transaction and CPI ceili
 | 5x4 | anonymous entry | full+data+ring | yes | 3396 | 19 | 2 | - | 2573 | 2614 | yes |  |
 | 5x4 | delegate | - | - | - | - | - | - | - | - | no | rail |
 | 5x4 | anonymous delegate | - | - | - | - | - | - | - | - | no | rail |
-| 4x16 | confidential signer | min | yes | 3933 | 12 | 1 | - | 3418 | 3938 | yes |  |
-| 4x16 | confidential signer | full | yes | 4592 | 22 | 3 | none | 3609 | 4087 | no | 496 B |
-| 4x16 | confidential signer | full+spl | yes | 4960 | 29 | 3 | - | 3741 | 4091 | no | 864 B |
-| 4x16 | confidential signer | full+data | yes | 5201 | 22 | 3 | - | 4218 | 4664 | no | 1105 B |
-| 4x16 | confidential signer | full+reply | yes | 4592 | 22 | 3 | - | 3609 | 4087 | no | 496 B |
-| 4x16 | confidential signer | full+2tree | yes | 4630 | 23 | 3 | - | 3614 | 4091 | no | 534 B |
-| 4x16 | confidential signer | full+data+ring | yes | 5681 | 22 | 3 | - | 4698 | 5144 | no | 1585 B |
-| 4x16 | confidential signer | full+data+program | yes | 5168 | 19 | 2 | - | 4182 | 4628 | no | 1072 B |
-| 4x16 | confidential signer | full+data+ring+program | yes | 5648 | 19 | 2 | - | 4662 | 5108 | no | 1552 B |
-| 4x16 | confidential in-proof | min | yes | 4028 | 12 | 1 | - | 3514 | 4035 | yes |  |
-| 4x16 | confidential in-proof | full | yes | 4591 | 21 | 2 | none | 3705 | 4184 | no | 495 B |
-| 4x16 | confidential in-proof | full+spl | yes | 4959 | 28 | 2 | - | 3837 | 4188 | no | 863 B |
-| 4x16 | confidential in-proof | full+data | yes | 5200 | 21 | 2 | - | 4314 | 4761 | no | 1104 B |
-| 4x16 | confidential in-proof | full+reply | yes | 4591 | 21 | 2 | - | 3705 | 4184 | no | 495 B |
-| 4x16 | confidential in-proof | full+2tree | yes | 4629 | 22 | 2 | - | 3710 | 4188 | no | 533 B |
-| 4x16 | confidential in-proof | full+data+ring | yes | 5680 | 21 | 2 | - | 4794 | 5241 | no | 1584 B |
-| 4x16 | anonymous hidden | min | yes | 3996 | 12 | 1 | - | 3482 | 4035 | yes |  |
-| 4x16 | anonymous hidden | full | yes | 4463 | 18 | 2 | none | 3673 | 4184 | no | 367 B |
-| 4x16 | anonymous hidden | full+spl | yes | 4831 | 25 | 2 | - | 3805 | 4188 | no | 735 B |
-| 4x16 | anonymous hidden | full+data | yes | 5072 | 18 | 2 | - | 4282 | 4761 | no | 976 B |
-| 4x16 | anonymous hidden | full+reply | yes | 5920 | 18 | 2 | - | 5130 | 5639 | no | 1824 B |
-| 4x16 | anonymous hidden | full+2tree | yes | 4501 | 19 | 2 | - | 3678 | 4188 | no | 405 B |
-| 4x16 | anonymous hidden | full+data+ring | yes | 5552 | 18 | 2 | - | 4762 | 5241 | no | 1456 B |
-| 4x16 | anonymous public owners | min | yes | 3933 | 12 | 1 | - | 3418 | 3938 | yes |  |
-| 4x16 | anonymous public owners | full | yes | 4592 | 22 | 3 | none | 3609 | 4087 | no | 496 B |
-| 4x16 | anonymous public owners | full+spl | yes | 4960 | 29 | 3 | - | 3741 | 4091 | no | 864 B |
-| 4x16 | anonymous public owners | full+data | yes | 5201 | 22 | 3 | - | 4218 | 4664 | no | 1105 B |
-| 4x16 | anonymous public owners | full+reply | yes | 6049 | 22 | 3 | - | 5066 | 5542 | no | 1953 B |
-| 4x16 | anonymous public owners | full+2tree | yes | 4630 | 23 | 3 | - | 3614 | 4091 | no | 534 B |
-| 4x16 | anonymous public owners | full+data+ring | yes | 5681 | 22 | 3 | - | 4698 | 5144 | no | 1585 B |
-| 4x16 | anonymous public owners | full+data+program | yes | 5168 | 19 | 2 | - | 4182 | 4628 | no | 1072 B |
-| 4x16 | anonymous public owners | full+data+ring+program | yes | 5648 | 19 | 2 | - | 4662 | 5108 | no | 1552 B |
+| 4x16 | confidential signer | min | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential signer | full | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential signer | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential signer | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential signer | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential signer | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential signer | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential signer | full+data+program | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential signer | full+data+ring+program | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential in-proof | min | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential in-proof | full | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential in-proof | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential in-proof | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential in-proof | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential in-proof | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | confidential in-proof | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous hidden | min | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous hidden | full | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous hidden | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous hidden | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous hidden | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous hidden | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous hidden | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | min | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | full | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | full+data+program | none | - | - | - | - | - | - | no | catalog key |
+| 4x16 | anonymous public owners | full+data+ring+program | none | - | - | - | - | - | - | no | catalog key |
 | 4x16 | confidential entry | min | none | - | - | - | - | - | - | no | catalog key |
 | 4x16 | confidential entry | full | none | - | - | - | - | - | - | no | catalog key |
 | 4x16 | confidential entry | full+spl | none | - | - | - | - | - | - | no | catalog key |
@@ -1707,38 +1707,38 @@ Every row is one transaction. fits: the row clears the transaction and CPI ceili
 | 32x2 | anonymous entry | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
 | 32x2 | delegate | - | - | - | - | - | - | - | - | no | rail |
 | 32x2 | anonymous delegate | - | - | - | - | - | - | - | - | no | rail |
-| 40x2 | confidential signer | min | yes | 3794 | 48 | 1 | - | 2091 | 2144 | yes |  |
-| 40x2 | confidential signer | full | yes | 4453 | 58 | 3 | none | 2282 | 2293 | no | 357 B |
-| 40x2 | confidential signer | full+spl | yes | 4821 | 65 | 3 | - | 2414 | 2297 | no | 725 B, 1 accounts |
-| 40x2 | confidential signer | full+data | yes | 4558 | 58 | 3 | - | 2387 | 2394 | no | 462 B |
-| 40x2 | confidential signer | full+reply | yes | 4453 | 58 | 3 | - | 2282 | 2293 | no | 357 B |
-| 40x2 | confidential signer | full+2tree | yes | 4495 | 59 | 3 | - | 2291 | 2297 | no | 399 B |
-| 40x2 | confidential signer | full+data+ring | yes | 4590 | 58 | 3 | - | 2419 | 2426 | no | 494 B |
-| 40x2 | confidential signer | full+data+program | yes | 4525 | 55 | 2 | - | 2351 | 2358 | no | 429 B |
-| 40x2 | confidential signer | full+data+ring+program | yes | 4557 | 55 | 2 | - | 2383 | 2390 | no | 461 B |
-| 40x2 | confidential in-proof | min | yes | 3889 | 48 | 1 | - | 2187 | 2241 | yes |  |
-| 40x2 | confidential in-proof | full | yes | 4452 | 57 | 2 | none | 2378 | 2390 | no | 356 B |
-| 40x2 | confidential in-proof | full+spl | yes | 4820 | 64 | 2 | - | 2510 | 2394 | no | 724 B |
-| 40x2 | confidential in-proof | full+data | yes | 4557 | 57 | 2 | - | 2483 | 2491 | no | 461 B |
-| 40x2 | confidential in-proof | full+reply | yes | 4452 | 57 | 2 | - | 2378 | 2390 | no | 356 B |
-| 40x2 | confidential in-proof | full+2tree | yes | 4494 | 58 | 2 | - | 2387 | 2394 | no | 398 B |
-| 40x2 | confidential in-proof | full+data+ring | yes | 4589 | 57 | 2 | - | 2515 | 2523 | no | 493 B |
-| 40x2 | anonymous hidden | min | yes | 3857 | 48 | 1 | - | 2155 | 2241 | yes |  |
-| 40x2 | anonymous hidden | full | yes | 4324 | 54 | 2 | none | 2346 | 2390 | no | 228 B |
-| 40x2 | anonymous hidden | full+spl | yes | 4692 | 61 | 2 | - | 2478 | 2394 | no | 596 B |
-| 40x2 | anonymous hidden | full+data | yes | 4429 | 54 | 2 | - | 2451 | 2491 | no | 333 B |
-| 40x2 | anonymous hidden | full+reply | yes | 4423 | 54 | 2 | - | 2445 | 2487 | no | 327 B |
-| 40x2 | anonymous hidden | full+2tree | yes | 4366 | 55 | 2 | - | 2355 | 2394 | no | 270 B |
-| 40x2 | anonymous hidden | full+data+ring | yes | 4461 | 54 | 2 | - | 2483 | 2523 | no | 365 B |
-| 40x2 | anonymous public owners | min | yes | 3794 | 48 | 1 | - | 2091 | 2144 | yes |  |
-| 40x2 | anonymous public owners | full | yes | 4453 | 58 | 3 | none | 2282 | 2293 | no | 357 B |
-| 40x2 | anonymous public owners | full+spl | yes | 4821 | 65 | 3 | - | 2414 | 2297 | no | 725 B, 1 accounts |
-| 40x2 | anonymous public owners | full+data | yes | 4558 | 58 | 3 | - | 2387 | 2394 | no | 462 B |
-| 40x2 | anonymous public owners | full+reply | yes | 4552 | 58 | 3 | - | 2381 | 2390 | no | 456 B |
-| 40x2 | anonymous public owners | full+2tree | yes | 4495 | 59 | 3 | - | 2291 | 2297 | no | 399 B |
-| 40x2 | anonymous public owners | full+data+ring | yes | 4590 | 58 | 3 | - | 2419 | 2426 | no | 494 B |
-| 40x2 | anonymous public owners | full+data+program | yes | 4525 | 55 | 2 | - | 2351 | 2358 | no | 429 B |
-| 40x2 | anonymous public owners | full+data+ring+program | yes | 4557 | 55 | 2 | - | 2383 | 2390 | no | 461 B |
+| 40x2 | confidential signer | min | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential signer | full | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential signer | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential signer | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential signer | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential signer | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential signer | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential signer | full+data+program | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential signer | full+data+ring+program | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential in-proof | min | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential in-proof | full | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential in-proof | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential in-proof | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential in-proof | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential in-proof | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | confidential in-proof | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous hidden | min | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous hidden | full | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous hidden | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous hidden | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous hidden | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous hidden | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous hidden | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | min | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | full | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | full+spl | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | full+data | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | full+reply | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | full+2tree | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | full+data+ring | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | full+data+program | none | - | - | - | - | - | - | no | catalog key |
+| 40x2 | anonymous public owners | full+data+ring+program | none | - | - | - | - | - | - | no | catalog key |
 | 40x2 | confidential entry | min | none | - | - | - | - | - | - | no | catalog key |
 | 40x2 | confidential entry | full | none | - | - | - | - | - | - | no | catalog key |
 | 40x2 | confidential entry | full+spl | none | - | - | - | - | - | - | no | catalog key |
@@ -1978,16 +1978,6 @@ Maxima. Load max is full with recipient payloads, every extension but the cache,
 | 2x4 | anonymous entry | reply | 420 | 3337 | 3339 | 4094 | 17 | 2 | 1 B |
 | 2x4 | anonymous entry | messages | 28 | 3321 | 3322 | 4078 | 17 | 2 | 16 B |
 | 2x4 | anonymous entry | message bytes | 936 | 3339 | 3340 | 4096 | 17 | 2 | 1 B |
-| 1x16 | confidential signer | messages | none | - | - | - | - | - | 1045 B |
-| 1x16 | confidential signer | message bytes | none | - | - | - | - | - | 1080 B |
-| 1x16 | confidential in-proof | messages | none | - | - | - | - | - | 1044 B |
-| 1x16 | confidential in-proof | message bytes | none | - | - | - | - | - | 1079 B |
-| 1x16 | anonymous hidden | reply | none | - | - | - | - | - | 2373 B |
-| 1x16 | anonymous hidden | messages | none | - | - | - | - | - | 2373 B |
-| 1x16 | anonymous hidden | message bytes | none | - | - | - | - | - | 2408 B |
-| 1x16 | anonymous public owners | reply | none | - | - | - | - | - | 2502 B |
-| 1x16 | anonymous public owners | messages | none | - | - | - | - | - | 2502 B |
-| 1x16 | anonymous public owners | message bytes | none | - | - | - | - | - | 2537 B |
 | 2x8 | confidential signer | messages | 17 | 3130 | 3268 | 4080 | 21 | 3 | 18 B |
 | 2x8 | confidential signer | message bytes | 560 | 3146 | 3284 | 4096 | 21 | 3 | 1 B |
 | 2x8 | confidential in-proof | messages | 17 | 3226 | 3365 | 4079 | 20 | 2 | 17 B |
@@ -2033,16 +2023,6 @@ Maxima. Load max is full with recipient payloads, every extension but the cache,
 | 3x4 | anonymous entry | reply | 353 | 3304 | 3307 | 4094 | 18 | 2 | 1 B |
 | 3x4 | anonymous entry | messages | 22 | 3285 | 3287 | 4075 | 18 | 2 | 13 B |
 | 3x4 | anonymous entry | message bytes | 735 | 3306 | 3308 | 4096 | 18 | 2 | 1 B |
-| 2x16 | confidential signer | messages | none | - | - | - | - | - | 1110 B |
-| 2x16 | confidential signer | message bytes | none | - | - | - | - | - | 1145 B |
-| 2x16 | confidential in-proof | messages | none | - | - | - | - | - | 1109 B |
-| 2x16 | confidential in-proof | message bytes | none | - | - | - | - | - | 1144 B |
-| 2x16 | anonymous hidden | reply | none | - | - | - | - | - | 2438 B |
-| 2x16 | anonymous hidden | messages | none | - | - | - | - | - | 2438 B |
-| 2x16 | anonymous hidden | message bytes | none | - | - | - | - | - | 2473 B |
-| 2x16 | anonymous public owners | reply | none | - | - | - | - | - | 2567 B |
-| 2x16 | anonymous public owners | messages | none | - | - | - | - | - | 2567 B |
-| 2x16 | anonymous public owners | message bytes | none | - | - | - | - | - | 2602 B |
 | 3x8 | confidential signer | messages | 15 | 3094 | 3233 | 4077 | 22 | 3 | 15 B |
 | 3x8 | confidential signer | message bytes | 495 | 3113 | 3252 | 4096 | 22 | 3 | 1 B |
 | 3x8 | confidential in-proof | messages | 15 | 3190 | 3330 | 4076 | 21 | 2 | 14 B |
@@ -2138,16 +2118,6 @@ Maxima. Load max is full with recipient payloads, every extension but the cache,
 | 5x4 | anonymous entry | reply | 219 | 3238 | 3243 | 4094 | 20 | 2 | 1 B |
 | 5x4 | anonymous entry | messages | 10 | 3213 | 3217 | 4069 | 20 | 2 | 7 B |
 | 5x4 | anonymous entry | message bytes | 333 | 3240 | 3244 | 4096 | 20 | 2 | 1 B |
-| 4x16 | confidential signer | messages | none | - | - | - | - | - | 1240 B |
-| 4x16 | confidential signer | message bytes | none | - | - | - | - | - | 1275 B |
-| 4x16 | confidential in-proof | messages | none | - | - | - | - | - | 1239 B |
-| 4x16 | confidential in-proof | message bytes | none | - | - | - | - | - | 1274 B |
-| 4x16 | anonymous hidden | reply | none | - | - | - | - | - | 2568 B |
-| 4x16 | anonymous hidden | messages | none | - | - | - | - | - | 2568 B |
-| 4x16 | anonymous hidden | message bytes | none | - | - | - | - | - | 2603 B |
-| 4x16 | anonymous public owners | reply | none | - | - | - | - | - | 2697 B |
-| 4x16 | anonymous public owners | messages | none | - | - | - | - | - | 2697 B |
-| 4x16 | anonymous public owners | message bytes | none | - | - | - | - | - | 2732 B |
 | 5x8 | confidential signer | messages | 11 | 3022 | 3163 | 4071 | 24 | 3 | 9 B |
 | 5x8 | confidential signer | message bytes | 365 | 3047 | 3188 | 4096 | 24 | 3 | 1 B |
 | 5x8 | confidential in-proof | messages | 11 | 3118 | 3260 | 4070 | 23 | 2 | 8 B |
@@ -2343,13 +2313,3 @@ Maxima. Load max is full with recipient payloads, every extension but the cache,
 | 32x2 | anonymous public owners | reply | none | - | - | - | - | - | 179 B |
 | 32x2 | anonymous public owners | messages | none | - | - | - | - | - | 179 B |
 | 32x2 | anonymous public owners | message bytes | none | - | - | - | - | - | 214 B |
-| 40x2 | confidential signer | messages | none | - | - | - | - | - | 601 B |
-| 40x2 | confidential signer | message bytes | none | - | - | - | - | - | 636 B |
-| 40x2 | confidential in-proof | messages | none | - | - | - | - | - | 600 B |
-| 40x2 | confidential in-proof | message bytes | none | - | - | - | - | - | 635 B |
-| 40x2 | anonymous hidden | reply | none | - | - | - | - | - | 571 B |
-| 40x2 | anonymous hidden | messages | none | - | - | - | - | - | 571 B |
-| 40x2 | anonymous hidden | message bytes | none | - | - | - | - | - | 606 B |
-| 40x2 | anonymous public owners | reply | none | - | - | - | - | - | 700 B |
-| 40x2 | anonymous public owners | messages | none | - | - | - | - | - | 700 B |
-| 40x2 | anonymous public owners | message bytes | none | - | - | - | - | - | 735 B |

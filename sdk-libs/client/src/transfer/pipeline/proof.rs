@@ -71,6 +71,7 @@ impl Assembled {
             ),
             hidden: matches!(parts.authorization, RailAuthorization::AnonymousHidden(_)),
             delegate: parts.authorization.rail().is_delegate(),
+            has_delegate: self.config.delegate().is_some(),
             sender: self.sender,
             delegate_asset: frame.delegate_asset,
             party_identities: self.party_identities.to_vec(),

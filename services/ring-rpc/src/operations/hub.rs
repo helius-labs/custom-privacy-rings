@@ -393,11 +393,6 @@ impl<S: TransactionSource + 'static> PrivateWrites for HeldPrivateWrites<S> {
             .await?)
     }
 
-    async fn ring_salt(&self, ring: Address) -> Result<[u8; 32], Box<dyn CarriedFault>> {
-        let service = self.shared.service(Some(ring))?;
-        Ok(*service.ring_salt()?)
-    }
-
     async fn prove(&self, write: PrivateStorageWrite<'_>) -> Result<ProvenPrivateWrite, RingError> {
         write.prove(self.chain.client()).await
     }

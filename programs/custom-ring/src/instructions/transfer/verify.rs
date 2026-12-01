@@ -56,6 +56,7 @@ impl RingStatements<'_> {
             .transfer_statement(TransferBinding {
                 ring_id: &ring_id,
                 auditor_pubkey: &self.ring.auditor_pubkey,
+                has_delegate: self.ring.delegate().is_some(),
                 sender: &self.accounts.sender,
                 delegate_asset: &self.accounts.delegate_asset,
                 signers: self.accounts.signers,

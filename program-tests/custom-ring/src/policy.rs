@@ -25,11 +25,11 @@ use spr_test_utils::test_validator_asserts::wait_for_merkle_proof;
 use spr_transaction::{instructions::transact::ConfidentialTransaction, Utxo};
 use zolana_ring_client::{
     records::{owner_record_key, storage_apply_proof_inputs},
-    rpc::SubmitEnrollmentRequest,
     CustomRing, CustomRingTransfer, CustomRingTransferInput, DepositAsset, DepositRecipient,
-    Enroll, EnrollBatch, EnrollmentRead, InitializeStorage, ListWriteData, PrivateStorageWrite,
-    ProvenRingTransfer, RegisteredKeys, RingDeposit, RingDepositReceipt, RingError, RingIndexer,
-    SaltedOwnerWrite, StorageApplyProof, TrackingLeaf, UpdateStorage,
+    Enroll, EnrollBatch, EnrollmentRead, InitializeStorage, ListWriteData, OwnerEnrollment,
+    PendingEnrollmentIntent, PrivateStorageWrite, ProvenRingTransfer, RegisteredKeys, RingDeposit,
+    RingDepositReceipt, RingError, RingIndexer, SaltedOwnerWrite, StorageApplyProof, TrackingLeaf,
+    UpdateStorage,
 };
 use zolana_ring_indexer::rpc::{GetStorageApplyProofInputsRequest, StorageWriteView};
 use zolana_ring_keys::ListSaltHolder;
@@ -39,7 +39,9 @@ use zolana_ring_policy::{
 
 use crate::{
     ring_wallet::fresh_wallet_tags,
-    shared::{custom_ring_program_id, send, setup_with_extra_rings, RegisterRing, TestEnv, Tier},
+    shared::{
+        custom_ring_program_id, send, setup_with_extra_rings, RegisterRing, SendAs, TestEnv, Tier,
+    },
 };
 
 pub const DEPOSIT: u64 = 1_000_000_000;
@@ -389,7 +391,7 @@ pub(crate) fn wait_for_slot(target: u64, read: impl Fn() -> Result<u64>) -> Resu
     Ok(())
 }
 
-/// Applied on return, each owner signs its write and the payer lands them as the ring's enrollment writer.
+/// Each owner submits an enrollment intent and the payer applies batches as enrollment writer.
 pub struct EnrollOwners<'a> {
     pub ring: CustomRing,
     pub owners: &'a [&'a ShieldedKeypair],
@@ -402,20 +404,30 @@ impl EnrollOwners<'_> {
         let registry = env
             .run(self.ring.require_policy(env.client.as_async()))?
             .tracking;
-        let writes = self.signed_writes()?;
-        for batch in writes.chunks(ENROLLMENT_BATCH) {
-            // A batch evicting an unexpired root refuses, the writer waits out that root's grace.
+        let payer = env.payer.pubkey();
+        let enrollments = self.submit_intents(payer)?;
+        for batch in enrollments.chunks(ENROLLMENT_BATCH) {
             if let Some(expiry) = retained_root(env, registry)? {
                 println!("RING_ROOT_RETAINED until slot {expiry}");
                 wait_for_slot(expiry, || Ok(env.client.rpc().get_slot()?))?;
             }
+            let intents = batch
+                .iter()
+                .map(|enrollment| {
+                    Ok(PendingEnrollmentIntent {
+                        intent: enrollment.intent_pda(),
+                        payer,
+                        entry: enrollment.request().entry(&enrollment.owner)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             let proven = wait_for("the ring indexer to prove the batch", || {
                 let proven = env.run(
                     EnrollBatch {
                         ring: self.ring,
-                        writer: env.payer.pubkey(),
+                        writer: payer,
                         tracking_registry: registry,
-                        writes: batch,
+                        intents: &intents,
                     }
                     .prove(env.client.ring_client()),
                 );
@@ -425,14 +437,14 @@ impl EnrollOwners<'_> {
                     Err(error) => Err(error.into()),
                 }
             })?;
-            send(env.client.rpc(), &env.payer, &proven.instructions)?;
+            send(env.client.rpc(), &env.payer, &[proven.instruction])?;
         }
         self.wait_applied()
     }
 
     pub fn submit(self, rpc: &custom_ring_cli::RingRpcClient) -> Result<()> {
-        for write in self.signed_writes()? {
-            rpc.submit_enrollment(write)?;
+        for enrollment in self.submit_intents(self.env.payer.pubkey())? {
+            rpc.submit_enrollment(enrollment.notify_request())?;
         }
         self.wait_applied()
     }
@@ -469,8 +481,7 @@ impl EnrollOwners<'_> {
         self.send()
     }
 
-    /// `Enroll::prove` reads each leaf, an enrolled owner gets a rotation with no proof.
-    fn signed_writes(&self) -> Result<Vec<SubmitEnrollmentRequest>> {
+    fn submit_intents(&self, payer: Address) -> Result<Vec<OwnerEnrollment>> {
         let env = self.env;
         self.owners
             .iter()
@@ -493,7 +504,18 @@ impl EnrollOwners<'_> {
                         Err(error) => Err(error.into()),
                     }
                 })?;
-                Ok(enrollment.sign(*owner)?)
+                let ix = enrollment.submit_intent_instruction(payer);
+                if owner.pubkey() == payer {
+                    send(env.client.rpc(), &env.payer, &[ix])?;
+                } else {
+                    SendAs {
+                        rpc: env.client.rpc(),
+                        payer: &env.payer,
+                        holder: *owner,
+                    }
+                    .send(&[ix])?;
+                }
+                Ok(enrollment)
             })
             .collect()
     }
@@ -513,17 +535,37 @@ pub fn enroll_actors(env: &TestEnv, ring: CustomRing) -> Result<()> {
     .send()
 }
 
-/// Sets `PrivateBlock` on each enrolled owner's list key, every write private.
-pub struct PrivateBlockWrites<'a> {
+pub struct PrivateListWrites<'a> {
     pub ring: CustomRing,
+    pub list_id: ListId,
     pub owners: &'a [&'a ShieldedKeypair],
+    pub present: bool,
     pub env: &'a TestEnv,
 }
 
-impl PrivateBlockWrites<'_> {
+impl PrivateListWrites<'_> {
     pub fn send(self) -> Result<Signature> {
-        let Self { ring, owners, env } = self;
+        let Self {
+            ring,
+            list_id,
+            owners,
+            present,
+            env,
+        } = self;
         let program = ring.program_id();
+        let list = ListSet::single(list_id);
+        let change = if present {
+            ListChange {
+                set: list,
+                clear: ListSet::EMPTY,
+            }
+        } else {
+            ListChange {
+                set: ListSet::EMPTY,
+                clear: list,
+            }
+        }
+        .check()?;
         let mut writes = Vec::with_capacity(owners.len());
         let mut salted = Vec::with_capacity(owners.len());
         for (index, owner) in owners.iter().enumerate() {
@@ -531,13 +573,7 @@ impl PrivateBlockWrites<'_> {
             writes.push(RecordWriteData {
                 member: *Member::salted(&Member::owner_tag(&owner_tag(owner)?)?, &list_salt)?
                     .as_bytes(),
-                lists: WriteRecordsIxData::new(
-                    ListChange {
-                        set: ListSet::single(ListId::PrivateBlock),
-                        clear: ListSet::EMPTY,
-                    }
-                    .check()?,
-                ),
+                lists: WriteRecordsIxData::new(change),
                 mint_policy: mint_policy_write(None),
             });
             salted.push(SaltedOwnerWrite {
@@ -547,6 +583,26 @@ impl PrivateBlockWrites<'_> {
             });
         }
         StorageRecords { ring, writes, env }.send_with_owners(&salted)
+    }
+}
+
+/// Sets `PrivateBlock` on each enrolled owner's list key, every write private.
+pub struct PrivateBlockWrites<'a> {
+    pub ring: CustomRing,
+    pub owners: &'a [&'a ShieldedKeypair],
+    pub env: &'a TestEnv,
+}
+
+impl PrivateBlockWrites<'_> {
+    pub fn send(self) -> Result<Signature> {
+        PrivateListWrites {
+            ring: self.ring,
+            list_id: ListId::PrivateBlock,
+            owners: self.owners,
+            present: true,
+            env: self.env,
+        }
+        .send()
     }
 }
 

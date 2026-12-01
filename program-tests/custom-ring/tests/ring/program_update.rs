@@ -75,7 +75,6 @@ impl ProgramStep<'_> {
             to: RingAddress {
                 recipient: to,
                 ring_program_id: self.ring.program_id(),
-                list_salt: [0; 32],
             },
             asset: Mint::SOL,
             amount,

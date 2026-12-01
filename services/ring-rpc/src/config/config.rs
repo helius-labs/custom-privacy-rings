@@ -156,13 +156,6 @@ pub struct ServeArgs {
         value_delimiter = ','
     )]
     pub enrollment_apply_rings: Vec<Address>,
-    /// A vault program trusted with the enrollment writer's signature.
-    #[arg(
-        long = "enrollment-vault-program",
-        env = "RING_RPC_ENROLLMENT_VAULT_PROGRAMS",
-        value_delimiter = ','
-    )]
-    pub enrollment_vault_programs: Vec<Address>,
     /// Serve plain HTTP on a public address and accept plain HTTP origins, test deployments only.
     #[arg(long, env = "RING_RPC_INSECURE_PUBLIC_BIND")]
     pub insecure_public_bind: bool,
@@ -458,7 +451,6 @@ impl ServeArgs {
         }
         if !applier
             && (!self.enrollment_apply_rings.is_empty()
-                || !self.enrollment_vault_programs.is_empty()
                 || self.enrollment_budget_lamports != 0
                 || self.enrollment_ring_budget_lamports.is_some()
                 || self.enrollment_max_rings.is_some())
@@ -684,12 +676,6 @@ mod tests {
             (
                 "a named ring without an applier",
                 vec!["--enrollment-apply-ring", &ring],
-                custody(&[]),
-                Enrollment,
-            ),
-            (
-                "a vault program without an applier",
-                vec!["--enrollment-vault-program", &ring],
                 custody(&[]),
                 Enrollment,
             ),

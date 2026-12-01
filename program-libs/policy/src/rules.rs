@@ -57,6 +57,20 @@ pub struct OutputSubjects {
     pub mint_policy: crate::MintPolicy,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputAsset {
+    /// Set on a ring input, clear on a default ring entry.
+    pub ring: bool,
+    pub lists: RecordLists,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InputAssets<'a> {
+    pub inputs: &'a [InputAsset],
+    /// False skips ring inputs on unconditional asset rules.
+    pub has_delegate: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TransferSubjects<'a> {
     pub sender: RecordLists,
@@ -64,12 +78,15 @@ pub struct TransferSubjects<'a> {
     pub ring_inputs: &'a [DebitInput],
     /// The payments in slot order, dummies and compact padding left out.
     pub outputs: &'a [OutputSubjects],
+    /// False exempts exits and withdrawals from asset rules.
+    pub has_delegate: bool,
 }
 
 impl PaymentSubjects<'_> {
     const NONE: Self = Self {
         ring_inputs: &[],
         outputs: &[],
+        has_delegate: false,
     };
 }
 
@@ -80,6 +97,8 @@ pub struct PaymentSubjects<'a> {
     pub ring_inputs: &'a [DebitInput],
     /// The payments in slot order, dummies and compact padding left out.
     pub outputs: &'a [OutputSubjects],
+    /// False exempts exits and withdrawals from asset rules.
+    pub has_delegate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +139,7 @@ impl RuleTable {
                 payments: PaymentSubjects {
                     ring_inputs: transfer.ring_inputs,
                     outputs: transfer.outputs,
+                    has_delegate: transfer.has_delegate,
                 },
             },
         )
@@ -191,7 +211,7 @@ impl RuleTable {
     pub fn evaluate_input_assets(
         &self,
         sources: &SourceMap,
-        assets: &[RecordLists],
+        assets: InputAssets<'_>,
     ) -> Result<(), RuleRefusal> {
         let (foreign, salted) = (foreign_lists(sources), sources.salted());
         for (index, rule) in self.rules().iter().enumerate() {
@@ -204,13 +224,17 @@ impl RuleTable {
                     ring_inputs: &[],
                     payments: &[],
                 },
+                has_delegate: assets.has_delegate,
                 foreign,
                 salted,
                 index,
                 rule,
             };
-            for (input, lists) in assets.iter().enumerate() {
-                check.listed(TransferSubject::InputAsset(input), *lists)?;
+            for (input, asset) in assets.inputs.iter().enumerate() {
+                if !assets.has_delegate && asset.ring {
+                    continue;
+                }
+                check.listed(TransferSubject::InputAsset(input), asset.lists)?;
             }
         }
         Ok(())
@@ -241,6 +265,7 @@ impl RuleTable {
                     ring_inputs: payments.ring_inputs,
                     payments: &debits,
                 },
+                has_delegate: payments.has_delegate,
                 foreign,
                 salted,
                 index,
@@ -292,6 +317,7 @@ struct Screened<'a> {
 struct RuleCheck<'a> {
     outputs: &'a [OutputSubjects],
     scope: GuardScope<'a>,
+    has_delegate: bool,
     foreign: ListSet,
     salted: ListSet,
     index: usize,
@@ -303,6 +329,9 @@ impl RuleCheck<'_> {
         let output = &self.outputs[index];
         let on_asset = self.rule.subject == Subject::Asset;
         if !on_asset && output.owner == [0; 32] {
+            return Ok(());
+        }
+        if on_asset && !self.has_delegate && !output.ring {
             return Ok(());
         }
         let owner_guard = self.scope.owner(&output.owner, &output.asset);
@@ -388,6 +417,7 @@ mod tests {
                 sender: RecordLists::default(),
                 ring_inputs: &ring_inputs,
                 outputs: &outputs,
+                has_delegate: true,
             },
         )
     }
@@ -483,6 +513,7 @@ mod tests {
                 PaymentSubjects {
                     ring_inputs: &[],
                     outputs: &outputs,
+                    has_delegate: true,
                 },
             )
         };
@@ -524,6 +555,7 @@ mod tests {
                 PaymentSubjects {
                     ring_inputs: &[],
                     outputs: &outputs,
+                    has_delegate: true,
                 },
             ),
             Err(RuleRefusal::Lists {
@@ -560,6 +592,7 @@ mod tests {
                 PaymentSubjects {
                     ring_inputs: &[],
                     outputs: &clean,
+                    has_delegate: true,
                 },
             ),
             Ok(())
@@ -585,6 +618,7 @@ mod tests {
                     sender,
                     ring_inputs: &[],
                     outputs: &outputs,
+                    has_delegate: true,
                 },
             )
         };
@@ -592,5 +626,243 @@ mod tests {
         assert_eq!(admit(clean, clean), Ok(()));
         assert!(admit(blocked, clean).is_err());
         assert!(admit(clean, blocked).is_err());
+    }
+
+    #[test]
+    fn delisted_asset_exit_only_escape_applies_only_without_delegate() {
+        const ALLOW: u64 = ListId::Allow.record_bit();
+        const FROZEN: u64 = ListId::Frozen.record_bit();
+        let sources = SourceMap::new(&[
+            (ListId::Allow, [0; 32]),
+            (ListId::Block, [0; 32]),
+            (ListId::Frozen, [0; 32]),
+        ])
+        .unwrap();
+        let listed_asset = RecordLists {
+            own: ALLOW,
+            ..RecordLists::default()
+        };
+        let delisted_allow = RecordLists::default();
+        let delisted_block = RecordLists {
+            own: ALLOW | BLOCK,
+            ..RecordLists::default()
+        };
+        let output =
+            |ring: bool, amount: u64, owner_lists: RecordLists, asset_lists: RecordLists| {
+                OutputSubjects {
+                    ring,
+                    owner: OWNER,
+                    asset: ASSET,
+                    amount,
+                    owner_lists,
+                    asset_lists,
+                    mint_policy: MintPolicy::EMPTY,
+                }
+            };
+
+        for (rule, delisted) in [
+            (Rule::require(Subject::Asset, ListId::Allow), delisted_allow),
+            (Rule::forbid(Subject::Asset, ListId::Block), delisted_block),
+        ] {
+            let table = RuleTable::builder().rule(rule).build();
+            let withdrawal = [output(false, 50, RecordLists::default(), delisted)];
+            let ring_output = [output(true, 50, RecordLists::default(), delisted)];
+
+            // 1. has_delegate = false allows delisted withdrawals and ring inputs.
+            assert_eq!(
+                table.evaluate_payments(
+                    &sources,
+                    PaymentSubjects {
+                        ring_inputs: &[],
+                        outputs: &withdrawal,
+                        has_delegate: false,
+                    },
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                table.evaluate_input_assets(
+                    &sources,
+                    InputAssets {
+                        inputs: &[InputAsset {
+                            ring: true,
+                            lists: delisted,
+                        }],
+                        has_delegate: false,
+                    },
+                ),
+                Ok(())
+            );
+
+            // 2. has_delegate = false still refuses delisted ring outputs.
+            assert_eq!(
+                table.evaluate_payments(
+                    &sources,
+                    PaymentSubjects {
+                        ring_inputs: &[],
+                        outputs: &ring_output,
+                        has_delegate: false,
+                    },
+                ),
+                Err(RuleRefusal::Lists {
+                    rule: 0,
+                    subject: TransferSubject::Asset(0),
+                })
+            );
+
+            // 3. has_delegate = false still refuses delisted default ring entries.
+            assert_eq!(
+                table.evaluate_input_assets(
+                    &sources,
+                    InputAssets {
+                        inputs: &[
+                            InputAsset {
+                                ring: true,
+                                lists: delisted,
+                            },
+                            InputAsset {
+                                ring: false,
+                                lists: delisted,
+                            },
+                        ],
+                        has_delegate: false,
+                    },
+                ),
+                Err(RuleRefusal::Lists {
+                    rule: 0,
+                    subject: TransferSubject::InputAsset(1),
+                })
+            );
+
+            // 4. has_delegate = true refuses delisted withdrawals and all delisted inputs.
+            assert_eq!(
+                table.evaluate_payments(
+                    &sources,
+                    PaymentSubjects {
+                        ring_inputs: &[],
+                        outputs: &withdrawal,
+                        has_delegate: true,
+                    },
+                ),
+                Err(RuleRefusal::Lists {
+                    rule: 0,
+                    subject: TransferSubject::Asset(0),
+                })
+            );
+            for ring in [true, false] {
+                assert_eq!(
+                    table.evaluate_input_assets(
+                        &sources,
+                        InputAssets {
+                            inputs: &[InputAsset {
+                                ring,
+                                lists: delisted,
+                            }],
+                            has_delegate: true,
+                        },
+                    ),
+                    Err(RuleRefusal::Lists {
+                        rule: 0,
+                        subject: TransferSubject::InputAsset(0),
+                    })
+                );
+            }
+            assert_eq!(
+                table.evaluate_input_assets(
+                    &sources,
+                    InputAssets {
+                        inputs: &[InputAsset {
+                            ring: false,
+                            lists: listed_asset,
+                        }],
+                        has_delegate: false,
+                    },
+                ),
+                Ok(())
+            );
+        }
+
+        // 5. Escape never exempts owner or sender rules on withdrawals.
+        let full = RuleTable::builder()
+            .rule(Rule::require(Subject::Asset, ListId::Allow))
+            .rule(Rule::forbid(Subject::OutputOwner, ListId::Block))
+            .rule(Rule::forbid(Subject::Sender, ListId::Frozen))
+            .build();
+        let blocked_owner = RecordLists {
+            own: BLOCK,
+            ..RecordLists::default()
+        };
+        let frozen_sender = RecordLists {
+            own: FROZEN,
+            ..RecordLists::default()
+        };
+        let withdrawal_to_blocked = [output(false, 10, blocked_owner, delisted_allow)];
+        assert_eq!(
+            full.admit(
+                &sources,
+                &TransferSubjects {
+                    sender: RecordLists::default(),
+                    ring_inputs: &[],
+                    outputs: &withdrawal_to_blocked,
+                    has_delegate: false,
+                },
+            ),
+            Err(RuleRefusal::Lists {
+                rule: 1,
+                subject: TransferSubject::Owner(0),
+            })
+        );
+        let withdrawal_to_clean = [output(false, 10, RecordLists::default(), delisted_allow)];
+        assert_eq!(
+            full.admit(
+                &sources,
+                &TransferSubjects {
+                    sender: frozen_sender,
+                    ring_inputs: &[],
+                    outputs: &withdrawal_to_clean,
+                    has_delegate: false,
+                },
+            ),
+            Err(RuleRefusal::Lists {
+                rule: 2,
+                subject: TransferSubject::Sender,
+            })
+        );
+
+        // 6. Guarded asset rules still count exits in the asset total and skip input screening.
+        let guarded = RuleTable::builder()
+            .rule(Rule::require(Subject::Asset, ListId::Allow).above(100))
+            .build();
+        let mixed = [
+            output(false, 80, RecordLists::default(), delisted_allow),
+            output(true, 50, RecordLists::default(), delisted_allow),
+        ];
+        assert_eq!(
+            guarded.evaluate_payments(
+                &sources,
+                PaymentSubjects {
+                    ring_inputs: &[],
+                    outputs: &mixed,
+                    has_delegate: false,
+                },
+            ),
+            Err(RuleRefusal::Lists {
+                rule: 0,
+                subject: TransferSubject::Asset(1),
+            })
+        );
+        assert_eq!(
+            guarded.evaluate_input_assets(
+                &sources,
+                InputAssets {
+                    inputs: &[InputAsset {
+                        ring: false,
+                        lists: delisted_allow,
+                    }],
+                    has_delegate: false,
+                },
+            ),
+            Ok(())
+        );
     }
 }

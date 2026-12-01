@@ -31,7 +31,6 @@ use ring_service_core::{
         AuthorityCheck, AuthorityClaim, Authorized, AuthorizedNonce, PendingNonce, ReadCheck,
         ReadClaim, Unauthorized, WalletCheck,
     },
-    keys::RingSaltDerivation,
     limits::ReaderPermit,
     upstream::{
         Finality, MergeAuditRequest, RingConfiguration, RingFrame, RingHistoryPage,
@@ -208,16 +207,6 @@ impl<S: TransactionSource> AuditService<S> {
         self.auditor.pubkey()
     }
 
-    /// Leaves the service only through `getListSalt`, never logged.
-    pub fn ring_salt(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, RingAuditError> {
-        Ok(RingSaltDerivation {
-            auditor: &self.auditor,
-            genesis_hash: &self.shared.genesis_hash,
-            ring: self.ring,
-        }
-        .derive()?)
-    }
-
     pub fn auditor_view_tag(&self) -> [u8; 32] {
         self.view_tag
     }
@@ -322,6 +311,15 @@ impl<S: TransactionSource> AuditService<S> {
             .scanned_secrets(owner_key)
             .await?
             .map(|secrets| secrets.list_salt))
+    }
+
+    pub async fn enrolled_list_salt_by_member(
+        &self,
+        member: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>, RingAuditError> {
+        let held = self.scanned(EnrollmentKey::Member, member).await?.known()?;
+        held.map(|held| Ok(held.secrets(&self.auditor)?.list_salt))
+            .transpose()
     }
 
     pub async fn escrowed_key(

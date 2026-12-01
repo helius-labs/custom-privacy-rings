@@ -1,6 +1,8 @@
 //! The in-proof owner rail, a relayer pays and the owner signs inside the proof.
 
-use custom_ring_interface::{tag, CoSignScope, CustomRingError, TRANSFER_OUTPUT_CAPACITIES};
+use custom_ring_interface::{
+    key_catalog::FrameKey, tag, CoSignScope, CustomRingError, RingRail, TRANSFER_OUTPUT_CAPACITIES,
+};
 use solana_keypair::{Keypair, Signer};
 use zolana_ring_client::FrameEncode;
 
@@ -47,6 +49,16 @@ fn a_relayer_pays_an_audit_only_transfer_its_owner_signs_in_the_proof() {
 fn every_output_capacity_reaches_its_sender_key() {
     let fixture = Fixture::new();
     for outputs in TRANSFER_OUTPUT_CAPACITIES {
+        let key = FrameKey {
+            rail: RingRail::Confidential,
+            inputs: 1,
+            outputs,
+            spends_default_ring: false,
+            wide: false,
+        };
+        if key.shape().is_none() {
+            continue;
+        }
         let mut ring = Ring::new(Setup::AuditOnly);
         let data = fixture.in_proof_owner(&OWNER, 1, outputs as u8, false);
         let spp = spp_list(&ring.payer.pubkey(), &data, &[]);

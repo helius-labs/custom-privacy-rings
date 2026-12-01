@@ -1,11 +1,4 @@
-//! The ring's sole enrollment writer, it holds owner-signed writes and lands them as `EnrollBatch` batches.
-//!
-//! The writer serves each ring the operator names and each ring its policy role registers. An owner
-//! hands over one signed write, a first enrollment with its `RegisterKey` proof or a rotation. The
-//! writer admits a write only once its signature, its fields and its proof pass the checks storage
-//! runs, so a held write never refuses a batch it rides in. Each ring runs on its own task under the
-//! shared bound of `keyed_tasks`, so a ring whose proof stalls holds one slot and never the batch of
-//! another ring.
+//! Batches live `EnrollmentIntent` accounts per served ring into `EnrollBatch` transactions.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -14,9 +7,9 @@ use std::{
 };
 
 use custom_ring_interface::{
-    storage_instruction::{EnrollmentChange, ENROLLMENT_BATCH},
+    storage_instruction::ENROLLMENT_BATCH,
     tracking::{TrackingEntry, TrackingRegistry, TRACKING_ROOT_HISTORY},
-    InstructionTag, RegisterKeyCheck,
+    EnrollmentIntent, InstructionTag,
 };
 use log::warn;
 use solana_address::Address;
@@ -28,7 +21,7 @@ use zolana_operator_custody::{signed_transaction, OperatorSigner, SigningIdentit
 use zolana_ring_client::{
     compute_unit_limit,
     rpc::{SubmitEnrollmentRequest, SubmitEnrollmentResponse},
-    CustomRing, EnrollBatch, ProvenEnrollBatch,
+    CustomRing, EnrollBatch, EnrollmentIntentHost, PendingEnrollmentIntent, ProvenEnrollBatch,
 };
 
 use ring_service_core::{
@@ -58,10 +51,8 @@ ring_service_core::listed_refusals! {
         NotServed = -32180,
         #[error("the ring holds no initialized policy or tracking registry, or names another writer")]
         RingMissing = -32181,
-        #[error("the enrollment write is malformed or its signature does not verify")]
-        InvalidWrite = -32182,
-        #[error("the RegisterKey proof does not verify for the enrolled key")]
-        RegisterKeyProof = -32183,
+        #[error("enrollment intent account is missing or invalid")]
+        InvalidIntent = -32182,
         #[error(
             "the ring holds {MAX_QUEUED_ENROLLMENTS} enrollments, submit again after its next batch"
         )]
@@ -70,14 +61,11 @@ ring_service_core::listed_refusals! {
         Budget = -32185,
         #[error("the enrollment writer serves its most registered rings, the operator raises the cap")]
         RingsFull = -32186,
-        #[error("the ring has a transaction in flight, prove the enrollment again after it lands")]
-        InFlight = -32187,
     }
 }
 
 /// Applies queued writes of each served ring, payer is the ring's `EnrollmentWriter`.
 pub struct EnrollmentApplier {
-    vault_programs: HashSet<Address>,
     chain: Arc<dyn StorageChain>,
     payer: SigningIdentity,
     /// Served without a registration and never dropped.
@@ -124,16 +112,15 @@ enum WriterRole {
 
 #[derive(Default)]
 struct RingState {
-    vault: vault::VaultAttempts,
     queued: VecDeque<QueuedEnrollment>,
     in_flight: Option<InFlight>,
 }
 
 #[derive(Clone)]
 struct QueuedEnrollment {
-    request: SubmitEnrollmentRequest,
     owner: [u8; 32],
-    /// Computed once at submit from the verified write.
+    intent: Address,
+    payer: Address,
     entry: TrackingEntry,
     attempts: u8,
 }
@@ -180,7 +167,6 @@ impl EnrollmentApplierParts {
             .rings()
             .await?;
         Ok(EnrollmentApplier {
-            vault_programs: HashSet::new(),
             chain: self.chain,
             payer: self.payer,
             named: self.rings,
@@ -202,14 +188,8 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl EnrollmentBudget {
-    /// The payer's signature and one precompile signature per write.
-    fn batch_fee(writes: usize) -> u64 {
-        signature_fees(writes.saturating_add(1))
-    }
-
-    /// The writer's and the vault manager's signatures.
-    fn vault_fee() -> u64 {
-        signature_fees(2)
+    fn batch_fee() -> u64 {
+        signature_fees(1)
     }
 
     fn holds(&self, ring: Address, fee: u64) -> bool {
@@ -329,20 +309,19 @@ impl EnrollmentApplier {
         self.complete_registration(ring).await
     }
 
-    /// Queues the write once every check storage runs on it passes.
     pub async fn submit(
         &self,
         request: SubmitEnrollmentRequest,
     ) -> Result<SubmitEnrollmentResponse, WriterError> {
         let ring = request.ring.0;
+        let owner = request.owner.0;
         let named = self.named.contains(&ring);
         if !named && !self.registered().contains(&ring) {
             return Err(EnrollmentRefusal::NotServed.into());
         }
-        if !self.budget.holds(ring, EnrollmentBudget::batch_fee(1)) {
+        if !self.budget.holds(ring, EnrollmentBudget::batch_fee()) {
             return Err(EnrollmentRefusal::Budget.into());
         }
-        // 1. The registry the ring pins, its ring id and auditor key bind every proof.
         let tracking = ring_tracking(self.chain.as_ref(), ring)
             .await?
             .ok_or(EnrollmentRefusal::RingMissing)?;
@@ -350,40 +329,48 @@ impl EnrollmentApplier {
             self.unregister(ring).await;
             return Err(EnrollmentRefusal::RingMissing.into());
         }
-        // 2. The write parses exactly, passes the field checks and carries its owner's signature.
-        let write = request
-            .verify(&tracking.registry)
-            .map_err(|_| EnrollmentRefusal::InvalidWrite)?;
-        // 3. A first enrollment's proof verifies here, a failure at apply would refuse the whole batch.
-        if let EnrollmentChange::Enroll { ix, proof } = write.change {
-            RegisterKeyCheck {
-                ring_id: &tracking.account.ring_id,
-                auditor_pubkey: &tracking.account.auditor_pubkey,
-                owner: write.owner,
-                ix,
-                proof,
-            }
-            .verify()
-            .map_err(|_| EnrollmentRefusal::RegisterKeyProof)?;
-        }
-        let owner = write.owner.to_bytes();
-        let entry = write.entry().map_err(|_| EnrollmentRefusal::InvalidWrite)?;
+        let (intent_pda, _) = EnrollmentIntent::find_address(&tracking.registry, &owner);
+        let (intent, entry) = load_intent(self.chain.as_ref(), intent_pda, owner)
+            .await?
+            .ok_or(EnrollmentRefusal::InvalidIntent)?;
+        let owner_bytes = owner.to_bytes();
         let state = self.ring_state(ring);
         let mut state = state.lock().await;
+        if let Some(existing) = state
+            .queued
+            .iter_mut()
+            .find(|queued| queued.owner == owner_bytes)
+        {
+            if existing.intent != intent_pda
+                || existing.payer != intent.payer
+                || existing.entry != entry
+            {
+                existing.intent = intent_pda;
+                existing.payer = intent.payer;
+                existing.entry = entry;
+                existing.attempts = 0;
+            }
+            return Ok(SubmitEnrollmentResponse {});
+        }
+        if state.in_flight.as_ref().is_some_and(|in_flight| {
+            in_flight.writes.iter().any(|queued| {
+                queued.intent == intent_pda && queued.payer == intent.payer && queued.entry == entry
+            })
+        }) {
+            return Ok(SubmitEnrollmentResponse {});
+        }
         let queued_count = state.queued.len()
             + state
                 .in_flight
                 .as_ref()
                 .map_or(0, |in_flight| in_flight.writes.len());
-        if state.queued.iter().any(|queued| queued.request == request) {
-            return Ok(SubmitEnrollmentResponse {});
-        }
         if queued_count >= MAX_QUEUED_ENROLLMENTS {
             return Err(EnrollmentRefusal::Full.into());
         }
         state.queued.push_back(QueuedEnrollment {
-            request,
-            owner,
+            owner: owner_bytes,
+            intent: intent_pda,
+            payer: intent.payer,
             entry,
             attempts: 0,
         });
@@ -413,10 +400,6 @@ impl EnrollmentApplier {
         for ring in self.served() {
             self.apply_logged(ring).await;
         }
-    }
-
-    fn is_served(&self, ring: Address) -> bool {
-        self.named.contains(&ring) || self.registered().contains(&ring)
     }
 
     fn served(&self) -> Vec<Address> {
@@ -521,10 +504,14 @@ impl<'a> RingPass<'a> {
             return Ok(WriterRole::Held);
         }
         let batch = self.reserved(writes)?;
-        let requests: Vec<_> = batch
+        let intents: Vec<PendingEnrollmentIntent> = batch
             .writes
             .iter()
-            .map(|write| write.request.clone())
+            .map(|write| PendingEnrollmentIntent {
+                intent: write.intent,
+                payer: write.payer,
+                entry: write.entry,
+            })
             .collect();
         // 3. Proving takes long, a batch landed meanwhile moves the root and leaves the proof unsent.
         let proven = self
@@ -533,7 +520,7 @@ impl<'a> RingPass<'a> {
                 ring: self.ring,
                 writer: self.payer.address(),
                 tracking_registry: tracking.registry,
-                writes: &requests,
+                intents: &intents,
             })
             .await;
         let proven = match proven {
@@ -558,23 +545,17 @@ impl<'a> RingPass<'a> {
         Ok(WriterRole::Held)
     }
 
-    /// The longest prefix the budget pays for, the writes past it stay queued with no attempt.
     fn reserved(
         &mut self,
-        mut writes: Vec<QueuedEnrollment>,
+        writes: Vec<QueuedEnrollment>,
     ) -> Result<ReservedBatch<'a>, WriterError> {
-        let budget = self.budget;
-        let ring = self.ring.program_id();
-        let paid = (1..=writes.len()).rev().find_map(|count| {
-            let fee = budget.reserve(ring, EnrollmentBudget::batch_fee(count))?;
-            Some((count, fee))
-        });
-        let Some((count, fee)) = paid else {
+        let Some(fee) = self
+            .budget
+            .reserve(self.ring.program_id(), EnrollmentBudget::batch_fee())
+        else {
             self.restore(writes);
             return Err(EnrollmentRefusal::Budget.into());
         };
-        let unpaid = writes.split_off(count);
-        self.restore(unpaid);
         Ok(ReservedBatch { writes, fee })
     }
 
@@ -604,7 +585,7 @@ impl<'a> RingPass<'a> {
         let latest = self.chain.submit().latest_blockhash().await?;
         let message = compile_message(
             &self.payer.address(),
-            &proven.instructions,
+            std::slice::from_ref(&proven.instruction),
             latest.blockhash,
             ComputeBudgetConfig::new(compute_unit_limit(InstructionTag::EnrollBatch)),
         )?;
@@ -631,21 +612,34 @@ impl<'a> RingPass<'a> {
             .into_iter()
             .map(|(owner, leaf)| (owner, leaf.record.viewing_hash))
             .collect();
+        let mut seen_intents = HashSet::with_capacity(ENROLLMENT_BATCH);
         let mut batch = Vec::with_capacity(ENROLLMENT_BATCH);
         while batch.len() < ENROLLMENT_BATCH {
             let Some(write) = self.state.queued.pop_front() else {
                 break;
             };
+            let owner = Address::new_from_array(write.owner);
+            let live = match load_intent(self.chain, write.intent, owner).await {
+                Ok(live) => live,
+                Err(error) => {
+                    batch.push(write);
+                    self.restore(batch);
+                    return Err(error);
+                }
+            };
+            let matches = live
+                .is_some_and(|(intent, entry)| intent.payer == write.payer && entry == write.entry);
+            if !matches || !seen_intents.insert(write.intent) {
+                warn!("enrollment writer dropped a cancelled or replaced intent of {owner}");
+                continue;
+            }
             let applies = if write.entry.proven {
                 !current.contains_key(&write.owner)
             } else {
                 current.get(&write.owner) == Some(&write.entry.prior_viewing_hash)
             };
             if !applies {
-                warn!(
-                    "enrollment writer dropped a stale or repeated write of {}",
-                    Address::new_from_array(write.owner)
-                );
+                warn!("enrollment writer dropped a stale or repeated write of {owner}");
                 continue;
             }
             current.insert(write.owner, write.entry.viewing_hash);
@@ -672,6 +666,26 @@ impl<'a> RingPass<'a> {
     }
 }
 
+async fn load_intent(
+    chain: &dyn StorageChain,
+    intent_pda: Address,
+    owner: Address,
+) -> Result<Option<(EnrollmentIntent, TrackingEntry)>, WriterError> {
+    let Some(account) = chain.account(intent_pda).await? else {
+        return Ok(None);
+    };
+    let Some(intent) = EnrollmentIntent::decode(&account.owner, &account.data) else {
+        return Ok(None);
+    };
+    if intent.owner != owner {
+        return Ok(None);
+    }
+    let Ok(entry) = intent.tracking_entry() else {
+        return Ok(None);
+    };
+    Ok(Some((intent, entry)))
+}
+
 async fn ring_tracking(
     chain: &dyn StorageChain,
     ring: Address,
@@ -690,9 +704,6 @@ async fn ring_tracking(
         account,
     }))
 }
-
-#[path = "vault_enrollment.rs"]
-mod vault;
 
 #[cfg(test)]
 #[path = "enrollment_applier_tests.rs"]

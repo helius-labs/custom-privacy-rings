@@ -341,6 +341,29 @@ fn set_delegate_runs_under_the_admin_and_the_delegate() {
 }
 
 #[test]
+fn revoke_delegate_runs_under_the_admin_alone() {
+    let instruction = zolana_ring_client::RevokeDelegate {
+        ring: ring(),
+        authority: authority(),
+    }
+    .instruction();
+    assert_eq!(
+        instruction.accounts,
+        vec![
+            AccountMeta::new_readonly(authority(), true),
+            AccountMeta::new(ring().policy_pda(), false),
+        ]
+    );
+    assert_eq!(instruction.data, [tag::REVOKE_DELEGATE]);
+    assert_eq!(
+        zolana_ring_client::compute_unit_limit(
+            custom_ring_interface::InstructionTag::RevokeDelegate
+        ),
+        zolana_ring_client::compute_unit_limit(custom_ring_interface::InstructionTag::SetDelegate)
+    );
+}
+
+#[test]
 fn a_policy_source_names_a_curator_registry_only_when_shared() {
     let curator = Address::new_from_array([35; 32]);
     for (owner, source, curators) in [

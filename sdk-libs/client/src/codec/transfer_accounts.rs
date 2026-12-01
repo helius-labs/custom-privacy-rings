@@ -213,7 +213,7 @@ impl PolicySources for RingPolicy {
     }
 
     fn source_map(&self) -> Result<SourceMap, CustomRingError> {
-        source_map_of(&self.sources, self.ring_list_tag)
+        source_map_of(&self.sources)
     }
 
     fn rule_table(&self) -> Result<RuleTable, CustomRingError> {

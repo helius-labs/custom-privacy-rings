@@ -25,7 +25,7 @@ struct ValidCase {
     uri: String,
     recipient: String,
     ring_program_id: String,
-    list_salt: String,
+    list_salt: Option<String>,
     amount: Option<String>,
     mint: Option<String>,
     label: Option<String>,
@@ -59,7 +59,6 @@ fn fixture_address() -> RingAddress {
             ..wallet
         },
         ring_program_id: RING,
-        list_salt: LIST_SALT,
     }
 }
 
@@ -73,7 +72,7 @@ fn valid_case(name: &str, request: &RingPaymentRequest) -> ValidCase {
         uri: request.to_string(),
         recipient: hex::encode(request.address.recipient.to_bytes()),
         ring_program_id: request.address.ring_program_id.to_string(),
-        list_salt: hex::encode(request.address.list_salt),
+        list_salt: request.list_salt.map(hex::encode),
         amount: request.amount.map(|amount| amount.to_string()),
         mint: request.mint.map(|mint| mint.to_string()),
         label: request.label.clone(),
@@ -117,11 +116,16 @@ fn compute() -> RingAddressVectors {
         tag: Some(slot_tag([0x5a; 32])),
         ..bare.clone()
     };
+    let salted = RingPaymentRequest {
+        list_salt: Some(LIST_SALT),
+        ..bare.clone()
+    };
     let valid = vec![
         valid_case("bare", &bare),
         valid_case("amount_mint_label", &full),
         valid_case("label_only", &labelled),
         valid_case("request_tag", &tagged),
+        valid_case("request_list_salt", &salted),
     ];
 
     let address = &bare.address;
@@ -133,11 +137,7 @@ fn compute() -> RingAddressVectors {
     *bad_checksum.last_mut().unwrap() ^= 1;
     let mut bad_viewing_key = payload.clone();
     bad_viewing_key[34 + 32] = 5;
-    let salt_at = payload.len() - 4 - 32;
-    let mut zero_salt = payload.clone();
-    zero_salt[salt_at..salt_at + 32].fill(0);
-    let mut non_canonical_salt = payload.clone();
-    non_canonical_salt[salt_at..salt_at + 32].fill(0xff);
+    let salt_b58 = bs58::encode(LIST_SALT).into_string();
     let rejected = vec![
         ("missing_scheme", base58.clone()),
         ("non_base58", format!("zolana:0{}", &base58[1..])),
@@ -145,10 +145,27 @@ fn compute() -> RingAddressVectors {
         ("long_payload", uri(&[payload.as_slice(), &[0]].concat())),
         ("bad_checksum", uri(&bad_checksum)),
         ("bad_viewing_key", uri(&with_checksum(bad_viewing_key))),
-        ("zero_salt_on_keyed_address", uri(&with_checksum(zero_salt))),
         (
-            "non_canonical_salt",
-            uri(&with_checksum(non_canonical_salt)),
+            "zero_list_salt",
+            format!("{bare}?list_salt={}", bs58::encode([0u8; 32]).into_string()),
+        ),
+        (
+            "non_canonical_list_salt",
+            format!(
+                "{bare}?list_salt={}",
+                bs58::encode([0xff; 32]).into_string()
+            ),
+        ),
+        (
+            "short_list_salt",
+            format!(
+                "{bare}?list_salt={}",
+                bs58::encode([0x07; 31]).into_string()
+            ),
+        ),
+        (
+            "duplicate_list_salt",
+            format!("{bare}?list_salt={salt_b58}&list_salt={salt_b58}"),
         ),
         ("hex_tag", format!("zolana:{base58}?tag={tag}")),
         (
@@ -191,7 +208,7 @@ fn shared_vectors_match() {
             request.address.ring_program_id.to_string(),
             case.ring_program_id
         );
-        assert_eq!(hex::encode(request.address.list_salt), case.list_salt);
+        assert_eq!(request.list_salt.map(hex::encode), case.list_salt);
         assert_eq!(
             request.address,
             RingAddress::from_base58(&request.address.to_base58()).unwrap()
@@ -204,8 +221,10 @@ fn shared_vectors_match() {
         ("long_payload", "InvalidRingAddressLength"),
         ("bad_checksum", "InvalidRingAddressChecksum"),
         ("bad_viewing_key", "InvalidPublicKey"),
-        ("zero_salt_on_keyed_address", "InvalidRingAddressListSalt"),
-        ("non_canonical_salt", "InvalidRingAddressListSalt"),
+        ("zero_list_salt", "InvalidRingAddressListSalt"),
+        ("non_canonical_list_salt", "InvalidRingAddressListSalt"),
+        ("short_list_salt", "InvalidRingAddressListSalt"),
+        ("duplicate_list_salt", "DuplicateRingPaymentKey"),
         ("hex_tag", "InvalidRingPaymentTag"),
         ("short_tag", "InvalidRingPaymentTag"),
         ("deposit_tag_key", "UnknownRingPaymentKey"),
@@ -222,26 +241,27 @@ fn shared_vectors_match() {
     }
 }
 
-/// An unenrolled PDA is paid under the zero key, whose list position reads salt zero.
 #[test]
-fn a_zero_key_address_carries_salt_zero_and_nothing_else() {
+fn a_zero_key_address_accepts_no_list_salt_on_payment_requests() {
     let mut recipient = fixture_address().recipient;
     recipient.nullifier_pubkey = ZERO_NULLIFIER_PUBKEY;
     let zero_key = RingAddress {
         recipient,
         ring_program_id: RING,
-        list_salt: [0; 32],
     };
     assert_eq!(
         RingAddress::from_base58(&zero_key.to_base58()).unwrap(),
         zero_key
     );
-    let salted = RingAddress {
-        list_salt: LIST_SALT,
-        ..zero_key
+    let salted = RingPaymentRequest {
+        list_salt: Some(LIST_SALT),
+        ..RingPaymentRequest::new(zero_key)
     };
     assert_eq!(
-        RingAddress::from_base58(&salted.to_base58()).unwrap_err(),
+        salted
+            .to_string()
+            .parse::<RingPaymentRequest>()
+            .unwrap_err(),
         RingKeyError::InvalidRingAddressListSalt
     );
 }
@@ -253,6 +273,7 @@ fn request_round_trips_every_field() {
         mint: Some(Address::new_from_array([0x44; 32])),
         label: Some("a=b&c?d/é".into()),
         tag: Some(slot_tag([0x5a; 32])),
+        list_salt: Some(LIST_SALT),
         ..fixture_request()
     };
     assert_eq!(

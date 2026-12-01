@@ -1482,6 +1482,7 @@ fn binding<'a>(
         auditor_pubkey: &config.auditor_pubkey,
         sender: &fixture.fields[61],
         delegate_asset: &[0; 32],
+        has_delegate: config.delegate().is_some(),
         signers: SignerSet::default(),
         party_identities: &[[0; 32]; ANONYMOUS_PARTIES],
         roots,

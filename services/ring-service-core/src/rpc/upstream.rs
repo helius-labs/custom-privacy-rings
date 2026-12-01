@@ -303,11 +303,6 @@ impl RingConfiguration {
     pub fn delegate(&self) -> Option<Address> {
         self.policy.delegate().copied()
     }
-
-    /// Zero commits no ring salt.
-    pub const fn ring_list_tag(&self) -> &[u8; 32] {
-        &self.policy.ring_list_tag
-    }
 }
 
 #[must_use]

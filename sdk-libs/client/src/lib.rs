@@ -74,8 +74,6 @@ mod merge_data;
 mod merge_ledger;
 #[path = "codec/origin/mod.rs"]
 mod origin;
-#[path = "codec/owner_signature.rs"]
-mod owner_signature;
 #[cfg(feature = "operations")]
 #[path = "transfer/pipeline/mod.rs"]
 mod pipeline;
@@ -145,9 +143,6 @@ mod transfer_accounts;
 #[path = "state/pool_trees.rs"]
 mod trees;
 mod types;
-#[cfg(feature = "operations")]
-#[path = "enrollment/vault.rs"]
-mod vault_enrollment;
 #[path = "state/viewing_history.rs"]
 mod viewing_history;
 #[path = "enrollment/viewing_rotation.rs"]
@@ -178,12 +173,10 @@ pub use crate::key_catalog::{
 pub use crate::merge_data::{CustomRingMergeIxData, SealedMergeRecord};
 #[cfg(feature = "solana-rpc")]
 pub use crate::origin::{ConfirmedRingOrigins, FinalizedRpcOrigin, ORIGIN_TRANSACTION_CONFIG};
-pub use crate::owner_signature::{OwnerSignature, SignatureInstruction};
-pub use crate::storage_accounts::{OwnerGrantHost, StorageRegistryAddress, TrackingRegistryHost};
-pub use crate::storage_data::{
-    AuthorityWriteEntry, EnrollmentRequestEncode, ListWriteData, StorageEventDecode,
-    StorageUpdateCodec,
+pub use crate::storage_accounts::{
+    EnrollmentIntentHost, OwnerGrantHost, StorageRegistryAddress, TrackingRegistryHost,
 };
+pub use crate::storage_data::{AuthorityWriteEntry, ListWriteData, StorageUpdateCodec};
 pub use crate::transfer_accounts::{
     located_layout, AnonymousExitDestination, AnonymousExitRefusal, ApprovalEncode, CoSignerPairs,
     KnownPrefix, ListRegistry, PolicySources, WithdrawalLeg,
@@ -259,8 +252,8 @@ pub use crate::{
         MergeGroup, SetupEffect, SpentInput, TransactionFit,
     },
     admin::{
-        ClearCoSigner, InitialPolicy, Initialize, PolicyTable, PolicyUpdate, SetCoSigner,
-        SetDelegate, SourceOwner, UpdateAuthority, UpdatePolicy,
+        ClearCoSigner, InitialPolicy, Initialize, PolicyTable, PolicyUpdate, RevokeDelegate,
+        SetCoSigner, SetDelegate, SourceOwner, UpdateAuthority, UpdatePolicy,
     },
     client::{RingClient, RingIndexerBackend, RingProver},
     delegate_source::{
@@ -273,7 +266,8 @@ pub use crate::{
         RingDepositReceipt, MAX_DEPOSIT_RECIPIENTS,
     },
     enrollment::{
-        Enroll, EnrolledLeaf, EnrollmentRead, EnrollmentService, OwnedChange, OwnerEnrollment,
+        CancelEnrollmentIntent, Enroll, EnrolledLeaf, EnrollmentRead, EnrollmentService,
+        OwnedChange, OwnerEnrollment,
     },
     merge::{
         CustomRingMerge, CustomRingMergeInstruction, FittedMerge, MergeProofInput, MergeRelay,
@@ -286,8 +280,8 @@ pub use crate::{
         CustomRingTransfer, CustomRingTransferInput, DelegateCandidates, DelegateFunding,
         DelegateMint, DelegateMintAccount, DelegateMove, DelegateOutput, DelegatePayment,
         DelegateSource, DelegateTransfer, DelegateTransferInput, DelegateWithdrawal, Delegated,
-        EntrySpend, Owner, OwnerExposure, ProgramCommitment, ProgramPlan, ProvenRingTransfer,
-        PublicOwnerTransfer, PublicOwners, Rail, RailKind, ReadCache, Relayed,
+        EntrySpend, ListSaltResolver, Owner, OwnerExposure, ProgramCommitment, ProgramPlan,
+        ProvenRingTransfer, PublicOwnerTransfer, PublicOwners, Rail, RailKind, ReadCache, Relayed,
         RelayedTransferInput, RingPayment, RingSender, RingTransfer, TransferKey, UnsignedRelay,
         UtxoData, VouchSigner,
     },
@@ -311,8 +305,9 @@ pub use crate::{
     select::{select_merge_where, select_spend_where},
     signature_history::SignatureHistory,
     storage::{
-        EnrollBatch, InitializeStorage, PrivateStorageWrite, ProvenEnrollBatch, ProvenPrivateWrite,
-        RecordsCreation, SaltedOwnerWrite, StorageApplyProof, UpdateStorage,
+        EnrollBatch, InitializeStorage, PendingEnrollmentIntent, PrivateStorageWrite,
+        ProvenEnrollBatch, ProvenPrivateWrite, RecordsCreation, SaltedOwnerWrite,
+        StorageApplyProof, UpdateStorage,
     },
     submission::{
         live_registry, LocalSigners, RingOperation, RingSubmission, SettledSubmission,
@@ -321,8 +316,6 @@ pub use crate::{
     trees::{tree_id, written_tree_fees},
     wallet_payment::{AnonymousRingTransfers, OwnerRingTransfers, RingProving},
 };
-#[cfg(feature = "operations")]
-pub use vault_enrollment::{EnrollVault, VaultEnrollmentMessage};
 
 /// The answer to a one-item request, a holder that answers more or less is refused.
 pub fn exactly_one<T>(answers: Vec<T>) -> Result<T, spr_transaction::TransactionError> {

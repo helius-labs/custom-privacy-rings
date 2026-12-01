@@ -69,7 +69,15 @@ async fn a_rotation_names_the_new_key_and_a_current_leaf_needs_none() {
         }
     );
     assert_eq!(prepared.tracking_registry, TRACKING);
-    assert!(prepared.sign(&identity).unwrap().verify(&TRACKING).is_ok());
+    let intent = prepared.submit_intent_instruction(identity.pubkey());
+    assert_eq!(
+        custom_ring_interface::storage_instruction::SubmitEnrollmentIntentRequest::parse_instruction(
+            &intent.data
+        ),
+        Ok(prepared.request())
+    );
+    assert_eq!(prepared.notify_request().ring.0, ring().program_id());
+    assert_eq!(prepared.notify_request().owner.0, identity.pubkey());
 }
 
 #[tokio::test]

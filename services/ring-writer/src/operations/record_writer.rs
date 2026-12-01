@@ -28,7 +28,6 @@ use sea_orm::DbErr;
 use solana_address::Address;
 use spr_client::{compile_message, ComputeBudgetConfig};
 use spr_indexer_api::Hash;
-use zeroize::Zeroizing;
 use zolana_operator_custody::{signed_transaction, SigningIdentity};
 use zolana_ring_client::{
     rpc::{
@@ -77,8 +76,6 @@ pub trait PrivateWrites: Send + Sync {
         ring: Address,
         written_key: [u8; 32],
     ) -> Result<Option<SaltedOwner>, Box<dyn CarriedFault>>;
-
-    async fn ring_salt(&self, ring: Address) -> Result<[u8; 32], Box<dyn CarriedFault>>;
 
     async fn prove(&self, write: PrivateStorageWrite<'_>) -> Result<ProvenPrivateWrite, RingError>;
 }
@@ -180,17 +177,11 @@ impl RecordWriter {
     /// A resubmitted update returns the id it was queued under.
     pub async fn submit(
         &self,
-        mut request: SubmitRecordUpdateRequest,
+        request: SubmitRecordUpdateRequest,
     ) -> Result<SubmitRecordUpdateResponse, WriterError> {
         let id = verify_submit_request(&request, &self.genesis_hash)?;
-        dedup_owners(&mut request.unregistered_owners);
-        let unregistered_owners: Vec<Address> = request
-            .unregistered_owners
-            .iter()
-            .map(|owner| owner.0)
-            .collect();
         let queue = self.queue();
-        if unregistered_owners.is_empty() && queue.contains(&id.0 .0).await? {
+        if queue.contains(&id.0 .0).await? {
             return Ok(SubmitRecordUpdateResponse { update_id: id });
         }
         let ring = request.update.ring.0;
@@ -218,17 +209,10 @@ impl RecordWriter {
             },
         }
         .check()?;
-        self.check_unregistered_owners(ring, &unregistered_owners, &update, &policy)
-            .await?;
         let records = StorageTip::newest(policy.records, &registry);
         self.check_limited_assets(&update, &records).await?;
         let _queueing = self.submits.lock().await;
         if queue.contains(&update.id.0 .0).await? {
-            if !unregistered_owners.is_empty() {
-                queue
-                    .merge_unregistered(&update.id.0 .0, &unregistered_owners)
-                    .await?;
-            }
             return Ok(SubmitRecordUpdateResponse {
                 update_id: update.id,
             });
@@ -437,16 +421,11 @@ impl RecordWriter {
             .first()
             .map(|update| update.ring)
             .ok_or(DbErr::Custom("a planned batch holds no update".to_owned()))?;
-        let unregistered: Vec<_> = batch
-            .iter()
-            .flat_map(|update| update.unregistered.iter().copied())
-            .collect();
         let proof = BatchWrites {
             ring,
             inputs: &checked.inputs,
             registry: &state,
             entries: &entries,
-            unregistered: &unregistered,
         }
         .prove(self)
         .await?;
@@ -556,36 +535,6 @@ impl RecordWriter {
         Ok(self.queue().settle(batch.id, outcome).await?)
     }
 
-    /// Unsigned hint, admitted only on a key match under the committed ring salt.
-    async fn check_unregistered_owners(
-        &self,
-        ring: Address,
-        owners: &[Address],
-        update: &CheckedUpdate,
-        policy: &RingPolicy,
-    ) -> Result<(), WriterError> {
-        if owners.is_empty() {
-            return Ok(());
-        }
-        let source = self
-            .private_writes
-            .get()
-            .ok_or(RecordUpdateRefusal::Disabled)?;
-        let salt = Zeroizing::new(source.ring_salt(ring).await?);
-        RecordUpdateRefusal::unless_committed(&salt, &policy.ring_list_tag)?;
-        let ring_salted = RingSalted { owners, salt };
-        let matched = owners.iter().all(|owner| {
-            ring_salted
-                .key(owner)
-                .is_ok_and(|key| update.entries.iter().any(|entry| entry.member == key))
-        });
-        if matched {
-            Ok(())
-        } else {
-            Err(RecordUpdateRefusal::UnregisteredOwnerUnmatched.into())
-        }
-    }
-
     async fn check_limited_assets(
         &self,
         update: &CheckedUpdate,
@@ -643,7 +592,6 @@ struct BatchWrites<'a> {
     inputs: &'a ApplyProofInputs,
     registry: &'a StorageRegistry,
     entries: &'a [RecordWrite],
-    unregistered: &'a [Address],
 }
 
 impl BatchWrites<'_> {
@@ -653,7 +601,6 @@ impl BatchWrites<'_> {
             inputs,
             registry,
             entries,
-            unregistered,
         } = self;
         let storage = |error: RingError| WriterError::StorageUpdate(Box::new(error));
         // 1. Storage derives the private writes from the masks, the writer reads them the same way.
@@ -671,26 +618,15 @@ impl BatchWrites<'_> {
             .private_writes
             .get()
             .ok_or(RecordUpdateRefusal::Disabled)?;
-        // 2. Each salted key names its owner through an enrollment the auditor key opens, or an
-        //    owner the submit matched under the ring salt.
-        let ring_salted = if unregistered.is_empty() {
-            RingSalted::default()
-        } else {
-            RingSalted {
-                owners: unregistered,
-                salt: Zeroizing::new(source.ring_salt(ring).await?),
-            }
-        };
         let mut owners = Vec::new();
         for (write_index, entry) in (0u8..).zip(entries) {
             if private_writes & (1 << write_index) == 0 {
                 continue;
             }
-            let owner = match source.salted_owner(ring, entry.member).await? {
-                Some(owner) => Some(owner),
-                None => ring_salted.owner_of(&entry.member),
-            }
-            .ok_or_else(|| storage(RingError::WriteOwnerNotEnrolled { write_index }))?;
+            let owner = source
+                .salted_owner(ring, entry.member)
+                .await?
+                .ok_or_else(|| storage(RingError::WriteOwnerNotEnrolled { write_index }))?;
             owners.push(SaltedOwnerWrite {
                 write_index,
                 owner: owner.owner,
@@ -708,43 +644,6 @@ impl BatchWrites<'_> {
         let proven = source.prove(write).await.map_err(storage)?;
         Ok(BatchProof::Private(Box::new(proven)))
     }
-}
-
-#[derive(Default)]
-struct RingSalted<'a> {
-    owners: &'a [Address],
-    salt: Zeroizing<[u8; 32]>,
-}
-
-impl RingSalted<'_> {
-    fn owner_of(&self, written_key: &[u8; 32]) -> Option<SaltedOwner> {
-        self.owners
-            .iter()
-            .find(|owner| self.key(owner).is_ok_and(|key| key == *written_key))
-            .map(|owner| SaltedOwner {
-                owner: *owner,
-                list_salt: *self.salt,
-            })
-    }
-
-    fn key(&self, owner: &Address) -> Result<[u8; 32], zolana_ring_policy::MemberError> {
-        let key = zolana_ring_policy::Member::ring_salted(
-            &zolana_ring_policy::Member::owner_tag(owner.as_array())?,
-            &self.salt,
-        )?;
-        Ok(*key.as_bytes())
-    }
-}
-
-fn dedup_owners(owners: &mut Vec<spr_indexer_api::SerializablePubkey>) {
-    let mut seen = Vec::with_capacity(owners.len());
-    owners.retain(|owner| {
-        if seen.contains(&owner.0) {
-            return false;
-        }
-        seen.push(owner.0);
-        true
-    });
 }
 
 impl BatchProof {

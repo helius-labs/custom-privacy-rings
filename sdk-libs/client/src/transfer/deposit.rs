@@ -347,8 +347,8 @@ impl<'a> RingDepositBatch<'a> {
             .outputs
             .iter()
             .map(|output| {
-                let (recipient, list_salt) = output.recipient.address(self.ring, anonymous)?;
-                Ok((output, recipient, list_salt.or(output.list_salt)))
+                let recipient = output.recipient.address(self.ring, anonymous)?;
+                Ok((output, recipient))
             })
             .collect::<Result<Vec<_>, RingError>>()?;
         let mut deposit_legs = Vec::with_capacity(legs.len());
@@ -360,7 +360,7 @@ impl<'a> RingDepositBatch<'a> {
             });
         }
         let mut utxo_terms = Vec::with_capacity(outputs.len());
-        for (output, recipient, list_salt) in outputs {
+        for (output, recipient) in outputs {
             let mint = deposit_legs
                 .iter()
                 .find(|leg| leg.asset == output.asset)
@@ -370,7 +370,7 @@ impl<'a> RingDepositBatch<'a> {
                 recipient,
                 mint,
                 amount: output.amount,
-                list_salt,
+                list_salt: output.list_salt,
                 request_tag: output.recipient.request_tag(),
             });
         }
@@ -421,15 +421,10 @@ impl<'a> RingDepositBatch<'a> {
 }
 
 impl DepositRecipient<'_> {
-    /// The recipient and the list salt its ring address carries.
-    fn address(
-        &self,
-        ring: CustomRing,
-        anonymous: bool,
-    ) -> Result<(ShieldedAddress, Option<[u8; 32]>), RingError> {
+    fn address(&self, ring: CustomRing, anonymous: bool) -> Result<ShieldedAddress, RingError> {
         match (*self, anonymous) {
-            (Self::Confidential(address), false) => Ok((address, None)),
-            (Self::Anonymous { keys }, true) => Ok((keys.address()?, None)),
+            (Self::Confidential(address), false) => Ok(address),
+            (Self::Anonymous { keys }, true) => Ok(keys.address()?),
             (Self::AnonymousPayment { to, .. }, true) => {
                 if to.ring_program_id != ring.program_id() {
                     return Err(RingError::ForeignRingAddress {
@@ -437,7 +432,7 @@ impl DepositRecipient<'_> {
                         ring: ring.program_id(),
                     });
                 }
-                Ok((to.recipient, Some(to.list_salt)))
+                Ok(to.recipient)
             }
             (Self::Confidential(_), true) => Err(RingError::AnonymousDepositUntagged),
             (Self::Anonymous { .. } | Self::AnonymousPayment { .. }, false) => {
@@ -607,20 +602,18 @@ impl PreparedRingDeposit {
         if let Some(lamports) = self.priority_fee {
             transfer = transfer.with_priority_fee(lamports);
         }
-        if terms.mode == RingMode::Confidential {
-            for utxo in &terms.outputs {
-                if let Some(salt) = utxo.list_salt {
-                    transfer = transfer.with_list_salt(utxo.member()?, salt);
-                }
+        for utxo in &terms.outputs {
+            if let Some(salt) = utxo.list_salt {
+                transfer = transfer.with_list_salt(utxo.member()?, salt);
             }
+        }
+        if terms.mode == RingMode::Confidential {
             return Ok(DepositTransfer::Confidential(transfer));
         }
-        // An anonymous payment carries its salt in its ring address.
         let payments = terms.outputs.iter().map(|utxo| AnonymousPayment {
             to: RingAddress {
                 recipient: utxo.recipient,
                 ring_program_id: ring,
-                list_salt: utxo.list_salt.unwrap_or_default(),
             },
             asset: utxo.mint,
             amount: utxo.amount,

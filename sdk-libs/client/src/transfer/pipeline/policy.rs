@@ -12,8 +12,8 @@ use spr_hasher::primitives::right_align;
 use spr_interface::{N_PUBLIC_SLOTS, ZERO_NULLIFIER_PUBKEY};
 use spr_transaction::instructions::transact::{SppProofInputs, SppProofOutputUtxo};
 use zolana_ring_policy::{
-    ApprovalInputs, EncodedRuleTable, Member, MintPolicy, OutputSubjects, OwnerDebit,
-    PaymentSubjects, PublicGross, RecordLists, SourceMap,
+    ApprovalInputs, EncodedRuleTable, InputAsset, InputAssets, Member, MintPolicy, OutputSubjects,
+    OwnerDebit, PaymentSubjects, PublicGross, RecordLists, SourceMap,
 };
 use zolana_ring_transaction::ClassifiedInput;
 
@@ -21,9 +21,8 @@ use super::{
     anonymous::SplTokenAccount,
     audit::is_default_ring,
     plan::{PlannedTransfer, TransferPlanner},
-    pool_subjects::{
-        pool_at_width, KnownSalts, OwnerQuery, PoolSubjects, RecordPlan, SaltedKey, SourceGates,
-    },
+    pool_subjects::{pool_at_width, KnownSalts, OwnerQuery, PoolSubjects, RecordPlan, SourceGates},
+    ListSaltResolver,
 };
 use crate::{
     limits::Outflows,
@@ -33,6 +32,7 @@ use crate::{
         OwnerEntry, PolicyParams, PolicyTable, PolicyWithdrawalRequest, PoolEntry, RecordPools,
         TrackingParams,
     },
+    rpc::SubjectListSalt,
     submission::BoundRoot,
     AsyncRingIndexer, CustomRingConfig, KeyWidths, PinnedPolicy, RingError, WithdrawalLeg,
 };
@@ -64,8 +64,6 @@ pub(super) struct PolicyInputs {
     curator_pool: Option<RecordPoolRead>,
     sender_entries: Vec<OwnerEntry>,
     voucher_entry: OwnerEntry,
-    /// `None` unless a salted list reads under a ring salt the policy commits.
-    ring_salt: Option<[u8; 32]>,
     owner_entries: Vec<OwnerEntry>,
     asset_entries: Vec<PoolEntry>,
     /// One per input slot of the key, past every payment in the request.
@@ -81,7 +79,8 @@ pub(super) struct PolicyRead<'a> {
     pub config: &'a CustomRingConfig,
     pub inputs: &'a SppProofInputs,
     pub public: &'a PublicSlots,
-    pub salts: &'a KnownSalts,
+    pub salts: KnownSalts,
+    pub salt_resolver: Option<&'a dyn ListSaltResolver>,
     pub planner: TransferPlanner<'a>,
     /// The plan a relayed owner sealed under, `None` on a frame sealed after its read.
     pub sealed: Option<PlannedTransfer>,
@@ -115,7 +114,7 @@ impl PlannedEntries {
 
 impl PolicyRead<'_> {
     pub async fn read<R: AsyncRpc + AsyncRingIndexer + ?Sized>(
-        self,
+        mut self,
         client: &R,
     ) -> Result<PolicyInputs, RingError> {
         let policy = self.config.account();
@@ -154,10 +153,6 @@ impl PolicyRead<'_> {
             .iter()
             .map(|owner| tracked.index(*owner))
             .collect();
-        let ring_salt = match pinned.as_ref().filter(|_| gates.any_salted()) {
-            Some(pinned) => self.salts.ring_salt(pinned.sources.ring_list_tag())?,
-            None => None,
-        };
         // Every screened owner's row decides the key width.
         let rows_read = if gates.any_salted() {
             for owner in live_owners
@@ -178,6 +173,29 @@ impl PolicyRead<'_> {
         } else {
             None
         };
+        if let (Some(rows), Some(resolver)) = (&rows_read, self.salt_resolver) {
+            let mut queried = Vec::new();
+            for member in live_rows
+                .iter()
+                .copied()
+                .chain(live_owners.iter().flatten().copied())
+                .chain(withdrawals.iter().map(|w| w.owner))
+                .chain(self.voucher)
+            {
+                if queried.contains(&member) || self.salts.has_salt(&member) {
+                    continue;
+                }
+                queried.push(member);
+                if rows
+                    .record(&member)
+                    .is_some_and(|row| row.nullifier_pk != ZERO_NULLIFIER_PUBKEY)
+                {
+                    if let Some(list_salt) = resolver.list_salt(member).await? {
+                        self.salts.push(SubjectListSalt { member, list_salt });
+                    }
+                }
+            }
+        }
         let live_assets = self.output_assets()?;
         let input_assets = self.input_assets()?;
         let public_assets = self.public.asset_fields()?;
@@ -193,8 +211,7 @@ impl PolicyRead<'_> {
             public_assets: &public_assets,
             tracked: &tracked,
             rows_read: rows_read.as_ref(),
-            salts: self.salts,
-            ring_salt,
+            salts: &self.salts,
         }
         .plan(&mut plan)?;
         // A direct frame and a relayed one select the same key from the same read. A relayed seal
@@ -259,7 +276,6 @@ impl PolicyRead<'_> {
             curator_pool: None,
             sender_entries,
             voucher_entry,
-            ring_salt,
             owner_entries,
             asset_entries,
             input_asset_entries,
@@ -435,7 +451,6 @@ struct EntryPlan<'a> {
     /// `None` off a table reading a salted list.
     rows_read: Option<&'a TrackingPoolRead>,
     salts: &'a KnownSalts,
-    ring_salt: Option<[u8; 32]>,
 }
 
 impl EntryPlan<'_> {
@@ -456,15 +471,10 @@ impl EntryPlan<'_> {
                 ),
                 None => (0, None),
             };
-            let ring = self
-                .ring_salt
-                .map(|salt| SaltedKey::ring(&member, salt))
-                .transpose()?;
             plan.owner(OwnerQuery {
                 member,
                 tracking,
                 salted,
-                ring,
             })
         };
         let senders = self
@@ -656,22 +666,36 @@ impl ScreenedRecords<'_> {
                 .filter(|sender| **sender != [0; 32])
                 .map(|sender| covered(*sender))
                 .collect();
+            let has_delegate = policy.delegate().is_some();
             pinned.table.evaluate_senders(&pinned.sources, &senders)?;
             pinned.table.evaluate_payments(
                 &pinned.sources,
                 PaymentSubjects {
                     ring_inputs: &ring_inputs,
                     outputs: &transfer_subjects,
+                    has_delegate,
                 },
             )?;
-            let input_lists: Vec<RecordLists> = input_assets
+            let input_assets: Vec<InputAsset> = spend
+                .inputs
+                .input_utxos
                 .iter()
-                .flatten()
-                .map(|asset| lists(*asset))
+                .filter(|input| !input.is_compact())
+                .zip(input_assets)
+                .filter_map(|(input, asset)| {
+                    asset.map(|asset| InputAsset {
+                        ring: !is_default_ring(input),
+                        lists: lists(asset),
+                    })
+                })
                 .collect();
-            pinned
-                .table
-                .evaluate_input_assets(&pinned.sources, &input_lists)?;
+            pinned.table.evaluate_input_assets(
+                &pinned.sources,
+                InputAssets {
+                    inputs: &input_assets,
+                    has_delegate,
+                },
+            )?;
             inputs.rules = policy.rules;
             inputs.sources = pinned.sources;
             inputs.policy_hash = pinned.policy_hash;
@@ -792,7 +816,6 @@ impl PolicyInputs {
             },
             sender_entries: self.sender_entries.clone(),
             voucher_entry: self.voucher_entry.clone(),
-            ring_salt: self.ring_salt.unwrap_or_default(),
             owner_entries,
             asset_entries,
             public_asset_entries: self.public_asset_entries.clone(),
