@@ -54,13 +54,7 @@ import {
 import { RingInstructionTag } from "../../../src/operations/management/admin.js";
 import { CLEAR_RECORD_FORM } from "../../../src/protocol/codec/ring-disclosure-layout.js";
 import { vectorLayout } from "../../helpers/vector-records.js";
-import {
-  committedRingListKey,
-  privateListKey,
-  publicListKey,
-  ringListKey,
-} from "../../../src/protocol/membership/private-list.js";
-import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
+import { privateListKey, publicListKey } from "../../../src/protocol/membership/private-list.js";
 import { publicMember, type Member } from "../../../src/protocol/membership/policy.js";
 import { ringRail, ringRailOf } from "../../../src/protocol/transaction/transact.js";
 
@@ -259,6 +253,7 @@ describe("ring-statements.json", () => {
       layout: vectorLayout(vector.layout),
     },
     family: family(vector),
+    hasDelegate: (vector as Readonly<{ has_delegate?: boolean }>).has_delegate ?? false,
     approvalMask: vector.approval_mask,
     approvalTotals: ZERO_32,
     noSpend: vector.no_spend,
@@ -315,7 +310,7 @@ describe("ring-statements.json", () => {
     ).toThrow(expect.objectContaining({ code: "RING_INVALID_LENGTH" }));
   });
 
-  it("closes 44 elements and binds the recipient keys through the envelope digest", () => {
+  it("closes 45 elements and binds the recipient keys through the envelope digest", () => {
     const zero = (): Bytes32 => new Uint8Array(32) as Bytes32;
     const keys = new Uint8Array(64).fill(7);
     const statement: TransferStatement = {
@@ -330,6 +325,7 @@ describe("ring-statements.json", () => {
         layout: { entry: false, vouched: false, records: CLEAR_RECORD_FORM },
       },
       family: { kind: "confidential", inProof: false, delegate: false, sender: zero() },
+      hasDelegate: true,
       approvalMask: 0,
       approvalTotals: zero(),
       noSpend: false,
@@ -348,8 +344,9 @@ describe("ring-statements.json", () => {
       withdrawalHash: zero(),
     };
     const elements = transferStatementElements(statement);
-    expect(elements).toHaveLength(44);
-    expect(elements[43]).toEqual(field("2c".padStart(64, "0")));
+    expect(elements).toHaveLength(45);
+    expect(elements[13]).toEqual(field("01".padStart(64, "0")));
+    expect(elements[44]).toEqual(field("2d".padStart(64, "0")));
     expect(elements[7]).toEqual(
       envelopeDigest(statement.head.envelope, keys, statement.head.layout),
     );
@@ -359,6 +356,9 @@ describe("ring-statements.json", () => {
     expect(
       transferStatementHash({ ...statement, head: { ...statement.head, recipientKeys: changed } }),
     ).not.toEqual(transferStatementHash(statement));
+    expect(transferStatementHash({ ...statement, hasDelegate: false })).not.toEqual(
+      transferStatementHash(statement),
+    );
   });
 
   it("rebuilds the apply records and register key statements", () => {
@@ -472,14 +472,14 @@ describe("transfer key selection", () => {
     );
   });
 
-  it("holds forty distinct input assets and their owner subjects", () => {
+  it("holds thirty-two inputs on the 2x32 key", () => {
     const candidate = {
       ...spend,
-      inputs: 40,
+      inputs: 32,
       pools: { own: 43, curator: 43, tracking: 3 },
     };
     const key = ringTransferCircuit(fittedSpend(candidate));
-    expect(key).toMatchObject({ class: 40, outputs: 2, wide: true });
+    expect(key).toMatchObject({ class: 32, outputs: 2, wide: false });
     if (key === undefined) throw new Error("missing key");
     const capacity = transferPoolCapacity(key);
     expect(
@@ -490,20 +490,19 @@ describe("transfer key selection", () => {
     ).toBeUndefined();
   });
 
-  it("keys a sixteen output payout on the general key, no payout key", () => {
+  it("keys an eight output payout on the general key, no payout key", () => {
     const payout = {
       ...spend,
       inputs: 1,
-      outputs: 16,
-      pools: { own: 35, curator: 35, tracking: 17 },
+      outputs: 8,
+      pools: { own: 35, curator: 35, tracking: 16 },
     };
     const circuit = ringTransferCircuit(fittedSpend(payout));
-    expect(circuit && transferCircuitType(circuit)).toBe("custom-ring-transfer-16-in4-w4-s2");
-    // Past the key's 21 tracking rows or its 2 owners no row serves sixteen outputs.
+    expect(circuit && transferCircuitType(circuit)).toBe("custom-ring-transfer-8-in16-w4-s4");
     expect(
-      ringTransferCircuit(fittedSpend({ ...payout, pools: { ...payout.pools, tracking: 22 } })),
-    ).toBeUndefined();
-    expect(ringTransferCircuit(fittedSpend({ ...payout, owners: 3 }))).toBeUndefined();
+      ringTransferCircuit(fittedSpend({ ...payout, pools: { ...payout.pools, tracking: 17 } })),
+    ).toMatchObject({ class: 24, outputs: 8, wide: true });
+    expect(ringTransferCircuit(fittedSpend({ ...payout, outputs: 16 }))).toBeUndefined();
     expect(transferKeys().some((circuit) => transferCircuitType(circuit).includes("payout"))).toBe(
       false,
     );
@@ -566,31 +565,6 @@ describe("the list lookup key", () => {
     expect(publicMember(seven as Member)).toEqual(publicListKey(seven));
     expect(publicListKey(seven)).not.toEqual(seven);
     expect(privateListKey(seven, field("09".padStart(64, "0")))).not.toEqual(publicListKey(seven));
-  });
-
-  it("keys an entry under the ring salt as Rust `Member::ring_salted` does, off the owner salt keys", () => {
-    const nine = field("09".padStart(64, "0"));
-    expect(bytesToHex(ringListKey(seven, nine))).toBe(
-      "15a7b631d43ec4b96f98ec8966e6c29bd975793a919b2d1180dc0b9c500b9ebe",
-    );
-    expect(ringListKey(seven, nine)).not.toEqual(privateListKey(seven, nine));
-  });
-
-  it("plans a ring salted key only under the tag the policy commits", () => {
-    const ringSalt = field("09".padStart(64, "0"));
-    const ringListTag = listTagOf(ringSalt);
-    expect(committedRingListKey({ ownerPkHash: seven, ringSalt, ringListTag })).toEqual(
-      ringListKey(seven, ringSalt),
-    );
-    for (const tag of [ZERO_32 as Bytes32, listTagOf(seven)])
-      expect(() =>
-        committedRingListKey({ ownerPkHash: seven, ringSalt, ringListTag: tag }),
-      ).toThrow(
-        expect.objectContaining({
-          code: "RING_ENTRY_INVALID",
-          details: { reason: "ringSaltUncommitted" },
-        }),
-      );
   });
 
   it("refuses a zero salt for a private key", () => {

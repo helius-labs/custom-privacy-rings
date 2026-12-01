@@ -12,5 +12,6 @@ export const RingInstructionTag = Object.freeze({
   initialize: 53,
   updatePolicy: 54,
   enrollBatch: 66,
+  revokeDelegate: 67,
 } as const);
 export type RingInstructionTag = (typeof RingInstructionTag)[keyof typeof RingInstructionTag];

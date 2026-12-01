@@ -79,7 +79,7 @@ export function unframedSlotTag(framed: Uint8Array): Bytes32 {
   return tag as Bytes32;
 }
 
-/** Rust `bootstrap_slot_tag`, every holder of the address links the slots under it. */
+/** Intentionally deterministic tag derived from the viewing key for unsolicited sends without handshake. */
 export function bootstrapSlotTag(viewingU: Bytes32): Bytes32 {
   return slotTag(viewingU);
 }

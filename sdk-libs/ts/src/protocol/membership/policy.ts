@@ -410,6 +410,21 @@ export interface OutputSubjects {
   readonly mintPolicy: MintPolicy;
 }
 
+/** Rust `InputAsset`. */
+export interface InputAssetSubject {
+  readonly input: number;
+  /** Set on a ring input, clear on a default ring entry. */
+  readonly ring: boolean;
+  readonly lists: RecordLists;
+}
+
+/** Rust `InputAssets`. */
+export interface InputAssetSubjects {
+  readonly inputs: readonly InputAssetSubject[];
+  /** False skips ring inputs on unconditional asset rules. */
+  readonly hasDelegate: boolean;
+}
+
 /** Rust `TransferSubjects`. */
 export interface TransferSubjects {
   readonly sender: RecordLists;
@@ -417,10 +432,12 @@ export interface TransferSubjects {
   readonly ringInputs: readonly DebitInput[];
   /** The payments in slot order, dummies and compact padding left out. */
   readonly outputs: readonly OutputSubjects[];
+  /** False exempts exits and withdrawals from asset rules. */
+  readonly hasDelegate: boolean;
 }
 
 /** The side of a transfer the owner and asset rules read, it holds no sender row. */
-export type PaymentSubjects = Pick<TransferSubjects, "ringInputs" | "outputs">;
+export type PaymentSubjects = Pick<TransferSubjects, "ringInputs" | "outputs" | "hasDelegate">;
 
 /** Rust `TransferSubject`, `output` a position in `TransferSubjects.outputs`, `input` a published input slot. */
 export type TransferSubject =
@@ -451,7 +468,10 @@ export function evaluateSenders(
   sources: PolicySources,
   senders: readonly RecordLists[],
 ): RuleRefusal | undefined {
-  return screen(table, sources, { senders, payments: { ringInputs: [], outputs: [] } });
+  return screen(table, sources, {
+    senders,
+    payments: { ringInputs: [], outputs: [], hasDelegate: false },
+  });
 }
 
 /** Rust `RuleTable::evaluate_voucher`, a signer on a list it covers under every sender rule. */
@@ -487,12 +507,13 @@ export function evaluatePayments(
 export function evaluateInputAssets(
   table: RuleTable,
   sources: PolicySources,
-  inputs: readonly Readonly<{ input: number; lists: RecordLists }>[],
+  assets: InputAssetSubjects,
 ): RuleRefusal | undefined {
   const reads = listReads(sources);
   for (const [index, rule] of table.rules.entries()) {
     if (rule.subject !== "asset" || rule.guard.kind !== "always") continue;
-    for (const { input, lists } of inputs) {
+    for (const { input, ring, lists } of assets.inputs) {
+      if (!assets.hasDelegate && ring) continue;
       const subject: TransferSubject = { kind: "inputAsset", input };
       if (!holds(rule, reads(subject, lists))) return { kind: "lists", rule: index, subject };
     }
@@ -507,7 +528,7 @@ function screen(
 ): RuleRefusal | undefined {
   const reads = listReads(sources);
   const { senders } = screened;
-  const { outputs, ringInputs } = screened.payments;
+  const { outputs, ringInputs, hasDelegate } = screened.payments;
   const scope = new GuardScope({ ringInputs, payments: outputs });
   for (const [index, rule] of table.rules.entries()) {
     const refused = (subject: TransferSubject, records: RecordLists): boolean =>
@@ -521,6 +542,7 @@ function screen(
     const onAsset = rule.subject === "asset";
     for (const [position, output] of outputs.entries()) {
       if (!onAsset && isZero(output.owner)) continue;
+      if (onAsset && !hasDelegate && !output.ring) continue;
       if (passesGuard(rule, scope, output)) continue;
       const subject: TransferSubject = onAsset
         ? { kind: "asset", output: position }
@@ -630,7 +652,6 @@ const POLICY_TABLE_RATE = 11;
 export function policyTableProofInputs(
   input: RuleTable,
   sources: PolicySources,
-  ringListTag: Bytes32 = ZERO_32,
 ): PolicyTableProofInputs {
   const table = buildRuleTable(input);
   const owners = checkedSourceOwners(sources);
@@ -644,36 +665,26 @@ export function policyTableProofInputs(
       const rule = table.rules[index];
       return rule === undefined ? ZERO_32 : encodeRule(rule);
     }),
-    ringListTag,
   });
 }
 
 /** Rust `EncodedRuleTable::fields`, the fields the policy circuit opens, zero to a full rate. */
-export function policyTableFields(
-  table: RuleTable,
-  sources: PolicySources,
-  ringListTag: Bytes32 = ZERO_32,
-): readonly Bytes32[] {
-  const slots = policyTableProofInputs(table, sources, ringListTag);
+export function policyTableFields(table: RuleTable, sources: PolicySources): readonly Bytes32[] {
+  const slots = policyTableProofInputs(table, sources);
   const values = [
     domainField(RingDomain.policyTable),
     ...slots.sources.flatMap((owner) => [fieldU8(owner.listId), owner.registry]),
     rightAlign(bigIntBytes(BigInt(slots.salted), 2)),
     fieldU8(slots.policyLen),
     ...slots.rules,
-    ringListTag,
   ];
   const padding = (POLICY_TABLE_RATE - (values.length % POLICY_TABLE_RATE)) % POLICY_TABLE_RATE;
   return Object.freeze([...values, ...Array<Bytes32>(padding).fill(ZERO_32)]);
 }
 
 /** `acc = Poseidon(acc, fields[11c .. 11c + 11])` from `acc = 0`, Rust `EncodedRuleTable::hash`. */
-export function policyTableHash(
-  table: RuleTable,
-  sources: PolicySources,
-  ringListTag: Bytes32 = ZERO_32,
-): Bytes32 {
-  const fields = policyTableFields(table, sources, ringListTag);
+export function policyTableHash(table: RuleTable, sources: PolicySources): Bytes32 {
+  const fields = policyTableFields(table, sources);
   let acc = ZERO_32;
   for (let offset = 0; offset < fields.length; offset += POLICY_TABLE_RATE) {
     acc = poseidon([acc, ...fields.slice(offset, offset + POLICY_TABLE_RATE)]);
@@ -686,21 +697,19 @@ export interface PinnedPolicy {
   readonly table: RuleTable;
   readonly sources: readonly PolicySource[];
   readonly policyHash: Bytes32;
-  /** Zero commits no ring salt. */
-  readonly ringListTag: Bytes32;
   /** The one curator registry a source names. */
   readonly curator?: Address;
 }
 
 /** Mirrors Rust `PinnedPolicy::of`, `RING_POLICY_HASH_MISMATCH` unless the stored table reproduces the hash. */
 export function pinnedPolicy(
-  registry: Pick<RingPolicy, "policyHash" | "sources" | "rules" | "generation" | "ringListTag">,
+  registry: Pick<RingPolicy, "policyHash" | "sources" | "rules" | "generation">,
 ): PinnedPolicy {
   if (equalBytes(registry.policyHash, ZERO_32))
     throw new RingError("RING_POLICY_NOT_SET", { details: { generation: registry.generation } });
   const sources = policySourceOwners(registry.sources);
   const table = decodeRuleTable(registry.rules);
-  if (!equalBytes(policyTableHash(table, sources, registry.ringListTag), registry.policyHash))
+  if (!equalBytes(policyTableHash(table, sources), registry.policyHash))
     throw new RingError("RING_POLICY_HASH_MISMATCH", {
       details: { generation: registry.generation },
     });
@@ -709,7 +718,6 @@ export function pinnedPolicy(
     table,
     sources,
     policyHash: registry.policyHash,
-    ringListTag: registry.ringListTag,
     ...defined({ curator }),
   });
 }
@@ -783,7 +791,7 @@ function fieldU8(value: number): Bytes32 {
   return rightAlign(Uint8Array.of(value));
 }
 
-/** From the owner's `RingAddress` or `RingKeys.listSalt`. */
+/** From the owner's `RingPaymentRequest` or `RingKeys.listSalt`. */
 export interface RingListSalt {
   readonly owner: Bytes32;
   readonly salt: Bytes32;

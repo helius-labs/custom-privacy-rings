@@ -14,7 +14,6 @@ import { initializePoseidon } from "@heliuslabs/spr";
 import type { ProofDataSourceContext, ProofService } from "@heliuslabs/spr/client";
 import { LocalKeys } from "@heliuslabs/spr/client";
 import {
-  isZero,
   resolveDepositSettlement,
   resolveShieldedRecipient,
   signerAddress,
@@ -89,10 +88,14 @@ export const RING_DEPOSIT_COMPUTE_UNIT_LIMIT = ringComputeUnitLimit(RingInstruct
 export type RingDepositRecipient =
   /** A confidential ring member, found under its viewing key's tag. */
   | Readonly<{ kind: "confidential"; address: Address | ShieldedAddress; listSalt?: Bytes32 }>
-  /** The depositor's own hidden identity on an anonymous ring, `listSalt` its enrollment's. */
-  | Readonly<{ kind: "anonymous"; keys: RingKeys; listSalt: Bytes32 }>
+  /** The depositor's own hidden identity on an anonymous ring. */
+  | Readonly<{ kind: "anonymous"; keys: RingKeys; listSalt?: Bytes32 }>
   /** Another member of an anonymous ring. */
-  | Readonly<{ kind: "anonymousPayment"; to: RingAddress | RingPaymentRequest }>;
+  | Readonly<{
+      kind: "anonymousPayment";
+      to: RingAddress | RingPaymentRequest;
+      listSalt?: Bytes32;
+    }>;
 
 /** The frame's fresh sender proves through `proofService`. */
 export type RingDepositClient = RingTransferClient &
@@ -590,7 +593,6 @@ async function depositPayee(
       ? new RingAddress({
           recipient: recipient.keys.address(),
           ringProgramId,
-          listSalt: recipient.listSalt,
         })
       : recipient.to,
   );
@@ -598,7 +600,10 @@ async function depositPayee(
   return {
     address: to.recipient,
     payee,
-    listSalts: salted(to.recipient, isZero(to.listSalt) ? undefined : to.listSalt),
+    listSalts: [
+      ...salted(to.recipient, payee.listSalt),
+      ...salted(to.recipient, recipient.listSalt),
+    ],
   };
 }
 

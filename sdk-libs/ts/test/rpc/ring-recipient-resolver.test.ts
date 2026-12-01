@@ -70,12 +70,16 @@ function chain(
 }
 
 /** The leaf an enrolled `to` holds at `viewingU` and the seal the indexer serves beside it. */
-function enrolledLeaf(to: RingAddress, viewingU: Bytes32 = to.recipient.viewingPublicKey.u()) {
+function enrolledLeaf(
+  to: RingAddress,
+  listSalt: Bytes32,
+  viewingU: Bytes32 = to.recipient.viewingPublicKey.u(),
+) {
   const row: TrackingRecord = {
     ...TRACKING_SENTINEL,
     member: to.recipient.signingPublicKey.ownerProofInputHash(),
     nullifierPk: to.recipient.nullifierPublicKey,
-    listTag: listTagOf(to.listSalt),
+    listTag: listTagOf(listSalt),
     viewingHash: viewingKeyHash(viewingU, 0n),
   };
   const seal: TrackingSeal = {
@@ -90,29 +94,31 @@ function enrolledLeaf(to: RingAddress, viewingU: Bytes32 = to.recipient.viewingP
 
 async function addressed() {
   const wallet = holder();
-  const to = await RingAddress.enrolled(wallet, RING, listSaltOf(wallet.viewingKey(), RING));
-  return { to, wallet, ...enrolledLeaf(to) };
+  const listSalt = listSaltOf(wallet.viewingKey(), RING);
+  const to = await RingAddress.enrolled(wallet, RING);
+  return { to, wallet, listSalt, ...enrolledLeaf(to, listSalt) };
 }
 
 beforeAll(initializePoseidon);
 
 describe("resolveRingRecipient", () => {
   it("returns the row's key, tag and viewing key, never a salt", async () => {
-    const { to, row, seal } = await addressed();
+    const { to, listSalt, row, seal } = await addressed();
     const resolved = await resolveRingRecipient({
       client: chain(row, "present", seal),
       trackingRegistry: REGISTRY,
       to,
+      listSalt,
     });
     if (resolved.kind !== "enrolled") throw new Error("enrolled");
     expect(resolved.nullifierPk).toEqual(row.nullifierPk);
     expect(resolved.viewingPublicKey.u()).toEqual(to.recipient.viewingPublicKey.u());
-    expect(resolved.listTag).toEqual(listTagOf(to.listSalt));
+    expect(resolved.listTag).toEqual(listTagOf(listSalt));
     expect(Object.keys(resolved)).not.toContain("listSalt");
   });
 
   it("refuses a key or salt the verified row does not hold", async () => {
-    const { to, row, seal } = await addressed();
+    const { to, listSalt, row, seal } = await addressed();
     for (const [name, wrong] of [
       ["nullifierPk", { nullifierPk: new Uint8Array(32).fill(5) as Bytes32 }],
       ["listSalt", { listTag: new Uint8Array(32).fill(5) as Bytes32 }],
@@ -122,6 +128,7 @@ describe("resolveRingRecipient", () => {
           client: chain({ ...row, ...wrong }, "present", seal),
           trackingRegistry: REGISTRY,
           to,
+          listSalt,
         }),
       ).rejects.toMatchObject({
         code: "RING_ADDRESS_MISMATCH",
@@ -145,9 +152,9 @@ describe("resolveRingRecipient", () => {
   });
 
   it("resolves an address from before a rotation to the leaf's current viewing key", async () => {
-    const { to } = await addressed();
+    const { to, listSalt } = await addressed();
     const rotated = ShieldedKeypair.generate().viewingPublicKey();
-    const { row, seal } = enrolledLeaf(to, rotated.u());
+    const { row, seal } = enrolledLeaf(to, listSalt, rotated.u());
     const resolved = await resolveRingRecipient({
       client: chain(row, "present", seal),
       trackingRegistry: REGISTRY,
@@ -190,7 +197,6 @@ describe("resolveRingRecipient", () => {
           address_.viewingPublicKey,
         ),
         ringProgramId: RING,
-        listSalt: ZERO_32,
       });
     };
 
@@ -206,9 +212,9 @@ describe("resolveRingRecipient", () => {
     });
 
     it("resolves a rotated enrolled owner's old address to the leaf's current key", async () => {
-      const { to, wallet } = await addressed();
+      const { to, wallet, listSalt } = await addressed();
       const rotated = ShieldedKeypair.generate().viewingPublicKey();
-      const { row, seal } = enrolledLeaf(to, rotated.u());
+      const { row, seal } = enrolledLeaf(to, listSalt, rotated.u());
       const resolved = await resolveRingRecipient({
         client: chain(row, "present", seal),
         trackingRegistry: REGISTRY,
@@ -229,10 +235,10 @@ describe("resolveRingRecipient", () => {
     });
 
     it("refuses a zero key payment to an enrolled owner after viewing key resolution", async () => {
-      const { to, wallet } = await addressed();
+      const { to, wallet, listSalt } = await addressed();
       const rotated = ShieldedKeypair.generate().viewingPublicKey();
       const old = zeroAddressed(wallet);
-      const { row, seal } = enrolledLeaf(to, rotated.u());
+      const { row, seal } = enrolledLeaf(to, listSalt, rotated.u());
       const resolved = await resolveRingRecipient({
         client: chain(row, "present", seal),
         trackingRegistry: REGISTRY,

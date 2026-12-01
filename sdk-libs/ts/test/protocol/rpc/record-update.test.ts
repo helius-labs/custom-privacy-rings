@@ -11,11 +11,9 @@ import { listWrite } from "../../../src/protocol/membership/record-writes.js";
 import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
 import { ListId, memberOfTag, recordBit } from "../../../src/protocol/membership/policy.js";
 import {
-  committedRingListKey,
   privateListKey,
   privateRevocationKeys,
   publicListKey,
-  ringListKey,
 } from "../../../src/protocol/membership/private-list.js";
 import {
   recordUpdateMessage,
@@ -90,16 +88,6 @@ describe("submitRecordUpdate", () => {
     );
     expect(decoder.decode(recordUpdateMessage(signed, signed.signer))).toBe(vector.message);
     expect(JSON.stringify(encodeSubmitRecordUpdateRequest(signed))).toBe(vector.wire);
-    // The unsigned hint keeps the update id.
-    const hinted = { ...signed, unregisteredOwners: [filled(9)] };
-    expect(encodeSubmitRecordUpdateRequest(hinted)).toEqual({
-      ...encodeSubmitRecordUpdateRequest(signed),
-      unregisteredOwners: [filled(9)],
-    });
-    expect(verifyRecordUpdate(hinted)).toEqual(verifyRecordUpdate(signed));
-    expect(() =>
-      encodeSubmitRecordUpdateRequest({ ...signed, unregisteredOwners: ["0" as Address] }),
-    ).toThrow();
     expect(verifyRecordUpdate(signed)).toEqual(
       indexerScalars.hashBytes(vector.updateId as Parameters<typeof indexerScalars.hashBytes>[0]),
     );
@@ -181,58 +169,32 @@ describe("list approval", () => {
 describe("owner private-list revocation", () => {
   const owner = filled(11);
   const listSalt = new Uint8Array(32).fill(0x12) as Bytes32;
-  const ringSalt = new Uint8Array(32).fill(0x2b) as Bytes32;
   const otherSalt = new Uint8Array(32).fill(0x1d) as Bytes32;
   const zero = new Uint8Array(32) as Bytes32;
   const chain = () => {
     const ownerPkHash = memberOfTag(addressBytes(owner, "owner"));
     const listTag = listTagOf(listSalt);
-    const ringListTag = listTagOf(ringSalt);
-    return { ownerPkHash, listTag, ringListTag, enrolled: { ownerPkHash, listTag, ringListTag } };
+    return { ownerPkHash, listTag, enrolled: { ownerPkHash, listTag } };
   };
   const refusal = (reason: string) =>
     expect.objectContaining({ code: "RING_ENTRY_INVALID", details: { reason } });
 
-  it("writes both keys on a ring that commits a ring list tag or refuses", () => {
+  it("writes the enrolled owner key or refuses missing and mismatched salts", () => {
     const { ownerPkHash, enrolled } = chain();
-    expect(privateRevocationKeys({ listSalt, ringSalt }, enrolled)).toEqual([
+    expect(privateRevocationKeys({ listSalt }, enrolled)).toEqual([
       { member: privateListKey(ownerPkHash, listSalt), kind: "owner" },
-      { member: ringListKey(ownerPkHash, ringSalt), kind: "ring" },
     ]);
-    // A Ring RPC at an older revision, a faulty one or a hostile one yields no one-key clear.
-    expect(() => privateRevocationKeys({ listSalt }, enrolled)).toThrowError(
-      refusal("missingRingSalt"),
-    );
-    for (const wrong of [otherSalt, listSalt, zero])
-      expect(() => privateRevocationKeys({ listSalt, ringSalt: wrong }, enrolled)).toThrowError(
-        refusal("ringSaltUncommitted"),
-      );
-    expect(() => privateRevocationKeys({ ringSalt }, enrolled)).toThrowError(
-      refusal("missingListSalt"),
-    );
-    for (const wrong of [otherSalt, ringSalt, zero])
-      expect(() => privateRevocationKeys({ listSalt: wrong, ringSalt }, enrolled)).toThrowError(
+    expect(() => privateRevocationKeys({}, enrolled)).toThrowError(refusal("missingListSalt"));
+    for (const wrong of [otherSalt, zero])
+      expect(() => privateRevocationKeys({ listSalt: wrong }, enrolled)).toThrowError(
         refusal("listSaltMismatch"),
       );
   });
 
-  it("writes the owner key alone under a zero tag and the ring key alone with no row", () => {
-    const { ownerPkHash, listTag, ringListTag } = chain();
-    const zeroTag = { ownerPkHash, listTag, ringListTag: zero };
-    for (const salts of [{ listSalt }, { listSalt, ringSalt }])
-      expect(privateRevocationKeys(salts, zeroTag)).toEqual([
-        { member: privateListKey(ownerPkHash, listSalt), kind: "owner" },
-      ]);
-    expect(privateRevocationKeys({ listSalt, ringSalt }, { ownerPkHash, ringListTag })).toEqual([
-      { member: ringListKey(ownerPkHash, ringSalt), kind: "ring" },
-    ]);
-    // A service naming the ring salt as the owner's salt keys no entry a proof reads.
-    expect(() =>
-      privateRevocationKeys({ listSalt: ringSalt }, { ownerPkHash, ringListTag }),
-    ).toThrowError(refusal("missingRingSalt"));
-    expect(() =>
-      privateRevocationKeys({ ringSalt }, { ownerPkHash, ringListTag: zero }),
-    ).toThrowError(refusal("ringSaltUncommitted"));
+  it("writes no key when the owner has no enrolled listTag", () => {
+    const { ownerPkHash } = chain();
+    expect(privateRevocationKeys({ listSalt }, { ownerPkHash })).toEqual([]);
+    expect(privateRevocationKeys({}, { ownerPkHash })).toEqual([]);
   });
 
   it("refuses a key, a salt or a tag of another length", () => {
@@ -243,31 +205,12 @@ describe("owner private-list revocation", () => {
       expect(() => publicListKey(bad)).toThrowError(invalidLength);
       expect(() => privateListKey(bad, listSalt)).toThrowError(invalidLength);
       expect(() => privateListKey(ownerPkHash, bad)).toThrowError(invalidLength);
-      expect(() => ringListKey(bad, ringSalt)).toThrowError(invalidLength);
-      expect(() => ringListKey(ownerPkHash, bad)).toThrowError(invalidLength);
-      expect(() =>
-        committedRingListKey({ ownerPkHash: bad, ringSalt, ringListTag: ringSalt }),
-      ).toThrowError(invalidLength);
-      expect(() =>
-        committedRingListKey({ ownerPkHash, ringSalt: bad, ringListTag: ringSalt }),
-      ).toThrowError(invalidLength);
-      expect(() => committedRingListKey({ ownerPkHash, ringSalt, ringListTag: bad })).toThrowError(
-        invalidLength,
-      );
       for (const tags of [
         { ...enrolled, ownerPkHash: bad },
         { ...enrolled, listTag: bad },
-        { ...enrolled, ringListTag: bad },
       ])
-        expect(() => privateRevocationKeys({ listSalt, ringSalt }, tags)).toThrowError(
-          invalidLength,
-        );
-      expect(() => privateRevocationKeys({ listSalt: bad, ringSalt }, enrolled)).toThrowError(
-        invalidLength,
-      );
-      expect(() => privateRevocationKeys({ listSalt, ringSalt: bad }, enrolled)).toThrowError(
-        invalidLength,
-      );
+        expect(() => privateRevocationKeys({ listSalt }, tags)).toThrowError(invalidLength);
+      expect(() => privateRevocationKeys({ listSalt: bad }, enrolled)).toThrowError(invalidLength);
     }
   });
 });

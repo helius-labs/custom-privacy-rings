@@ -31,6 +31,7 @@ import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.j
 import { RingAddress, type RingPaymentRequest } from "../../crypto/keys/ring-address.js";
 
 import { RingError, type RingErrorCode } from "../../protocol/error.js";
+import { defined } from "../../protocol/defined.js";
 import { inputClassOf } from "../../proof/audit-proof.js";
 import { InputClass } from "../../protocol/codec/audit-stream.js";
 import { signMessage } from "../../rpc/ring-rpc.js";
@@ -66,14 +67,15 @@ export interface AnonymousPayment {
   readonly data?: NoteData;
   /** The tag of the request it pays, the recipient's bootstrap tag without one. */
   readonly requestTag?: ViewTag;
+  readonly listSalt?: Bytes32;
 }
 
-export type PaymentPayee = Pick<AnonymousPayment, "to" | "requestTag">;
+export type PaymentPayee = Pick<AnonymousPayment, "to" | "requestTag" | "listSalt">;
 
 /** Every payment to a request takes its tag here, Rust `RingPayment::to_request`. */
 export function payeeOf(to: RingAddress | RingPaymentRequest): PaymentPayee {
   if (to instanceof RingAddress) return { to };
-  return to.tag === undefined ? { to: to.address } : { to: to.address, requestTag: to.tag };
+  return { to: to.address, ...defined({ requestTag: to.tag, listSalt: to.listSalt }) };
 }
 
 /** A payment to the tags' own key takes the sender tag, `undefined` reads as the recipient's bootstrap tag. */
@@ -86,6 +88,7 @@ export function paymentTag(
     : payment.requestTag;
 }
 
+/** Deposits require a non-bootstrap request or sender tag. */
 export function depositPaymentTag(payment: PaymentPayee, tags: TransferTags | undefined): ViewTag {
   const tag = paymentTag(payment, tags);
   if (

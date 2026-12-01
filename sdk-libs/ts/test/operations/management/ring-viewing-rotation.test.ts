@@ -79,14 +79,12 @@ describe("viewing key rotation through the tracking row", () => {
     const request = await update();
     if (request === undefined) throw new Error("a rotation");
     expect(request.registry).toBe(REGISTRY);
-    expect(request.write).toEqual({
-      owner,
-      change: {
-        kind: "rotate",
-        viewingU: current,
-        priorViewingU: holder.viewingPublicKey().u(),
-        priorSeq: 0n,
-      },
+    expect(request.owner).toBe(owner);
+    expect(request.change).toEqual({
+      kind: "rotate",
+      viewingU: current,
+      priorViewingU: holder.viewingPublicKey().u(),
+      priorSeq: 0n,
     });
 
     // 2. A rotation Ring RPC holds confirms nothing until an apply moves the leaf.

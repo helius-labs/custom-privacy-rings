@@ -1,35 +1,103 @@
-/**
- * The owner's signature over an enrollment write, Rust `SignedEnrollment::sign`. The owner signs
- * no transaction, Ring RPC batches the signed write under the ring's `enrollmentWriter` role and
- * storage checks the signature through the ed25519 precompile.
- *
- * Read after `enrollment.ts` and `viewing-rotation.ts`, the two modules that build the write.
- */
-import { getBase58Decoder, getBase64Decoder, type MessagePartialSigner } from "@solana/kit";
-import type { Signature } from "@heliuslabs/spr/interface";
-import type { indexerTypes } from "@heliuslabs/spr/internal";
-
+import type { BlockhashProvider } from "@heliuslabs/spr/client";
 import {
-  encodeEnrollmentWrite,
-  signedWrite,
-  type SignedEnrollment,
-} from "../../protocol/ring-rpc/enrollment-write.js";
+  compileUnsignedTransaction,
+  signerAddress,
+  type SignerAccount,
+} from "@heliuslabs/spr/internal";
+import type { Address, Instruction, RequestContext, Transaction } from "@heliuslabs/spr/interface";
+
+import { defined } from "../../protocol/defined.js";
+import type { PreparedEnrollment } from "../../protocol/ring-rpc/enrollment-write.js";
 import type { SubmitEnrollmentRequest } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import { mismatch } from "../../rpc/relay-message.js";
-import { signMessage } from "../../rpc/ring-rpc.js";
+import {
+  cancelEnrollmentIntentInstruction,
+  submitEnrollmentIntentInstruction,
+} from "./enrollment.js";
 
-/** The request `RingRpc.submitEnrollment` sends, signed by the write's owner. */
-export async function signEnrollment(
-  signed: SignedEnrollment,
-  owner: MessagePartialSigner,
-): Promise<SubmitEnrollmentRequest> {
-  if (owner.address !== signed.write.owner) throw mismatch("Signer");
-  const signature = await signMessage(owner, signedWrite(signed.write, signed.registry).message);
-  return Object.freeze({
-    ring: signed.ring,
-    write: getBase64Decoder().decode(
-      encodeEnrollmentWrite(signed.write),
-    ) as indexerTypes.Base64String,
-    signature: getBase58Decoder().decode(signature) as Signature,
+const INTENT_ACCOUNT_UNITS = 50_000;
+/** `Enroll` verifies a `RegisterKey` proof on chain. */
+const ENROLL_INTENT_PROOF_UNITS = 1_400_000;
+
+export function enrollmentNotifyRequest(enrollment: PreparedEnrollment): SubmitEnrollmentRequest {
+  return Object.freeze({ ring: enrollment.ring, owner: enrollment.owner });
+}
+
+export async function enrollmentIntentInstruction(
+  input: Readonly<{
+    payer: SignerAccount;
+    owner: SignerAccount;
+    enrollment: PreparedEnrollment;
+  }>,
+): Promise<Instruction> {
+  if (signerAddress(input.owner) !== input.enrollment.owner) throw mismatch("Signer");
+  return submitEnrollmentIntentInstruction({
+    payer: input.payer,
+    owner: input.owner,
+    trackingRegistry: input.enrollment.registry,
+    change: input.enrollment.change,
+  });
+}
+
+export interface SubmitEnrollmentIntentTransactionParams {
+  readonly client: BlockhashProvider;
+  readonly payer: Address;
+  readonly owner: Address;
+  readonly enrollment: PreparedEnrollment;
+  readonly computeUnitLimit?: number;
+  readonly priorityFeeLamports?: bigint;
+}
+
+export async function buildSubmitEnrollmentIntentTransaction(
+  params: SubmitEnrollmentIntentTransactionParams,
+  context?: RequestContext,
+): Promise<Transaction> {
+  const [ix, lifetime] = await Promise.all([
+    enrollmentIntentInstruction({
+      payer: params.payer,
+      owner: params.owner,
+      enrollment: params.enrollment,
+    }),
+    params.client.getLatestBlockhash(context),
+  ]);
+  const defaultUnits =
+    params.enrollment.change.kind === "enroll" ? ENROLL_INTENT_PROOF_UNITS : INTENT_ACCOUNT_UNITS;
+  return compileUnsignedTransaction({
+    feePayer: params.payer,
+    lifetime,
+    instructions: [ix],
+    computeUnitLimit: params.computeUnitLimit ?? defaultUnits,
+    ...defined({ priorityFeeLamports: params.priorityFeeLamports }),
+  });
+}
+
+export interface CancelEnrollmentIntentTransactionParams {
+  readonly client: BlockhashProvider;
+  readonly owner: Address;
+  readonly payer: Address;
+  readonly trackingRegistry: Address;
+  readonly feePayer?: Address;
+  readonly computeUnitLimit?: number;
+  readonly priorityFeeLamports?: bigint;
+}
+
+export async function buildCancelEnrollmentIntentTransaction(
+  params: CancelEnrollmentIntentTransactionParams,
+  context?: RequestContext,
+): Promise<Transaction> {
+  const [ix, lifetime] = await Promise.all([
+    cancelEnrollmentIntentInstruction({
+      owner: params.owner,
+      payer: params.payer,
+      trackingRegistry: params.trackingRegistry,
+    }),
+    params.client.getLatestBlockhash(context),
+  ]);
+  return compileUnsignedTransaction({
+    feePayer: params.feePayer ?? params.owner,
+    lifetime,
+    instructions: [ix],
+    computeUnitLimit: params.computeUnitLimit ?? INTENT_ACCOUNT_UNITS,
+    ...defined({ priorityFeeLamports: params.priorityFeeLamports }),
   });
 }

@@ -14,7 +14,7 @@ export interface TransferShape {
   readonly owners: number;
   /** One evidence slot per input, the key also spends default-ring notes. */
   readonly entry: boolean;
-  /** A public record and the records under the owner's salt and the ring salt fit. */
+  /** Public and salted records fit. */
   readonly wide: boolean;
   /** Header wide bit, clear on narrow entry keys whose pools stay wide. */
   readonly frameWide: boolean;
@@ -59,7 +59,7 @@ export interface TransferKeyCircuit {
   readonly withdrawals: number;
   readonly owners: number;
   readonly entry: boolean;
-  /** A public record and the records under the owner's salt and the ring salt fit. */
+  /** Public and salted records fit. */
   readonly wide: boolean;
 }
 

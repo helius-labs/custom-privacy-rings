@@ -101,7 +101,6 @@ describe("shared transfer plans", () => {
           const to = new RingAddress({
             recipient: sender,
             ringProgramId: ring,
-            listSalt: filled(7),
           });
           const application = {
             hash: bytes(plans.stateHash) as Bytes32,
@@ -115,7 +114,7 @@ describe("shared transfer plans", () => {
           transfer.sendDefaultRing(recipient, asset, amount);
           return built;
         }
-        const to = new RingAddress({ recipient, ringProgramId: ring, listSalt: filled(7) });
+        const to = new RingAddress({ recipient, ringProgramId: ring });
         return built.withPayment({ to, asset, amount, reply: null });
       }, start);
     };

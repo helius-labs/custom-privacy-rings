@@ -124,3 +124,25 @@ export function ownerGrantPda(
     ],
   });
 }
+
+export function enrollmentIntentPda(
+  trackingRegistry: Address,
+  owner: Address,
+): Promise<ProgramDerivedAddress> {
+  const addresses = getAddressEncoder();
+  return getProgramDerivedAddress({
+    programAddress: STORAGE_PROGRAM_ID,
+    seeds: [
+      encoder.encode("enrollment_intent"),
+      addresses.encode(trackingRegistry),
+      addresses.encode(owner),
+    ],
+  });
+}
+
+export function enrollmentIntentAddress(
+  trackingRegistry: Address,
+  owner: Address,
+): Promise<Address> {
+  return ringAddress(enrollmentIntentPda(trackingRegistry, owner));
+}

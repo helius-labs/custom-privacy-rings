@@ -21,7 +21,7 @@ import type { ViewingKey } from "@heliuslabs/spr/keypair";
 
 import { RingError } from "../../protocol/error.js";
 import { fetchRingPolicy } from "../../protocol/membership/config.js";
-import type { SignedEnrollment } from "../../protocol/ring-rpc/enrollment-write.js";
+import type { PreparedEnrollment } from "../../protocol/ring-rpc/enrollment-write.js";
 import type { LocalRingKeys, RingKeys } from "../../state/ring-keys.js";
 import type { ViewingHistory } from "../../state/viewing-history.js";
 import { enrollmentState, type EnrollmentReadClient, type EnrollmentState } from "./enrollment.js";
@@ -50,7 +50,7 @@ export async function updateViewingKey(
     history: ViewingHistory;
   }>,
   context?: RequestContext,
-): Promise<SignedEnrollment | undefined> {
+): Promise<PreparedEnrollment | undefined> {
   // 1. No sync reads a key the history lacks. Publishing one routes payments
   // to notes the wallet never finds.
   const viewingU = input.keys.address().viewingPublicKey.u();
@@ -70,14 +70,12 @@ export async function updateViewingKey(
   return Object.freeze({
     ring: input.ringProgramId,
     registry: tracking,
-    write: Object.freeze({
-      owner: input.owner,
-      change: Object.freeze({
-        kind: "rotate",
-        viewingU,
-        priorViewingU: stored.viewingU,
-        priorSeq: stored.seq,
-      }),
+    owner: input.owner,
+    change: Object.freeze({
+      kind: "rotate",
+      viewingU,
+      priorViewingU: stored.viewingU,
+      priorSeq: stored.seq,
     }),
   });
 }

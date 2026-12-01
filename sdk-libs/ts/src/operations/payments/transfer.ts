@@ -20,7 +20,6 @@ import {
   ownerSolanaAccount,
   withdrawalIntentRecipient,
   equalBytes,
-  isZero,
   resolveShieldedRecipient,
 } from "@heliuslabs/spr/internal";
 import { initializePoseidon } from "@heliuslabs/spr";
@@ -129,10 +128,8 @@ export interface RingSpendParams {
   readonly outputTree?: Address;
   /** Read in order while a demanded class stays uncovered, each one read signs. */
   readonly cosigners?: readonly SignerAccount[];
-  /** The sender's and any other enrolled owner's salt a salted list reads, a paid `RingAddress` adds its own. */
+  /** The sender's and any other enrolled owner's salt a salted list reads. */
   readonly listSalts?: readonly RingListSalt[];
-  /** A direct proof reads the private lists under it on a ring that commits its tag. */
-  readonly ringSalt?: Bytes32;
   readonly priorityFeeLamports?: bigint;
 }
 
@@ -190,6 +187,7 @@ export type PreparedSpendRelay = PreparedRingRelay;
 export interface RingTransferTransactionParams extends RingSpendParams {
   /** A ring address or payment request on an anonymous ring, a shielded address or a registered owner on any other. */
   readonly recipient: Address | ShieldedAddress | RingAddress | RingPaymentRequest;
+  readonly listSalt?: Bytes32;
   /** `"default"` funds only from default UTXOs. `"ring-or-default"` mixes both pools, an anonymous ring funds from one pool alone. */
   readonly inputs?: "ring" | "ring-or-default" | "default";
 }
@@ -198,12 +196,13 @@ export interface RingTransferTransactionParams extends RingSpendParams {
 export interface RingTransferPayment {
   readonly recipient: RingTransferTransactionParams["recipient"];
   readonly amount: bigint;
+  readonly listSalt?: Bytes32;
 }
 
 /** Each payment takes one output, the inputs cover their sum. */
 export interface RingMultiTransferParams extends Omit<
   RingTransferTransactionParams,
-  "recipient" | "amount"
+  "recipient" | "amount" | "listSalt"
 > {
   /** One to `MAX_RING_TRANSFER_PAYMENTS`, every one in `asset`. */
   readonly payments: readonly RingTransferPayment[];
@@ -468,11 +467,23 @@ type PaidSpend = SpendBase &
 /** A single recipient is one payment. */
 function paidSpend<
   P extends
-    | Readonly<{ recipient: RingTransferPayment["recipient"]; amount: bigint }>
+    | Readonly<{
+        recipient: RingTransferPayment["recipient"];
+        amount: bigint;
+        listSalt?: Bytes32;
+      }>
     | Readonly<{ payments: readonly RingTransferPayment[] }>,
 >(input: P): P & Readonly<{ amount: bigint; payments: readonly RingTransferPayment[] }> {
   const payments: readonly RingTransferPayment[] =
-    "payments" in input ? input.payments : [{ recipient: input.recipient, amount: input.amount }];
+    "payments" in input
+      ? input.payments
+      : [
+          {
+            recipient: input.recipient,
+            amount: input.amount,
+            ...defined({ listSalt: input.listSalt }),
+          },
+        ];
   const amount = payments.reduce((sum, payment) => sum + payment.amount, 0n);
   return { ...input, amount, payments };
 }
@@ -919,7 +930,6 @@ async function stageRingSpend<R>(
     assets: params.wallet.registry,
     ...defined({ coSigners: input.coSigners }),
     listSalts: spendListSalts(params),
-    ...defined({ ringSalt: params.ringSalt }),
   });
   return Object.freeze({
     selected,
@@ -980,29 +990,38 @@ export function selectAnonymousInputs(
 }
 
 function spendListSalts(params: SpendBase): readonly RingListSalt[] {
-  const recipients =
+  const payments =
     "payments" in params
-      ? (params as PaidSpend).payments.map((payment) => payment.recipient)
+      ? (params as PaidSpend).payments
       : "recipient" in params
-        ? [params.recipient]
+        ? [
+            {
+              recipient: params.recipient,
+              listSalt: (params as RingTransferTransactionParams).listSalt,
+            },
+          ]
         : [];
   return [
     ...(params.listSalts ?? []),
-    ...recipients.flatMap((recipient) => {
+    ...payments.flatMap(({ recipient, listSalt }) => {
       const address =
         recipient instanceof RingPaymentRequest
           ? recipient.address
           : recipient instanceof RingAddress
             ? recipient
             : undefined;
-      return address === undefined || isZero(address.listSalt)
-        ? []
-        : [
-            {
-              owner: address.recipient.signingPublicKey.ownerProofInputHash(),
-              salt: address.listSalt,
-            },
-          ];
+      const owner =
+        address !== undefined
+          ? address.recipient.signingPublicKey.ownerProofInputHash()
+          : recipient instanceof ShieldedAddress
+            ? recipient.signingPublicKey.ownerProofInputHash()
+            : undefined;
+      if (owner === undefined) return [];
+      const fromRequest = recipient instanceof RingPaymentRequest ? recipient.listSalt : undefined;
+      return [
+        ...(fromRequest === undefined ? [] : [{ owner, salt: fromRequest }]),
+        ...(listSalt === undefined ? [] : [{ owner, salt: listSalt }]),
+      ];
     }),
   ];
 }
@@ -1022,7 +1041,6 @@ function balanceShortfall(cause: RingError): boolean {
 
 /** @internal Padded inputs are published, the widest shape an anonymous key serves for `payments` and the sender change bounds a spend. */
 export function anonymousInputCap(selection: "ring" | "entry", payments = 1): number {
-  // Only the narrow sixteen output key holds a frame past eight outputs.
   const keyed = (inputs: number) =>
     [true, false].some(
       (wide) =>
@@ -1039,7 +1057,7 @@ export function anonymousInputCap(selection: "ring" | "entry", payments = 1): nu
   return inputs;
 }
 
-type AnonymousRecipient = Pick<AnonymousPayment, "to" | "reply" | "requestTag">;
+type AnonymousRecipient = Pick<AnonymousPayment, "to" | "reply" | "requestTag" | "listSalt">;
 
 /** One to `MAX_RING_TRANSFER_PAYMENTS` payments, each one nonzero. */
 function checkPayments(payments: readonly RingTransferPayment[]): void {
@@ -1067,7 +1085,11 @@ async function resolveSendRecipient(
         details: { address: to.ringProgramId, ring: params.ringProgramId },
       });
     checkRequestTerms(params, paid.amount, recipient);
-    return Object.freeze({ ...payee, reply: replyChoice(params) });
+    return Object.freeze({
+      ...payee,
+      ...defined({ listSalt: paid.listSalt ?? payee.listSalt }),
+      reply: replyChoice(params),
+    });
   }
   return resolveShieldedRecipient(
     { rpc: params.client, recipient },
@@ -1179,10 +1201,7 @@ export function ownerRingTransfers(input: RingTransfersInput): RingTransfers {
   });
 }
 
-/**
- * Rust `AnonymousRingTransfers`, a payee missing from `payees` must be under the zero key.
- * `tags` is the wallet's sender tag, core spends no ring note to find its change by.
- */
+/** Rust `AnonymousRingTransfers`, `tags` carries the sender tag for change discovery. */
 export function anonymousRingTransfers(
   input: RingTransfersInput &
     Readonly<{ payees: readonly RingPaymentRequest[]; tags: TransferTags }>,
@@ -1200,7 +1219,6 @@ export function anonymousRingTransfers(
       new RingAddress({
         recipient: payment.recipient,
         ringProgramId: ring.ringProgramId,
-        listSalt: new Uint8Array(32) as Bytes32,
       });
     return take()
       .withAnonymousSigner(signer)

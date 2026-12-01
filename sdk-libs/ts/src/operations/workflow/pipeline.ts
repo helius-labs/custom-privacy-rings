@@ -167,6 +167,12 @@ export interface AnonymousSpendValues {
   partyIdentities(coSigners: readonly Address[]): readonly Bytes32[];
 }
 
+/** Token 2022 permanent delegate moves only its own mint without a ring delegate. */
+export interface DelegateMint {
+  readonly address: Address;
+  readonly asset: Bytes32;
+}
+
 /** How the SPP proof authorizes the spends of one rail, Rust `Spend`. */
 export interface RailSpend {
   readonly rail: RingRail;
@@ -177,6 +183,7 @@ export interface RailSpend {
   ): Promise<ProvenRingTransact | ProvenAnonymousRingTransact>;
   /** Signs the transaction beside the payer on the delegate rails. */
   readonly delegate?: Address;
+  readonly delegateMint?: DelegateMint;
   readonly anonymous?: AnonymousSpendValues;
   /** The confidential rail's owner key when it signs inside the SPP proof. */
   readonly inProofOwner?: Bytes32;
@@ -237,6 +244,7 @@ export interface RingTransactAccounts {
   /** `signature` when absent, a top-level `ApproveTransfer` stands for the signature under `approval`. */
   readonly coSignerForm?: CoSignerForm;
   readonly delegate?: Address;
+  readonly delegateMint?: Address;
   /** A cached input reads through it, last in SPP's list. */
   readonly cache?: TransactCacheAccounts;
 }
@@ -326,6 +334,8 @@ interface AssembledTransfer {
   readonly partyIdentities: readonly Bytes32[];
   /** The in-proof owner's identity, zero on every other rail. */
   readonly sender: Bytes32;
+  readonly hasDelegate: boolean;
+  readonly delegateAsset?: Bytes32;
   /** SPP's owner signer run by owner identity, empty on the authority rails. */
   readonly signers: readonly Bytes32[];
   readonly privateTxHash: Bytes32;
@@ -367,8 +377,6 @@ export type StagedTransferInput = Readonly<{
   listSalts?: readonly RingListSalt[];
   /** A listed wallet vouching for every sender and payment owner, its salt in `listSalts` once enrolled. */
   voucher?: VouchSigner;
-  /** Every owner reads the private lists under it on a ring that commits its tag. */
-  ringSalt?: Bytes32;
   transaction?: RingTransactionFrame;
   approve?: (coSigners: readonly Address[], proofInputs: SppProofInputs) => Promise<void>;
 }>;
@@ -570,7 +578,6 @@ async function selectStagedKey(input: StagedTransferInput, context: RequestConte
     ...(input.voucher === undefined
       ? {}
       : { voucher: input.voucher.publicKey().ownerProofInputHash() }),
-    ...defined({ ringSalt: input.ringSalt }),
     ...tokenOwnerHint(spend.anonymous?.tokenOwner ?? staged.withdrawalOwner),
   };
   const demand = await policyDemand({ ...demandInput, rows: liveRows }, context);
@@ -771,6 +778,8 @@ async function assembleStagedTransfer<T>(
     const signers = staged.ownerSigners.map(
       (signer) => solanaOwnerIdentity(addressBytes(signer)) as Bytes32,
     );
+    const hasDelegate = config.delegate !== undefined;
+    const delegateAsset = spend.delegateMint?.asset;
     const accounts: RingTransactAccounts = Object.freeze({
       payer: proofInputs.payer,
       inputTrees: Object.freeze(proofInputs.inputTreeIds().map(treeAddress)),
@@ -779,7 +788,11 @@ async function assembleStagedTransfer<T>(
       ...defined({ deposits: staged.deposits, withdrawal: staged.withdrawal }),
       registries: ringRegistrySlots(config, transferRootRead(config, delegate)),
       coSigners,
-      ...defined({ coSignerForm: staged.coSignerForm, delegate: spend.delegate }),
+      ...defined({
+        coSignerForm: staged.coSignerForm,
+        delegate: spend.delegate,
+        delegateMint: spend.delegateMint?.address,
+      }),
       ...(proofInputs.cacheAccounts.read === undefined
         ? {}
         : { cache: TransactCacheAccounts.read(proofInputs.cacheAccounts.read) }),
@@ -815,7 +828,9 @@ async function assembleStagedTransfer<T>(
       ringTransferStatement(preview, {
         ringId,
         auditorPubkey: auditor.toBytes(),
+        hasDelegate,
         sender: statementSender,
+        ...defined({ delegateAsset }),
         partyIdentities,
         signers: signerCommitment(signers, circuit.class),
         roots: policyRoots(policy),
@@ -860,6 +875,8 @@ async function assembleStagedTransfer<T>(
         coSigners,
         partyIdentities,
         sender: statementSender,
+        hasDelegate,
+        ...defined({ delegateAsset }),
         signers,
         privateTxHash,
         publicInputHash,
@@ -903,6 +920,8 @@ async function proveAssembled(
     sender: assembled.sender,
     inProof: spend.inProofOwner !== undefined,
     publicOwners: spend.publicOwners === true,
+    hasDelegate: assembled.hasDelegate,
+    ...defined({ delegateAsset: assembled.delegateAsset }),
     partyIdentities: assembled.partyIdentities,
     signers: assembled.signers,
     ...defined({ approval: assembled.approval }),
@@ -971,7 +990,10 @@ export async function ringTransactInstruction(
     accounts.coSignerForm === "approval" ? ringApprovedCoSignerMetas : ringCoSignerMetas;
   for (const coSigner of accounts.coSigners)
     prefix.push(...(await coSignerMetas(ringProgramId, coSigner)));
+  if (accounts.delegateMint !== undefined && accounts.delegate === undefined)
+    throw new RingError("RING_SETTLEMENT_ACCOUNTS_INVALID");
   if (accounts.delegate !== undefined) prefix.push(meta(accounts.delegate, true, false));
+  if (accounts.delegateMint !== undefined) prefix.push(meta(accounts.delegateMint, false, false));
   const deposits = (accounts.deposits ?? []).flatMap(depositSettlementAccounts);
   const settled = await ringTransactAccounts({
     ...signed,
@@ -981,7 +1003,7 @@ export async function ringTransactInstruction(
     data,
     accounts.registries.length,
     prefix.length + settled.length + deposits.length,
-    { coSignerPairs: accounts.coSigners.length, delegateMint: false },
+    { coSignerPairs: accounts.coSigners.length, delegateMint: accounts.delegateMint !== undefined },
   );
   if (layout.spp !== prefix.length) throw new RingError("RING_SETTLEMENT_ACCOUNTS_INVALID");
   const [run, runEnd] = [layout.owners.start - layout.spp, layout.owners.end - layout.spp];

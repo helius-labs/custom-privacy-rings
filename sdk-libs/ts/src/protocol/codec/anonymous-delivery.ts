@@ -16,7 +16,7 @@ const REPLY_HEAD_LEN = 3 * FIELD_LEN;
 /** A reply holding empty data. */
 export const MIN_REPLY_LEN = REPLY_HEAD_LEN + 1;
 
-/** Semantics unproved, the statement binds only its presence, length and bytes. */
+/** Intentionally unauthenticated sender claim bound only as ciphertext bytes. */
 export interface ReplyMetadata {
   readonly viewingKey: X25519PublicKey;
   readonly ownerKey: Bytes32;
@@ -24,7 +24,7 @@ export interface ReplyMetadata {
   readonly data: Data;
 }
 
-/** A decrypted reply, an unverified sender claim no authorization reads, Rust `ReplyClaim`. */
+/** Intentionally unauthenticated decrypted reply never read for authorization. */
 export interface ReplyClaim {
   readonly claimed: ReplyMetadata;
 }

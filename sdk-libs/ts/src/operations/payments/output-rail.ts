@@ -109,7 +109,7 @@ function outputRecord(output: ProofOutputUtxo): OutputRecord {
 
 /** Clones the recipient address for unique output slot matching. */
 export function declarePayment(payment: AnonymousPayment): AnonymousPayment {
-  const { ringProgramId, listSalt } = payment.to;
+  const { ringProgramId } = payment.to;
   const recipient = ShieldedAddress.fromBytes(payment.to.recipient.toBytes());
   checkDataBound(payment.data);
   if (typeof payment.amount !== "bigint" || payment.amount < 0n || payment.amount > U64_MAX)
@@ -119,7 +119,7 @@ export function declarePayment(payment: AnonymousPayment): AnonymousPayment {
     });
   return Object.freeze({
     ...payment,
-    to: new RingAddress({ recipient, ringProgramId, listSalt }),
+    to: new RingAddress({ recipient, ringProgramId }),
   });
 }
 

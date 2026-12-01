@@ -76,10 +76,7 @@ export type RelayIntent =
 /** Rust `SubmitEnrollmentRequest`. */
 export interface SubmitEnrollmentRequest {
   readonly ring: Address;
-  /** Rust `EnrollmentWrite::encode_into`. */
-  readonly write: Base64String;
-  /** The owner's raw Ed25519 over the write's `signedWrite` message. */
-  readonly signature: Signature;
+  readonly owner: Address;
 }
 
 /** Rust `PrepareRelayRequest`. */
@@ -160,8 +157,6 @@ export interface SubmitRecordUpdateRequest {
   readonly update: RecordUpdate;
   readonly signer: Address;
   readonly signature: Signature;
-  /** Unsigned, each owner must key a written entry under the ring salt. */
-  readonly unregisteredOwners?: readonly Address[];
 }
 
 /** Rust `RecordUpdateStatus`. */

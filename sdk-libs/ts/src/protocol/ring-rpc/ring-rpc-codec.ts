@@ -253,7 +253,6 @@ export function decodeRelayStatus(value: unknown): RelayStatus {
 
 /** Rust `SubmitRecordUpdateRequest`. */
 export function encodeSubmitRecordUpdateRequest(value: SubmitRecordUpdateRequest): WireObject {
-  const owners = value.unregisteredOwners ?? [];
   return {
     registry: checkedAddress(value.registry, "registry"),
     update: {
@@ -267,13 +266,6 @@ export function encodeSubmitRecordUpdateRequest(value: SubmitRecordUpdateRequest
     },
     signer: checkedAddress(value.signer, "signer"),
     signature: checkedSignature(value.signature, "signature"),
-    ...(owners.length === 0
-      ? {}
-      : {
-          unregisteredOwners: owners.map((owner, index) =>
-            checkedAddress(owner, `unregisteredOwners[${String(index)}]`),
-          ),
-        }),
   };
 }
 
@@ -364,8 +356,7 @@ export function encodeSetMergeSettingsRequest(value: SetMergeSettingsRequest): W
 export function encodeSubmitEnrollmentRequest(value: SubmitEnrollmentRequest): WireObject {
   return {
     ring: checkedAddress(value.ring, "ring"),
-    write: checkedBase64(value.write, "write"),
-    signature: checkedSignature(value.signature, "signature"),
+    owner: checkedAddress(value.owner, "owner"),
   };
 }
 

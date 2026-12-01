@@ -22,6 +22,7 @@ import {
 } from "../codec/ring-disclosure-layout.js";
 
 import { RingDomain, domainField } from "../../crypto/derivation/ring-domain.js";
+import { defined } from "../defined.js";
 import { RingError } from "../error.js";
 import {
   ANONYMOUS_PARTIES,
@@ -88,6 +89,8 @@ export interface TransferRoots {
 export interface TransferStatement {
   readonly head: AuditHead;
   readonly family: TransferFamily;
+  /** Set when the ring account names a ring delegate. */
+  readonly hasDelegate: boolean;
   readonly approvalMask: number;
   /** Zero unless the frame discloses totals to a co-signer. */
   readonly approvalTotals: Bytes32;
@@ -203,6 +206,7 @@ export function transferStatementElements(statement: TransferStatement): readonl
   const elements: Bytes32[] = [
     ...auditHeadElements(statement.head),
     ...railBits,
+    bit(statement.hasDelegate),
     rightAlign(Uint8Array.of(statement.approvalMask)),
     statement.approvalTotals,
     bit(statement.noSpend),
@@ -239,8 +243,12 @@ export interface TransferBinding {
   /** `hash_bytes` of the ring program id. */
   readonly ringId: Bytes32;
   readonly auditorPubkey: Bytes33;
+  /** Set when the ring account names a ring delegate. */
+  readonly hasDelegate: boolean;
   /** The in-proof owner's identity, zero otherwise. */
   readonly sender: Bytes32;
+  /** Asset field of the signing permanent delegate mint. */
+  readonly delegateAsset?: Bytes32;
   /** Zero off the anonymous frame. */
   readonly partyIdentities: readonly Bytes32[];
   /** Default on the in-proof and authority rails. */
@@ -283,6 +291,7 @@ export function ringTransferStatement(
       layout: RingTransactData.auditLayout(data),
     }),
     family,
+    hasDelegate: binding.hasDelegate,
     approvalMask: data.approval,
     approvalTotals: data.extensions.approvalTotals ?? ZERO_FIELD,
     noSpend: data.noSpend,
@@ -292,6 +301,7 @@ export function ringTransferStatement(
     capacity: stream.capacity,
     inputCount: data.nullifiers.length,
     privateTxHash: data.privateTxHash,
+    ...defined({ delegateAsset: binding.delegateAsset }),
     signers: binding.signers,
     roots: binding.roots,
     publicAssets: binding.publicAssets,

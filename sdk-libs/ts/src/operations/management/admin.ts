@@ -1,6 +1,7 @@
 import type { AccountMeta, Address, Instruction } from "@solana/kit";
 
 import { initializePoseidon } from "@heliuslabs/spr";
+import type { BlockhashProvider, ChainReader } from "@heliuslabs/spr/client";
 
 import {
   SYSTEM_PROGRAM,
@@ -17,7 +18,7 @@ import {
 } from "@heliuslabs/spr/internal";
 import {
   SHIELDED_POOL_PROGRAM_ID,
-  type Bytes32,
+  type RequestContext,
   type Transaction,
 } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey } from "@heliuslabs/spr/keypair";
@@ -43,9 +44,10 @@ import {
   type RingPolicy,
   type RingRoles,
 } from "../../protocol/codec/ring-codecs.js";
-import { ringProgramDataAddress } from "../../protocol/membership/config.js";
+import { defined } from "../../protocol/defined.js";
+import { fetchRingPolicy, ringProgramDataAddress } from "../../protocol/membership/config.js";
 import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
-import { RingError } from "../../protocol/error.js";
+import { RingError, wrapRingError } from "../../protocol/error.js";
 import {
   buildRuleTable,
   checkedListId,
@@ -295,7 +297,7 @@ export async function clearRingCoSignerInstruction(
   ]);
 }
 
-/** Rust `SetDelegate`, the admin and the delegate sign, the delegate is permanent. */
+/** Rust `SetDelegate`, admin and delegate sign. */
 export async function setRingDelegateInstruction(
   input: Readonly<{
     ringProgramId: Address;
@@ -309,6 +311,58 @@ export async function setRingDelegateInstruction(
     meta(ring, false, true),
     meta(input.delegate, true, false),
   ]);
+}
+
+/** Rust `RevokeDelegate`, admin signs to clear the ring delegate. */
+export async function revokeDelegateInstruction(
+  input: Readonly<{
+    ringProgramId: Address;
+    admin: SignerAccount;
+    ring?: Address;
+  }>,
+): Promise<Instruction> {
+  const ring = input.ring ?? (await ringPolicyAddress(input.ringProgramId));
+  return ringInstruction(input.ringProgramId, Uint8Array.of(RingInstructionTag.revokeDelegate), [
+    meta(input.admin, true, false),
+    meta(ring, false, true),
+  ]);
+}
+
+export interface RingRevokeDelegateTransactionParams {
+  readonly client: BlockhashProvider & Pick<ChainReader, "getAccount">;
+  readonly ringProgramId: Address;
+  readonly admin: Address;
+  readonly feePayer?: Address;
+  readonly computeUnitLimit?: number;
+  readonly priorityFeeLamports?: bigint;
+}
+
+export async function buildRingRevokeDelegateTransaction(
+  params: RingRevokeDelegateTransactionParams,
+  context?: RequestContext,
+): Promise<Transaction> {
+  try {
+    const config = await fetchRingPolicy(params.client, params.ringProgramId, context);
+    if (config.delegate === undefined)
+      throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "DelegateUnset" } });
+    const [instruction, lifetime] = await Promise.all([
+      revokeDelegateInstruction({
+        ringProgramId: params.ringProgramId,
+        admin: params.admin,
+      }),
+      params.client.getLatestBlockhash(context),
+    ]);
+    return compileUnsignedTransaction({
+      feePayer: params.feePayer ?? params.admin,
+      lifetime,
+      instructions: [instruction],
+      computeUnitLimit:
+        params.computeUnitLimit ?? ringComputeUnitLimit(RingInstructionTag.revokeDelegate),
+      ...defined({ priorityFeeLamports: params.priorityFeeLamports }),
+    });
+  } catch (cause) {
+    throw wrapRingError("RING_BUILD_POLICY", cause);
+  }
 }
 
 /** Where a policy list is read, the ring's own records or a curator `StorageRegistry`. */
@@ -335,15 +389,12 @@ export interface RingInitialPolicy extends RingPolicyTableInput {
 export type RingPolicyUpdate =
   | (Readonly<{ kind: "rules" }> & RingPolicyTableInput)
   | Readonly<{ kind: "source"; listId: ListId; source: RingPolicySourceOwner }>
-  | Readonly<{ kind: "records"; records: Address }>
-  /** `listTagOf` the ring salt, zero commits none. */
-  | Readonly<{ kind: "ringListTag"; ringListTag: Bytes32 }>;
+  | Readonly<{ kind: "records"; records: Address }>;
 
 const POLICY_UPDATE_VARIANT = Object.freeze({
   rules: 0,
   source: 1,
   records: 2,
-  ringListTag: 3,
 } as const);
 
 /**
@@ -395,9 +446,6 @@ function policyUpdateBody(writer: Writer, update: RingPolicyUpdate): readonly Ad
     }
     case "records":
       return [update.records];
-    case "ringListTag":
-      writer.bytes(update.ringListTag, 32, "ringListTag");
-      return [];
   }
 }
 

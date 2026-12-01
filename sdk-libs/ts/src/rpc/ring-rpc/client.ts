@@ -971,7 +971,7 @@ export class RingRpc
     );
   }
 
-  /** Both salts as served, `privateRevocationKeys` opens each against its on-chain tag. */
+  /** Enrolled owner list salt, `privateRevocationKeys` checks it against `listTag`. */
   async getListSalt(
     request: GetListSaltRequest,
     context?: RequestContext,
@@ -986,12 +986,8 @@ export class RingRpc
       wire["listSalt"] === undefined
         ? undefined
         : canonicalHash(wire["listSalt"], "result.listSalt");
-    const ringSalt =
-      wire["ringSalt"] === undefined
-        ? undefined
-        : canonicalHash(wire["ringSalt"], "result.ringSalt");
     return Object.freeze({
-      ...defined({ listSalt, ringSalt }),
+      ...defined({ listSalt }),
     });
   }
 
@@ -1049,7 +1045,7 @@ export class RingRpc
     );
   }
 
-  /** Ring RPC holds the write until its next `EnrollBatch`, the leaf enters a root only once that batch lands. */
+  /** Notifies Ring RPC to batch the owner pending enrollment intent. */
   async submitEnrollment(
     request: SubmitEnrollmentRequest,
     context?: RequestContext,
@@ -1188,5 +1184,5 @@ function checkedTimeoutMs(value: number | undefined, field: string): number | un
   return value;
 }
 
-const LIST_SALT_FIELDS = new Set(["listSalt", "ringSalt"]);
+const LIST_SALT_FIELDS = new Set(["listSalt"]);
 const NO_FIELDS = new Set<string>();

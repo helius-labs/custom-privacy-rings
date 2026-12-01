@@ -125,6 +125,10 @@ export function transferProofRequest(
     sender: Bytes32;
     inProof: boolean;
     publicOwners: boolean;
+    /** Set when the ring account names a ring delegate. */
+    hasDelegate: boolean;
+    /** Asset field of the signing permanent delegate mint. */
+    delegateAsset?: Bytes32;
     /** Payer, each co-signer and exit destination, zero when absent, unread off the anonymous frame. */
     partyIdentities: readonly Bytes32[];
     /** SPP's owner signer run by owner identity, in-proof and authority bind none. */
@@ -177,8 +181,9 @@ export function transferProofRequest(
     inProof: input.inProof,
     hidden: input.ringRail === "anonymous" && !input.publicOwners,
     delegate: input.ringRail === "delegate" || input.ringRail === "anonymousDelegate",
+    hasDelegate: input.hasDelegate,
     sender: input.sender,
-    delegateAsset: ZERO_32,
+    delegateAsset: input.delegateAsset ?? ZERO_32,
     partyIdentities: anonymousFrame
       ? [
           ...input.partyIdentities,

@@ -46,12 +46,10 @@ export const RingRpcRefusal = Object.freeze({
   missingSignature: -32179,
   enrollmentNotServed: -32180,
   enrollmentRingMissing: -32181,
-  invalidEnrollmentWrite: -32182,
-  registerKeyProof: -32183,
+  invalidEnrollmentIntent: -32182,
   enrollmentsFull: -32184,
   enrollmentBudget: -32185,
   enrollmentRingsFull: -32186,
-  enrollmentInFlight: -32187,
   wrongCluster: -32190,
   tokenAccountSetup: -32200,
   depositorIsFeePayer: -32201,
@@ -91,8 +89,6 @@ export const RingRpcRefusal = Object.freeze({
   walletScope: -32270,
   invalidLimits: -32276,
   limitsWithoutRecord: -32277,
-  ringSaltNotCommitted: -32279,
-  unregisteredOwnerUnmatched: -32280,
   unrecordedAsset: -32296,
 } as const);
 

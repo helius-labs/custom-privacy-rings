@@ -737,7 +737,9 @@ export function checkTransferProof(fixture: Fixture, data: RingTransactData): Tr
       ringTransferStatement(data, {
         ringId: ringIdField(fixture.ringProgramId),
         auditorPubkey: fixture.auditor.publicKey().toBytes(),
+        hasDelegate: request.hasDelegate,
         sender: request.sender,
+        delegateAsset: request.delegateAsset,
         partyIdentities: request.partyIdentities,
         signers: signerCommitment(bindingSigners(request), request.inputs.length),
         roots: {

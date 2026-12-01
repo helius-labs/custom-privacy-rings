@@ -11,7 +11,13 @@ export type { RingErrorCode, RingProgramErrorName } from "../protocol/error.js";
 export { RingRpcRefusal } from "../protocol/ring-rpc/ring-rpc-refusal.js";
 export type { RingRpcRefusalName } from "../protocol/ring-rpc/ring-rpc-refusal.js";
 
-export { ringAuthAddress, ringCoSignerAddress, ringPolicyAddress } from "../protocol/pda/index.js";
+export {
+  enrollmentIntentAddress,
+  enrollmentIntentPda,
+  ringAuthAddress,
+  ringCoSignerAddress,
+  ringPolicyAddress,
+} from "../protocol/pda/index.js";
 export {
   CUSTOM_RING_PROOF_LENGTH,
   GRACE_SLOTS,
@@ -58,9 +64,11 @@ export { ringTreeIdResolver } from "../protocol/membership/trees.js";
 
 export {
   RingInstructionTag,
+  buildRingRevokeDelegateTransaction,
   clearRingCoSignerInstruction,
   initializeRingInstruction,
   recordsCreationTransaction,
+  revokeDelegateInstruction,
   ringComputeUnitLimit,
   setRingCoSignerInstruction,
   setRingDelegateInstruction,
@@ -74,6 +82,7 @@ export type {
   RingPolicySourceOwner,
   RingPolicyTableInput,
   RingPolicyUpdate,
+  RingRevokeDelegateTransactionParams,
   RingSharedSource,
 } from "../operations/management/admin.js";
 export { buildRingUpdatePolicyTransaction } from "../operations/management/policy-admin.js";
@@ -222,11 +231,12 @@ export type {
   NoteData,
   OwnerExposure,
 } from "../operations/payments/anonymous.js";
-export { RingTransfer } from "../operations/payments/transfer-rails.js";
+export { RingTransfer, mintPermanentDelegate } from "../operations/payments/transfer-rails.js";
 export type {
   AnonymousTransferClient,
   CustomRingTransferClient,
   CustomRingTransferInput,
+  DelegateMint,
   DelegateOutput,
   DelegateTransferClient,
   DelegateTransferInput,
@@ -628,18 +638,52 @@ export {
 export type { ReaderKey } from "../protocol/membership/reader-access.js";
 export { createPasskey, passkeyReader, type Passkey } from "../crypto/keys/passkey.js";
 export {
+  APPLY_ENROLLMENTS_TAG,
+  CANCEL_ENROLLMENT_INTENT_TAG,
   OWNER_GRANT_TAG,
+  SUBMIT_ENROLLMENT_INTENT_TAG,
+  applyEnrollmentsInstruction,
+  cancelEnrollmentIntentInstruction,
+  enrollBatchInstruction,
   enrollmentRequest,
   enrollmentState,
+  fetchEnrollmentIntent,
   ownerGrantInstruction,
   proveEnrollment,
+  submitEnrollmentIntentInstruction,
+  type ApplyEnrollmentsInput,
+  type CancelEnrollmentIntent,
   type Enroll,
+  type EnrollBatchInput,
   type EnrollmentReadClient,
   type EnrollmentSeal,
   type EnrollmentState,
+  type PendingEnrollmentIntent,
+  type SubmitEnrollmentIntent,
   type WriteOwnerGrant,
 } from "../operations/management/enrollment.js";
-export { signEnrollment } from "../operations/management/enrollment-submit.js";
+export {
+  buildCancelEnrollmentIntentTransaction,
+  buildSubmitEnrollmentIntentTransaction,
+  enrollmentIntentInstruction,
+  enrollmentNotifyRequest,
+  type CancelEnrollmentIntentTransactionParams,
+  type SubmitEnrollmentIntentTransactionParams,
+} from "../operations/management/enrollment-submit.js";
+export {
+  APPLY_ENROLLMENTS_IX_DATA_SIZE,
+  ENROLLMENT_INTENT_DISCRIMINATOR,
+  ENROLLMENT_INTENT_PAYLOAD_LEN,
+  ENROLLMENT_INTENT_SIZE,
+  decodeApplyEnrollmentsIxData,
+  decodeEnrollmentIntent,
+  encodeApplyEnrollmentsIxData,
+  enrollmentIntentEntry,
+  type ApplyEnrollmentsIxData,
+  type EnrollmentIntent,
+  type EnrollmentIntentBody,
+  type EnrollmentIntentKind,
+} from "../protocol/codec/storage-writes.js";
 export {
   confirmViewingKey,
   rotateViewingKey,
@@ -670,11 +714,9 @@ export {
   type TrackingRegistry,
 } from "../protocol/membership/tracking.js";
 export {
-  committedRingListKey,
   privateListKey,
   privateRevocationKeys,
   publicListKey,
-  ringListKey,
 } from "../protocol/membership/private-list.js";
 export type {
   OwnerListSalts,
@@ -684,18 +726,12 @@ export type {
 export { listSaltOf, listTagOf } from "../crypto/keys/list-salt.js";
 export {
   ENROLLMENT_BATCH,
-  ENROLLMENT_SIGNATURE_DOMAIN,
   EnrollmentKind,
-  SIGNED_MESSAGE_MAX_LEN,
+  encodeEnrollmentChange,
   encodeEnrollmentRecord,
-  encodeEnrollmentWrite,
-  signedWrite,
-  enrollmentWriteEntry,
   type EnrollmentChange,
   type EnrollmentRecord,
-  type EnrollmentWrite,
-  type SignedEnrollment,
-  type SignedWrite,
+  type PreparedEnrollment,
 } from "../protocol/ring-rpc/enrollment-write.js";
 export type { TransactionSize } from "../operations/workflow/compile.js";
 export {

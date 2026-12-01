@@ -197,38 +197,28 @@ describe("getListSalt", () => {
     expect(JSON.stringify(encodeGetListSaltRequest(request))).toBe(vector.wire);
   });
 
-  it("returns both salts as served and rejects a non-canonical one", async () => {
+  it("returns listSalt as served and rejects a non-canonical or unknown field", async () => {
     const { request } = await signed();
     const listSalt = new Uint8Array(32).fill(9);
-    const ringSalt = new Uint8Array(32).fill(7);
     const listText = getBase58Decoder().decode(listSalt);
-    const ringText = getBase58Decoder().decode(ringSalt);
 
-    const both = await answering({
-      result: { listSalt: listText, ringSalt: ringText },
-    }).getListSalt(request);
-    expect(both).toEqual({ listSalt, ringSalt });
-    expect(Object.isFrozen(both)).toBe(true);
-    // A ring salt never reads as the owner's salt.
-    const ringOnly = await answering({ result: { ringSalt: ringText } }).getListSalt(request);
-    expect(ringOnly).toEqual({ ringSalt });
-    expect("listSalt" in ringOnly).toBe(false);
     const ownerOnly = await answering({ result: { listSalt: listText } }).getListSalt(request);
     expect(ownerOnly).toEqual({ listSalt });
-    expect("ringSalt" in ownerOnly).toBe(false);
+    expect(Object.isFrozen(ownerOnly)).toBe(true);
     expect(await answering({ result: {} }).getListSalt(request)).toEqual({});
 
     const nonCanonical = getBase58Decoder().decode(new Uint8Array(32).fill(0xff));
-    for (const [result, path] of [
-      [{ listSalt: nonCanonical }, "result.listSalt"],
-      [{ ringSalt: nonCanonical }, "result.ringSalt"],
-      [{ listSalt: listText, ringSalt: nonCanonical }, "result.ringSalt"],
-      [{ listSalt: nonCanonical, ringSalt: ringText }, "result.listSalt"],
-    ] as const)
-      await expect(answering({ result }).getListSalt(request)).rejects.toMatchObject({
-        code: "RING_RPC",
-        details: { path },
-      });
+    await expect(
+      answering({ result: { listSalt: nonCanonical } }).getListSalt(request),
+    ).rejects.toMatchObject({
+      code: "RING_RPC",
+      details: { path: "result.listSalt" },
+    });
+    await expect(
+      answering({ result: { ringSalt: listText } }).getListSalt(request),
+    ).rejects.toMatchObject({
+      code: "RING_RPC",
+    });
     expect(() => RingListSaltRequest.forOwner(target, "bad-owner" as Address)).toThrow("RING_RPC");
   });
 
@@ -925,21 +915,19 @@ describe("ring rpc refusals", () => {
     expect(ringRpcRefusalName(-32216)).toBe("oversized");
   });
 
-  it("names -32180 to -32187 as the enrollment refusals and frees the relayed enrollment codes", () => {
-    expect(
-      [-32180, -32181, -32182, -32183, -32184, -32185, -32186, -32187].map(ringRpcRefusalName),
-    ).toEqual([
+  it("names the active enrollment refusals and frees retired refusal codes", () => {
+    expect([-32180, -32181, -32182, -32184, -32185, -32186].map(ringRpcRefusalName)).toEqual([
       "enrollmentNotServed",
       "enrollmentRingMissing",
-      "invalidEnrollmentWrite",
-      "registerKeyProof",
+      "invalidEnrollmentIntent",
       "enrollmentsFull",
       "enrollmentBudget",
       "enrollmentRingsFull",
-      "enrollmentInFlight",
     ]);
     expect(
-      [-32202, -32205, -32213, -32214, -32215].map(ringRpcRefusalName).filter(Boolean),
+      [-32183, -32187, -32202, -32205, -32213, -32214, -32215, -32279, -32280]
+        .map(ringRpcRefusalName)
+        .filter(Boolean),
     ).toEqual([]);
   });
 });

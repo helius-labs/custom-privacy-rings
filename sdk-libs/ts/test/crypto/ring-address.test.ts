@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import { RingAddress, RingPaymentRequest } from "../../src/crypto/keys/ring-address.js";
 import { RingKeyError } from "../../src/crypto/error.js";
+import { ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import {
   KeypairError,
   ShieldedAddress,
@@ -51,10 +52,6 @@ function rustVariant(run: () => unknown): string {
   throw new Error("expected a key error");
 }
 
-function bareUri(): string {
-  return vectors.valid.find((row) => row.name === "bare")?.uri ?? "";
-}
-
 describe("shared ring address vectors (test-vectors/wallet/ring_address.json)", () => {
   it("parses and prints every valid request", () => {
     expect(vectors.valid.length).toBeGreaterThanOrEqual(3);
@@ -98,34 +95,93 @@ describe("shared ring address vectors (test-vectors/wallet/ring_address.json)", 
         viewing.publicKey(),
       ),
       ringProgramId: ring,
-      listSalt: bytes(vector.list_salt) as Bytes32,
     });
     const request = new RingPaymentRequest({ address: ringAddress });
     viewing.destroy();
-    expect(request.toString()).toBe(vector.uri);
+    expect(RingAddress.fromBase58(ringAddress.toBase58()).toBytes()).toEqual(ringAddress.toBytes());
+    expect(RingPaymentRequest.parse(request.toString()).toString()).toBe(request.toString());
     expect(bytesToHex(ShieldedAddress.fromBytes(bytes(vector.recipient)).toBytes())).toBe(
       vector.recipient,
     );
   });
 
+  it("encodes static RingAddress without listSalt and carries list_salt on RingPaymentRequest", () => {
+    const wallet = ShieldedKeypair.fromKeypair(
+      SigningKey.fromEd25519Bytes(new Uint8Array(32).fill(7) as Bytes32),
+    ).shieldedAddress();
+    const ring = address("9vyTbYGyh3cwxkAQpjjFQGXmdJP6p9B6YcQ5pNuXPNbh");
+    const ringAddress = new RingAddress({ recipient: wallet, ringProgramId: ring });
+    expect(ringAddress.toBytes()).toHaveLength(135);
+    expect(RingAddress.fromBase58(ringAddress.toBase58()).equals(ringAddress)).toBe(true);
+
+    const listSalt = new Uint8Array(32) as Bytes32;
+    listSalt[31] = 7;
+    const tag = new Uint8Array(32).fill(0x45) as Bytes32;
+    const request = new RingPaymentRequest({
+      address: ringAddress,
+      amount: 42n,
+      mint: address("5i1Ty3d3n2c3hYwdeaxkhtgMMSJUCiKYdpZK9TmPc5un"),
+      label: "rent",
+      tag,
+      listSalt,
+    });
+    const parsed = RingPaymentRequest.parse(request.toString());
+    expect(parsed.toString()).toBe(request.toString());
+    expect(parsed.listSalt).toEqual(listSalt);
+    expect(parsed.tag).toEqual(tag);
+
+    const zero = getBase58Decoder().decode(new Uint8Array(32));
+    const encodedSalt = getBase58Decoder().decode(listSalt);
+    for (const [query, variant] of [
+      [`list_salt=${zero}`, "InvalidRingAddressListSalt"],
+      ["list_salt=", "InvalidRingAddressListSalt"],
+      [`list_salt=${encodedSalt}&list_salt=${encodedSalt}`, "DuplicateRingPaymentKey"],
+    ] as const) {
+      expect(
+        rustVariant(() => RingPaymentRequest.parse(`zolana:${ringAddress.toBase58()}?${query}`)),
+        query,
+      ).toBe(variant);
+    }
+
+    const zeroKey = ShieldedAddress.fromPublicKeys(
+      wallet.signingPublicKey,
+      ZERO_NULLIFIER_PK as Bytes32,
+      wallet.viewingPublicKey,
+    );
+    const zeroAddress = new RingAddress({ recipient: zeroKey, ringProgramId: ring });
+    expect(rustVariant(() => new RingPaymentRequest({ address: zeroAddress, listSalt }))).toBe(
+      "InvalidRingAddressListSalt",
+    );
+  });
+
+  function freshRingAddress(): RingAddress {
+    const wallet = ShieldedKeypair.fromKeypair(
+      SigningKey.fromEd25519Bytes(new Uint8Array(32).fill(7) as Bytes32),
+    ).shieldedAddress();
+    return new RingAddress({
+      recipient: wallet,
+      ringProgramId: address("9vyTbYGyh3cwxkAQpjjFQGXmdJP6p9B6YcQ5pNuXPNbh"),
+    });
+  }
+
   it("prints a bare request and refuses the retired deposit tag key", () => {
-    const base = RingPaymentRequest.parse(bareUri());
-    const bare = new RingPaymentRequest({ address: base.address, amount: 5n });
+    const ringAddress = freshRingAddress();
+    const bare = new RingPaymentRequest({ address: ringAddress, amount: 5n });
     expect(RingPaymentRequest.parse(bare.toString()).amount).toBe(5n);
     expect(bare.toString()).toContain("?amount=5");
-    expect(new RingPaymentRequest({ address: base.address }).toString()).not.toContain("?");
+    expect(new RingPaymentRequest({ address: ringAddress }).toString()).not.toContain("?");
     const tag = `00${"45".repeat(31)}`;
     expect(
       rustVariant(() =>
-        RingPaymentRequest.parse(`zolana:${base.address.toBase58()}?deposit_tag=${tag}`),
+        RingPaymentRequest.parse(`zolana:${ringAddress.toBase58()}?deposit_tag=${tag}`),
       ),
     ).toBe("UnknownRingPaymentKey");
   });
 
   it("round-trips every field", () => {
-    const base = RingPaymentRequest.parse(bareUri());
+    const ringAddress = freshRingAddress();
     const request = new RingPaymentRequest({
-      address: base.address,
+      address: ringAddress,
       amount: (1n << 64n) - 1n,
       mint: address("5i1Ty3d3n2c3hYwdeaxkhtgMMSJUCiKYdpZK9TmPc5un"),
       label: "a=b&c?d/\u00e9 !*'()",
@@ -140,11 +196,12 @@ describe("shared ring address vectors (test-vectors/wallet/ring_address.json)", 
   });
 
   it("prints the tag last in base58 and refuses one that is not 32 bytes", () => {
-    const base = RingPaymentRequest.parse(bareUri());
+    const ringAddress = freshRingAddress();
+    const base = `zolana:${ringAddress.toBase58()}`;
     const tag = new Uint8Array(32).fill(0x45) as Bytes32;
     const text = getBase58Decoder().decode(tag);
-    const tagged = new RingPaymentRequest({ address: base.address, label: "rent", tag });
-    expect(tagged.toString()).toBe(`${bareUri()}?label=rent&tag=${text}`);
+    const tagged = new RingPaymentRequest({ address: ringAddress, label: "rent", tag });
+    expect(tagged.toString()).toBe(`${base}?label=rent&tag=${text}`);
     const short = getBase58Decoder().decode(tag.subarray(1));
     const long = getBase58Decoder().decode(Uint8Array.of(...tag, 1));
     for (const [query, variant] of [
@@ -155,12 +212,12 @@ describe("shared ring address vectors (test-vectors/wallet/ring_address.json)", 
       [`tag=${text}&tag=${text}`, "DuplicateRingPaymentKey"],
     ] as const)
       expect(
-        rustVariant(() => RingPaymentRequest.parse(`${bareUri()}?${query}`)),
+        rustVariant(() => RingPaymentRequest.parse(`${base}?${query}`)),
         query,
       ).toBe(variant);
     expect(
       rustVariant(
-        () => new RingPaymentRequest({ address: base.address, tag: tag.subarray(1) as Bytes32 }),
+        () => new RingPaymentRequest({ address: ringAddress, tag: tag.subarray(1) as Bytes32 }),
       ),
     ).toBe("InvalidRingPaymentTag");
   });
