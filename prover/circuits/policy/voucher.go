@@ -28,6 +28,7 @@ import (
 )
 
 // The list indexes a vouch covers, list i+1 sits at index i, mirrored by ListSet::VOUCHED in program-libs/policy/src/list.rs.
+// Vouching intentionally covers Allow and PrivateAllow only.
 var vouchedLists = [...]int{0, 7}
 
 // VoucherWires are an Ed25519 key and its signature, an unvouched proof carries a throwaway pair.

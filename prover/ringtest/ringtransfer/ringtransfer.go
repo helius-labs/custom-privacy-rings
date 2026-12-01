@@ -42,11 +42,14 @@ type Policy struct {
 	Cap, CosignAbove, WithdrawalThreshold uint64
 	// Frozen freezes the fixture sender, the one rule a sender fails.
 	Frozen bool
+	// AssetAllow adds an unconditional asset allow rule, DelistedAsset leaves the fixture asset off it.
+	AssetAllow, DelistedAsset bool
 }
 
 // World is what both families share, Build derives every hash from it.
 type World struct {
 	Policy       Policy
+	HasDelegate  bool
 	ApprovalMask uint64
 	Public       []PublicSlot
 	Withdrawals  []Withdrawal
@@ -118,6 +121,9 @@ func (w World) table() policy.Table {
 	rules := []ringpolicy.Rule{ringpolicy.Require(policy.SubjectOutputOwner, ringregistry.AllowBit), ringpolicy.Forbid(policy.SubjectSender, ringregistry.FrozenBit)}
 	lists := []uint64{ringregistry.AllowBit, ringregistry.BlockBit, ringregistry.FrozenBit}
 	salted := uint64(0)
+	if w.Policy.AssetAllow {
+		rules = append(rules, ringpolicy.Require(policy.SubjectAsset, ringregistry.AllowBit))
+	}
 	if w.SaltedBlock != nil {
 		rules = append(rules, ringpolicy.Forbid(policy.SubjectOutputOwner, ringregistry.PrivateBlockBit))
 		lists, salted = append(lists, ringregistry.PrivateBlockBit), ringregistry.PrivateBlockBit
@@ -361,7 +367,11 @@ func (w World) registries(t testing.TB, a ringaudit.Audit, senders []frontend.Va
 	mintPolicy := new(big.Int).Lsh(big.NewInt(1), 192)
 	mintPolicy.Or(mintPolicy, new(big.Int).Lsh(new(big.Int).SetUint64(p.Cap), 64))
 	mintPolicy.Or(mintPolicy, new(big.Int).SetUint64(p.CosignAbove))
-	own.Apply(t, ringregistry.Entry{Member: Asset(t), Mask: zero, Value: zero, MintPolicy: mintPolicy, WithdrawalThreshold: new(big.Int).SetUint64(p.WithdrawalThreshold)})
+	assetMask := zero
+	if p.AssetAllow && !p.DelistedAsset {
+		assetMask = big.NewInt(ringregistry.AllowBit)
+	}
+	own.Apply(t, ringregistry.Entry{Member: Asset(t), Mask: assetMask, Value: assetMask, MintPolicy: mintPolicy, WithdrawalThreshold: new(big.Int).SetUint64(p.WithdrawalThreshold)})
 	return own, curator
 }
 

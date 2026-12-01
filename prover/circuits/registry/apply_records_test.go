@@ -255,20 +255,32 @@ func TestApplyRecordsRefusals(t *testing.T) {
 func TestApplyRecordsRestrictiveBit(t *testing.T) {
 	firstCap := entry(0x40, 0, 0)
 	firstCap.MintPolicy = new(big.Int).SetBit(new(big.Int).Lsh(big.NewInt(500), 64), 192, 1)
+	seededWithPrivateAllow := func(t *testing.T) *ringregistry.Registry {
+		members := seeded(t)
+		members.Apply(t, entry(0x50, ringregistry.PrivateAllowBit|ringregistry.PrivateBlockBit|ringregistry.PrivateFrozenBit, ringregistry.PrivateAllowBit|ringregistry.PrivateBlockBit|ringregistry.PrivateFrozenBit))
+		return members
+	}
 	tests := []struct {
 		name        string
+		members     func(*testing.T) *ringregistry.Registry
 		write       ringregistry.Entry
 		restrictive int64
 	}{
-		{"an allow list addition", entry(0x20, ringregistry.AllowBit, ringregistry.AllowBit), 0},
-		{"an allow bit rewritten unchanged", entry(0x10, ringregistry.AllowBit, ringregistry.AllowBit), 0},
-		{"a block list addition", entry(0x10, ringregistry.BlockBit, ringregistry.BlockBit), 1},
-		{"an allow bit cleared", entry(0x10, ringregistry.AllowBit, 0), 1},
-		{"a first cap on a mint", firstCap, 1},
+		{"an allow list addition", seeded, entry(0x20, ringregistry.AllowBit, ringregistry.AllowBit), 0},
+		{"an allow bit rewritten unchanged", seeded, entry(0x10, ringregistry.AllowBit, ringregistry.AllowBit), 0},
+		{"a private allow list addition", seeded, entry(0x20, ringregistry.PrivateAllowBit, ringregistry.PrivateAllowBit), 0},
+		{"a private block list cleared", seededWithPrivateAllow, entry(0x50, ringregistry.PrivateBlockBit, 0), 0},
+		{"a private frozen list cleared", seededWithPrivateAllow, entry(0x50, ringregistry.PrivateFrozenBit, 0), 0},
+		{"a block list addition", seeded, entry(0x10, ringregistry.BlockBit, ringregistry.BlockBit), 1},
+		{"a private block list addition", seeded, entry(0x20, ringregistry.PrivateBlockBit, ringregistry.PrivateBlockBit), 1},
+		{"a private frozen list addition", seeded, entry(0x20, ringregistry.PrivateFrozenBit, ringregistry.PrivateFrozenBit), 1},
+		{"an allow bit cleared", seeded, entry(0x10, ringregistry.AllowBit, 0), 1},
+		{"a private allow bit cleared", seededWithPrivateAllow, entry(0x50, ringregistry.PrivateAllowBit, 0), 1},
+		{"a first cap on a mint", seeded, firstCap, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			b := applyBatch(t, seeded(t), 1, big.NewInt(0x5eed), tt.write)
+			b := applyBatch(t, tt.members(t), 1, big.NewInt(0x5eed), tt.write)
 			if got := ringregistry.Restrictive(b.circuit.Writes, 1); got != tt.restrictive {
 				t.Fatalf("restrictive %d, want %d", got, tt.restrictive)
 			}

@@ -1,5 +1,5 @@
 {
-  "release": "https://github.com/helius-labs/zolana-custom-rings/releases/download/ring-production-keys-v21",
+  "release": "https://github.com/helius-labs/zolana-custom-rings/releases/download/ring-production-keys-v22",
   "keys": {
     "custom_ring_apply_enrollments_1.key": {
       "sha256": "3d238da30b162fd46e4725b58af2ded1d25112766a1e25cc8dedd1d634e8193b",
@@ -22,53 +22,53 @@
       "source": "release"
     },
     "custom_ring_apply_records_1.key": {
-      "sha256": "5d1b02af6650d908c95662ad370c667ba08ac368b389573c0f920f01d94d23bb",
-      "size": 6714211,
+      "sha256": "2ea3839ea9981416431cc996f4568660095814480ce21ed846abaa88ff483caf",
+      "size": 6713945,
       "source": "release"
     },
     "custom_ring_apply_records_16.key": {
-      "sha256": "fbd80a216491ce475f6fdfa96d3fb1b56833c5f5aa6b6c4b94543e3f7fab9a85",
-      "size": 106784225,
+      "sha256": "64db93b46ef7d8a4aaf3cb6da52a91f797584a8fa7a6e3c2946c3899b023da25",
+      "size": 106779671,
       "source": "release"
     },
     "custom_ring_apply_records_2.key": {
-      "sha256": "11ab04f10df5f39bc06fd1637a70729a7ad77e9c224d7c3100f814f5c836fbb8",
-      "size": 13399938,
+      "sha256": "fabfdab201f97a1fd6e2e26b5452534e8c667ad2fe12b75975a3edd1d9c10b6b",
+      "size": 13399292,
       "source": "release"
     },
     "custom_ring_apply_records_4.key": {
-      "sha256": "b24358187d78532b656f3aa89fac9427f2ec97afde87d28f954a37d0a3210805",
-      "size": 26751581,
+      "sha256": "5acd04302f008f6bf887a6d3069e55ea2b4ca60017c4b8991cf848f951503dfd",
+      "size": 26750427,
       "source": "release"
     },
     "custom_ring_apply_records_8.key": {
-      "sha256": "6109969bbef6607c3fcc8e4d884f03a3721a4479888720f78c380b96f66f47d6",
-      "size": 53437485,
+      "sha256": "56974bb83aaf392f9e5ca1a49ad6c0acf3d6bd75299a1ff83db48396c09b91fd",
+      "size": 53435179,
       "source": "release"
     },
     "custom_ring_apply_records_private_1.key": {
-      "sha256": "192c0739123e3c4cb80587ff6d8cc8240ef8d6746d3abc2bb5272d8789799985",
-      "size": 8730945,
+      "sha256": "c6d63940fb6e0b864071c770419da17729eb5f6e58b29e4cc0a6829e522f7ced",
+      "size": 8654178,
       "source": "release"
     },
     "custom_ring_apply_records_private_16.key": {
-      "sha256": "0462d1e07946f3741940bc35e2ab2b11cc57618634cdfff4a7f060ccb88e0b70",
-      "size": 136257965,
+      "sha256": "7aac2e216b7004f9fb8b5f8bcc1e750f7859884677afef0e2f0e76453ae19662",
+      "size": 135043999,
       "source": "release"
     },
     "custom_ring_apply_records_private_2.key": {
-      "sha256": "2f34912fd4666239d326def947587be87667af9ff33165128ef0fa71af98d07e",
-      "size": 17240117,
+      "sha256": "49f9c4cca7b602bd27af2349a67d0f5b241ead27c50f3c84fdf2c2a291e53b35",
+      "size": 17089593,
       "source": "release"
     },
     "custom_ring_apply_records_private_4.key": {
-      "sha256": "a057052789177e1f5dda6e307527b6144768ccfee3bf7ea6f190708eab4e3520",
-      "size": 34243920,
+      "sha256": "4c43423c2920f0bf28722eb1e336e18dc3115ff32057d48003d95d18d982127a",
+      "size": 33938400,
       "source": "release"
     },
     "custom_ring_apply_records_private_8.key": {
-      "sha256": "b174f62ff8bf932d44d015039376528df54d8e1542508e39302b459696cb3289",
-      "size": 68253916,
+      "sha256": "9420b9a96e1ec0613dd74b0275a71c8a1373dd40a8040e8638ffb376c6edba0d",
+      "size": 67645622,
       "source": "release"
     },
     "custom_ring_merge.key": {
@@ -81,54 +81,44 @@
       "size": 17797993,
       "source": "release"
     },
-    "custom_ring_transfer_16_in4_w4_s2.key": {
-      "sha256": "b8f5391883ff56752c7e2e8aa5c244fe401e9918ad98462b6ed5e57d58b1ed32",
-      "size": 646567395,
+    "custom_ring_transfer_2_in24_w4_s4.key": {
+      "sha256": "d8211d40d326ebcef6367f4e8ab7708b96aa7ca94f00f57e9d5755db252e27ea",
+      "size": 281493294,
       "source": "release"
     },
-    "custom_ring_transfer_2_in24_w4_s4.key": {
-      "sha256": "2e2708398e7126dd92389f64c8cc2ce9346d10a9bf7dd137e24c4d7c5b8e4667",
-      "size": 277044510,
+    "custom_ring_transfer_2_in32_w4_s9.key": {
+      "sha256": "33bd97dcdf3035fa7d52c8ba6594a98444c3c012b4d57e3d71904aef9e15d145",
+      "size": 341488416,
       "source": "release"
     },
     "custom_ring_transfer_4_in24_w4_s4.key": {
-      "sha256": "c8149302c233f6cd247463a3f8246a964866205db48e317bc477139797ee6f54",
-      "size": 322805953,
+      "sha256": "d41ae8f5f8d29924f174559d8916de86ba3e4d25d91fd229364fc5f0129e94a9",
+      "size": 327048440,
       "source": "release"
     },
     "custom_ring_transfer_8_in16_w4_s4.key": {
-      "sha256": "54820294f387af77ea20e70d8db20b3689ec4da4b8f6f3fd4b3649f1f29ed2c6",
-      "size": 393180281,
+      "sha256": "02b70c1b176c22d96391240fb81ac19fddfee3686240c93cd4b89f344abed8ad",
+      "size": 401260097,
       "source": "release"
     },
     "custom_ring_transfer_entry_4_in8_w4_s8.key": {
-      "sha256": "2da7cfe9d4039eb420fbee1fb99295c1cb95600da7eaa19dd62279a0a3d53e59",
-      "size": 400547340,
+      "sha256": "ba42398026981bf04595b4532213f53fb9aa2cd927757f53be8d7131d8a9688f",
+      "size": 365122138,
       "source": "release"
     },
-    "custom_ring_transfer_entry_8_in2_w4_s2.key": {
-      "sha256": "71552317e960042b4b311064237ad251949cca517f1f39ef221711d58f3a92d4",
-      "size": 420207353,
-      "source": "release"
-    },
-    "custom_ring_transfer_entry_8_in5_w4_s4.key": {
-      "sha256": "7fcc7b6b41c1ac529d8fc0c735995b960d0b460945a0e2d6cb0f11472b4d1b09",
-      "size": 490156332,
+    "custom_ring_transfer_entry_8_in4_w4_s4.key": {
+      "sha256": "a1d50e302f0bc3a64e31c3429a1b78cab059fd9eb7254c86927e701754955262",
+      "size": 414378415,
       "source": "release"
     },
     "custom_ring_transfer_entry_8_in8_w32_s8.key": {
-      "sha256": "f2107ebcb0d5623cb78d7df2a0a8e173a1b19ab63b20438297c58f8c4f6d2c06",
-      "size": 668116952,
-      "source": "release"
-    },
-    "custom_ring_transfer_wide_2_in40_w4_s9.key": {
-      "sha256": "a93fa1f42b628d5a9ff86d0307b6d541d528d5a5e39662c984ed3b2b1bb3cbf9",
-      "size": 345472289,
+      "sha256": "985defd76a6de214ae508870c8c2aae3b48c54768b82e52623188b95940edea4",
+      "size": 610702989,
       "source": "release"
     },
     "custom_ring_transfer_wide_8_in24_w32_s13.key": {
-      "sha256": "72790027cf32a8f1de0798f0bfead8d0927316b2bc666c2b25343e922166e069",
-      "size": 691651382,
+      "sha256": "bc5ef66551076edd5d2f2378019b77997014b77cc410deb14d7899732b77d310",
+      "size": 602415907,
       "source": "release"
     }
   }

@@ -25,7 +25,7 @@ type Confidential struct {
 
 // Signed is a policy ring transfer on the signer rail of shape.
 func Signed(shape transfer.Shape) Confidential {
-	return Confidential{Shape: shape, Rail: Signer, World: World{Policy: Policy{Screened: true, Cap: 1_000_000, CosignAbove: 500_000, WithdrawalThreshold: 100_000}}}
+	return Confidential{Shape: shape, Rail: Signer, World: World{HasDelegate: true, Policy: Policy{Screened: true, Cap: 1_000_000, CosignAbove: 500_000, WithdrawalThreshold: 100_000}}}
 }
 
 func (w Confidential) Build(t testing.TB) Built {
@@ -43,7 +43,7 @@ func (w Confidential) Build(t testing.TB) Built {
 	case InProof:
 		run = w.CoOwners
 	}
-	c.InProof, c.Hidden, c.Delegate, c.Sender, c.DelegateAsset = ringtest.Bit(w.Rail == InProof), 0, ringtest.Bit(w.Rail == Delegate), 0, w.delegateAsset()
+	c.InProof, c.Hidden, c.Delegate, c.HasDelegate, c.Sender, c.DelegateAsset = ringtest.Bit(w.Rail == InProof), 0, ringtest.Bit(w.Rail == Delegate), ringtest.Bit(w.HasDelegate), 0, w.delegateAsset()
 	for i := range c.PartyIdentities {
 		c.PartyIdentities[i] = 0
 	}

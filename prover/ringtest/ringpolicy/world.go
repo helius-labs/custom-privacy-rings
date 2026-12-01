@@ -39,8 +39,8 @@ type World struct {
 	Outputs            int
 	WithdrawalCapacity int
 	Withdrawals        []Slot
-	// Anonymous publishes no recipient, Unscreened writes no policy hash, NoOwnRegistry holds no thresholds, Delegate bypasses every policy.
-	Unscreened, NoOwnRegistry, Delegate bool
+	// Anonymous publishes no recipient, Unscreened writes no policy hash, NoOwnRegistry holds no thresholds, Delegate bypasses every policy, NoDelegate enables delisted withdrawal escape.
+	Unscreened, NoOwnRegistry, Delegate, NoDelegate bool
 	// Approval is the mask the proof must reach.
 	Approval uint64
 	Sender   int64
@@ -61,8 +61,6 @@ type World struct {
 	Enrolled []int64
 	// List bits at each owner's salted key, enrolled or not.
 	Salted, CuratorSalted map[int64]uint64
-	// List bits at each owner's RingSalt key.
-	RingSalted map[int64]uint64
 	// Unkeyed own records sit under the bare id, an owner record a writer left off its public key.
 	Unkeyed map[int64]Record
 }
@@ -76,11 +74,9 @@ type Table struct {
 	Curator map[uint64]bool
 	// Mask of lists owners read at their salted keys.
 	Salted uint64
-	// Nil commits no ring salt.
-	RingListTag *big.Int
-	Rules       []Rule
-	Inline      []InlineLimit
-	Limits      []OutflowLimit
+	Rules  []Rule
+	Inline []InlineLimit
+	Limits []OutflowLimit
 }
 
 // Rule mirrors one Row of program-libs/policy/src/rule_table/mod.rs.

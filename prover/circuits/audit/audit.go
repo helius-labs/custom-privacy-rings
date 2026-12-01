@@ -155,6 +155,7 @@ func (w AuditWires) RecordChain(api frontend.API, e Envelope, opened Opened) fro
 	hashes := make([]frontend.Variable, len(opened.records))
 	for i, record := range opened.records {
 		// The index and n0 enter the slot secret, two slots to one key never share a keystream.
+		// RecipientKey is intentionally unbound because a wrong key strands the sender output like a burn and the auditor still recovers it from the stream.
 		ciphertext := shared.SlotSeal{
 			Plaintext: record, EphSk: w.TxViewingSk, Eph: e.txPk[:], RecipientPk: opened.keys[i],
 			Salt: e.salt, Index: i, FirstNullifier: w.FirstNullifier, Info: shared.OutputRecordInfo,
