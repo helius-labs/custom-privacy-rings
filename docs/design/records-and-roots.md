@@ -28,36 +28,28 @@ A ring reads two kinds of tree, each in a Storage program account with its own r
 
 ## Private lists
 
-- `PrivateAllow`, `PrivateBlock` and `PrivateFrozen` are always salted. A private entry is an ordinary record under `Poseidon(CRPL, owner, list_salt)`, written through the same apply path.
+- Private lists (`PrivateAllow`, `PrivateBlock` and `PrivateFrozen`) apply strictly to enrolled owners. A private entry is an ordinary record under `Poseidon(CRPL, owner, list_salt)`, written through the same apply path.
 - The tracking row contains `list_tag = Poseidon(CRPT, list_salt)`, proven at enrollment and final.
-- While a subject has a tracking row, the circuit forces its salt to open that tag, so it forces the key too.
-- The policy hash commits `ring_list_tag`, the tag of the ring salt. Every subject, enrolled or not, also reads each salted list at `Poseidon(CRPR, owner, ring_salt)`, and the circuit forces that salt to open the tag. The `CRPR` domain shares no key with an owner's `CRPL` keys.
-- A subject is on a salted list when the record under its own salt or the record under the ring salt lists it. A deny rule refuses on either record, and an allow rule admits on either.
-- A subject proven absent reads the record under the ring salt alone. Enrollment adds the read under the owner's salt and removes none, so an entry written before enrollment stays in force.
-- Under a zero `ring_list_tag` no subject reads under a ring salt, and a subject proven absent reads no salted list. A deny rule on a salted list passes for it, and an allow rule on one fails.
-- The policy authority sets `ring_list_tag` with a policy write that pins a new policy hash.
+- While a subject has an enrolled tracking row (`enrolled == 1`), the circuit asserts `ListTag(list_salt) == row.ListTag` and reads private lists at `Poseidon(CRPL, owner, list_salt)`.
+- An unenrolled owner has no tracking row and reads public list keys at `Poseidon(CRPL, owner, 0)` only. A deny rule on a private list passes for an unenrolled owner, and a grant rule on a private list fails for it.
 - A public list entry is keyed by owner, and later enrollment leaves it in force.
 - A public and a private block are two rules. One rule over both would admit a publicly blocked owner with no private entry.
+- Static `RingAddress` carries no `list_salt`, so publishing a ring address never exposes private list keys or status. Enrolled owners always self-prove exits, withdrawals, and self-transfers offline using their own `list_salt`. On a private-list ring, Ring RPC injects an enrolled recipient's `list_salt` privately inside relayed prover witnesses, and a self-proved transfer to another enrolled user receives `list_salt` through an interactive payment request.
 - The wallet derives its salt per ring from its viewing key, so an auditor that holds the nullifier secret cannot derive another ring's salt.
 - Private lists serve one ring. A source of a salted list must pin the ring's tracking registry, so a curator that serves several rings keeps one registry per ring.
-- A list writer reads an enrolled owner's salt through `getListSalt`, which checks the salt against the row's tag and never returns the nullifier secret. On a ring whose policy commits `ring_list_tag` it also returns the ring salt, which Ring RPC derives per ring and cluster from its auditor secret, and for an owner with no row it refuses a ring whose policy commits no tag of that salt.
-- A clear of a private entry writes every key the subject reads, the key under the owner's salt and, on a ring that commits `ring_list_tag`, the key under the ring salt. The SDKs open each salt against its on-chain tag and refuse the clear when one is missing, since a clear of one key leaves an entry under the other in force.
-- A private write under an owner's salt proves the owner's enrolled row under the tracking root, and the row's tag fixes the salt and so the key.
-- A private write under the ring domain proves the owner's row or its absence under the tracking root and takes any salt. The proof checks no ring tag, so the SDKs and Ring RPC refuse a ring salt that does not open `ring_list_tag`. An entry under any other salt is one no proof reads.
-- A write under the ring domain sets or clears an enrolled owner's entry there as well.
-- Ring RPC maps a written key to an enrolled owner through its held enrollments. A write under the ring salt names its owner in the unsigned `unregistered_owners` hint of the record update, and Ring RPC admits the hint only when the owner keys a written entry under the committed ring salt.
+- A list writer reads an enrolled owner's `list_salt` through `getListSalt`, verifying it against the tracking row's `list_tag` and never returning the nullifier secret.
+- Every active private owner write in `PrivateApplyRecordsCircuit` opens an enrolled tracking row (`row.Present == 1`, nonzero `nullifier_pk`, `ListTag(list_salt) == row.ListTag`) under the named tracking root and writes strictly to `Poseidon(CRPL, owner, list_salt)`.
 - A write that names an asset whose mint hashes to its member needs no row.
 
 ## Tracking
 
 - A tracking leaf binds its member, successor, nullifier key, ciphertext hash, list tag and viewing key hash. A new member that follows it changes its successor, and a rotation changes its viewing key hash.
 - The tree has 16 levels of four, taller than a policy tree. No tree replaces a full one. Its next index is a `u64`, and an apply past `TRACKING_CAPACITY` leaves fails.
-- An owner signs each write off chain, and a program signs its PDA's one write through CPI. The enrollment writer sends the batch and pays for it.
-- A first enrollment carries a proof. It shows the ciphertext seals the secret of that nullifier key and the salt of that tag to the auditor key.
-- The program supplies the ring id, the member and the auditor key from the owner the write names and the registry. A proof for another ring, member or auditor fails.
-- The program verifies that proof in the same instruction, and refuses the zero nullifier key.
-- `ApplyEnrollments` takes the signature of the registry's authority alone. A ring's registry has the ring PDA as that authority, and the ring signs only for its `EnrollmentWriter`. The program computes each entry from the write its owner signed, so the writer cannot alter one.
-- An enrollment is complete only when its leaf sits under an accepted tracking root. A held write grants nothing, because every check reads the root. The owner's notes under its key spend from that root on.
+- Enrollment uses a two-step `EnrollmentIntent` PDA flow owned by Storage at `[b"enrollment_intent", tracking_registry, owner]` with discriminator `6` and fixed 258-byte layout (`discriminator`, `kind`, `owner`, `payer`, 192-byte payload).
+- Step 1 (`SubmitEnrollmentIntent`, Storage tag `11`) takes the owner's direct signature (EOA wallet, hardware wallet without `signMessage`, or Squads or Realms DAO PDA via CPI) with no live revision and no writer co-signature. Storage validates the write fields, verifies the `RegisterKey` proof on chain for `ENROLL` against `tracking_registry.{ring_id, auditor_pubkey}`, refuses zero `nullifier_pk` and duplicate pending intents, and stores the intent PDA. `CancelEnrollmentIntent` (Storage tag `12`) lets `owner` close an unapplied intent and refund rent strictly to `intent.payer`.
+- A `RegisterKey` proof shows the ciphertext seals the secret of `nullifier_pk` and the salt of `list_tag` to `auditor_pubkey`. Storage supplies `ring_id`, `member`, and `auditor_pubkey` from the owner and the tracking registry, so a proof for another ring, member, or auditor fails.
+- Step 2 (`ApplyEnrollments`, Storage tag `7`, forwarded by ring `EnrollBatch` tag `66` under `EnrollmentWriter` and `ring_auth`) consumes 1 to `ENROLLMENT_BATCH = 8` pending `EnrollmentIntent` PDAs (at most 19 accounts). Storage validates each intent PDA, hashes each `TrackingEntry` into `chain_end`, verifies the `apply_enrollments_{1,2,4,8}` batch proof, updates `TrackingRegistry`, closes every consumed intent PDA refunding rent to `intent.payer`, and emits `EnrollmentsApplied` without the 192-byte proof. The writer decides when pending intents land and never alters an entry's content.
+- An enrollment is complete only when its leaf sits under an accepted tracking root. A pending intent grants nothing, because every check reads the root. The owner's notes under its key spend from that root on.
 - Ring RPC sends the batches of each ring whose `EnrollmentWriter` role names its signer.
 - A full tree takes no first enrollment and still applies a rotation.
 - A ring creates its tracking registry at `Initialize` and pins its address. A forged registry with a matching ring id fails that address check.
@@ -74,28 +66,26 @@ A ring reads two kinds of tree, each in a Storage program account with its own r
 
 A policy batch is restrictive when one of its writes does any of these:
 
-- clears an allow, approval or private-allow bit
-- sets a block, frozen, private-block or private-frozen bit
-- writes a private list
+- clears a grant list bit (`Allow`, `Approval`, or `PrivateAllow`)
+- sets a deny list bit (`Block`, `Frozen`, `PrivateBlock`, or `PrivateFrozen`)
 - lowers a guard threshold
 - sets or lowers a cap, co-sign or withdrawal bound, where zero means no bound
 - changes an asset limit
 
-The apply proof binds that restrictive bit, reading an absent member's old fields as zero.
+The apply proof binds that restrictive bit, reading an absent member's old fields as zero. Purely permissive `PrivateAllow` additions set `restrictive = 0` and preserve the 32-root policy history under `grace_slots`. Restrictive private writes (setting `PrivateBlock` or `PrivateFrozen`, or clearing `PrivateAllow`) set `restrictive = 1`, retiring all 32 earlier roots at once.
 
-- A registry keeps its newest roots, each with a revision.
+- A registry keeps its newest 32 roots, each with a revision.
 - A restrictive update retires every earlier root at once, and every proof under them fails and proves again.
 - Any other update keeps the outgoing root valid for the grace period, so a proof in flight under it still lands. Over a full history it evicts the oldest kept root, and that root's proofs prove again.
 - A kept root reads no policy field more permissively than the newest root. Rules are monotone in those fields, so a kept root admits no transfer the newest refuses.
-- A tracking apply retires the outgoing root under a program constant, and every retired tracking root serves its whole grace. An apply that would evict an unexpired root fails with `RootHistoryRetained`, and its writes wait until the oldest root expires.
-- The limit is enrollment availability. New owners can fill the kept roots, and a one entry apply spends a root as a full batch does, so enrollment waits under sustained load while enrolled owners keep their tracking witnesses.
+- A tracking apply retires the outgoing root for `TRACKING_GRACE_SLOTS = 750` slots across `TRACKING_ROOT_HISTORY = 128` roots, and every retired tracking root serves its whole grace. An apply that would evict an unexpired root fails with `RootHistoryRetained`, and pending intents wait until the oldest root expires.
+- Tracking throughput is capped at `128` applies per `TRACKING_GRACE_SLOTS` window (up to `128 * 8 = 1,024` enrollment or rotation intents at full `ENROLLMENT_BATCH = 8`). A single-entry apply spends one root slot just like a full batch, so enrollment waits under sustained load while enrolled owners keep their tracking witnesses.
 
 ## Tracking floor
 
-- A private write proves each owner's row or absence under one tracking root, named by its revision. The Storage program raises the registry's `tracking_floor` to that revision with the new policy root, in one instruction.
+- Every active private owner write proves its owner's enrolled tracking row under one tracking root, named by its revision. The Storage program raises the registry's `tracking_floor` to that revision with the new policy root, in one instruction, whether the private write is permissive or restrictive.
 - A frame that reads salted lists names a tracking revision at or above the highest floor of the sources it reads them through. A lower revision fails with `TrackingRootBelowFloor`.
-- Rows never leave the tracking tree. Every accepted root therefore holds each owner whose entry under its own salt a private write proved the row for, and no such owner proves absence to skip that entry.
-- The read under the ring salt does not depend on the tracking row, so the floor guards entries under an owner's own salt alone.
+- Rows never leave the tracking tree. Every accepted root therefore holds each owner whose private entry a private write proved the row for, and no such owner proves absence to skip that entry.
 - A public write leaves the floor unchanged, and the floor never falls.
 - The floor is the one exception to tracking grace.
 

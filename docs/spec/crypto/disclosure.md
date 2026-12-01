@@ -28,7 +28,7 @@ Each published slot carries an owner tag. A non-exit slot's tag is an unproved h
 | Dummy, anonymous frame | 8 random bytes |
 | Exit | SPP's 32-byte owner tag, which SPP's proof holds to the exit's owner |
 
-`sender_view_tag`, `recipient_request_view_tag` and `recipient_bootstrap_view_tag` are zolana's [View Tags](../../../zolana/docs/spec.md#view-tags), and the ring adds no derivation. `tx_count` is the paying wallet's sender index under its current viewing key. No slot takes zolana's `recipient_shared_view_tag`, and no record names its sender, so no payment pairs a sender with its recipient.
+`sender_view_tag`, `recipient_request_view_tag` and `recipient_bootstrap_view_tag` are zolana's [View Tags](../../../zolana/docs/spec.md#view-tags), and the ring adds no derivation. `tx_count` is the paying wallet's sender index under its current viewing key. By design, a payment with no request publishes the static `bootstrap_tag` (the low 8 bytes of the recipient's `viewing_u`), enabling zero-coordination discovery. Recipient hiding on anonymous rings requires payment requests carrying a fresh request tag. No slot takes zolana's `recipient_shared_view_tag`, and no record names its sender, so no payment pairs a sender with its recipient.
 
 The SDKs publish each tag of an anonymous frame once. A slot whose tag an earlier slot of the frame publishes takes 8 random bytes in its place. Such slots are a second change slot, a second payment under the same tag and a note the wallet pays itself beside its change. The indexer returns every slot of a transaction for one matching tag, so one slot leads the reader to all of them. Equal tags would show an observer that two slots share an owner. Across transactions a tag repeats, see [limits of the tag read](../../design/audit-and-recovery.md#limits-of-the-tag-read).
 
@@ -36,7 +36,7 @@ The paying wallet chooses every non-exit tag, and a delegate's request chooses t
 
 A tag only selects a candidate, and the rebuilt commitment proves ownership. A frame therefore spends 8 bytes on each tag under the 4,096-byte transaction ceiling. SPP and the indexer hold a non-exit tag as 24 zero bytes and its 8 tag bytes. A reader asks for that form, and a query for a full 32-byte zolana tag matches no ring slot. Two unrelated tags can agree in 8 bytes. Such a match costs the reader the trial opens of that transaction, each ring body under each held key.
 
-A payment request is the text `zolana:<address>?amount=&mint=&label=&tag=`, with `<address>` the recipient's ring address in base58. `tag` is 32 bytes in base58, and the paying wallet publishes its low 8 bytes. The SDK mints it as 24 zero bytes and the low 8 bytes of the recipient's request tag. The query part is unauthenticated.
+A payment request is the text `zolana:<address>?amount=&mint=&label=&tag=`, with `<address>` the recipient's static ring address in base58. Static `RingAddress` carries no `list_salt`. On a private-list ring, an interactive payment request can also supply `list_salt` for self-proved transfers to an enrolled recipient, while relayed transfers receive `list_salt` privately inside Ring RPC's prover witness. `tag` is 32 bytes in base58, and the paying wallet publishes its low 8 bytes. The SDK mints it as 24 zero bytes and the low 8 bytes of the recipient's request tag. The query part is unauthenticated.
 
 A wrong tag hides a note from its recipient's sync, unless another read of that sync returns its transaction. A full scan tries every body without a tag and finds a note sealed to a key the reader holds. [Wallet scanning](../../design/audit-and-recovery.md#wallet-scanning) states how a reader finds its notes.
 
@@ -127,7 +127,7 @@ record_ct_i = CRING/rcp stream under CRDS_i from counter 2, the published prefix
 | Dummy | the slot's [dummy recipient key](hashing.md#slot-secret) |
 | Unpublished capacity slot | prover only, the SDKs supply the auditor's `u` |
 
-No constraint ties `V_i` to the intended recipient. A record sealed to another key credits nobody, since a reader accepts a note only when the commitment rebuilds. The sender chooses `V_i`.
+By design, no circuit constraint binds `V_i` to the intended recipient. The sender chooses `V_i`. Encrypting a record to a wrong `V_i` strands only the sender's payment like a burn and credits nobody, since a reader accepts a note only when the commitment rebuilds. The auditor still reads `V_i` from the auditor stream and decrypts the record, leaving the note recoverable through authorized auditor fallback.
 
 ## Slot body
 
@@ -152,7 +152,7 @@ A frame opts in with `REPLY_METADATA`, on an anonymous frame only. The reply fol
 viewing_u || owner_key || nullifier_pk || wincode(Data), zero padded to reply_len
 ```
 
-`reply_len` is one length per frame, at least 97. Every non-exit slot carries one. A slot with no reply seals the empty reply, zero bytes of that length under its slot secret, and its owner's decoder refuses the zero `viewing_u`. A dummy carries random bytes of that length. SPP's external data hash binds the bytes, and no proof reads their meaning. A reply is an unauthenticated claim about the sender. A reader never turns it into a verified sender identity.
+`reply_len` is one length per frame, at least 97. Every non-exit slot carries one. A slot with no reply seals the empty reply, zero bytes of that length under its slot secret, and its owner's decoder refuses the zero `viewing_u`. A dummy carries random bytes of that length. SPP's external data hash binds the bytes, and no proof reads their meaning. By design, `sender_memo` carried in `reply_metadata` is unauthenticated and never establishes a verified sender identity. A reader treats it strictly as an unauthenticated sender claim.
 
 ## Opening a transfer
 

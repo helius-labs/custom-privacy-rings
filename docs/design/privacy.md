@@ -13,7 +13,7 @@ The confidential mode and the anonymous mode differ at the sender and the recipi
 ## Anonymous rings
 
 - Chain observers see the payer, the published input count, the published output count and 8 tag bytes on each non-exit slot. [Discovery](../spec/crypto/disclosure.md#discovery) fixes each slot's tag.
-- A payment with no request publishes the low 8 bytes of its recipient's bootstrap tag, the recipient's viewing key. Transfers that pay one recipient under it link to each other. Enrollment publishes each enrolled owner's viewing key, so every observer reads which enrolled member each such transfer pays. The sender, the amount and the asset stay hidden.
+- By design, a payment with no request publishes the static `bootstrap_tag` (the low 8 bytes of the recipient's `viewing_u`), enabling zero-coordination discovery. Transfers that pay one recipient under it link to each other. Enrollment publishes each enrolled owner's viewing key, so every observer sees the enrolled member each such transfer pays. Recipient hiding on anonymous rings requires payment requests carrying a fresh request tag. The sender, the amount and the asset stay hidden.
 - No payment pairs a sender with its recipient, so each later payment with no request publishes the bootstrap tag as the first does.
 - A payment to a payment request publishes the request's tag in place of the bootstrap tag. Whoever read the request links the payment to its recipient. Transfers that pay one request publish the same tag, so every observer links them to each other.
 - The SDKs publish each tag once in a frame, and a slot that would repeat one takes random bytes. The tags of one transfer therefore do not show that two of its slots share an owner.
@@ -36,10 +36,12 @@ The confidential mode and the anonymous mode differ at the sender and the recipi
 
 ## Every mode
 
-- Enrollment is public. An `EnrollBatch` publishes each owner, its nullifier key, list tag and viewing key in instruction data. Anyone sees that a wallet enrolled on a ring.
+- Enrollment is public. `SubmitEnrollmentIntent` and `EnrollBatch` publish each owner, its nullifier key, list tag and viewing key. Anyone sees that a wallet enrolled on a ring.
+- By design, a wallet holds a single global `nullifier_secret` matching the SPP specification ([Nullifier Key](../../zolana/docs/spec.md#nullifier-key)). Enrolling on a ring discloses that secret to its auditor, and a wallet requiring cross-ring unlinkability uses a distinct keypair per ring.
+- By design, `auditor_pubkey` is immutable for the ring's life (rotate by deploying a new ring). On-chain co-signing uses separate Ed25519 `CoSigner` keys independent of `auditor_pubkey`, while off-chain `ring-cosigner` reads `ring-audit` decryptions to enforce per-owner caps and window limits.
 - A tracking row commits the owner's viewing key for one ring. A leaked viewing secret opens the bodies sealed to that key on every ring whose row commits it. A rotation on one ring moves that ring alone to a new key.
 - A transfer, deposit or merge publishes the tracking revision it reads. The revision shows that each row the proof opens existed at that revision, and names no owner.
-- A private write raises the source's tracking floor to the revision its rows open under. The floor shows that each written owner was enrolled by that revision or absent at it.
+- A private write raises the source's tracking floor to the revision its enrolled rows open under. The floor shows that each written owner was enrolled by that revision.
 - A public record write names its member. A rule table is public, so observers see which lists a ring screens and who is on the public ones.
 - A deposit publishes the funder, the asset and each amount.
 - A merge links its input notes to one owner.
@@ -47,24 +49,22 @@ The confidential mode and the anonymous mode differ at the sender and the recipi
 
 ## Private lists
 
-- A private entry is an ordinary record under a member key salted per owner. The key is pseudorandom to anyone without that owner's salt.
+- Private lists apply strictly to enrolled owners. A private entry is an ordinary record under `Poseidon(CRPL, owner, list_salt)`, salted per owner. The key is pseudorandom to anyone without that owner's salt.
 - List bits on a salted record stay visible with no identity, so per-list counts and update timing are public.
-- A holder of an owner's salt links the owner to its record and reads the record's list bits. A published ring address contains the salt, so every reader of the address can make that link.
-- The salt is final, so a disclosed salt reveals status permanently.
-- An unenrolled identity has no salt of its own. A ring that commits a ring salt lists it privately under that salt, and a ring that commits none lists it only on a public list.
-- Any holder of the ring salt can compute a known identity's ring-salted key and test that identity for a private entry.
-- A transaction can read a salted list. The party that proves the transaction holds the witness and learns the salts and list status of the other enrolled owners in that proof.
-- On a ring that commits a ring salt every proof that reads a salted list takes the ring salt, so every party that proves such a transfer holds it. Ring RPC returns it through `getListSalt` to list writers only.
+- Static `RingAddress` carries no `list_salt`, so publishing a ring address never exposes private list keys or status. A holder of an owner's `list_salt` links the owner to its record and reads its list bits permanently, because the salt is final.
+- On a private-list ring, Ring RPC injects an enrolled recipient's `list_salt` privately inside relayed prover witnesses without exposing it to the sender. Self-proved transfers to another enrolled user carry `list_salt` inside interactive payment requests. Enrolled users always self-prove exits, withdrawals, and self-transfers offline using their own `list_salt`.
+- An unenrolled identity has no `list_salt` and reads public list keys only.
+- A party that proves a transfer reading a salted list holds the witness and learns the `list_salt` and list status of the enrolled owners included in that proof.
 
 ## Who else sees what
 
 - The auditor opens every output record and merge record. With an owner's sealed secret it links that owner's spends, see [nullifier secrets](audit-and-recovery.md#nullifier-secrets).
-- The auditor reads each owner's list salt from the enrollment ciphertext. A curator learns the salt of each owner it writes for, and the ring salt when it writes for an unenrolled owner.
+- The auditor reads each enrolled owner's list salt from the enrollment ciphertext. A curator learns the salt of each enrolled owner it writes for.
 - A zero-key note's sender computes its nullifier and sees when the note is spent.
-- By default the recipient of a CLI `transfer` on an anonymous ring learns the sender's viewing key, owner key and nullifier key from the reply. Enrollment publishes that viewing key with its owner, so the recipient learns which member paid, as an unauthenticated claim. `transfer --no-reply` leaves the reply out, and the CLI leaves it out of a transfer that does not fit with it.
+- By design, `sender_memo` carried in `reply_metadata` is unauthenticated and never establishes a verified sender identity. By default the recipient of a CLI `transfer` on an anonymous ring learns the sender's claimed viewing key, owner key and nullifier key from the reply. Enrollment publishes that viewing key with its owner, so the recipient reads it as an unauthenticated sender claim. `transfer --no-reply` leaves the reply out, and the CLI leaves it out of a transfer that does not fit with it.
 - A reader sees what its grant covers, blindings included, and keeps it after a revocation.
 - Ring RPC as relayer receives every secret the proofs need. It links the owner's spends and opens the outputs, so a relayed transfer is anonymous only toward a trusted Ring RPC.
-- Ring RPC as co-signer sees each owner's charged outflow of each asset. It reads them from the frame with the auditor key.
+- By design, off-chain `ring-cosigner` reads `ring-audit` decryptions opened under the immutable auditor key to enforce per-owner caps, window limits, and operator lists, while on-chain co-signing uses separate Ed25519 `CoSigner` accounts. Ring RPC as co-signer therefore sees each owner's charged outflow of each asset.
 - An outside co-signer that reads exact totals sees each asset's totals and no sender list.
 - The ring indexer sees which members a client opens, before the transfer lands.
 - Photon sees which leaf each nullifier spends. A syncing wallet sends it the bootstrap tag and the listed sender and request tags of each held viewing key. Photon therefore links those tags to one wallet and learns that wallet's transfers as they land. It also sees which nullifiers a wallet follows, and which ring history a recovery scan reads and from which slot.

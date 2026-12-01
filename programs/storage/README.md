@@ -30,48 +30,13 @@ A public update names no tracking revision and passes no tracking registry, and 
 
 A ring creates one tracking registry at `[b"tracking_registry", creator, ring_id]`, pinning its ring id and auditor key. Neither the seeds nor the ring id authenticate it. Anyone can create one naming any ring, and only the address a ring pins in its policy counts.
 
-The ring's enrollment writer signs `EnrollBatch`. Wallets can give the writer an Ed25519 signature for each write. For a PDA, prepare one write with `Enroll::prove` and `OwnerEnrollment::prove_cpi`. Before calling `invoke_signed`, the PDA's program must verify the ring program, the tracking registry, and the enrollment write against its own policy.
+The owner submits an `EnrollmentIntent` PDA at `[b"enrollment_intent", tracking_registry, owner]` through `SubmitEnrollmentIntent` (tag 11). Storage checks the owner signature, validates fields, verifies the `RegisterKey` proof on first enrollment against the registry's ring id and auditor key, and stores the 258-byte intent account. The owner can close an unapplied intent and refund its payer through `CancelEnrollmentIntent` (tag 12).
 
-Storage checks owner consent, verifies the tree update, and publishes the new root. A first enrollment also requires a `RegisterKey` proof for the sealed nullifier key and list salt. A rotation changes only the viewing key. Rebuild the apply proof if another write advances the registry revision. If storage returns `RootHistoryRetained`, wait for the oldest root to expire before retrying.
+The ring's enrollment writer signs `EnrollBatch` to apply up to 8 pending intents through `ApplyEnrollments` (tag 7). Storage verifies each intent PDA and payer, folds every entry hash into the chain, verifies the `ApplyEnrollments` proof, updates the tracking root, closes each intent refunding its payer, and emits `EnrollmentsAppliedEvent`. If storage returns `RootHistoryRetained`, wait for the oldest root to expire before retrying.
 
 ### Enroll a vault PDA
 
-Enable the `cpi` feature of `custom-ring-interface` in the vault program. Pass instruction data that starts with `ENROLL_PDA` to `PdaEnrollment::parse` unchanged.
-
-Check that the vault program owns `enrollment.vault()` before reading its manager, ring and tracking registry. Derive the expected vault address from your program's seeds. If the vault restricts enrollment keys, check `enrollment.change()` before signing.
-
-```rust
-use custom_ring_interface::pda_enrollment::{PdaEnrollment, VaultEnrollmentPolicy};
-
-let enrollment = PdaEnrollment::parse(accounts, data)?;
-enrollment.invoke_signed(
-    VaultEnrollmentPolicy {
-        manager: &vault.manager,
-        vault: &vault_address,
-        ring: &vault.ring,
-        tracking_registry: &vault.tracking_registry,
-    },
-    signer,
-)
-```
-
-Pass the vault's seeds and bump in the Pinocchio `Signer`. The helper requires the vault manager's signature before it invokes the ring. The [example vault program](../../examples/enrollment-vault/src/lib.rs) keeps one vault at one PDA.
-
-Set `Enroll::owner` to the vault PDA.
-
-```rust
-use zolana_ring_client::EnrollVault;
-
-let signature = EnrollVault {
-    enrollment,
-    program: vault_program,
-    manager: &manager,
-}
-.send(&ring_rpc, &client)
-.await?;
-```
-
-The manager signs the transaction after the SDK prepares the proof. Ring RPC adds the enrollment writer's signature and pays the fee. `send` returns the transaction signature after confirmation.
+A program signs `SubmitEnrollmentIntent` for its PDA through direct CPI to Storage. Verify the vault manager signature, derive the expected vault PDA, pin the tracking registry and `STORAGE_PROGRAM_ID`, and pass `[payer, vault, tracking_registry, intent, system_program]` to Storage. See [the example vault program](../../examples/enrollment-vault/src/lib.rs).
 
 ## Owner grants
 

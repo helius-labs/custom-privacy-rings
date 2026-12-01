@@ -4,10 +4,10 @@ Every ring proof has one public input. It is the fold of a statement its verifie
 
 | Statement | Fold | Elements | Verified by |
 |---|---|---|---|
-| Transfer | `HashChain4` | 44 | `Transfer`, `AuthorityTransfer` |
+| Transfer | `HashChain4` | 45 | `Transfer`, `AuthorityTransfer` |
 | Apply records | `HashChain4` | 9, or 11 on a private key | Storage `Update` |
 | Apply enrollments | `HashChain4` | 8 | Storage `ApplyEnrollments` |
-| Register key | `HashChain4` | 10 | Storage `ApplyEnrollments`, each first enrollment |
+| Register key | `HashChain4` | 10 | Storage `SubmitEnrollmentIntent`, each first enrollment |
 | Merge | `HashChain` | 16 | `Merge` |
 
 ## Transfer
@@ -20,7 +20,7 @@ One statement serves every rail. It covers the audit, the policy and the approva
 
 ```text
 [ CRTX, n0, ring_id, txpk0, txpk1, aud0, aud1, envelope_digest, salt, layout,
-  in_proof, hidden, delegate,
+  in_proof, hidden, delegate, has_delegate,
   approval_mask, approval_totals, no_spend,
   output_count, record_chain,
   input_count, private_tx_hash, sender, delegate_asset,
@@ -29,7 +29,7 @@ One statement serves every rail. It covers the audit, the policy and the approva
   policy_hash, own_root, curator_root, tracking_root,
   (asset_k, net_k, gross_k) for k in 0..3,
   withdrawal_hash,
-  44 ]                                the element count, itself included
+  45 ]                                the element count, itself included
 ```
 
 The head has 10 elements:
@@ -58,7 +58,7 @@ The rail bits:
 | Public owners, anonymous ring | 0 | 0 | 0 |
 | Delegate, anonymous ring | 0 | 0 | 1 |
 
-- `in_proof` is set by the frame's `OWNER_IN_PROOF` flag. `hidden` is set on an anonymous ring's `Transfer` without the frame's `PUBLIC_OWNERS` flag. `delegate` is set by the `AuthorityTransfer` tag alone, so a proof made with `delegate = 1` fails under `Transfer`.
+- `in_proof` is set by the frame's `OWNER_IN_PROOF` flag. `hidden` is set on an anonymous ring's `Transfer` without the frame's `PUBLIC_OWNERS` flag. `delegate` is set by the `AuthorityTransfer` tag alone, so a proof made with `delegate = 1` fails under `Transfer`. `has_delegate` is `1` when `ring.delegate().is_some()` and `0` otherwise. `delegate` and `has_delegate` stay independent, because a Token-2022 `PermanentDelegate` transfer on a ring with `ring.delegate() == None` sets `delegate = 1` and `has_delegate = 0`. When `has_delegate = 0`, delisted-asset withdrawal and exit-only escape is active on owner rails.
 - `approval_mask` is `right_align` of one byte, bit `1` `OUTFLOW` and bit `2` `WITHDRAWAL`. The proof sets `OUTFLOW` when some [charged outflow](../../spec.md#15-outflow-limits-per-transfer) `charged(o, a) > cosign_above(a)` with `cosign_above(a) != 0`, and `WITHDRAWAL` when some `gross(a) > withdrawal_threshold(a)` with `withdrawal_threshold(a) != 0`. The mask is zero while `own_root` is zero, and the program refuses a nonzero mask on a delegate frame. The program demands a co-signer for each set bit.
 - `approval_totals` is `0` or the [approval totals digest](hashing.md#approval-totals-digest). The proof holds a nonzero value to the totals its outflow section computed.
 - `no_spend` is `1` when `R`, the sealed count of spent notes, is `0`. The proof sets it from `R`. The program then demands no owner signer and no `TRANSFERS` co-signer. An address input still needs SPP's authorization.
@@ -98,7 +98,7 @@ The Storage program supplies `old_root` as the registry's newest root and `old_n
   chain_start, chain_end, right_align(count) ]
 ```
 
-The Storage program supplies `old_root` as the tracking registry's newest root, `old_next_index` and `chain_start = HashChain4([CRTA, hash_bytes(registry), right_align(revision)])`. It supplies `count` as the number of writes in the batch. It computes each [tracking entry](hashing.md#tracking-tree) from its owner-signed write and folds `chain = Poseidon(chain, entry)` from `chain_start` to `chain_end`. The writer chooses which writes to send and never an entry's content. The program refuses a `revision` other than the registry's own. Of the roots and indices, only `new_root` and `new_next_index` come from the instruction data. Both indices are `u64`, and the program refuses a `new_next_index` past `TRACKING_CAPACITY = 2^32`.
+The Storage program supplies `old_root` as the tracking registry's newest root, `old_next_index` and `chain_start = HashChain4([CRTA, hash_bytes(registry), right_align(revision)])`. It supplies `count` as the number of consumed `EnrollmentIntent` PDAs in the batch (1 to `ENROLLMENT_BATCH = 8`). It computes each [tracking entry](hashing.md#tracking-tree) from its validated `EnrollmentIntent` PDA and folds `chain = Poseidon(chain, entry)` from `chain_start` to `chain_end`. The writer selects pending intents to batch and never alters an entry's content. The program refuses a `revision` other than the registry's own. Of the roots and indices, only `new_root` and `new_next_index` come from the instruction data. Both indices are `u64`, and the program refuses a `new_next_index` past `TRACKING_CAPACITY = 2^32`.
 
 ## Register key
 
@@ -107,7 +107,7 @@ The Storage program supplies `old_root` as the tracking registry's newest root, 
   pack_be(auditor_pubkey), pack_be(0x04 || eph_u), hash_bytes(ciphertext) ]
 ```
 
-The statement has 10 elements and no registry root. The Storage program takes `ring_id` and `auditor_pubkey` from the tracking registry, which pins both at creation, and computes `member = solana_owner_identity(owner)` from the owner the write names. A proof for another ring, auditor or member fails. `nullifier_pk`, `list_tag`, `eph_u` and the 64-byte `ciphertext` come from the instruction data. The proof shows the ciphertext seals the nullifier secret behind `nullifier_pk` and the list salt behind `list_tag` to the auditor key. The program refuses `nullifier_pk = Poseidon(0)` ahead of the proof. A rotation carries no proof and no statement.
+The statement has 10 elements and no registry root. The Storage program verifies it in `SubmitEnrollmentIntent` before storing an `ENROLL` `EnrollmentIntent` PDA. The program takes `ring_id` and `auditor_pubkey` from the tracking registry, pinning both at creation, and computes `member = solana_owner_identity(owner)` from the signing owner. A proof for another ring, auditor or member fails. `nullifier_pk`, `list_tag`, `eph_u` and the 64-byte `ciphertext` come from the instruction data. The proof shows the ciphertext seals the nullifier secret behind `nullifier_pk` and the list salt behind `list_tag` to the auditor key. The program refuses `nullifier_pk = Poseidon(0)` ahead of the proof. A rotation intent carries no proof and no statement.
 
 ## Merge
 

@@ -1,6 +1,6 @@
 # Owner rails
 
-One transfer circuit serves every rail, and three statement bits select it. The instruction tag, the ring mode and the frame flags fix those bits. Each rail gives the policy the same owner rows through a different authorization. [Spec](../spec.md)
+One transfer circuit serves every rail, selected by three rail bits (`in_proof`, `hidden`, `delegate`) beside a fourth boolean flag `has_delegate` (`ring.delegate().is_some()`). The instruction tag, the ring mode, the frame flags, and `ring.delegate()` fix those four bits. Each rail gives the policy the same owner rows through a different authorization. [Spec](../spec.md)
 
 ## The rails
 
@@ -48,7 +48,7 @@ A zero-key note has `nullifier_secret = 0`. Anyone who knows its opening compute
 
 ## Program owners
 
-- A program owns ring notes under a PDA. The notes use the zero key, or a nonzero key the PDA enrolled through its program. The PDA signs only inside its program's CPI into the ring's `Transfer`.
+- A program owns ring notes under a PDA. The notes use the zero key, or a nonzero key the PDA enrolled by calling Storage `SubmitEnrollmentIntent` via CPI (the same two-step `EnrollmentIntent` PDA flow EOA and hardware wallets use, with no live revision or writer co-signature). The PDA spends only inside its program's CPI into the ring's `Transfer`.
 - A PDA spends on the signer rail of a confidential ring and on the public-owner rail of an anonymous ring. It has no Ed25519 key, so it signs on neither the in-proof nor the hidden rail.
 - `RingTransferCpi` forwards the frame and raises the one PDA to a signer. The called program receives the PDA's signature and can forward it, so the program must fix the ring it calls. `zk-ring-program` puts the ring program id in the PDA's seeds, and `enrollment-vault` reads the ring from the vault's own account.
 - A program with its own proof binds that proof to the frame's `private_tx_hash`. The Rust SDK's `plan_for_program` returns the sealed transfer's hashes before the ring proof exists. The program proves over the plan, and `with_program` stages the ring transfer under that commitment and refuses another one.
@@ -64,11 +64,13 @@ A zero-key note has `nullifier_secret = 0`. Anyone who knows its opening compute
 
 ## Delegate
 
-- The delegate is permanent and set once. It may move any eligible note of the ring, its own and several members' included.
+- The admin and the delegate set `ring.delegate` with `SetDelegate`, and the admin can clear `ring.delegate` back to `None` with `RevokeDelegate`. While set, the ring delegate may move any eligible note of the ring, its own and several members' included.
+- When `ring.delegate()` is `Some(_)` (`has_delegate = 1`), asset rules block delisted assets on every live input and payment of owner rails because the ring delegate can sweep them. When `ring.delegate()` is `None` (`has_delegate = 0`), owner rails allow delisted-asset withdrawal and exit-only escape (exits and public withdrawals exempt from `Subject::Asset` rules, ring inputs exempt from unconditional asset rules, ring outputs and default-ring entry inputs still screened).
+- By design, a Token-2022 mint's `PermanentDelegate` invokes `AuthorityTransfer` independently of `ring.delegate()`, bypassing ring policy rules, caps, and co-signing. The statement binds `delegate_asset = hash_bytes(mint)`, scoping every live input and output (exits included) strictly to that mint. Clearing `ring.delegate` with `RevokeDelegate` leaves Token-2022 `PermanentDelegate` unaffected (`delegate = 1`, `has_delegate = 0`).
 - The rail clears the rules, caps and approval bits, and its statement reads no policy root. A curator's restrictive update therefore cannot fail a delegate's proof in flight.
 - The tracking root, the input predicate, the output predicate, the output records and the sealed note count all stay.
 - A delegate may withdraw. SPP's authority rail keeps every output in the ring, so a delegate exit has no proof. A deposit leg is refused, since it would bring an unlisted asset in.
-- `getDelegateNotes` serves the owner's openings and secret to the delegate on a signed request. Recovery therefore depends on Ring RPC.
+- `getDelegateNotes` serves the owner's openings and secret to the ring's configured delegate on a signed request. Recovery therefore depends on Ring RPC. A Token-2022 mint permanent delegate receives note openings alone and never receives a holder nullifier secret.
 
 ## What each rail publishes
 

@@ -35,11 +35,11 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
   - Suggested test: unit over the tag table, harness: library
 
 - [ ] **INV-XC-04: every unknown storage tag and empty storage data is refused**
-  - Partial coverage: `program-tests/custom-ring/tests/storage_lifecycle.rs` `unknown_tags_are_refused` (tags 2, 3, 5, 6, 11) (LiteSVM storage). No test sends empty data or sweeps every first byte.
+  - Partial coverage: `program-tests/custom-ring/tests/storage_lifecycle.rs` `unknown_tags_are_refused` (tags 2, 3, 5, 6, 13) (LiteSVM storage). No test sends empty data or sweeps every first byte.
   - Kind: precondition
-  - Affects: all 7 storage instructions
-  - Statement: for zero-length data and for every first byte outside {0, 1, 4, 7, 8, 9, 10} the storage program returns Err.
-  - Location: `programs/storage/src/lib.rs:51-64` (`fn process_instruction`)
+  - Affects: all 9 storage instructions
+  - Statement: for zero-length data and for every first byte outside {0, 1, 4, 7, 8, 9, 10, 11, 12} the storage program returns Err.
+  - Location: `programs/storage/src/lib.rs:52-71` (`fn process_instruction`)
   - Error: `StorageError::InvalidInstructionData = 9005`
   - Severity: Medium
   - Suggested test: property over all 256 first bytes, harness: LiteSVM storage
@@ -88,11 +88,11 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
   - Suggested test: negative per instruction with a full snapshot compare, harness: LiteSVM
 
 - [x] **INV-XC-09: a write ahead of a later refusal does not persist**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `initialize_refuses_a_tracking_account_off_its_seeds` (the ring account written, then storage refuses) (LiteSVM), `program-tests/custom-ring/tests/storage_lifecycle.rs` `signed_rotations_reach_the_apply_proof_under_the_registry_authority` (the root written, then the proof fails) (LiteSVM storage)
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `initialize_refuses_a_tracking_account_off_its_seeds` (the ring account written, then storage refuses) (LiteSVM), `program-tests/custom-ring/tests/storage_lifecycle.rs` `submitted_intents_reach_the_apply_proof_under_the_registry_authority` (the root written, then the proof fails) (LiteSVM storage)
   - Kind: rollback
   - Affects: Initialize (the ring account precedes both CPIs), ApplyEnrollments (the root precedes the proof), Transfer, AuthorityTransfer, Merge, SetPaused, EnrollBatch (a refusal inside the CPI)
   - Statement: when a step after a write returns Err, including a refusal inside a CPI, the written account equals its value before the instruction.
-  - Location: `programs/custom-ring/src/instructions/configuration/setup/initialize.rs:133-162` (`fn process_initialize_ix`), `programs/storage/src/instructions/apply_enrollments.rs:85-109` (`fn process_apply_enrollments_ix`)
+  - Location: `programs/custom-ring/src/instructions/configuration/setup/initialize.rs:133-162` (`fn process_initialize_ix`), `programs/storage/src/instructions/apply_enrollments.rs:52-117` (`fn process_apply_enrollments_ix`)
   - Severity: Critical
   - Suggested test: negative per write and later refusal, harness: LiteSVM
 
@@ -156,7 +156,7 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
   - Affects: storage Update, ApplyEnrollments
   - Statement: no feasible input reaches these legs. `HashingFailed` (9009) is not among them, `INV-XC-48` names its trigger.
     1. `RevisionOverflow` (9015) needs revision `u64::MAX` (`program-libs/interface/src/accounts/storage.rs:264-267`). Covered at the library level by `sdk-libs/client/tests/accounts.rs` `storage_update_refuses_revision_overflow`.
-    2. `UnsupportedBatch` (9016) from a missing apply key: every apply width of both modes and every enrollment width is keyed (`program-libs/interface/src/verifying_keys/mod.rs:245-296`). The leg that stays reachable is the PDA path with a count other than 1, `INV-ST-APPLY-08`.
+    2. `UnsupportedBatch` (9016) from a missing apply key: every apply width of both modes and every enrollment width is keyed (`program-libs/interface/src/verifying_keys/mod.rs:245-296`).
     3. `PrivateWriteWithoutTracking` (9035) inside `StorageRegistry::update` and `RevisionChanged` (9002) inside `advance_roots` on the `Update` path: `process_update_ix` checks both first (`programs/storage/src/instructions/update.rs:46-61`).
   - Location: `program-libs/interface/src/accounts/storage.rs:307-368` (`enum StorageError`)
   - Severity: Medium
@@ -267,7 +267,7 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
   - Suggested test: negative per path and pin, harness: LiteSVM
 
 - [x] **INV-XC-26: a revision counts up by one per root move**
-  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `the_program_rotates_roots_as_the_indexer_projects_them` (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_and_rotation_require_the_vault_manager` (revisions 1 and 2) (LiteSVM)
+  - Covered by: `program-tests/custom-ring/tests/storage_lifecycle.rs` `the_program_rotates_roots_as_the_indexer_projects_them` (LiteSVM storage), `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_intent_cancel_and_apply_through_vault_cpi` (revisions 1 and 2) (LiteSVM)
   - Kind: state
   - Affects: storage Update, ApplyEnrollments
   - Statement: after every successful root move, the newest root's revision is exactly the revision before plus 1, and no two served roots share a revision.
@@ -280,9 +280,9 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
 - [x] **INV-XC-27: one write stores the rules, the sources and the hash, after the whole table validates**
   - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `initialize_refuses_each_table_form`, `a_table_write_refuses_each_table_form`, `a_source_write_refuses_each_table_form_it_would_store_again`, `a_rule_over_a_member_written_list_is_refused`, `a_table_write_decodes_and_counts_its_generation_on_the_policy` (LiteSVM), `sdk-libs/client/tests/accounts.rs` `a_policy_write_validates_and_repins_the_table`, `a_policy_write_refuses_each_table_form_and_keeps_the_pinned_table` (library)
   - Kind: state
-  - Affects: Initialize, UpdatePolicy (Rules, Source, RingListTag)
-  - Statement: every stored table decodes to unique rows the encoder emits with zero padding, holds the named list semantics (no member-written list, policy lists only, one absence per rule, no inverted or mixed polarity), maps every list a rule reads to a source, and `policy_hash` is exactly its hash with the sources and the ring list tag.
-  - Location: `program-libs/interface/src/accounts/state.rs:263-277` (`fn set_policy`), `program-libs/policy/src/rule_table/mod.rs:612-655` (`fn decode`, `fn validate`)
+  - Affects: Initialize, UpdatePolicy (Rules, Source)
+  - Statement: every stored table decodes to unique rows the encoder emits with zero padding, holds the named list semantics (no member-written list, policy lists only, one absence per rule, no inverted or mixed polarity), maps every list a rule reads to a source, and `policy_hash` is exactly its hash with the sources.
+  - Location: `program-libs/interface/src/accounts/state.rs:261-275` (`fn set_policy`), `program-libs/policy/src/rule_table/mod.rs:612-655` (`fn decode`, `fn validate`)
   - Error: `CustomRingError::InvalidPolicyRules = 8140` / `MemberWrittenListRule = 8233` / `ListNotPolicyReadable = 8255` / `MultiListAbsenceRule = 8235` / `InvertedListPolarity = 8236` / `MixedPolarityRule = 8237` / `InvalidSource = 8134`
   - Severity: Critical (the circuit holds its table to the hash, a refused table never reaches a proof)
   - Suggested test: negative per form, then the hash pinned, harness: LiteSVM
@@ -340,11 +340,11 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
   - Suggested test: negative per position, harness: LiteSVM
 
 - [ ] **INV-XC-33: a signed CPI raises `ring_auth` alone**
-  - Partial coverage: `program-tests/custom-ring/tests/rules/operator_rules.rs` `pda_enrollment_requires_one_owner_signature_per_invocation` (an unsigned owner stays unsigned through `EnrollBatch`) (LiteSVM). No test inspects the metas of a transfer CPI.
+  - Not covered. No test inspects the account metas of a ring CPI.
   - Kind: postcondition
   - Affects: Initialize, Transfer, AuthorityTransfer, Merge, SetPaused, EnrollBatch
   - Statement: in every ring program CPI, each account meta keeps the writable flag and the signer flag it held on entry, except that every account at the `ring_auth` address is a signer.
-  - Location: `programs/custom-ring/src/instructions/runtime/instruction_runtime.rs:158-184` (`fn PlacedRingAuth::invoke_program`)
+  - Location: `programs/custom-ring/src/instructions/runtime/instruction_runtime.rs:158-216` (`fn PlacedRingAuth::invoke_program`, `fn PlacedRingAuth::invoke_program_bounded`)
   - Severity: Critical
   - Suggested test: positive with inner instruction meta inspection, harness: LiteSVM
 
