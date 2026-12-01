@@ -144,7 +144,9 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingWalletSync<'a, K> {
                 runtime
                     .block_on(crate::origin::verify_finalized_event(sources.origin, row))
                     .map(|kind| kind.is_some())
-                    .map_err(|error| ClientError::Rpc(error.to_string()))
+                    .map_err(|error| {
+                        ClientError::Rpc(zolana_ring_indexer::redact::redacted(&error))
+                    })
             },
         };
         let core = UtxoScan::new(self.keys, self.assets.registry())

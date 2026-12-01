@@ -298,7 +298,7 @@ impl SignerRefArgs {
 impl ServeArgs {
     pub fn enrollment_ring_budget(&self) -> u64 {
         self.enrollment_ring_budget_lamports
-            .unwrap_or(self.enrollment_budget_lamports / 10)
+            .unwrap_or(self.enrollment_budget_lamports.div_ceil(10))
     }
 
     pub fn enrollment_max_rings(&self) -> usize {
@@ -794,6 +794,12 @@ mod tests {
         let stated = serve(&stated, &applier).expect("flags");
         assert_eq!(stated.enrollment_ring_budget(), 7);
         assert_eq!(stated.enrollment_max_rings(), 3);
+
+        for (budget, expected) in [("0", 0), ("1", 1), ("9", 1), ("10", 1)] {
+            let small = [&prover[..], &["--enrollment-budget-lamports", budget]].concat();
+            let parsed = serve(&small, &applier).expect("flags");
+            assert_eq!(parsed.enrollment_ring_budget(), expected, "budget {budget}");
+        }
     }
 
     #[test]

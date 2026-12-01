@@ -42,20 +42,19 @@ pub fn process_apply_enrollments_ix(
     check_signer(authority_account)?;
     check_storage_program(program_id, program_account)?;
     let registry_address = *registry_account.address();
-    let (old_root, old_next_index, new_revision) = {
-        let mut registry = load_tracking_registry_mut(program_id, registry_account)?;
+    let (old_root, old_next_index, update) = {
+        let registry = load_tracking_registry_mut(program_id, registry_account)?;
         if authority_account.address() != &registry.authority {
             return Err(StorageError::Unauthorized.into());
         }
-        let old_root = registry.roots[0].hash;
-        let old_next_index = registry.next_index();
-        registry.update(TrackingRootUpdate {
+        let update = TrackingRootUpdate {
             revision: ix.revision,
             slot: Clock::get()?.slot,
             new_root: ix.new_root,
             new_next_index: ix.new_next_index(),
-        })?;
-        (old_root, old_next_index, registry.newest().revision)
+        };
+        registry.check_update(&update)?;
+        (registry.roots[0].hash, registry.next_index(), update)
     };
     let chain_start = tracking_chain_start(&registry_address, ix.revision)?;
     let mut chain = chain_start;
@@ -115,6 +114,11 @@ pub fn process_apply_enrollments_ix(
     }
     .verify()
     .map_err(|_| StorageError::ProofVerificationFailed)?;
+    let new_revision = {
+        let mut registry = load_tracking_registry_mut(program_id, registry_account)?;
+        registry.update(update)?;
+        registry.newest().revision
+    };
     let mut pairs = remaining;
     while let [intent_account, payer_account, rest @ ..] = pairs {
         close_into(

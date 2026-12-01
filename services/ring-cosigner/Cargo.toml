@@ -54,3 +54,4 @@ spr-indexer-api = { workspace = true }
 spr-keypair = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 zolana-operator-custody = { workspace = true, features = ["test-fixtures"] }
+zolana-ring-keys = { workspace = true }

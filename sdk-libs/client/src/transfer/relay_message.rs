@@ -24,7 +24,9 @@ use spr_program::instruction::{
     TransactSplWithdrawalAccounts,
 };
 use spr_transaction::{utxo::DUMMY_DOMAIN, Mint, TransactionError, Utxo, WalletUtxo, SOL_MINT};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 use zolana_ring_keys::bootstrap_slot_tag;
 use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::OutputRecord;
@@ -199,6 +201,14 @@ zolana_ring_keys::redacted_debug!(SlotOpening {
     hidden: [blinding],
 });
 
+impl Drop for SlotOpening {
+    fn drop(&mut self) {
+        self.blinding.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SlotOpening {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TokenAccountCreate {
@@ -228,6 +238,14 @@ zolana_ring_keys::redacted_debug!(ApprovalOpening {
     shown: [outputs, public],
     hidden: [blinder],
 });
+
+impl Drop for ApprovalOpening {
+    fn drop(&mut self) {
+        self.blinder.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ApprovalOpening {}
 
 /// Amounts are decimal text, a `u128` does not survive every JSON reader.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +290,16 @@ zolana_ring_keys::redacted_debug!(ExactApproval {
     shown: [opening, limits],
     hidden: [seen_blinders],
 });
+
+impl Drop for ExactApproval {
+    fn drop(&mut self) {
+        for blinder in &mut self.seen_blinders {
+            blinder.0.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for ExactApproval {}
 
 /// `peak` bounds one owner's outflow, `outflow` the sum over owners, `gross` each public row's
 /// withdrawals with no deposit subtracted.
@@ -638,13 +666,23 @@ pub(crate) fn decrypt_audit_stream(
     if *data.tx_viewing_u != tx_viewing_key.pubkey().u() {
         return Err(MessageMismatch::TransactionKey);
     }
-    AuditStreamCiphertext {
+    let decrypted = AuditStreamCiphertext {
         eph_u: *data.tx_viewing_u,
         salt: data.salt,
         ciphertext: data.envelope,
     }
     .decrypt_stream(&tx_viewing_key, auditor, parsed.audit_stream())
-    .map_err(|_| MessageMismatch::Data)
+    .map_err(|_| MessageMismatch::Data)?;
+    if !bool::from(
+        decrypted
+            .tx_viewing_key
+            .secret_bytes()
+            .as_slice()
+            .ct_eq(tx_viewing_key.secret_bytes().as_slice()),
+    ) {
+        return Err(MessageMismatch::TransactionKey);
+    }
+    Ok(decrypted)
 }
 
 /// Each slot's record and the key it encrypts to, a non-exit record leads its body and an exit's sits
@@ -1051,8 +1089,11 @@ impl ExpectedPublicOwner {
         // 2. Each opening rebuilds the commitment published at its slot, so the signer reads each
         // owner, amount and data hash the proof commits.
         for (opening, published) in terms.slots.iter().zip(&data.outputs) {
-            // An exit commits no ring, a ring id here would refuse every exit.
-            let rebuilt = opening.utxo_hash((!published.is_exit()).then_some(terms.ring.0))?;
+            let exit = opening.tag.is_none();
+            if published.is_exit() != exit {
+                return Err(MessageMismatch::Recipients);
+            }
+            let rebuilt = opening.utxo_hash((!exit).then_some(terms.ring.0))?;
             let stated = SlotCommitment {
                 hash: Hash(rebuilt),
                 tag: opening.tag.clone(),
@@ -1084,7 +1125,11 @@ impl SlotOpening {
     /// A zero owner opens a dummy, SPP pays no zero owner and holds a dummy's other fields to zero.
     fn utxo_hash(&self, ring: Option<Address>) -> Result<[u8; 32], MessageMismatch> {
         if self.owner.0 == Address::default() {
-            return self.dummy_hash();
+            return if ring.is_some() {
+                self.dummy_hash()
+            } else {
+                Err(MessageMismatch::Recipients)
+            };
         }
         Utxo {
             owner: PublicKey::from_ed25519(self.owner.0.as_array()),
@@ -1124,10 +1169,12 @@ impl SlotOpening {
 }
 
 impl SlotCommitment {
-    /// SPP binds an exit's tag to its owner, any other slot publishes the stated tag.
     fn publishes(&self, output: &RingOutput<'_>) -> bool {
         self.hash.0 == *output.hash
-            && (output.is_exit() || self.tag.as_ref().map(|tag| tag.0) == Some(output.owner_tag))
+            && match &self.tag {
+                Some(tag) => !output.is_exit() && tag.0 == output.owner_tag,
+                None => output.is_exit(),
+            }
     }
 }
 

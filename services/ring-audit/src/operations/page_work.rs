@@ -203,14 +203,12 @@ impl<'a> ReplayBatch<'a> {
     }
 
     fn record_utxos(&mut self, created_in: CreatedIn, utxos: &[CreatedUtxo]) {
-        let assets = read_lock(&self.store.assets).clone();
         for created in utxos {
             let existing = self.utxo(&created.commitment);
             let mint = created
                 .utxo
                 .mint
-                .or(existing.and_then(|stored| stored.utxo.mint))
-                .or_else(|| Some(assets.as_ref()?.by_field(&created.utxo.asset)?.asset));
+                .or(existing.and_then(|stored| stored.utxo.mint));
             let utxo = match existing {
                 Some(stored) => StoredUtxo {
                     utxo: KnownUtxo {

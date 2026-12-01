@@ -368,8 +368,11 @@ struct CanonicalPda<'a, const N: usize> {
 }
 
 impl<const N: usize> CanonicalPda<'_, N> {
+    const FITS: () = assert!(N < MAX_SIGNER_SEEDS);
+
     /// The canonical bump, never one from instruction data.
     fn bump(&self, account: &AccountView) -> Result<u8, StorageError> {
+        let () = Self::FITS;
         let (address, bump) =
             Address::derive_program_address(self.seeds, self.program_id).ok_or(self.invalid)?;
         if account.address() != &address || !account.is_writable() {
@@ -387,6 +390,7 @@ impl<const N: usize> CanonicalPda<'_, N> {
 
     #[inline(always)]
     fn create_with_bump(self, account: &mut AccountView, size: usize, bump: u8) -> ProgramResult {
+        let () = Self::FITS;
         if account.data_len() != 0 {
             return Err(StorageError::AlreadyInitialized.into());
         }

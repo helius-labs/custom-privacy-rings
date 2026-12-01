@@ -113,8 +113,19 @@ impl MintDelegate<'_> {
         {
             return Err(CustomRingError::UnauthorizedDelegate);
         }
-        Ok(hash_bytes(self.mint.as_array())?)
+        if self.mint.as_array() == &ZERO_FIELD {
+            return Err(CustomRingError::InvalidInstructionData);
+        }
+        nonzero_delegate_asset(hash_bytes(self.mint.as_array())?)
     }
+}
+
+/// Zero disables the circuit asset check.
+fn nonzero_delegate_asset(asset: [u8; 32]) -> Result<[u8; 32], CustomRingError> {
+    if asset == ZERO_FIELD {
+        return Err(CustomRingError::InvalidInstructionData);
+    }
+    Ok(asset)
 }
 
 impl RingRail {
@@ -1453,4 +1464,62 @@ fn invalid<E>(_: E) -> CustomRingError {
 
 fn count_byte(count: usize) -> Result<u8, CustomRingError> {
     u8::try_from(count).map_err(|_| CustomRingError::RingTransactLength)
+}
+
+#[cfg(test)]
+mod tests {
+    use spl_token_2022_interface::extension::{
+        permanent_delegate::PermanentDelegate, BaseStateWithExtensionsMut, ExtensionType,
+        PodStateWithExtensionsMut,
+    };
+
+    use super::*;
+
+    fn delegated_mint_data(delegate: Address) -> Vec<u8> {
+        let extensions = [ExtensionType::PermanentDelegate];
+        let len = ExtensionType::try_calculate_account_len::<PodMint>(&extensions).unwrap();
+        let mut data = vec![0; len];
+        let mut state =
+            PodStateWithExtensionsMut::<PodMint>::unpack_uninitialized(&mut data).unwrap();
+        state
+            .init_extension::<PermanentDelegate>(false)
+            .unwrap()
+            .delegate = Some(delegate.to_bytes().into()).try_into().unwrap();
+        state.base.is_initialized = true.into();
+        state.init_account_type().unwrap();
+        data
+    }
+
+    #[test]
+    fn mint_delegate_rejects_zero_mint_and_zero_asset() {
+        let token_2022 = Address::new_from_array(SPL_TOKEN_2022_PROGRAM_ID);
+        let signer = Address::new_from_array([8; 32]);
+        let data = delegated_mint_data(signer);
+        assert_eq!(
+            MintDelegate {
+                mint: &Address::new_from_array(ZERO_FIELD),
+                owner: &token_2022,
+                data: &data,
+                signer: &signer,
+            }
+            .asset(),
+            Err(CustomRingError::InvalidInstructionData)
+        );
+        let mint = Address::new_from_array([7; 32]);
+        assert_eq!(
+            MintDelegate {
+                mint: &mint,
+                owner: &token_2022,
+                data: &data,
+                signer: &signer,
+            }
+            .asset(),
+            Ok(hash_bytes(mint.as_array()).unwrap())
+        );
+        assert_eq!(
+            nonzero_delegate_asset(ZERO_FIELD),
+            Err(CustomRingError::InvalidInstructionData)
+        );
+        assert_eq!(nonzero_delegate_asset([1; 32]), Ok([1; 32]));
+    }
 }

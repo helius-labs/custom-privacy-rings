@@ -538,10 +538,8 @@ impl ListUpdate<'_> {
         }
         if !writes.is_empty() {
             let change = self.change.write(list_id)?;
-            ctx.apply_authority_update(ctx.record_update_target()?, |update| {
-                Ok(writes
-                    .into_iter()
-                    .try_fold(update, |update, member| update.with_write(member, change))?)
+            ctx.apply_authority_batches(&writes, |update, member| {
+                Ok(update.with_write(*member, change)?)
             })?;
         }
         Ok(outcomes)
@@ -717,10 +715,9 @@ mod tests {
             SaltedOwner::Key(owner_of(address)),
             SaltedOwner::Address(Box::new(address.clone())),
             SaltedOwner::Request(Box::new(RingPaymentRequest::new(address.clone()))),
-            SaltedOwner::Request(Box::new(RingPaymentRequest {
-                list_salt: Some(list_salt),
-                ..RingPaymentRequest::new(address.clone())
-            })),
+            SaltedOwner::Request(Box::new(
+                RingPaymentRequest::new(address.clone()).with_list_salt(list_salt),
+            )),
         ]
     }
 
@@ -741,10 +738,9 @@ mod tests {
             assert_eq!(added[0].member, Member::salted(&owner_tag, &salt).unwrap());
         }
         // A payment request carrying its list salt writes without reading Ring RPC.
-        let with_request_salt = SaltedOwner::Request(Box::new(RingPaymentRequest {
-            list_salt: Some(salt),
-            ..RingPaymentRequest::new(address.clone())
-        }));
+        let with_request_salt = SaltedOwner::Request(Box::new(
+            RingPaymentRequest::new(address.clone()).with_list_salt(salt),
+        ));
         let no_rpc_salt = World {
             list_tag: Some(list_tag(&salt)),
             list_salt: None,
@@ -885,10 +881,9 @@ mod tests {
                 assert!(bad.show(&salted).is_err());
             }
         }
-        let wrong_request = SaltedOwner::Request(Box::new(RingPaymentRequest {
-            list_salt: Some([0x1d; 32]),
-            ..RingPaymentRequest::new(address.clone())
-        }));
+        let wrong_request = SaltedOwner::Request(Box::new(
+            RingPaymentRequest::new(address.clone()).with_list_salt([0x1d; 32]),
+        ));
         assert!(committed()
             .subjects(&wrong_request, ListId::PrivateBlock, ListChange::Clear)
             .is_err());
@@ -899,10 +894,7 @@ mod tests {
     fn salted_owner_parses_request_address_or_key() {
         let (address, salt) = enrolled(11);
         let owner = owner_of(&address);
-        let request = RingPaymentRequest {
-            list_salt: Some(salt),
-            ..RingPaymentRequest::new(address.clone())
-        };
+        let request = RingPaymentRequest::new(address.clone()).with_list_salt(salt);
         assert_eq!(
             parse_salted_owner(&request.to_string()),
             Ok(SaltedOwner::Request(Box::new(request)))

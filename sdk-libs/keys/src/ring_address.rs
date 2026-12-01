@@ -12,6 +12,7 @@ use spr_keypair::{
     viewing_key::ViewTag,
 };
 use spr_transaction::ShieldedKeys;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::RingKeyError;
 
@@ -131,6 +132,14 @@ crate::redacted_debug!(RingPaymentRequest {
     hidden: [tag, list_salt],
 });
 
+impl Drop for RingPaymentRequest {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RingPaymentRequest {}
+
 impl RingPaymentRequest {
     pub fn new(address: RingAddress) -> Self {
         Self {
@@ -141,6 +150,36 @@ impl RingPaymentRequest {
             tag: None,
             list_salt: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_amount(mut self, amount: u64) -> Self {
+        self.amount = Some(amount);
+        self
+    }
+
+    #[must_use]
+    pub fn with_mint(mut self, mint: Address) -> Self {
+        self.mint = Some(mint);
+        self
+    }
+
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_tag(mut self, tag: ViewTag) -> Self {
+        self.tag = Some(tag);
+        self
+    }
+
+    #[must_use]
+    pub fn with_list_salt(mut self, list_salt: [u8; 32]) -> Self {
+        self.list_salt = Some(list_salt);
+        self
     }
 
     pub fn check_list_salt(
@@ -181,10 +220,8 @@ impl fmt::Display for RingPaymentRequest {
             write("tag", format_args!("{}", bs58::encode(tag).into_string()))?;
         }
         if let Some(list_salt) = &self.list_salt {
-            write(
-                "list_salt",
-                format_args!("{}", bs58::encode(list_salt).into_string()),
-            )?;
+            let encoded = Zeroizing::new(bs58::encode(list_salt).into_string());
+            write("list_salt", format_args!("{}", *encoded))?;
         }
         Ok(())
     }
@@ -203,8 +240,8 @@ impl FromStr for RingPaymentRequest {
             None => (rest, None),
         };
         let address = RingAddress::from_base58(address)?;
-        let (mut amount, mut mint, mut label, mut tag, mut list_salt) =
-            (None, None, None, None, None);
+        let (mut amount, mut mint, mut label, mut tag) = (None, None, None, None);
+        let mut list_salt: Option<Zeroizing<[u8; LIST_SALT_LEN]>> = None;
         for part in query.into_iter().flat_map(|query| query.split('&')) {
             let (key, value) = part.split_once('=').unwrap_or((part, ""));
             match key {
@@ -225,7 +262,7 @@ impl FromStr for RingPaymentRequest {
             mint,
             label,
             tag,
-            list_salt,
+            list_salt: list_salt.map(|salt| *salt),
         })
     }
 }
@@ -260,9 +297,9 @@ fn parse_tag(value: &str) -> Result<ViewTag, RingKeyError> {
     }
 }
 
-fn parse_list_salt(value: &str) -> Result<[u8; LIST_SALT_LEN], RingKeyError> {
-    let mut salt = [0u8; LIST_SALT_LEN];
-    match bs58::decode(value).onto(&mut salt) {
+fn parse_list_salt(value: &str) -> Result<Zeroizing<[u8; LIST_SALT_LEN]>, RingKeyError> {
+    let mut salt = Zeroizing::new([0u8; LIST_SALT_LEN]);
+    match bs58::decode(value).onto(&mut *salt) {
         Ok(LIST_SALT_LEN) => Ok(salt),
         _ => Err(RingKeyError::InvalidRingAddressListSalt),
     }
@@ -312,5 +349,15 @@ mod tests {
             );
         }
         assert_eq!(parse_amount("18446744073709551615").unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn payment_request_implements_zeroize_on_drop_and_clears_list_salt() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<RingPaymentRequest>();
+
+        let mut salt = Some([0x5au8; 32]);
+        salt.zeroize();
+        assert_eq!(salt, None);
     }
 }

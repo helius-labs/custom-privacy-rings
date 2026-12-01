@@ -3,7 +3,7 @@
 use std::fmt::Display;
 
 use anyhow::{bail, Context as _, Result};
-use custom_ring_interface::RingPolicy;
+use custom_ring_interface::{RingPolicy, APPLY_BATCH};
 use spr_client::{BlockingIndexer, BlockingRpc};
 use spr_indexer_api::Hash;
 use zolana_ring_client::{
@@ -120,20 +120,41 @@ fn read_mint_policies(
     Ok(result)
 }
 
-/// One authority update carries every mint of `desired`.
 pub(crate) fn write_mint_policies(
     ctx: &Context,
     desired: &std::collections::BTreeMap<[u8; 32], zolana_ring_policy::MintPolicy>,
 ) -> Result<()> {
-    if desired.is_empty() {
-        return Ok(());
+    let entries: Vec<_> = desired
+        .iter()
+        .map(|(member, policy)| (*member, *policy))
+        .collect();
+    ctx.apply_authority_batches(&entries, |update, (member, policy)| {
+        Ok(update.with_mint_policy(Member::from_bytes(*member)?, *policy))
+    })
+}
+
+pub(crate) struct AuthorityBatch<'a, T> {
+    items: &'a [T],
+}
+
+impl<'a, T> AuthorityBatch<'a, T> {
+    pub(crate) const fn new(items: &'a [T]) -> Self {
+        Self { items }
     }
-    ctx.apply_authority_update(ctx.record_update_target()?, |update| {
-        desired.iter().try_fold(update, |update, (member, policy)| {
-            Ok(update.with_mint_policy(Member::from_bytes(*member)?, *policy))
-        })
-    })?;
-    Ok(())
+
+    pub(crate) fn apply(
+        self,
+        mut add: impl FnMut(AuthorityRecordUpdate, &T) -> Result<AuthorityRecordUpdate>,
+        mut send: impl FnMut(
+            &mut dyn FnMut(AuthorityRecordUpdate) -> Result<AuthorityRecordUpdate>,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        for chunk in self.items.chunks(APPLY_BATCH) {
+            let mut build = |update| chunk.iter().try_fold(update, &mut add);
+            send(&mut build)?;
+        }
+        Ok(())
+    }
 }
 
 impl Context {
@@ -146,6 +167,17 @@ impl Context {
         let update = build(AuthorityRecordUpdate::new(target, authority.address()))?;
         let signed = update.sign(&self.request_signer(authority.as_ref()))?;
         self.ring_rpc()?.apply_record_update(signed)
+    }
+
+    pub(crate) fn apply_authority_batches<T>(
+        &self,
+        items: &[T],
+        add: impl FnMut(AuthorityRecordUpdate, &T) -> Result<AuthorityRecordUpdate>,
+    ) -> Result<()> {
+        AuthorityBatch::new(items).apply(add, |build| {
+            self.apply_authority_update(self.record_update_target()?, build)?;
+            Ok(())
+        })
     }
 }
 
@@ -291,5 +323,107 @@ mod tests {
             ),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn authority_batches_chunk_at_apply_batch_preserving_order() {
+        use solana_keypair::Keypair;
+        use solana_signer::Signer;
+        use zolana_ring_client::{rpc::RecordUpdateEntry, CustomRing};
+        use zolana_ring_policy::{ListChange, ListId, ListSet, MintPolicy};
+
+        let authority = Keypair::new();
+        let target = RecordUpdateTarget {
+            genesis_hash: [2u8; 32],
+            ring: CustomRing::new(Address::new_from_array([3u8; 32])),
+            registry: Address::new_from_array([4u8; 32]),
+            valid_until_slot: 100,
+        };
+        let make_member = |index: u8| {
+            let mut bytes = [0u8; 32];
+            bytes[31] = index + 1;
+            Member::from_bytes(bytes).expect("member")
+        };
+        let write = ListChange {
+            set: ListSet::single(ListId::Block),
+            clear: ListSet::EMPTY,
+        }
+        .check()
+        .expect("write");
+
+        for (count, expected_sizes) in [
+            (0usize, vec![]),
+            (APPLY_BATCH, vec![APPLY_BATCH]),
+            (APPLY_BATCH + 1, vec![APPLY_BATCH, 1]),
+            (APPLY_BATCH * 2 + 3, vec![APPLY_BATCH, APPLY_BATCH, 3]),
+        ] {
+            let members: Vec<Member> = (0..count).map(|i| make_member(i as u8)).collect();
+            let mut batches = Vec::new();
+            AuthorityBatch::new(&members)
+                .apply(
+                    |update, member| Ok(update.with_write(*member, write)?),
+                    |build| {
+                        let signed = build(AuthorityRecordUpdate::new(target, authority.pubkey()))?
+                            .sign(&authority)?;
+                        batches.push(signed);
+                        Ok(())
+                    },
+                )
+                .expect("chunked list writes");
+            let sizes: Vec<usize> = batches
+                .iter()
+                .map(|batch| batch.update.entries.len())
+                .collect();
+            assert_eq!(sizes, expected_sizes);
+            assert!(sizes.iter().all(|&size| (1..=APPLY_BATCH).contains(&size)));
+            let emitted: Vec<[u8; 32]> = batches
+                .iter()
+                .flat_map(|batch| &batch.update.entries)
+                .map(|entry| match entry {
+                    RecordUpdateEntry::Write(view) => view.member.0,
+                    RecordUpdateEntry::WalletGrant(_) => panic!("unexpected wallet grant"),
+                })
+                .collect();
+            let expected: Vec<[u8; 32]> = members.iter().map(|member| *member.as_bytes()).collect();
+            assert_eq!(emitted, expected);
+        }
+
+        let mint_entries: Vec<([u8; 32], MintPolicy)> = (0..(APPLY_BATCH * 2 + 5))
+            .map(|i| {
+                let mut policy = MintPolicy::EMPTY;
+                policy.withdrawal_threshold = (i as u64) + 1;
+                (*make_member(i as u8).as_bytes(), policy)
+            })
+            .collect();
+        let mut mint_batches = Vec::new();
+        AuthorityBatch::new(&mint_entries)
+            .apply(
+                |update, (member, policy)| {
+                    Ok(update.with_mint_policy(Member::from_bytes(*member)?, *policy))
+                },
+                |build| {
+                    let signed = build(AuthorityRecordUpdate::new(target, authority.pubkey()))?
+                        .sign(&authority)?;
+                    mint_batches.push(signed);
+                    Ok(())
+                },
+            )
+            .expect("chunked mint policies");
+        let mint_sizes: Vec<usize> = mint_batches
+            .iter()
+            .map(|batch| batch.update.entries.len())
+            .collect();
+        assert_eq!(mint_sizes, vec![APPLY_BATCH, APPLY_BATCH, 5]);
+        let emitted_mints: Vec<([u8; 32], MintPolicy)> = mint_batches
+            .iter()
+            .flat_map(|batch| &batch.update.entries)
+            .map(|entry| match entry {
+                RecordUpdateEntry::Write(view) => {
+                    (view.member.0, view.mint_policy.expect("mint policy"))
+                }
+                RecordUpdateEntry::WalletGrant(_) => panic!("unexpected wallet grant"),
+            })
+            .collect();
+        assert_eq!(emitted_mints, mint_entries);
     }
 }

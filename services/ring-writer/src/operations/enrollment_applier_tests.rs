@@ -7,10 +7,10 @@ use async_trait::async_trait;
 use bytemuck::Zeroable;
 use custom_ring_interface::{
     storage::{Revision, StorageRegistry},
-    storage_instruction::SubmitEnrollmentIntentRequest,
+    storage_instruction::{EnrollIxData, SubmitEnrollmentIntentRequest},
     tracking::viewing_hash,
-    ApplyRecordsIxData, EnrollmentIntent, NewEnrollmentIntent, RingPolicy, RingRoles, RING_POLICY,
-    STORAGE_PROGRAM_ID,
+    ApplyRecordsIxData, CustomRingProof, EnrollmentIntent, NewEnrollmentIntent, RingPolicy,
+    RingRoles, RING_POLICY, STORAGE_PROGRAM_ID,
 };
 use solana_account::Account;
 use solana_instruction::Instruction;
@@ -60,6 +60,7 @@ struct StubChain {
     /// The next send reports a failure and records nothing.
     send_fails: AtomicBool,
     outcome_fails: AtomicBool,
+    prove_fails: AtomicBool,
 }
 
 type DuringProof = Box<dyn Fn(&StubChain) + Send + Sync>;
@@ -78,7 +79,13 @@ impl StubChain {
     fn new() -> Arc<Self> {
         let chain = Self::default();
         chain.slot.store(SLOT, Ordering::Relaxed);
-        chain.policy(RING, RingRoles::zeroed());
+        chain.policy(
+            RING,
+            RingRoles {
+                enrollment_writer: payer().pubkey(),
+                ..RingRoles::zeroed()
+            },
+        );
         chain.tracking(|_| {});
         Arc::new(chain)
     }
@@ -87,6 +94,7 @@ impl StubChain {
     fn policy(&self, ring: Address, roles: RingRoles) {
         let mut policy = RingPolicy::zeroed();
         policy.discriminator = RING_POLICY;
+        policy.bump = Address::find_program_address(&[RingPolicy::SEED], &ring).1;
         policy.tracking = REGISTRY;
         policy.roles = roles;
         self.accounts.lock().unwrap().insert(
@@ -141,6 +149,38 @@ impl StubChain {
             .insert(pda, stored(STORAGE_PROGRAM_ID, bytemuck::bytes_of(&intent)));
         SubmitEnrollmentRequest {
             ring: ring.into(),
+            owner: owner_key.into(),
+        }
+    }
+
+    fn enroll_intent(&self, seed: u8) -> SubmitEnrollmentRequest {
+        let owner_key = owner(seed).pubkey();
+        let viewing_u = X25519Keypair::from_bytes(&[seed; 32]).pubkey().u();
+        let ix = EnrollIxData {
+            nullifier_pk: [seed.max(1); 32],
+            list_tag: [seed.wrapping_add(1).max(1); 32],
+            viewing_u,
+            eph_u: [seed.wrapping_add(2).max(1); 32],
+            ciphertext: [seed; 64],
+        };
+        let proof = CustomRingProof::zeroed();
+        let mut intent = EnrollmentIntent::zeroed();
+        NewEnrollmentIntent {
+            owner: owner_key,
+            payer: owner_key,
+            request: SubmitEnrollmentIntentRequest::Enroll {
+                ix: &ix,
+                proof: &proof,
+            },
+        }
+        .write_into(&mut intent);
+        let (pda, _) = EnrollmentIntent::find_address(&REGISTRY, &owner_key);
+        self.accounts
+            .lock()
+            .unwrap()
+            .insert(pda, stored(STORAGE_PROGRAM_ID, bytemuck::bytes_of(&intent)));
+        SubmitEnrollmentRequest {
+            ring: RING.into(),
             owner: owner_key.into(),
         }
     }
@@ -252,6 +292,9 @@ impl StorageChain for StubChain {
         batch: EnrollBatch<'_>,
     ) -> Result<ProvenEnrollBatch, WriterError> {
         self.proofs.fetch_add(1, Ordering::Relaxed);
+        if self.prove_fails.load(Ordering::Relaxed) {
+            return Err(ServiceError::StateUnavailable.into());
+        }
         self.proved
             .lock()
             .unwrap()
@@ -607,6 +650,7 @@ async fn a_spent_budget_holds_remaining_intents_without_counting_attempts() {
 #[tokio::test]
 async fn a_full_ring_refuses_and_a_resubmission_is_held_once() {
     let chain = StubChain::new();
+    chain.enrolled(0..=MAX_QUEUED_ENROLLMENTS as u8);
     let applier = applier(&chain).await;
     applier.submit(chain.rotate_intent(0)).await.expect("held");
     applier
@@ -719,18 +763,18 @@ async fn a_root_moved_during_the_proof_sends_nothing() {
 #[tokio::test]
 async fn a_pass_drops_a_rotation_the_running_leaves_refuse() {
     let chain = StubChain::new();
-    chain.enrolled([3]);
-    chain
-        .leaves
-        .lock()
-        .unwrap()
-        .insert(owner(4).pubkey().to_bytes(), [0x44; 32]);
+    chain.enrolled([3, 4, 5]);
     let applier = applier(&chain).await;
     for seed in [3, 4, 5] {
         applier
             .submit(chain.rotate_intent(seed))
             .await
             .expect("held");
+    }
+    {
+        let mut leaves = chain.leaves.lock().unwrap();
+        leaves.insert(owner(4).pubkey().to_bytes(), [0x44; 32]);
+        leaves.remove(&owner(5).pubkey().to_bytes());
     }
     applier.flush().await;
     assert_eq!(chain.proved(), [(REGISTRY, 1)]);
@@ -760,4 +804,152 @@ async fn landing_error_keeps_in_flight_batch_for_retry() {
     });
     service.flush().await;
     assert_eq!(chain.sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_inapplicable_rotate_or_enroll_intent_is_refused_before_entering_the_queue() {
+    let chain = StubChain::new();
+    chain.enrolled([10]);
+    chain
+        .leaves
+        .lock()
+        .unwrap()
+        .insert(owner(11).pubkey().to_bytes(), [0x44; 32]);
+    let applier = applier(&chain).await;
+
+    for seed in 100u8..100 + MAX_QUEUED_ENROLLMENTS as u8 {
+        assert_eq!(
+            refusal(applier.submit(chain.rotate_intent(seed)).await),
+            EnrollmentRefusal::InvalidIntent
+        );
+    }
+    assert_eq!(
+        refusal(applier.submit(chain.rotate_intent(11)).await),
+        EnrollmentRefusal::InvalidIntent
+    );
+    assert_eq!(
+        refusal(applier.submit(chain.enroll_intent(10)).await),
+        EnrollmentRefusal::InvalidIntent
+    );
+    assert!(applier.ring_state(RING).lock().await.queued.is_empty());
+
+    applier
+        .submit(chain.enroll_intent(12))
+        .await
+        .expect("unenrolled enroll");
+    applier
+        .submit(chain.rotate_intent(10))
+        .await
+        .expect("enrolled rotate");
+    assert_eq!(applier.ring_state(RING).lock().await.queued.len(), 2);
+}
+
+#[tokio::test]
+async fn pre_send_prove_and_revision_failures_keep_attempts_unchanged() {
+    let chain = StubChain::new();
+    chain.enrolled([3]);
+    let applier = budgeted(&chain, signature_fees(1)).await;
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
+
+    chain.prove_fails.store(true, Ordering::Relaxed);
+    for _ in 0..MAX_ENROLLMENT_ATTEMPTS {
+        applier.flush().await;
+    }
+    chain.prove_fails.store(false, Ordering::Relaxed);
+    {
+        let state = applier.ring_state(RING);
+        let state = state.lock().await;
+        assert_eq!(state.queued.front().expect("restored").attempts, 0);
+    }
+    assert_eq!(applier.budget.spent().total, 0);
+
+    for revision in 1..=u64::from(MAX_ENROLLMENT_ATTEMPTS) {
+        *chain.during_proof.lock().unwrap() = Some(Box::new(move |chain: &StubChain| {
+            chain.tracking(|registry| registry.roots[0].revision = Revision::from(revision));
+        }));
+        applier.flush().await;
+    }
+    assert!(chain.sent.lock().unwrap().is_empty());
+    assert_eq!(applier.budget.spent().total, 0);
+    {
+        let state = applier.ring_state(RING);
+        let state = state.lock().await;
+        assert_eq!(state.queued.front().expect("restored").attempts, 0);
+    }
+
+    applier.flush().await;
+    assert_eq!(chain.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_intent_cancelled_during_proving_drops_before_send_without_charging_honest_writes() {
+    let chain = StubChain::new();
+    chain.enrolled([3, 4]);
+    let applier = budgeted(&chain, signature_fees(1)).await;
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
+    applier.submit(chain.rotate_intent(4)).await.expect("held");
+    *chain.during_proof.lock().unwrap() = Some(Box::new(|chain: &StubChain| {
+        chain.cancel_intent(3);
+    }));
+
+    applier.flush().await;
+    assert!(chain.sent.lock().unwrap().is_empty());
+    assert_eq!(applier.budget.spent().total, 0);
+    {
+        let state = applier.ring_state(RING);
+        let state = state.lock().await;
+        assert_eq!(state.queued.len(), 1);
+        let remaining = state.queued.front().expect("honest write");
+        assert_eq!(remaining.owner, owner(4).pubkey().to_bytes());
+        assert_eq!(remaining.attempts, 0);
+    }
+
+    applier.flush().await;
+    assert_eq!(chain.sent.lock().unwrap().len(), 1);
+    assert_eq!(chain.proved(), [(REGISTRY, 2), (REGISTRY, 1)]);
+}
+
+#[tokio::test]
+async fn a_rotated_enrollment_writer_on_a_named_ring_is_refused_on_submit_and_flush() {
+    let chain = StubChain::new();
+    chain.enrolled([3, 4]);
+    let applier = budgeted(&chain, signature_fees(1)).await;
+    applier.submit(chain.rotate_intent(3)).await.expect("held");
+
+    chain.policy(
+        RING,
+        RingRoles {
+            enrollment_writer: owner(99).pubkey(),
+            ..RingRoles::zeroed()
+        },
+    );
+    assert_eq!(
+        refusal(applier.submit(chain.rotate_intent(4)).await),
+        EnrollmentRefusal::RingMissing
+    );
+    applier.flush().await;
+    assert!(chain.proved().is_empty());
+    assert!(chain.sent.lock().unwrap().is_empty());
+    assert_eq!(applier.budget.spent().total, 0);
+
+    chain.policy(
+        RING,
+        RingRoles {
+            enrollment_writer: payer().pubkey(),
+            ..RingRoles::zeroed()
+        },
+    );
+    *chain.during_proof.lock().unwrap() = Some(Box::new(|chain: &StubChain| {
+        chain.policy(
+            RING,
+            RingRoles {
+                enrollment_writer: owner(99).pubkey(),
+                ..RingRoles::zeroed()
+            },
+        );
+    }));
+    applier.flush().await;
+    assert_eq!(chain.proved(), [(REGISTRY, 1)]);
+    assert!(chain.sent.lock().unwrap().is_empty());
+    assert_eq!(applier.budget.spent().total, 0);
 }

@@ -31,15 +31,14 @@ use tower::{Layer, Service};
 use zolana_ring_client::rpc::{
     CoSignTransactionRequest, CreateRecordsRegistryRequest, EditCoSignListRequest,
     PrepareAuthorityTransferRequest, RefuseListApprovalRequest, RegisterEnrollmentRingRequest,
-    SetMergeSettingsRequest, SetReaderGrantRequest, SubmitEnrollmentRequest,
-    SubmitRecordUpdateRequest, SubmitRelayRequest, CO_SIGN_TRANSACTION, CREATE_AUDITOR_KEY,
-    CREATE_RECORDS_REGISTRY, EDIT_CO_SIGN_LIST, GET_AUDITED_MERGES, GET_AUDITED_UTXOS,
-    GET_CO_SIGN_LISTS, GET_DECRYPTED_TRANSACTIONS, GET_DELEGATE_NOTES, GET_LIST_SALT,
-    GET_PENDING_LIST_APPROVALS, GET_RECORD_UPDATE_STATUS, GET_RELAY_QUOTE, GET_RELAY_STATUS,
-    GET_SPEND_COVERAGE, GET_WALLET_ACTIVITY, GET_WALLET_STATUS, HEALTH, PREPARE_AUTHORITY_TRANSFER,
-    PREPARE_RELAY, REFUSE_LIST_APPROVAL, REGISTER_ENROLLMENT_RING, RELEASE_DELEGATE_SNAPSHOT,
-    RELEASE_WALLET_SNAPSHOT, RING_STATUS, SET_MERGE_SETTINGS, SET_READER_GRANT, SUBMIT_ENROLLMENT,
-    SUBMIT_RECORD_UPDATE, SUBMIT_RELAY,
+    SetMergeSettingsRequest, SetReaderGrantRequest, SubmitRecordUpdateRequest, SubmitRelayRequest,
+    CO_SIGN_TRANSACTION, CREATE_AUDITOR_KEY, CREATE_RECORDS_REGISTRY, EDIT_CO_SIGN_LIST,
+    GET_AUDITED_MERGES, GET_AUDITED_UTXOS, GET_CO_SIGN_LISTS, GET_DECRYPTED_TRANSACTIONS,
+    GET_DELEGATE_NOTES, GET_LIST_SALT, GET_PENDING_LIST_APPROVALS, GET_RECORD_UPDATE_STATUS,
+    GET_RELAY_QUOTE, GET_RELAY_STATUS, GET_SPEND_COVERAGE, GET_WALLET_ACTIVITY, GET_WALLET_STATUS,
+    HEALTH, PREPARE_AUTHORITY_TRANSFER, PREPARE_RELAY, REFUSE_LIST_APPROVAL,
+    REGISTER_ENROLLMENT_RING, RELEASE_DELEGATE_SNAPSHOT, RELEASE_WALLET_SNAPSHOT, RING_STATUS,
+    SET_MERGE_SETTINGS, SET_READER_GRANT, SUBMIT_ENROLLMENT, SUBMIT_RECORD_UPDATE, SUBMIT_RELAY,
 };
 
 use ring_cosigner::cosigner::DirectCoSign;
@@ -608,12 +607,8 @@ impl RatedCall {
                     .ok()
                     .map(|request| request.delegate.0),
             ),
-            SUBMIT_ENROLLMENT => write(
-                params
-                    .parse::<SubmitEnrollmentRequest>()
-                    .ok()
-                    .map(|request| request.owner.0),
-            ),
+            // Enrollment submission carries no caller signature.
+            SUBMIT_ENROLLMENT => write(None),
             SUBMIT_RELAY => write(
                 params
                     .parse::<SubmitRelayRequest>()
@@ -741,5 +736,37 @@ mod tests {
             }))
         ));
         assert!(admit("2001:db8:1::").is_ok());
+    }
+
+    #[test]
+    fn unauthenticated_submit_enrollment_never_charges_victim_signer_bucket() {
+        use zolana_ring_client::rpc::SubmitEnrollmentRequest;
+
+        let limiter = ClientRateLimiter::new(ClientRates {
+            signed_writes: BucketRate::new(1, 2),
+            ..ClientRates::default()
+        });
+        let now = Instant::now();
+        let victim = Address::new_from_array([0xab; 32]);
+        let params = serde_json::value::to_raw_value(&SubmitEnrollmentRequest {
+            ring: Address::new_from_array([0xcd; 32]).into(),
+            owner: victim.into(),
+        })
+        .expect("params");
+        let request = Request::borrowed(SUBMIT_ENROLLMENT, Some(&params), Id::Number(1));
+        let enrollment = RatedCall::from_request(&request);
+        assert_eq!(enrollment, RatedCall::SignedWrite { signer: None });
+
+        for octet in 1u8..=8 {
+            let attacker = ClientIdentity::Address(IpAddr::from([198, 51, 100, octet]));
+            assert!(limiter.admit(attacker, enrollment, now).is_ok());
+            limiter.record_accepted(enrollment, now);
+        }
+
+        let victim_client = ClientIdentity::Address(IpAddr::from([203, 0, 113, 1]));
+        let victim_write = RatedCall::SignedWrite {
+            signer: Some(victim),
+        };
+        assert!(limiter.admit(victim_client, victim_write, now).is_ok());
     }
 }

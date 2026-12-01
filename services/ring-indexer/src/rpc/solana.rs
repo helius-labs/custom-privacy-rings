@@ -98,6 +98,11 @@ impl SolanaRpc {
             .await
     }
 
+    pub async fn get_finalized_slot(&self) -> Result<u64, RpcError> {
+        self.call(RpcRequest::GetSlot, json!([{ "commitment": "finalized" }]))
+            .await
+    }
+
     pub async fn get_blocks(&self, slots: RangeInclusive<u64>) -> Result<Vec<u64>, RpcError> {
         self.call(
             RpcRequest::GetBlocks,

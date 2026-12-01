@@ -179,6 +179,7 @@ async fn one_ring_spends_only_its_share_of_the_budget() {
 #[tokio::test]
 async fn a_registered_ring_survives_a_new_applier_over_the_same_store() {
     let chain = registered_chain();
+    chain.enrolled([3]);
     let (directory, url) = store_url("restart");
     let first = stored(&chain, &url, payer()).await;
     register(&first, REGISTERED).await.expect("registered");

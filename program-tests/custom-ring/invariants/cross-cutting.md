@@ -88,11 +88,11 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
   - Suggested test: negative per instruction with a full snapshot compare, harness: LiteSVM
 
 - [x] **INV-XC-09: a write ahead of a later refusal does not persist**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `initialize_refuses_a_tracking_account_off_its_seeds` (the ring account written, then storage refuses) (LiteSVM), `program-tests/custom-ring/tests/storage_lifecycle.rs` `submitted_intents_reach_the_apply_proof_under_the_registry_authority` (the root written, then the proof fails) (LiteSVM storage)
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `initialize_refuses_a_tracking_account_off_its_seeds` (the ring account written, then storage refuses) (LiteSVM)
   - Kind: rollback
-  - Affects: Initialize (the ring account precedes both CPIs), ApplyEnrollments (the root precedes the proof), Transfer, AuthorityTransfer, Merge, SetPaused, EnrollBatch (a refusal inside the CPI)
+  - Affects: Initialize (the ring account precedes both CPIs), Transfer, AuthorityTransfer, Merge, SetPaused, EnrollBatch (a refusal inside the CPI)
   - Statement: when a step after a write returns Err, including a refusal inside a CPI, the written account equals its value before the instruction.
-  - Location: `programs/custom-ring/src/instructions/configuration/setup/initialize.rs:133-162` (`fn process_initialize_ix`), `programs/storage/src/instructions/apply_enrollments.rs:52-117` (`fn process_apply_enrollments_ix`)
+  - Location: `programs/custom-ring/src/instructions/configuration/setup/initialize.rs:133-162` (`fn process_initialize_ix`)
   - Severity: Critical
   - Suggested test: negative per write and later refusal, harness: LiteSVM
 
@@ -140,7 +140,7 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
   - Affects: none
   - Statement: no path of the ring program or the storage program returns these `CustomRingError` codes:
     1. `InvalidRingMode` (8174): `load` refuses an unknown mode as `InvalidRingPolicy` through `RingPolicy::valid` before `RingRail::of` reads the mode (`program-libs/interface/src/accounts/state.rs:112-115`, `programs/custom-ring/src/instructions/transfer/processor.rs:33-37`). The library path is covered by `sdk-libs/client/tests/accounts.rs` and `sdk-libs/client/tests/transact.rs` `the_rail_follows_the_instruction_and_the_ring_mode`.
-    2. `UnsupportedCircuit` (8113): every catalog circuit has a compiled verifying key with a commitment (10 transfer keys, the merge key, `program-libs/interface/src/verifying_keys/mod.rs:161-300`). The leg is covered by `program-libs/interface/src/proof/verification.rs` `each_proof_stage_fails_with_its_own_code` with a key built without a commitment.
+    2. `UnsupportedCircuit` (8113): every catalog circuit has a compiled verifying key with a commitment (8 transfer keys, the merge key, `program-libs/interface/src/verifying_keys/mod.rs:153-277`). The leg is covered by `program-libs/interface/src/proof/verification.rs` `each_proof_stage_fails_with_its_own_code` with a key built without a commitment.
     3. `CoSignerRecordAlreadyExists` (8261): `SetCoSigner` creates a record only over an empty account (`programs/custom-ring/src/instructions/configuration/access/set_cosigner.rs:46-62`).
     4. `TooManyAnonymousParties` (8528) and `TooManyAccounts` from `CoSigners::verify`: each pair covers a new class of 5, so at most 5 pairs exist (`program-libs/interface/src/instructions/cosign.rs:24-26`).
     5. `MemberOutOfRange` (8209), `ListBitNotWritable` (8210), `ValueOutsideMask` (8211), `AuthorityBatchTooLarge` (8214), `InvalidAssetLimits` (8390): the ring program parses no record write, and the storage program maps them to `StorageError::InvalidInstructionData` and `BatchTooLarge` (`program-libs/interface/src/instructions/storage.rs:404, 514-519`).
@@ -491,7 +491,7 @@ Invariants that hold for more than one instruction. Each entry lists the instruc
   - Not covered. No test sends a `new_root` at or above the BN254 scalar modulus.
   - Kind: precondition
   - Affects: storage Update, ApplyEnrollments
-  - Statement: every `Update` and every `ApplyEnrollments` whose `new_root` is at or above the BN254 scalar modulus passes the parse and returns Err at the statement hash, before the proof check. No parse checks `new_root` against the field. `ApplyEnrollments` writes the root ahead of the hash, and the refusal reverts it (`INV-XC-09`).
+  - Statement: every `Update` and every `ApplyEnrollments` whose `new_root` is at or above the BN254 scalar modulus passes the parse and returns Err at the statement hash, before the proof check and before any registry mutation. No parse checks `new_root` against the field.
   - Location: `programs/storage/src/instructions/update.rs:95-97` (`fn process_update_ix`), `programs/storage/src/instructions/apply_enrollments.rs:85-90, 101-103` (`fn process_apply_enrollments_ix`), `program-libs/interface/src/proof/statement.rs:413-415, 446-448` (`fn ApplyRecordsStatement::hash`, `fn ApplyEnrollmentsStatement::hash`)
   - Error: `StorageError::HashingFailed = 9009`
   - Severity: Medium (no root off the field lands)

@@ -8,8 +8,8 @@ use solana_account::Account;
 use solana_address::Address;
 use spr_client::{AsyncProverClient, AsyncRpc, AsyncSolanaRpc, AsyncSprClient, AsyncSprIndexer};
 use zolana_ring_client::{
-    AsyncRingIndexer, AuditError, CustomRing, EnrollBatch, ProvenEnrollBatch, RegisteredKeys,
-    RingClient, StorageApplyProof, TrackingLeaf,
+    AsyncRingIndexer, AuditError, EnrollBatch, ProvenEnrollBatch, RegisteredKeys, RingClient,
+    StorageApplyProof, TrackingLeaf,
 };
 use zolana_ring_indexer::rpc::{
     GetStorageApplyProofInputsRequest, GetStorageApplyProofInputsResponse,
@@ -77,8 +77,12 @@ pub async fn ring_policy(
     chain: &dyn StorageChain,
     ring: Address,
 ) -> Result<Option<RingPolicy>, WriterError> {
-    let account = chain.account(CustomRing::new(ring).policy_pda()).await?;
-    Ok(account.and_then(|account| RingPolicy::decode(&account.owner, &ring, &account.data)))
+    let (address, bump) = Address::find_program_address(&[RingPolicy::SEED], &ring);
+    let account = chain.account(address).await?;
+    Ok(account.and_then(|account| {
+        RingPolicy::decode(&account.owner, &ring, &account.data)
+            .filter(|policy| policy.bump == bump)
+    }))
 }
 
 pub async fn storage_registry(

@@ -26,6 +26,7 @@ use spr_client::ClientError;
 use spr_hasher::primitives::hash_bytes;
 use spr_keypair::{hash::owner_hash, NullifierKey, PublicKey, X25519Keypair, X25519Pubkey};
 use thiserror::Error;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 use zolana_ring_client::{
     records::path_of, resolver::tracking_record, EncryptedNullifierKey, RingIndexerError,
 };
@@ -80,8 +81,10 @@ pub struct HeldEnrollment {
 /// The seal's two secrets, each checked against the public value its row binds.
 pub struct EnrollmentSecrets {
     pub nullifier_key: NullifierKey,
-    pub(crate) list_salt: [u8; 32],
+    pub(crate) list_salt: Zeroizing<[u8; 32]>,
 }
+
+impl ZeroizeOnDrop for EnrollmentSecrets {}
 
 /// `Unknown` only while the scan has not reached the root's next index.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,9 +468,11 @@ fn decrypt_enrollment_secrets(
     let nullifier_key = encrypted
         .decrypt(auditor)
         .map_err(|_| TrackingRefusal::Sealed)?;
-    let list_salt = encrypted
-        .decrypt_list_salt(auditor)
-        .map_err(|_| TrackingRefusal::Sealed)?;
+    let list_salt = Zeroizing::new(
+        encrypted
+            .decrypt_list_salt(auditor)
+            .map_err(|_| TrackingRefusal::Sealed)?,
+    );
     if nullifier_key.pubkey().ok().as_ref() != Some(nullifier_pk)
         || domain::list_tag(&list_salt).ok().as_ref() != Some(list_tag)
     {

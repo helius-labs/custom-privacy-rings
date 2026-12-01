@@ -325,6 +325,7 @@ impl RecordsSetup<'_> {
         let registry = StorageRegistry::new(writer.authority(), &initialize_records());
         let mut policy = RingPolicy::zeroed();
         policy.discriminator = RING_POLICY;
+        policy.bump = Address::find_program_address(&[RingPolicy::SEED], &RING).1;
         policy.records = REGISTRY;
         policy.roles.policy = authority().pubkey();
         chain.accounts.lock().unwrap().extend([

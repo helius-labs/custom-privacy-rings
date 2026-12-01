@@ -6,6 +6,7 @@ use spr_hasher::{
     Hasher, HasherError, Poseidon,
 };
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum StreamError {
@@ -32,13 +33,13 @@ pub struct DeliveredSlot<'a> {
 impl DeliveredSlot<'_> {
     /// `Poseidon(CRDS, pack_be(dh), pack_be(tx_viewing_pk), pack_be(recipient_viewing_pk), salt, i, n0)`.
     pub fn secret(self) -> Result<SlotSecret, StreamError> {
-        let [dh0, dh1] = pack_be(self.agreement);
+        let dh = Zeroizing::new(pack_be::<32, 2>(self.agreement));
         let [tx0, tx1] = tagged_key_fields(self.tx_viewing_pk)?;
         let [r0, r1] = tagged_key_fields(self.recipient_viewing_pk)?;
         Ok(SlotSecret(Poseidon::hashv(&[
             &domain::field(domain::DELIVERED_SLOT_SECRET),
-            &dh0,
-            &dh1,
+            &dh[0],
+            &dh[1],
             &tx0,
             &tx1,
             &r0,
@@ -53,6 +54,14 @@ impl DeliveredSlot<'_> {
 /// The root of a delivered ring output's body key.
 #[derive(Clone)]
 pub struct SlotSecret([u8; 32]);
+
+impl Drop for SlotSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SlotSecret {}
 
 impl SlotSecret {
     /// Every slot secret is a Poseidon output, a non-canonical value is refused.

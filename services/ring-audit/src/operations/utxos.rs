@@ -27,7 +27,6 @@ use zolana_ring_client::{
     AuditedMergeOutput, ConfirmedMerge, KnownUtxo, UtxoOwner,
 };
 use zolana_ring_policy::Member;
-use zolana_ring_transaction::RingAssets;
 
 use ring_service_core::{bounded_map::BoundedMap, database::Store};
 
@@ -74,8 +73,6 @@ pub struct AuditStore {
     pub(crate) ring: Address,
     spends: RwLock<SpentNullifierStore>,
     enrollments: RwLock<HeldEnrollments>,
-    /// The registry last named on the UTXOs, a different one names them again.
-    assets: RwLock<Option<RingAssets>>,
     /// Owners whose key arrived, each with the key its derivation resumes after, kept until a
     /// committed page derived their last UTXO.
     late_owners: RwLock<BTreeMap<[u8; 32], Option<[u8; 32]>>>,
@@ -475,7 +472,6 @@ impl AuditStore {
             ring,
             spends: RwLock::new(SpentNullifierStore::bounded(capacity)),
             enrollments: RwLock::new(HeldEnrollments::bounded(capacity)),
-            assets: RwLock::default(),
             late_owners: RwLock::default(),
             backfill: AsyncMutex::default(),
             backing,

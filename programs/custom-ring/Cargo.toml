@@ -11,10 +11,11 @@ crate-type = ["cdylib", "lib"]
 [features]
 default = []
 bpf-entrypoint = []
+insecure-test-setup = ["custom-ring-interface/insecure-test-setup"]
 
 [dependencies]
 bincode = { workspace = true }
-custom-ring-interface = { workspace = true }
+custom-ring-interface = { workspace = true, features = ["verifying-keys"] }
 bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 # `bsb22`: the custom-ring circuit's lookup arithmetic adds one BSB22
 # commitment, so its proofs verify through `Groth16Verifier::new_with_commitment`.
@@ -30,5 +31,5 @@ spr-interface = { workspace = true, features = ["borsh"] }
 zolana-ring-policy = { workspace = true }
 
 [lints.rust.unexpected_cfgs]
-level = "allow"
+level = "warn"
 check-cfg = ['cfg(target_os, values("solana"))']

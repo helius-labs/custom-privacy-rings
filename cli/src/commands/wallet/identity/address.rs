@@ -56,12 +56,12 @@ impl AddressArgs {
         list_salt: Option<[u8; 32]>,
     ) -> RingPaymentRequest {
         RingPaymentRequest {
+            address,
             amount: self.amount,
             mint: self.mint.map(|mint| mint.0),
             label: self.label,
             tag,
             list_salt,
-            ..RingPaymentRequest::new(address)
         }
     }
 }

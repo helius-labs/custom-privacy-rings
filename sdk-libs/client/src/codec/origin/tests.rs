@@ -1800,4 +1800,29 @@ mod finalized_candidates {
         );
         assert_eq!(fetches.load(Ordering::Relaxed), 2);
     }
+
+    #[tokio::test]
+    async fn finalized_origin_redacts_url_credentials_in_errors() {
+        let rpc =
+            RpcClient::new("http://rpcuser:rpcpass@127.0.0.1:1/?api-key=secret_rpc_key".to_owned());
+        let origin = FinalizedRpcOrigin::new(&rpc);
+
+        let slot_err = origin.finalized_slot().await.unwrap_err();
+        let slot_text = slot_err.to_string();
+        assert!(!slot_text.contains("rpcpass"), "{slot_text}");
+        assert!(!slot_text.contains("secret_rpc_key"), "{slot_text}");
+
+        let event_err = origin
+            .finalized_event(RingEventLocation {
+                signature: Signature::from([1u8; 64]),
+                slot: 1,
+                event_index: 0,
+                ring: RING,
+            })
+            .await
+            .unwrap_err();
+        let event_text = event_err.to_string();
+        assert!(!event_text.contains("rpcpass"), "{event_text}");
+        assert!(!event_text.contains("secret_rpc_key"), "{event_text}");
+    }
 }

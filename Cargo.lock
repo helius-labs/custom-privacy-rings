@@ -5407,6 +5407,7 @@ dependencies = [
  "zolana-operator-custody",
  "zolana-ring-client",
  "zolana-ring-indexer",
+ "zolana-ring-keys",
  "zolana-ring-policy",
  "zolana-ring-transaction",
 ]
@@ -5593,6 +5594,7 @@ dependencies = [
  "spr-keypair",
  "thiserror 2.0.20",
  "tokio",
+ "zeroize",
  "zolana-operator-custody",
  "zolana-ring-client",
  "zolana-ring-indexer",

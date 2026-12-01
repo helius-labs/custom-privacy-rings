@@ -90,7 +90,6 @@ fn check_address(text: &str) -> Result<(), String> {
 /// Below `i64::MAX`, the largest integer a toml file holds.
 fn check_amount(text: &str) -> Result<(), String> {
     match text.parse::<i64>() {
-        _ if text.is_empty() => Ok(()),
         Ok(amount) if amount > 0 => Ok(()),
         _ => Err(format!(
             "a positive whole number of base units up to {}",
@@ -121,7 +120,7 @@ fn rows_only(spec: &PolicySpec) -> PolicySpec {
 pub fn live_catalogue(source: Option<&str>, target: Target, rpc_url: &str) -> Catalogue {
     let shown = match source {
         None => "the bundled catalogue".to_owned(),
-        Some(url) if url.starts_with("http://") || url.starts_with("https://") => redact_url(url),
+        Some(url) if url.contains("://") => redact_url(url),
         Some(path) => path.to_owned(),
     };
     ui::hint(format!("loading curator definitions from {shown}"));
@@ -1065,8 +1064,11 @@ pub(crate) mod tests {
         assert!(check_url("http://example.com").is_err());
         assert!(check_url("127.0.0.1:8899").is_err());
         assert!(check_url("http:///path").is_err());
-        assert!(check_amount("").is_ok());
+        assert!(check_amount("").is_err());
+        assert!(check_amount(" ").is_err());
         assert!(check_amount("10").is_ok());
+        assert!(check_amount(&i64::MAX.to_string()).is_ok());
+        assert!(check_amount(&(i64::MAX as u64 + 1).to_string()).is_err());
         assert!(check_amount("0").is_err());
         assert!(check_amount("-1").is_err());
         assert!(check_amount(&u64::MAX.to_string()).is_err());

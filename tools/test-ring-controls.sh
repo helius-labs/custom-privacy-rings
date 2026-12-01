@@ -75,8 +75,16 @@ cleanup() {
     --rpc-port "$ZOLANA_LOCALNET_RPC_PORT" --photon-port "$ZOLANA_LOCALNET_PHOTON_PORT" \
     --prover-port "$prover_port" || true
   # The harness starts these two itself, the CLI holds no receipt for them.
-  for port in "$ring_indexer_port" "$ZOLANA_LOCALNET_PHOTON_PORT"; do
-    lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null | xargs kill 2>/dev/null || true
+  local entry port binary pid cmd
+  for entry in "$ring_indexer_port:ring-indexer" "$ZOLANA_LOCALNET_PHOTON_PORT:photon"; do
+    port="${entry%%:*}"
+    binary="${entry#*:}"
+    for pid in $(lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null || true); do
+      cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+      if [[ "$cmd" == *"$binary"* ]]; then
+        kill "$pid" 2>/dev/null || true
+      fi
+    done
   done
   echo "Ring test logs: $ZOLANA_PROCESS_SCOPE_DIR"
 }

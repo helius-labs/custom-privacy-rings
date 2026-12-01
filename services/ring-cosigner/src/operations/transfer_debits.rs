@@ -272,7 +272,7 @@ impl FrameSource<'_> {
             approval_bits: data.approval.bits(),
             hidden_sender: data.authorization != RailAuthorization::ConfidentialSigner,
             input_utxos: load_input_utxos(&shared.store(self.ring), &audited).await?,
-            assets: shared.cached_assets().await,
+            assets: shared.due_assets().await,
             audited,
         }))
     }
@@ -362,10 +362,7 @@ impl<'m> RingFrame<'m> {
     /// The signature covers the whole message, debits derive from all of it or it refuses.
     fn from_source(source: &FrameSource<'m>) -> Result<Self, RingCosignerError> {
         let ring = source.ring;
-        let beside = |frame_instructions: usize| {
-            matches!(source.sender, Sender::Wallet { .. })
-                && source.message.instructions().len() != frame_instructions
-        };
+        let is_wallet = matches!(source.sender, Sender::Wallet { .. });
         match DecodedRingCall::decode(source.message, ring)? {
             DecodedRingCall::Instruction(transfer) => {
                 let (tag, data) = transfer.data.split_first().ok_or_else(scope)?;
@@ -380,7 +377,7 @@ impl<'m> RingFrame<'m> {
                     data,
                     accounts: transfer.accounts,
                     approvers: Vec::new(),
-                    funded_outside: beside(1),
+                    funded_outside: is_wallet && source.message.instructions().len() != 1,
                 })
             }
             DecodedRingCall::Approved {
@@ -397,7 +394,7 @@ impl<'m> RingFrame<'m> {
                     tag: *tag,
                     data,
                     accounts: call.accounts().to_vec(),
-                    funded_outside: beside(approvers.len() + 1),
+                    funded_outside: is_wallet,
                     approvers,
                 })
             }
@@ -1221,6 +1218,310 @@ mod tests {
             ));
             assert!(settled(Sender::Relay, &instructions).is_ok());
         }
+    }
+
+    #[test]
+    fn a_wallet_approved_deposit_inside_a_wrapper_program_refuses() {
+        let case = LayoutCase::named("deposit and withdrawal legs");
+        let parsed = case.parsed();
+        let funder = case.windows["legs"][0]["funder"].as_u64().expect("funder") as usize;
+        let transfer = Instruction {
+            program_id: RING,
+            accounts: case
+                .accounts
+                .iter()
+                .map(|account| AccountMeta::new(*account, false))
+                .collect(),
+            data: case.data.clone(),
+        };
+        let wrapper = Instruction {
+            program_id: OTHER_PROGRAM,
+            accounts: vec![
+                AccountMeta::new(PAYER, true),
+                AccountMeta::new(case.accounts[funder], false),
+                AccountMeta::new_readonly(RING, false),
+            ],
+            data: vec![9],
+        };
+        let call = approved(0, &transfer);
+        let wrapped = message(&[wrapper, approval(0, &transfer)]);
+        let settle = |sender| {
+            let source = FrameSource {
+                sender,
+                approved_transfer: Some(&call),
+                ..direct(&wrapped)
+            };
+            let frame = RingFrame::from_source(&source)?;
+            let layout = frame.layout(RING, &case.policy, parsed.data())?;
+            frame.settlements(&layout, &parsed.data().interface_transfers)
+        };
+        assert!(matches!(
+            settle(Sender::Wallet {
+                last_valid_block_height: 0,
+            }),
+            Err(RingCosignerError::CoSign(CoSignError::MessageScope))
+        ));
+        assert!(settle(Sender::Relay).is_ok());
+
+        let shielded = LayoutCase::named("confidential signer with a co-signer");
+        let shielded_parsed = shielded.parsed();
+        let shielded_ix = Instruction {
+            program_id: RING,
+            accounts: shielded
+                .accounts
+                .iter()
+                .map(|account| AccountMeta::new(*account, false))
+                .collect(),
+            data: shielded.data.clone(),
+        };
+        let shielded_call = approved(0, &shielded_ix);
+        let shielded_msg = message(&[caller(RING), approval(0, &shielded_ix)]);
+        let shielded_source = FrameSource {
+            approved_transfer: Some(&shielded_call),
+            ..direct(&shielded_msg)
+        };
+        let shielded_frame = RingFrame::from_source(&shielded_source).expect("shielded frame");
+        let shielded_layout = shielded_frame
+            .layout(RING, &shielded.policy, shielded_parsed.data())
+            .expect("layout");
+        assert!(shielded_frame
+            .settlements(
+                &shielded_layout,
+                &shielded_parsed.data().interface_transfers
+            )
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_cold_co_signer_resolves_a_newly_registered_spl_mint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ring_audit::{shared::SharedInit, wallet_snapshots::WalletSnapshotLimits};
+        use ring_service_core::{
+            clock::Clock,
+            database::ServiceStore,
+            keys::KeySource,
+            origins::CorsOrigins,
+            upstream::{
+                MergeAuditRequest, RecordsTip, RingConfiguration, RingFrame as UpstreamRingFrame,
+                RingHistoryPage, TransactionPage,
+            },
+        };
+        use ring_writer::record_update::ReaderGrantStore;
+        use solana_signature::Signature;
+        use spr_client::{ClientError, GetShieldedTransactionsByTagsResponse, ShieldedTransaction};
+        use spr_keypair::{ViewingKey, X25519Keypair};
+        use spr_transaction::Mint;
+        use zolana_ring_client::{
+            rpc::RingChainStatus, AuditError, AuditStreamEncryptor, FrameEncode, MergeAuditPage,
+            RingError, RingIndexerError, RingOrigin,
+        };
+        use zolana_ring_indexer::rpc::{
+            GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse,
+            GetStorageMemberRecordsRequest, GetStorageMemberRecordsResponse,
+        };
+        use zolana_ring_keys::AuditEvidence;
+
+        struct ColdAssetSource {
+            config: RingConfiguration,
+            mint: Address,
+            asset_reads: AtomicUsize,
+        }
+
+        impl TransactionSource for ColdAssetSource {
+            async fn transactions_by_tag(
+                &self,
+                _request: TransactionPage,
+            ) -> Result<GetShieldedTransactionsByTagsResponse, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn ring_frame(
+                &self,
+                _frame: UpstreamRingFrame,
+            ) -> Result<Vec<ShieldedTransaction>, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn ring_history(
+                &self,
+                _request: RingHistoryPage,
+            ) -> Result<GetShieldedTransactionsByTagsResponse, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn merge_audit_page<'a>(
+                &'a self,
+                _request: MergeAuditRequest<'a>,
+            ) -> Result<MergeAuditPage, AuditError> {
+                unreachable!("unused")
+            }
+
+            async fn transaction_origin(
+                &self,
+                _signature: Signature,
+                _event_index: u16,
+                _ring: Address,
+            ) -> Result<RingOrigin, AuditError> {
+                unreachable!("unused")
+            }
+
+            async fn ring_config(
+                &self,
+                ring: Address,
+            ) -> Result<Option<RingConfiguration>, ClientError> {
+                Ok((ring == RING).then_some(self.config))
+            }
+
+            async fn ring_chain_status(
+                &self,
+                _ring: Address,
+            ) -> Result<RingChainStatus, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn slot(&self) -> Result<u64, ClientError> {
+                Ok(1)
+            }
+
+            async fn records_root(&self, _ring: Address) -> Result<RecordsTip, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn storage_member_openings(
+                &self,
+                _request: GetStorageMemberOpeningsRequest,
+            ) -> Result<GetStorageMemberOpeningsResponse, RingIndexerError> {
+                unreachable!("unused")
+            }
+
+            async fn storage_member_records(
+                &self,
+                _request: GetStorageMemberRecordsRequest,
+            ) -> Result<GetStorageMemberRecordsResponse, RingIndexerError> {
+                unreachable!("unused")
+            }
+
+            async fn is_mint_delegate(
+                &self,
+                _mint: Address,
+                _signer: Address,
+            ) -> Result<bool, ClientError> {
+                Ok(false)
+            }
+
+            async fn upgrade_authority(
+                &self,
+                _program: Address,
+            ) -> Result<Option<Address>, ClientError> {
+                Ok(None)
+            }
+
+            async fn health(&self) -> Result<(), ClientError> {
+                Ok(())
+            }
+
+            async fn genesis_hash(&self) -> Result<[u8; 32], ClientError> {
+                Ok([1; 32])
+            }
+
+            async fn ring_assets(&self) -> Result<RingAssets, ClientError> {
+                self.asset_reads.fetch_add(1, Ordering::Relaxed);
+                Ok(RingAssets::new([Mint::new(self.mint, 6)]).expect("assets"))
+            }
+
+            async fn tree_id(&self, _tree: Address) -> Result<u16, RingError> {
+                Ok(1)
+            }
+        }
+
+        let case = LayoutCase::named("confidential signer");
+        let auditor = X25519Keypair::from_bytes(&[0x41; 32]);
+        let mut policy = case.policy;
+        policy.auditor_pubkey = *auditor.pubkey().as_bytes();
+        let spl_mint = Address::new_from_array([0x77; 32]);
+        let spl_field = RingAssets::new([Mint::new(spl_mint, 6)])
+            .expect("assets")
+            .fields()
+            .find(|(_, mint)| mint.asset == spl_mint)
+            .expect("spl asset")
+            .0;
+
+        let parsed = case.parsed();
+        let tx_viewing_key = ViewingKey::new();
+        let recipient_keys: Vec<[u8; 32]> = (0..parsed.data().outputs.len())
+            .map(|_| ViewingKey::new().pubkey().u())
+            .collect();
+        let encrypted = AuditStreamEncryptor {
+            layout: parsed.audit_stream(),
+            tx_viewing_key: &tx_viewing_key,
+            salt: parsed.data().salt,
+            real_inputs: 0,
+            evidence: AuditEvidence::None,
+            recipient_keys,
+            voucher: None,
+        }
+        .encrypt(&auditor.pubkey())
+        .expect("encrypt audit stream");
+        let mut framed = parsed.data().clone();
+        framed.tx_viewing_u = &encrypted.eph_u;
+        framed.envelope = &encrypted.envelope;
+        framed.recipient_keys = &encrypted.keys;
+        let mut frame_data = vec![case.data[0]];
+        frame_data.extend(framed.encode().expect("encode frame"));
+
+        let shared = Arc::new(
+            SharedInit {
+                source: ColdAssetSource {
+                    config: RingConfiguration {
+                        auditor_pubkey: auditor.pubkey(),
+                        mode: policy.mode().expect("mode"),
+                        policy,
+                    },
+                    mint: spl_mint,
+                    asset_reads: AtomicUsize::new(0),
+                },
+                genesis_hash: [1; 32],
+                service: Address::default(),
+                keys: KeySource::Local {
+                    ring: RING,
+                    auditor,
+                },
+                clock: Clock::Fixed(1_700_000_000),
+                assets: None,
+                origins: CorsOrigins::default(),
+                store: ServiceStore::internal().await.expect("store"),
+                snapshot_limits: WalletSnapshotLimits::default(),
+                reader_grants: ReaderGrantStore::Tree,
+                grant_rows: None,
+            }
+            .build()
+            .await
+            .expect("shared"),
+        );
+
+        let transfer = Instruction {
+            program_id: RING,
+            accounts: case
+                .accounts
+                .iter()
+                .map(|account| AccountMeta::new(*account, false))
+                .collect(),
+            data: frame_data,
+        };
+        let compiled = message(&[transfer]);
+        let source = direct(&compiled);
+        let decoded = source
+            .decode_frame(&shared)
+            .await
+            .expect("decoded")
+            .expect("transfer frame");
+
+        assert_eq!(shared.source.asset_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            decoded.frame_flows().mint_of(&spl_field).expect("spl mint"),
+            spl_mint
+        );
     }
 
     #[test]

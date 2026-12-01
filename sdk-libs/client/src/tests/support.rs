@@ -984,6 +984,23 @@ impl Registry {
         Self { tree }
     }
 
+    pub(crate) fn with_asset_lists(self, mint: Address, lists: u64) -> Self {
+        let tree = self
+            .tree
+            .apply(
+                [0; 32],
+                &[custom_ring_interface::RecordWrite {
+                    member: *zolana_ring_policy::Member::asset(&mint).unwrap().as_bytes(),
+                    mask: lists,
+                    value: lists,
+                    mint_policy: None,
+                }],
+            )
+            .unwrap()
+            .tree;
+        Self { tree }
+    }
+
     pub(crate) fn root(&self) -> [u8; 32] {
         self.tree.root().unwrap()
     }

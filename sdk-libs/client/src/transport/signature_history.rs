@@ -36,7 +36,10 @@ impl SignatureHistory for spr_client::AsyncSolanaRpc {
             .await
             .map(|response| response.value)
             .map_err(|error| {
-                ClientError::Rpc(format!("get_signature_statuses_with_history: {error}"))
+                ClientError::Rpc(format!(
+                    "get_signature_statuses_with_history: {}",
+                    zolana_ring_indexer::redact::redacted(&error)
+                ))
             })
     }
 }

@@ -21,6 +21,7 @@ use spr_client::{AsyncRpc, ClientError};
 use spr_hasher::primitives::{right_align, solana_owner_identity};
 use spr_keypair::{NullifierKey, X25519Pubkey};
 use zeroize::Zeroizing;
+use zolana_ring_indexer::redact::redacted;
 
 use crate::{
     client::{RingClient, RingIndexerBackend},
@@ -283,7 +284,27 @@ impl EnrollmentService for SprApi {
     async fn submit_enrollment(&self, request: SubmitEnrollmentRequest) -> Result<(), RingError> {
         self.call::<SubmitEnrollment>(request)
             .await
-            .map_err(|error| ClientError::Rpc(error.to_string()))?;
+            .map_err(|error| ClientError::Rpc(redacted(&error)))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn submit_enrollment_redacts_url_credentials_in_rpc_errors() {
+        let api = SprApi::new("http://user:s3cr3t@127.0.0.1:1/?api-key=topsecretkey");
+        let err = api
+            .submit_enrollment(SubmitEnrollmentRequest {
+                ring: Address::new_from_array([1; 32]).into(),
+                owner: Address::new_from_array([2; 32]).into(),
+            })
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert!(!text.contains("topsecretkey"), "{text}");
     }
 }

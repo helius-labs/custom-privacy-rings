@@ -141,7 +141,7 @@ impl<R, I> AnonymousRingTransfers<'_, R, I> {
             })
             .with_tags(self.tags.clone())
             .with_payment(AnonymousPayment {
-                to: payee.address,
+                to: payee.address.clone(),
                 asset: payment.asset,
                 amount: payment.amount,
                 reply: None,

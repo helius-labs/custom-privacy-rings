@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{process::ExitCode, sync::Arc};
 
 use anyhow::Context;
 use clap::Parser;
@@ -17,12 +17,13 @@ use ring_writer::enrollment_applier::EnrollmentApplierParts;
 use ring_writer::record_writer::RECORD_FLUSH_INTERVAL;
 use ring_writer::storage_chain::LiveStorageChain;
 use zolana_ring_client::rpc::KeyMode;
+use zolana_ring_indexer::redact::redacted;
 use zolana_ring_rpc::{
     run_server, Announce, Cli, Command, Hub, ServeArgs, ServeKeys, ServerOptions, ServiceIdentity,
 };
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -30,6 +31,16 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", redacted(&format!("{error:#}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve(args) => serve(*args).await,
         Command::Provision(args) => print_json(&args.provision().await?),

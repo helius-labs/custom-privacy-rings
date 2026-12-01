@@ -28,6 +28,7 @@ use sea_orm::DbErr;
 use solana_address::Address;
 use spr_client::{compile_message, ComputeBudgetConfig};
 use spr_indexer_api::Hash;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 use zolana_operator_custody::{signed_transaction, SigningIdentity};
 use zolana_ring_client::{
     rpc::{
@@ -61,10 +62,28 @@ pub const RECORD_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_BATCH_PLANS: usize = 2;
 
 /// The owner and list salt behind a salted list key.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SaltedOwner {
     pub owner: Address,
     pub list_salt: [u8; 32],
+}
+
+impl Drop for SaltedOwner {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SaltedOwner {}
+
+struct ZeroizeSaltedWrites(Vec<SaltedOwnerWrite>);
+
+impl Drop for ZeroizeSaltedWrites {
+    fn drop(&mut self) {
+        for owner in &mut self.0 {
+            owner.list_salt.zeroize();
+        }
+    }
 }
 
 /// The service that holds a ring's enrollments and auditor key resolves and proves salted owner writes.
@@ -618,7 +637,7 @@ impl BatchWrites<'_> {
             .private_writes
             .get()
             .ok_or(RecordUpdateRefusal::Disabled)?;
-        let mut owners = Vec::new();
+        let mut owners = ZeroizeSaltedWrites(Vec::new());
         for (write_index, entry) in (0u8..).zip(entries) {
             if private_writes & (1 << write_index) == 0 {
                 continue;
@@ -627,7 +646,7 @@ impl BatchWrites<'_> {
                 .salted_owner(ring, entry.member)
                 .await?
                 .ok_or_else(|| storage(RingError::WriteOwnerNotEnrolled { write_index }))?;
-            owners.push(SaltedOwnerWrite {
+            owners.0.push(SaltedOwnerWrite {
                 write_index,
                 owner: owner.owner,
                 list_salt: owner.list_salt,
@@ -639,7 +658,7 @@ impl BatchWrites<'_> {
             inputs,
             registry,
             asset_writes: &[],
-            owners: &owners,
+            owners: &owners.0,
         };
         let proven = source.prove(write).await.map_err(storage)?;
         Ok(BatchProof::Private(Box::new(proven)))
@@ -659,5 +678,16 @@ impl BatchProof {
             Self::Public(_) => None,
             Self::Private(proven) => Some(proven.tracking_revision),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn salted_owner_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SaltedOwner>();
     }
 }

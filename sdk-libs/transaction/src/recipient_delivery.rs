@@ -13,7 +13,7 @@ use spr_transaction::{
     derive_output_blinding_seed, utxo::derive_transact_output_blinding, Blinding, Data, DataRecord,
     Mint, SppProofOutputUtxo, Utxo,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use zolana_ring_keys::symmetric_apply_audit;
 use zolana_ring_keys::OutputRecord;
 use zolana_ring_keys::RecipientAppData;
@@ -159,17 +159,13 @@ pub struct RecipientOutput<'a> {
 impl RecipientOutput<'_> {
     /// One slot secret keys one body.
     pub fn encrypt(self, slot_secret: &SlotSecret) -> Result<Vec<u8>, RingRailError> {
-        let mut plaintext = Zeroizing::new(self.record.published(self.form));
+        let mut buffer = Zeroizing::new(self.record.published(self.form));
         if let Some((payload, width)) = self.payload {
-            plaintext.extend_from_slice(&payload.encode_padded(width)?);
+            let encoded = Zeroizing::new(payload.encode_padded(width)?);
+            buffer.extend_from_slice(&encoded);
         }
-        let mut ciphertext = plaintext.to_vec();
-        symmetric_apply_audit(
-            slot_secret.as_bytes(),
-            RECIPIENT_BODY_LABEL,
-            &mut ciphertext,
-        )?;
-        Ok(ciphertext)
+        symmetric_apply_audit(slot_secret.as_bytes(), RECIPIENT_BODY_LABEL, &mut buffer)?;
+        Ok(core::mem::take(&mut *buffer))
     }
 }
 
@@ -211,7 +207,7 @@ pub fn encrypt_sender_memo(
     memo_len: usize,
     slot_secret: &SlotSecret,
 ) -> Result<Vec<u8>, RingRailError> {
-    apply_sender_memo_stream(memo.encode(memo_len)?.to_vec(), slot_secret)
+    apply_sender_memo_stream(memo.encode(memo_len)?, slot_secret)
 }
 
 /// The reply bytes of a slot that names no sender. Its zero `viewing_u` never decodes, where
@@ -220,15 +216,15 @@ pub fn encrypt_empty_sender_memo(
     memo_len: usize,
     slot_secret: &SlotSecret,
 ) -> Result<Vec<u8>, RingRailError> {
-    apply_sender_memo_stream(vec![0; memo_len], slot_secret)
+    apply_sender_memo_stream(Zeroizing::new(vec![0; memo_len]), slot_secret)
 }
 
 fn apply_sender_memo_stream(
-    mut bytes: Vec<u8>,
+    mut bytes: Zeroizing<Vec<u8>>,
     slot_secret: &SlotSecret,
 ) -> Result<Vec<u8>, RingRailError> {
     symmetric_apply_audit(slot_secret.as_bytes(), REPLY_LABEL, &mut bytes)?;
-    Ok(bytes)
+    Ok(core::mem::take(&mut *bytes))
 }
 
 /// `None` on a slot that names no sender.
@@ -339,7 +335,7 @@ impl AnonymousOutput<'_> {
             data: data.clone(),
         };
         // The commitment reads the mint alone, the id only names a registered one.
-        let probe = build_utxo(asset.unwrap_or(Mint {
+        let mut probe = build_utxo(asset.unwrap_or(Mint {
             asset: mint,
             asset_id: 0,
         }));
@@ -352,6 +348,7 @@ impl AnonymousOutput<'_> {
             )
             .is_ok_and(|hash| hash == *self.utxo_hash);
         if !rebuilds {
+            probe.blinding.zeroize();
             return Ok(None);
         }
         let decrypted = |utxo| DecryptedUtxo {
@@ -361,8 +358,8 @@ impl AnonymousOutput<'_> {
             ring_data_hash,
         };
         Ok(Some(match asset {
-            Some(asset) => DecryptedOutput::Note(decrypted(build_utxo(asset))),
-            None => DecryptedOutput::UnknownMint(decrypted(probe.clone())),
+            Some(_) => DecryptedOutput::Note(decrypted(probe)),
+            None => DecryptedOutput::UnknownMint(decrypted(probe)),
         }))
     }
 }

@@ -160,7 +160,7 @@ impl AuditStreamCiphertext<'_> {
         Ok(DecryptedAudit {
             tx_viewing_key: tx_viewing_key?,
             real_inputs: envelope.real_inputs,
-            evidence: envelope.evidence,
+            evidence: core::mem::replace(&mut envelope.evidence, AuditEvidence::None),
             layout,
             stream,
         })

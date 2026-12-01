@@ -427,19 +427,16 @@ fn envelopes_read_back_by_note_order() {
             Err(CustomRingError::RingTransactLength)
         );
     };
-    refuse(
-        AuditCiphertext {
-            real_inputs: 4,
-            ..plain.clone()
-        },
-        plain_layout,
-    );
-    let with_bits = |bits, inputs: Vec<EntryRecord>| AuditCiphertext {
-        evidence: AuditEvidence::Entry {
+    let mut too_many = plain.clone();
+    too_many.real_inputs = 4;
+    refuse(too_many, plain_layout);
+    let with_bits = |bits, inputs: Vec<EntryRecord>| {
+        let mut modified = entry.clone();
+        modified.evidence = AuditEvidence::Entry {
             default_note_bits: bits,
             inputs,
-        },
-        ..entry.clone()
+        };
+        modified
     };
     refuse(
         with_bits(

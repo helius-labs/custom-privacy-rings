@@ -10,6 +10,7 @@ use spr_transaction::{
     utxo::{derive_output_blinding_seed, derive_transact_output_blinding, DUMMY_DOMAIN},
     OutputContext, OutputSlot, ShieldedTransaction,
 };
+use subtle::ConstantTimeEq;
 use zolana_ring_keys::ring_blinding_seed;
 use zolana_ring_keys::ring_body_output;
 use zolana_ring_keys::AuditEvidence;
@@ -192,7 +193,13 @@ impl EncryptedRecipientKeys<'_> {
             ciphertext: message.envelope,
         }
         .decrypt_stream(tx_viewing_key, self.auditor_pk, self.layout)?;
-        if decrypted.tx_viewing_key.pubkey() != tx_viewing_key.pubkey() {
+        if !bool::from(
+            decrypted
+                .tx_viewing_key
+                .secret_bytes()
+                .as_slice()
+                .ct_eq(tx_viewing_key.secret_bytes().as_slice()),
+        ) {
             return Err(AuditError::TxViewingKeyMismatch);
         }
         decrypted.recipient_keys(message.recipient_keys)

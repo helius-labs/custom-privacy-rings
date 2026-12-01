@@ -6,7 +6,7 @@
 
 use custom_ring_interface::{MERGE_ENVELOPE_LEN, MERGE_RECORD_LEN, STREAM_FIRST_COUNTER};
 use spr_keypair::{X25519Keypair, X25519Pubkey};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::MergeEnvelope;
 use zolana_ring_keys::MergeRecord;
@@ -25,6 +25,15 @@ pub struct MergeRecordEncryptor {
     pub first_nullifier: [u8; 32],
 }
 
+impl Drop for MergeRecordEncryptor {
+    fn drop(&mut self) {
+        self.record.seed.zeroize();
+        self.record.record.blinding.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MergeRecordEncryptor {}
+
 /// The ephemeral secret is the merge proof's witness.
 pub struct EncryptedMergeOpening {
     pub eph_pk: X25519Pubkey,
@@ -39,30 +48,30 @@ impl MergeRecordEncryptor {
         self.encrypt_with(X25519Keypair::new(), auditor_pk)
     }
 
-    /// Vectors only.
-    #[doc(hidden)]
-    pub fn encrypt_with(
+    pub(crate) fn encrypt_with(
         self,
         ephemeral: X25519Keypair,
         auditor_pk: &X25519Pubkey,
     ) -> Result<EncryptedMergeOpening> {
-        let mut envelope = MergeEnvelope {
-            eph_sk: *ephemeral.secret_bytes(),
-            recipient_u: self.recipient.u(),
-        }
-        .encode();
+        let mut envelope = Zeroizing::new(
+            MergeEnvelope {
+                eph_sk: *ephemeral.secret_bytes(),
+                recipient_u: self.recipient.u(),
+            }
+            .encode(),
+        );
         RingStream::new(
             &*encryption_secret(&ephemeral, auditor_pk)?,
             MERGE_RECORD_LABEL,
         )?
-        .apply_at(STREAM_FIRST_COUNTER, &mut envelope);
+        .apply_at(STREAM_FIRST_COUNTER, &mut *envelope);
         let secret = record_secret(&ephemeral, &self.recipient, &self.first_nullifier)?;
-        let mut record = self.record.encode();
-        symmetric_apply_audit(secret.as_bytes(), MERGE_OUTPUT_LABEL, &mut record)?;
+        let mut record = Zeroizing::new(self.record.encode());
+        symmetric_apply_audit(secret.as_bytes(), MERGE_OUTPUT_LABEL, &mut *record)?;
         Ok(EncryptedMergeOpening {
             eph_pk: ephemeral.pubkey(),
-            envelope,
-            record,
+            envelope: *envelope,
+            record: *record,
             ephemeral_sk: ephemeral.secret_bytes(),
         })
     }
@@ -209,5 +218,11 @@ mod tests {
         assert!(read(&X25519Keypair::new(), &ciphertext).unwrap_or_default() != record);
         ciphertext[100] ^= 1;
         assert!(read(&auditor, &ciphertext).unwrap_or_default() != record);
+    }
+
+    #[test]
+    fn merge_record_encryptor_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<MergeRecordEncryptor>();
     }
 }

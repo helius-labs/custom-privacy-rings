@@ -5,7 +5,7 @@ use std::{
     fmt,
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use custom_ring_interface::RingMode;
 use solana_address::Address;
 use spr_keypair::{NullifierKey, X25519Keypair};
@@ -98,6 +98,34 @@ impl HiddenSenders {
     }
 }
 
+const MAX_AUDIT_PAGES: usize = 4096;
+
+struct PageBatch<T, C> {
+    items: Vec<T>,
+    next_cursor: Option<C>,
+}
+
+fn collect_pages<T, C: PartialEq + Copy>(
+    max_pages: usize,
+    mut fetch: impl FnMut(Option<C>) -> Result<PageBatch<T, C>>,
+) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    let mut cursor = None;
+    for _ in 0..max_pages {
+        let page = fetch(cursor)?;
+        items.extend(page.items);
+        let Some(next) = page.next_cursor else {
+            return Ok(items);
+        };
+        ensure!(
+            cursor != Some(next),
+            "the indexer repeated its audit history cursor"
+        );
+        cursor = Some(next);
+    }
+    bail!("the indexer returned more than {max_pages} audit history pages")
+}
+
 fn created_utxos(
     ctx: &Context,
     auditor: &X25519Keypair,
@@ -105,27 +133,29 @@ fn created_utxos(
     tracking: &Address,
 ) -> Result<Vec<([u8; 32], AuditedUtxo)>> {
     let chain = ctx.chain();
-    let mut utxos = Vec::new();
-    let mut cursor = None;
-    loop {
+    collect_pages(MAX_AUDIT_PAGES, |cursor| {
         let mut scan = RingScan::new(ctx.ring.program_id(), auditor.pubkey())
             .with_mode(mode)
             .with_tracking_registry(*tracking);
-        if let Some(cursor) = cursor.take() {
+        if let Some(cursor) = cursor {
             scan = scan.with_cursor(cursor);
         }
         let page = ctx.block(scan.audit(auditor, chain.indexer(), chain.rpc()))?;
-        utxos.extend(page.transactions.iter().flat_map(|transaction| {
-            transaction
-                .outputs
-                .iter()
-                .filter_map(|output| Some((output.context.hash, *output.opening.utxo()?)))
-        }));
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => return Ok(utxos),
-        }
-    }
+        let items = page
+            .transactions
+            .iter()
+            .flat_map(|transaction| {
+                transaction
+                    .outputs
+                    .iter()
+                    .filter_map(|output| Some((output.context.hash, *output.opening.utxo()?)))
+            })
+            .collect();
+        Ok(PageBatch {
+            items,
+            next_cursor: page.next_cursor,
+        })
+    })
 }
 
 /// `None` for an owner holding no leaf under the registry's newest root.
@@ -197,5 +227,53 @@ fn print(transaction: &AuditedTransaction, senders: &HiddenSenders) {
     }
     for error in &transaction.payload_errors {
         println!("  slot {} payload {:?}", error.slot_index, error.kind);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn created_utxos_pagination_caps_pages_and_refuses_repeated_cursor() {
+        let mut calls = 0usize;
+        let ok = collect_pages(3, |cursor: Option<u32>| {
+            calls += 1;
+            let next = cursor.unwrap_or(0) + 1;
+            Ok(PageBatch {
+                items: vec![next],
+                next_cursor: (next < 3).then_some(next),
+            })
+        })
+        .expect("bounded pages");
+        assert_eq!(ok, vec![1, 2, 3]);
+        assert_eq!(calls, 3);
+
+        let mut endless_calls = 0usize;
+        let overflow = collect_pages(4, |cursor: Option<u32>| {
+            endless_calls += 1;
+            let next = cursor.unwrap_or(0) + 1;
+            Ok(PageBatch {
+                items: vec![next],
+                next_cursor: Some(next),
+            })
+        })
+        .expect_err("endless pagination refused")
+        .to_string();
+        assert_eq!(endless_calls, 4);
+        assert!(overflow.contains("more than 4"), "{overflow}");
+
+        let mut stuck_calls = 0usize;
+        let stuck = collect_pages(10, |_cursor: Option<u32>| {
+            stuck_calls += 1;
+            Ok(PageBatch {
+                items: vec![1u32],
+                next_cursor: Some(7),
+            })
+        })
+        .expect_err("repeated cursor refused")
+        .to_string();
+        assert_eq!(stuck_calls, 2);
+        assert!(stuck.contains("repeated"), "{stuck}");
     }
 }

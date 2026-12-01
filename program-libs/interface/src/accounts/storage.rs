@@ -251,13 +251,11 @@ pub(crate) enum Retirement {
     Immediate,
 }
 
-/// Writes nothing on a refusal, `revision` is the one the proof was made against.
-pub(crate) fn advance_roots<const N: usize>(
-    roots: &mut [Root; N],
+pub(crate) fn check_advance_roots<const N: usize>(
+    roots: &[Root; N],
     revision: Revision,
     retirement: Retirement,
-    new_root: [u8; 32],
-) -> Result<(), StorageError> {
+) -> Result<u64, StorageError> {
     if revision != roots[0].revision {
         return Err(StorageError::RevisionChanged);
     }
@@ -265,10 +263,23 @@ pub(crate) fn advance_roots<const N: usize>(
         .value()
         .checked_add(1)
         .ok_or(StorageError::RevisionOverflow)?;
-    match retirement {
-        Retirement::Retained { slot, .. } if slot < roots[N - 1].expires_at() => {
+    if let Retirement::Retained { slot, .. } = retirement {
+        if slot < roots[N - 1].expires_at() {
             return Err(StorageError::RootHistoryRetained);
         }
+    }
+    Ok(next)
+}
+
+/// Writes nothing on a refusal, `revision` is the one the proof was made against.
+pub(crate) fn advance_roots<const N: usize>(
+    roots: &mut [Root; N],
+    revision: Revision,
+    retirement: Retirement,
+    new_root: [u8; 32],
+) -> Result<(), StorageError> {
+    let next = check_advance_roots(roots, revision, retirement)?;
+    match retirement {
         // A graced update tightens nothing, so the rotation dropping the oldest root only makes its proofs prove again.
         Retirement::Graced { slot, grace_slots } | Retirement::Retained { slot, grace_slots } => {
             // A saturated expiry never lapses.

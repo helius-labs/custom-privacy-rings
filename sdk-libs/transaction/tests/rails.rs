@@ -1588,3 +1588,73 @@ fn data_padding_hides_real_ring_body_lengths_on_both_rails() {
         assert_eq!(payload(&body).data, APP_DATA);
     }
 }
+
+#[test]
+fn anonymous_full_withdrawal_and_exit_inject_no_zero_ring_change() {
+    let sender = keypair(1);
+    let outside = address(&keypair(2));
+
+    let (mut withdrawal, tx_key) = ring_spend(&sender, vec![input(&sender, USDC, 10, 1)], false);
+    withdrawal
+        .withdraw(USDC.asset, 10, Address::new_from_array([0x77; 32]))
+        .unwrap();
+    let withdrawal_rail = anonymous(tx_key, AnonymousPlan::new().with_change_asset(USDC));
+    let withdrawal_proof = withdrawal_rail
+        .encrypt(withdrawal, &address(&sender))
+        .unwrap();
+    assert!(withdrawal_proof
+        .output_utxos
+        .iter()
+        .all(|output| output.is_dummy()));
+    let withdrawal_slots = withdrawal_rail
+        .published_slots(&withdrawal_proof, &address(&sender))
+        .unwrap();
+    assert!(withdrawal_slots
+        .iter()
+        .all(|slot| slot.anonymous == Some(AnonymousSlot::Dummy)));
+
+    let (mut exit, tx_key) = ring_spend(&sender, vec![input(&sender, USDC, 10, 2)], false);
+    exit.transfer_with_ring(&outside, USDC, 10, None).unwrap();
+    let exit_rail = anonymous(tx_key, AnonymousPlan::new().with_change_asset(USDC));
+    let exit_proof = exit_rail.encrypt(exit, &address(&sender)).unwrap();
+    assert_eq!(exit_proof.output_utxos[0].owner_address, Some(outside));
+    assert_eq!(exit_proof.output_utxos[0].ring_program_id, None);
+    assert!(exit_proof.output_utxos[1..]
+        .iter()
+        .all(|output| output.is_dummy()));
+    let exit_slots = exit_rail
+        .published_slots(&exit_proof, &address(&sender))
+        .unwrap();
+    assert_eq!(exit_slots[0].anonymous, Some(AnonymousSlot::Exit));
+    assert!(exit_slots[1..]
+        .iter()
+        .all(|slot| slot.anonymous == Some(AnonymousSlot::Dummy)));
+}
+
+#[test]
+fn anonymous_deposit_injects_no_zero_ring_change() {
+    let ephemeral = keypair(1);
+    let recipient = address(&keypair(2));
+
+    let mut deposit = ConfidentialTransaction::new_deposit_with_ring(
+        TREE,
+        Address::new_from_array([0x99; 32]),
+        RING,
+    )
+    .unwrap();
+    deposit
+        .deposit(USDC, 10, Address::new_from_array([0x88; 32]))
+        .unwrap();
+    deposit
+        .transfer_with_ring(&recipient, USDC, 10, Some(RING))
+        .unwrap();
+    let deposit_rail = anonymous(
+        ViewingKey::new(),
+        AnonymousPlan::new().with_payment(payment(&recipient)),
+    );
+    let deposit_proof = deposit_rail.encrypt(deposit, &address(&ephemeral)).unwrap();
+    assert_eq!(deposit_proof.output_utxos[0].owner_address, Some(recipient));
+    assert!(deposit_proof.output_utxos[1..]
+        .iter()
+        .all(|output| output.is_dummy()));
+}

@@ -560,6 +560,7 @@ pub use rpc::{ConfirmedRingOrigins, FinalizedRpcOrigin, ORIGIN_TRANSACTION_CONFI
 mod rpc {
     use std::{
         collections::{BTreeMap, HashMap, HashSet, VecDeque},
+        fmt::Display,
         hash::Hash,
     };
 
@@ -582,6 +583,7 @@ mod rpc {
         UiConfirmedBlock, UiLoadedAddresses, UiMessage, UiTransactionEncoding,
     };
     use spr_client::{AsyncSolanaRpc, Blocking, ConfirmedInstructionGroups, SolanaRpc};
+    use zolana_ring_indexer::redact::redacted;
 
     use super::{ring_event_origin_in, trusted_event_sources, RingOrigin, TransactionOrigin};
     use crate::AuditError;
@@ -733,10 +735,10 @@ mod rpc {
             .collect()
     }
 
-    fn unavailable(signature: Signature, error: impl ToString) -> AuditError {
+    fn unavailable(signature: Signature, error: impl Display) -> AuditError {
         AuditError::Unavailable {
             signature,
-            message: error.to_string(),
+            message: redacted(&error),
         }
     }
 
@@ -937,9 +939,7 @@ mod rpc {
                     serde_json::json!([CommitmentConfig::finalized()]),
                 )
                 .await
-                .map_err(|error| {
-                    AuditError::Client(spr_client::ClientError::Rpc(error.to_string()))
-                })
+                .map_err(|error| AuditError::Client(spr_client::ClientError::Rpc(redacted(&error))))
         }
 
         async fn finalized_event(

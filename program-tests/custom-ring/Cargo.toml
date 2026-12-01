@@ -6,6 +6,7 @@ publish = false
 autotests = false
 
 [features]
+insecure-test-setup = ["custom-ring-interface/insecure-test-setup"]
 proofs = [
     "zolana-ring-client/proofs",
     "dep:borsh",
@@ -20,7 +21,7 @@ async-trait = { workspace = true }
 bincode = { workspace = true }
 borsh = { workspace = true, optional = true }
 custom-ring-cli = { workspace = true }
-custom-ring-interface = { workspace = true }
+custom-ring-interface = { workspace = true, features = ["verifying-keys"] }
 hex = { workspace = true }
 reqwest = { workspace = true }
 ring-cosigner = { workspace = true }

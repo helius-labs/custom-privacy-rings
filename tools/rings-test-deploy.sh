@@ -20,11 +20,13 @@
 #   RINGS_TEST_SOLANA_RPC_URL default https://api.devnet.solana.com
 #   AWS_REGION            default eu-north-1
 #   RINGS_TEST_VPC        VPC id, default the account's default VPC
-#   RINGS_TEST_ORIGINS    browser origins for the ring RPC, default * (any page)
+#   RINGS_TEST_ORIGINS    explicit browser origins for the ring RPC, required (or CORS_ORIGINS)
+#   RINGS_TEST_ORIGIN_CERT_ARN  ACM certificate ARN for TLS listeners and https-only CloudFront origins
+#   RINGS_TEST_ORIGIN_DOMAIN    custom origin domain alias matching RINGS_TEST_ORIGIN_CERT_ARN
 set -euo pipefail
 
 usage() {
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0" >&2
     exit 2
 }
 
@@ -34,7 +36,11 @@ shift
 
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
+work="$(umask 077 && mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 region="${AWS_REGION:-eu-north-1}"
+origin_cert_arn="${RINGS_TEST_ORIGIN_CERT_ARN:-}"
+origin_domain="${RINGS_TEST_ORIGIN_DOMAIN:-}"
 prefix="zolana-rings-kms-test"
 tag_spec="Key=$prefix,Value=1"
 ecs_tag_spec="key=$prefix,value=1"
@@ -111,7 +117,7 @@ set_custody_policy() {
             Version:"2012-10-17", Statement:[
                 {Effect:"Allow", Action:"kms:GetPublicKey", Resource:.custody.service.key_arn},
                 {Effect:"Allow", Action:"kms:Sign", Resource:.custody.service.key_arn,
-                 Condition:{StringEquals:{"kms:SigningAlgorithm":"ED25519_SHA_512"}}},
+                 Condition:{StringEquals:{"kms:SigningAlgorithm":"ED25519_SHA_512","kms:MessageType":"RAW"}}},
                 {Effect:"Allow", Action:"kms:Decrypt", Resource:.custody.auditor.key_arn,
                  Condition:{StringEquals:{"kms:EncryptionContext:application":"zolana-custom-rings-v1",
                      "kms:EncryptionContext:deployment":$deployment, "kms:EncryptionContext:genesis":.genesis,
@@ -156,8 +162,14 @@ ensure_load_balancer() {
                 --query 'TargetGroups[0].TargetGroupArn' --output text)"
         fi
         if [[ -z "$(aws_ elbv2 describe-listeners --load-balancer-arn "$arn" --query "Listeners[?Port==\`$port\`].ListenerArn" --output text)" ]]; then
-            aws_ elbv2 create-listener --load-balancer-arn "$arn" --protocol TCP --port "$port" \
-                --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
+            if [[ -n "$origin_cert_arn" ]]; then
+                aws_ elbv2 create-listener --load-balancer-arn "$arn" --protocol TLS --port "$port" \
+                    --certificates "CertificateArn=$origin_cert_arn" \
+                    --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
+            else
+                aws_ elbv2 create-listener --load-balancer-arn "$arn" --protocol TCP --port "$port" \
+                    --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
+            fi
         fi
     done
     aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" --query 'LoadBalancers[0].DNSName' --output text
@@ -166,13 +178,21 @@ ensure_load_balancer() {
 # CloudFront in front of the load balancer gives HTTPS on an amazon hostname
 # with Amazon's certificate, no domain to validate.
 ensure_distribution() {
-    local name="$1" origin="$2" origin_port="$3" id
+    local name="$1" origin="$2" origin_port="$3" origin_policy="${4:-http-only}"
+    local id http_port="$origin_port" https_port=443
+    if [[ "$origin_policy" == https-only ]]; then
+        http_port=80
+        https_port="$origin_port"
+    fi
     id="$(aws_ cloudfront list-distributions --query "DistributionList.Items[?Comment=='$name'].Id | [0]" --output text 2>/dev/null || true)"
     if [[ "$id" == None || -z "$id" ]]; then
-        id="$(aws_ cloudfront create-distribution --distribution-config "$(jq -n --arg name "$name" --arg origin "$origin" --argjson port "$origin_port" '{
+        id="$(aws_ cloudfront create-distribution --distribution-config "$(jq -n \
+            --arg name "$name" --arg origin "$origin" \
+            --argjson http_port "$http_port" --argjson https_port "$https_port" \
+            --arg origin_policy "$origin_policy" '{
             CallerReference: $name, Comment: $name, Enabled: true, HttpVersion: "http2", PriceClass: "PriceClass_100",
             Origins: {Quantity: 1, Items: [{Id: "origin", DomainName: $origin,
-                CustomOriginConfig: {HTTPPort: $port, HTTPSPort: 443, OriginProtocolPolicy: "http-only",
+                CustomOriginConfig: {HTTPPort: $http_port, HTTPSPort: $https_port, OriginProtocolPolicy: $origin_policy,
                     OriginReadTimeout: 60, OriginKeepaliveTimeout: 5, OriginSslProtocols: {Quantity: 1, Items: ["TLSv1.2"]}}}]},
             DefaultCacheBehavior: {TargetOriginId: "origin", ViewerProtocolPolicy: "redirect-to-https",
                 AllowedMethods: {Quantity: 7, Items: ["GET","HEAD","OPTIONS","PUT","POST","PATCH","DELETE"],
@@ -195,16 +215,18 @@ ensure_indexer_distribution() {
     hostport="${hostport%%/*}"
     host="${hostport%%:*}"
     [[ "$hostport" != *:* ]] || port="${hostport##*:}"
-    ensure_distribution "$prefix-indexer" "$host" "$port" >/dev/null
+    ensure_distribution "$prefix-indexer" "$host" "$port" "http-only" >/dev/null
 }
 
 remove_distribution() {
-    local name="$1" id etag
+    local name="$1" id etag config_file
     id="$(aws_ cloudfront list-distributions --query "DistributionList.Items[?Comment=='$name'].Id | [0]" --output text 2>/dev/null || true)"
     [[ "$id" != None && -n "$id" ]] || return 0
     etag="$(aws_ cloudfront get-distribution-config --id "$id" --query ETag --output text)"
-    aws_ cloudfront get-distribution-config --id "$id" --query DistributionConfig | jq '.Enabled = false' > "/tmp/$name.json"
-    etag="$(aws_ cloudfront update-distribution --id "$id" --if-match "$etag" --distribution-config "file:///tmp/$name.json" --query ETag --output text)"
+    config_file="$(umask 077 && mktemp "$work/dist.XXXXXX")"
+    chmod 600 "$config_file"
+    aws_ cloudfront get-distribution-config --id "$id" --query DistributionConfig | jq '.Enabled = false' > "$config_file"
+    etag="$(aws_ cloudfront update-distribution --id "$id" --if-match "$etag" --distribution-config "file://$config_file" --query ETag --output text)"
     aws_ cloudfront wait distribution-deployed --id "$id"
     aws_ cloudfront delete-distribution --id "$id" --if-match "$etag"
 }
@@ -280,12 +302,12 @@ register_prover() {
 }
 
 register_ring_rpc() {
-    local image="$1" role_arn="$2" task_arn="$3" record="$4" indexer="$5" rpc="$6"
+    local image="$1" role_arn="$2" task_arn="$3" record="$4" indexer="$5" rpc="$6" origins="$7"
     aws_ ecs register-task-definition --family "$prefix-ring-rpc" --tags "$ecs_tag_spec" \
         --requires-compatibilities FARGATE --network-mode awsvpc --cpu 512 --memory 1024 \
         --execution-role-arn "$role_arn" --task-role-arn "$task_arn" --runtime-platform cpuArchitecture=X86_64,operatingSystemFamily=LINUX \
         --container-definitions "$(jq -n --arg image "$image" --argjson record "$record" --arg deployment "$prefix" \
-            --arg indexer "$indexer" --arg rpc "$rpc" --arg origins "${RINGS_TEST_ORIGINS:-*}" \
+            --arg indexer "$indexer" --arg rpc "$rpc" --arg origins "$origins" \
             --arg rp "${RINGS_TEST_RP_ID:-}" --arg group "$log_group" --arg region "$region" --argjson port "$ring_rpc_port" '[
             {name: "ring-rpc", image: $image, essential: true,
              readonlyRootFilesystem: true, ulimits:[{name:"core",hardLimit:0,softLimit:0}],
@@ -328,6 +350,24 @@ public_ip() {
 
 up() {
     [[ $# -eq 0 ]] || usage
+    local origins="${RINGS_TEST_ORIGINS:-${CORS_ORIGINS:-}}" origin origin_list
+    [[ -n "$origins" ]] || {
+        log "set RINGS_TEST_ORIGINS (or CORS_ORIGINS) to explicit browser origins, wildcard * is refused"
+        exit 1
+    }
+    IFS=, read -r -a origin_list <<< "$origins"
+    for origin in "${origin_list[@]}"; do
+        origin="${origin#"${origin%%[![:space:]]*}"}"
+        origin="${origin%"${origin##*[![:space:]]}"}"
+        if [[ -z "$origin" || "$origin" == "*" ]]; then
+            log "invalid or wildcard origin in RINGS_TEST_ORIGINS"
+            exit 1
+        fi
+    done
+    if [[ -n "$origin_cert_arn" && -z "$origin_domain" ]]; then
+        log "RINGS_TEST_ORIGIN_CERT_ARN requires RINGS_TEST_ORIGIN_DOMAIN"
+        exit 1
+    fi
     local indexer="${RINGS_TEST_INDEXER_URL:?set RINGS_TEST_INDEXER_URL to the photon the ring RPC reads}"
     local rpc="${RINGS_TEST_SOLANA_RPC_URL:-https://api.devnet.solana.com}"
     local prover_tag="${RINGS_TEST_PROVER_TAG:-ring-prover-$branch-${sha:0:12}}"
@@ -367,12 +407,17 @@ up() {
     log "== services"
     local prover_td ring_rpc_td
     prover_td="$(register_prover "$registry/zolana-ring-prover:$prover_tag" "$role_arn")"
-    ring_rpc_td="$(register_ring_rpc "$registry/zolana-ring-rpc:$ring_rpc_tag" "$role_arn" "$task_arn" "$record" "$indexer" "$rpc")"
+    ring_rpc_td="$(register_ring_rpc "$registry/zolana-ring-rpc:$ring_rpc_tag" "$role_arn" "$task_arn" "$record" "$indexer" "$rpc" "$origins")"
     ensure_service "$prefix-prover" "$prover_td" "$subnets" "$sg" prover "$prover_port"
     ensure_service "$prefix-ring-rpc" "$ring_rpc_td" "$subnets" "$sg" ring-rpc "$ring_rpc_port"
     log "== https"
-    ensure_distribution "$prefix-prover" "$dns" "$prover_port" >/dev/null
-    ensure_distribution "$prefix-ring-rpc" "$dns" "$ring_rpc_port" >/dev/null
+    local origin_host="$dns" origin_policy="http-only"
+    if [[ -n "$origin_cert_arn" ]]; then
+        origin_host="$origin_domain"
+        origin_policy="https-only"
+    fi
+    ensure_distribution "$prefix-prover" "$origin_host" "$prover_port" "$origin_policy" >/dev/null
+    ensure_distribution "$prefix-ring-rpc" "$origin_host" "$ring_rpc_port" "$origin_policy" >/dev/null
     ensure_indexer_distribution "$indexer"
     log "waiting for the services to stabilize"
     aws_ ecs wait services-stable --cluster "$cluster" --services "$prefix-prover" "$prefix-ring-rpc"
