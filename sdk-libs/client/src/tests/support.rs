@@ -12,7 +12,7 @@ use custom_ring_interface::{
     storage_instruction::{EnrollIxData, InitializeIxData, InitializeTrackingIxData},
     tracking::{viewing_hash, TrackingRegistry},
     CoSignScope, CoSigner, CoSignerCounts, NewRing, PolicyUpdate, RingMode, RingPolicy, RingRoles,
-    SourceSlot, CO_SIGNER, N_SOURCE_SLOTS, RING_POLICY_PDA_SEED, STORAGE_PROGRAM_ID,
+    SourceSlot, CO_SIGNER, N_SOURCE_SLOTS, STORAGE_PROGRAM_ID,
 };
 use http::{HeaderMap, StatusCode};
 use solana_account::Account;
@@ -60,8 +60,8 @@ use zolana_ring_member_registry::{
 use zolana_ring_policy::{Member, RuleTable};
 
 use crate::{
-    client::RingClient, trees::PoolTree, AsyncRingIndexer, CustomRing, NullifierKeyEnvelope,
-    RingIndexerError, SealedNullifierKey, TrackingRegistryHost, TransferTags, ViewingHistory,
+    client::RingClient, trees::PoolTree, AsyncRingIndexer, CustomRing, EncryptedNullifierKey,
+    NullifierKeyEnvelope, RingIndexerError, TrackingRegistryHost, TransferTags, ViewingHistory,
 };
 
 pub(crate) const SLOT: u64 = 2_359_301;
@@ -283,7 +283,7 @@ impl RingSettings {
     /// A policy ring's hash is a stand-in until `with_registry` pins its table.
     pub(crate) fn config(&self) -> Box<RingPolicy> {
         let mut config = NewRing {
-            bump: Address::find_program_address(&[RING_POLICY_PDA_SEED], &program()).1,
+            bump: Address::find_program_address(&[RingPolicy::SEED], &program()).1,
             mode: self.mode,
             roles: RingRoles {
                 admin: authority(),
@@ -735,7 +735,7 @@ pub(crate) struct ServedLeaf {
     pub list_tag: [u8; 32],
     pub viewing_u: [u8; 32],
     pub seq: u64,
-    pub seal: SealedNullifierKey,
+    pub seal: EncryptedNullifierKey,
 }
 
 impl ServedLeaf {
@@ -747,7 +747,7 @@ impl ServedLeaf {
             list_tag,
             viewing_u: address.viewing_pubkey.u(),
             seq: 0,
-            seal: SealedNullifierKey {
+            seal: EncryptedNullifierKey {
                 eph_pk: auditor().pubkey(),
                 ciphertext: [0x05; 64],
             },
@@ -908,7 +908,7 @@ impl TrackingFixture {
 
 /// `note` under the zero key, its commitment and nullifier follow.
 pub(crate) fn zero_key(mut note: WalletUtxo) -> WalletUtxo {
-    let key = NullifierKey::from_secret([0; 31]);
+    let key = zolana_ring_keys::zero_nullifier_key();
     note.nullifier_pubkey = spr_interface::ZERO_NULLIFIER_PUBKEY;
     note.utxo_hash = note
         .utxo
@@ -977,6 +977,23 @@ impl Registry {
                     mask: 0,
                     value: 0,
                     mint_policy: Some(policy),
+                }],
+            )
+            .unwrap()
+            .tree;
+        Self { tree }
+    }
+
+    pub(crate) fn with_asset_lists(self, mint: Address, lists: u64) -> Self {
+        let tree = self
+            .tree
+            .apply(
+                [0; 32],
+                &[custom_ring_interface::RecordWrite {
+                    member: *zolana_ring_policy::Member::asset(&mint).unwrap().as_bytes(),
+                    mask: lists,
+                    value: lists,
+                    mint_policy: None,
                 }],
             )
             .unwrap()

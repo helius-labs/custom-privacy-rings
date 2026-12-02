@@ -1,12 +1,14 @@
-//! `getDelegateNotes`, a victim's openings and secret for the ring's configured delegate alone.
+//! `getDelegateNotes`, an owner's openings and secret for the ring's configured delegate alone.
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_signer::Signer;
 use spr_indexer_api::{Base64String, Hash, SerializablePubkey, SerializableSignature};
-use spr_interface::ZERO_NULLIFIER_PUBKEY;
-use spr_keypair::{constants::BLINDING_LEN, NullifierKey};
+use spr_keypair::NullifierKey;
 use zeroize::Zeroize;
+use zolana_ring_keys::resolve_nullifier_key;
 
 use super::{
     base64, Attestation, GetWalletStatusResponse, ReadBuildError, ReadTarget, RequestBuildError,
@@ -32,7 +34,7 @@ pub struct GetDelegateNotesRequest {
     pub signature: SerializableSignature,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GetDelegateNotesResponse {
     /// Right aligned, absent while the owner holds no registration or its seal is unread.
@@ -46,6 +48,15 @@ zolana_ring_keys::redacted_debug!(GetDelegateNotesResponse {
     present: [nullifier_secret],
 });
 
+impl PartialEq for GetDelegateNotesResponse {
+    fn eq(&self, other: &Self) -> bool {
+        super::same_secret(&self.nullifier_secret, &other.nullifier_secret)
+            && self.status == other.status
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for GetDelegateNotesResponse {}
+
 impl Drop for GetDelegateNotesResponse {
     fn drop(&mut self) {
         if let Some(secret) = &mut self.nullifier_secret {
@@ -58,13 +69,12 @@ impl GetDelegateNotesResponse {
     /// The key whose public half `note` commits, `None` under a key the owner never registered.
     pub fn nullifier_key(&self, note: &WalletNote) -> Option<NullifierKey> {
         let committed = note.nullifier_pk.as_ref()?.0;
-        if committed == ZERO_NULLIFIER_PUBKEY {
-            return Some(NullifierKey::from_secret([0; BLINDING_LEN]));
-        }
-        let secret = self.nullifier_secret.as_ref()?.0;
-        let (pad, secret) = secret.split_first()?;
-        let key = NullifierKey::from_secret(secret.try_into().ok()?);
-        (*pad == 0 && key.pubkey().ok()? == committed).then_some(key)
+        let enrolled = self.nullifier_secret.as_ref().and_then(|secret| {
+            let (&pad, bytes) = secret.0.split_first()?;
+            (pad == 0).then_some(())?;
+            Some(NullifierKey::from_secret(bytes.try_into().ok()?))
+        });
+        resolve_nullifier_key(Some(&committed), enrolled.as_ref()).map(Cow::into_owned)
     }
 }
 
@@ -192,6 +202,8 @@ impl DelegateNotesMessage<'_> {
 mod tests {
     use solana_signature::Signature;
     use spr_hasher::primitives::right_align;
+    use spr_interface::ZERO_NULLIFIER_PUBKEY;
+    use spr_keypair::constants::BLINDING_LEN;
     use zolana_ring_keys::REDACTED;
 
     use super::*;

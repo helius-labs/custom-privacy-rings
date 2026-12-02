@@ -74,7 +74,7 @@ import {
   type AuditLayout,
   type AuditStreamLayout,
 } from "../../src/protocol/codec/ring-disclosure-layout.js";
-import { sealOutputSlot } from "../../src/crypto/audit/ring-disclosure.js";
+import { encryptOutputSlot } from "../../src/crypto/audit/ring-disclosure.js";
 import { txKeySlotSecret } from "../../src/crypto/derivation/ring-stream.js";
 import { x25519FromU } from "../../src/crypto/keys/x25519.js";
 import {
@@ -83,16 +83,16 @@ import {
   SENTINEL_RECORD,
 } from "../../src/protocol/membership/member-opening.js";
 import { buildRuleTable } from "../../src/protocol/membership/policy.js";
-import { sealNullifierKeyWith } from "../../src/operations/management/register-key.js";
+import { encryptNullifierKeyWith } from "../../src/operations/management/register-key.js";
 import {
   applyRecordsStatementHash,
   registerKeyStatementHash,
-  signerBinding,
+  signerCommitment,
   transferStatementHash,
   type TransferStatement,
 } from "../../src/protocol/proof/statement.js";
 import { signingKeySpendSigner } from "../../src/operations/payments/anonymous.js";
-import { CustomRingTransfer } from "../../src/operations/payments/transfer-rails.js";
+import { RingTransfer } from "../../src/operations/payments/transfer-rails.js";
 import { RingAddress } from "../../src/crypto/keys/ring-address.js";
 import {
   freshWalletTags,
@@ -228,17 +228,13 @@ function entry(value: unknown): PolicySubjectEntry {
 function ownerEntry(value: unknown): PolicyOwnerEntry {
   const item = record(value);
   const [curatorSalted, ...rest] = list(item["curatorSalted"]);
-  const [curatorRing, ...ringRest] = list(item["curatorRing"]);
   if (curatorSalted === undefined || rest.length !== 0) throw new Error("golden salted entry");
-  if (curatorRing === undefined || ringRest.length !== 0) throw new Error("golden ring entry");
   return {
     ...entry(item),
     tracking: count(item["tracking"]),
     listSalt: field(item["listSalt"]),
     ownSalted: count(item["ownSalted"]),
     curatorSalted: count(curatorSalted),
-    ownRing: count(item["ownRing"]),
-    curatorRing: count(curatorRing),
   };
 }
 
@@ -471,6 +467,7 @@ function request(item: Json): RingProofRequest {
       inProof: flag(item["inProof"]),
       hidden: flag(item["hidden"]),
       delegate: flag(item["delegate"]),
+      hasDelegate: item["hasDelegate"] === undefined ? false : flag(item["hasDelegate"]),
       sender: field(item["sender"]),
       delegateAsset: field(item["delegateAsset"]),
       partyIdentities: fields(item["partyIdentities"]),
@@ -661,9 +658,9 @@ async function confidentialRequest(
     sender.shieldedAddress(),
     [noteInput(sender, 1_000n, fixture.ringProgramId)],
     fixture.authority,
-  );
+  ).withRingProgramId(fixture.ringProgramId);
   transfer.send(recipient.shieldedAddress(), SOL_MINT, 400n);
-  const rail = CustomRingTransfer.new({
+  const rail = RingTransfer.confidential({
     ringProgramId: fixture.ringProgramId,
     keys: walletKeys(sender),
     transfer,
@@ -692,19 +689,20 @@ async function anonymousRequest(
     [noteInput(sender, 1_000n, options.entry === true ? undefined : fixture.ringProgramId)],
     fixture.authority,
   );
-  await CustomRingTransfer.new({
-    ringProgramId: fixture.ringProgramId,
-    keys: walletKeys(sender),
-    transfer,
-    assets,
-  })
-    .withAnonymousSigner(signingKeySpendSigner(signing))
+  await RingTransfer.anonymous(
+    {
+      ringProgramId: fixture.ringProgramId,
+      keys: walletKeys(sender),
+      transfer,
+      assets,
+    },
+    signingKeySpendSigner(signing),
+  )
     .withTags(await freshWalletTags(sender))
     .withPayment({
       to: new RingAddress({
         recipient: bob.shieldedAddress(),
         ringProgramId: fixture.ringProgramId,
-        listSalt: new Uint8Array(32).fill(1) as Bytes32,
       }),
       asset: SOL_MINT,
       amount: 400n,
@@ -765,6 +763,30 @@ describe("ring prover requests of the rails", () => {
           withdrawals: [{ ...leg, amount }, ...rest],
         }),
       ).toThrow();
+  });
+
+  it("encodes 64-bit list bitmasks past 2^53 - 1 without floating-point truncation", async () => {
+    const bit60 = 1n << 60n;
+    const u64Max = 0xffff_ffff_ffff_ffffn;
+    const policyReq = await confidentialRequest({ policy: true });
+    const [firstRecord, ...restRecords] = policyReq.ownPool.records;
+    if (firstRecord === undefined) throw new Error("expected policy record");
+    const withLists = (lists: bigint): TransferProofRequest => ({
+      ...policyReq,
+      ownPool: {
+        ...policyReq.ownPool,
+        records: [{ ...firstRecord, lists }, ...restRecords],
+      },
+    });
+    expect(JSON.stringify(ringProofRequestBody(withLists(bit60)))).toContain(
+      `"lists":${bit60.toString()}`,
+    );
+    expect(JSON.stringify(ringProofRequestBody(withLists(u64Max)))).toContain(
+      `"lists":${u64Max.toString()}`,
+    );
+    for (const bad of [-1n, 1n << 64n]) {
+      expect(() => ringProofRequestBody(withLists(bad))).toThrow();
+    }
   });
 
   it("refuses a request no key serves or the strict decoder would refuse", () => {
@@ -857,7 +879,7 @@ describe.runIf(HAS_GOLDENS)("ring statements rebuilt from the Go goldens", () =>
     const key = NullifierKey.fromSecret(typed.nullifierSecret.slice(1) as Bytes31);
     const ephemeral = X25519Keypair.fromBytes(typed.ephSk);
     try {
-      const envelope = sealNullifierKeyWith(
+      const envelope = encryptNullifierKeyWith(
         ephemeral,
         key,
         typed.listSalt,
@@ -1012,7 +1034,7 @@ function checkTransferStatement(typed: TransferProofRequest): void {
       firstNullifier: typed.firstNullifier,
     });
     return {
-      record: sealOutputSlot(secret, { record, form: typed.layout.records }),
+      record: encryptOutputSlot(secret, { record, form: typed.layout.records }),
       exit: isUtxo(output) && kind === RecordKind.exit,
     };
   });
@@ -1047,6 +1069,7 @@ function checkTransferStatement(typed: TransferProofRequest): void {
             delegate: typed.delegate,
             sender: typed.sender,
           },
+    hasDelegate: typed.hasDelegate,
     approvalMask: typed.approvalMask,
     approvalTotals: typed.approvalTotals ?? ZERO_32,
     noSpend: notes.length === 0,
@@ -1054,7 +1077,7 @@ function checkTransferStatement(typed: TransferProofRequest): void {
     capacity: typed.outputs.length,
     inputCount: typed.inputCount,
     privateTxHash: typed.privateTxHash,
-    signers: signerBinding(typed.signers.slice(0, typed.signerCount), typed.inputs.length),
+    signers: signerCommitment(typed.signers.slice(0, typed.signerCount), typed.inputs.length),
     roots: {
       policyHash: typed.policyHash,
       ownRoot: typed.ownRoot,
@@ -1072,7 +1095,7 @@ function checkTransferStatement(typed: TransferProofRequest): void {
 function expectReencoded(item: Json): void {
   const typed = request(item);
   const body = ringProofRequestBody(typed);
-  expect(body).toEqual(item);
+  expect(JSON.parse(JSON.stringify(body))).toEqual(item);
   expect(ringCircuitType(ringProofCircuit(typed))).toBe(text(item["circuitType"]));
 }
 
@@ -1189,14 +1212,14 @@ describe("tracking apply requests", () => {
         ],
       }) satisfies RingProofRequest;
     const full = ringProofRequestBody(enrollments(1n << 32n));
-    // Storage caps a batch at five writes, the eight write key serves it.
+    // Storage caps a batch at eight writes, the eight write key serves it.
     const batch = (count: number) => ({
       ...enrollments(2n),
       writes: Array.from({ length: count }, () => enrollments(2n).writes[0]!),
     });
-    expect(ringCircuitType(ringProofCircuit(batch(5)))).toBe("custom-ring-apply-enrollments-8");
-    expect(() => ringProofRequestBody(batch(6))).toThrow(
-      expect.objectContaining({ details: { field: "writes", expected: 5, actual: 6 } }),
+    expect(ringCircuitType(ringProofCircuit(batch(8)))).toBe("custom-ring-apply-enrollments-8");
+    expect(() => ringProofRequestBody(batch(9))).toThrow(
+      expect.objectContaining({ details: { field: "writes", expected: 8, actual: 9 } }),
     );
     expect(ringCircuitType(ringProofCircuit(enrollments(2n)))).toBe(
       "custom-ring-apply-enrollments-1",

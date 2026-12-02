@@ -8,8 +8,8 @@ use solana_address::Address;
 use thiserror::Error;
 use zolana_ring_client::CustomRing;
 use zolana_ring_policy::{
-    Guard, ListId, ListSet, Member, MemberError, MintPolicy, Mode, OutflowLimit, Rule, RuleTable,
-    RuleTableError, Subject, Writer, MAX_RULES,
+    Guard, ListId, ListSet, Member, MemberError, MintPolicy, Mode, Rule, RuleTable, RuleTableError,
+    Subject, Writer, MAX_RULES,
 };
 
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct PolicySpec {
+pub(crate) struct PolicySpec {
     /// Curator program ids by list name, an absent list reads the ring's own registry.
     #[serde(default, skip_serializing_if = "PerCluster::is_empty")]
     pub sources: PerCluster<Sources>,
@@ -31,12 +31,12 @@ pub struct PolicySpec {
     pub limits: Vec<LimitSpec>,
 }
 
-pub type Sources = BTreeMap<ListName, Base58Address>;
+pub(crate) type Sources = BTreeMap<ListName, Base58Address>;
 
 /// A zero `cap` or `cosign_above` leaves that bound off, one of them is nonzero.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct LimitSpec {
+pub(crate) struct LimitSpec {
     pub asset: Base58Address,
     #[serde(default)]
     pub cap: u64,
@@ -47,7 +47,7 @@ pub struct LimitSpec {
 /// Exactly one of `require`, `forbid` or `any` beside the subject.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "RawRule", into = "RawRule")]
-pub struct RuleSpec {
+pub(crate) struct RuleSpec {
     pub subject: SubjectName,
     pub source: SourceSpec,
     pub above: Option<u64>,
@@ -56,13 +56,13 @@ pub struct RuleSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct AssetLimitSpec {
+pub(crate) struct AssetLimitSpec {
     pub asset: Base58Address,
     pub above: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SourceSpec {
+pub(crate) enum SourceSpec {
     Require(ListName),
     Forbid(ListName),
     Any(Vec<Alternative>),
@@ -70,7 +70,7 @@ pub enum SourceSpec {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "RawAlternative", into = "RawAlternative")]
-pub enum Alternative {
+pub(crate) enum Alternative {
     Require(ListName),
     Forbid(ListName),
 }
@@ -80,7 +80,7 @@ pub enum Alternative {
 pub struct ListName(ListId);
 
 named_enum! {
-    pub enum SubjectName("subject") {
+    pub(crate) enum SubjectName("subject") {
         OutputOwner = "output-owner",
         Sender = "sender",
         Asset = "asset",
@@ -88,7 +88,7 @@ named_enum! {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompiledPolicy {
+pub(crate) struct CompiledPolicy {
     pub rules: RuleTable,
     pub mint_policies: BTreeMap<[u8; 32], MintPolicy>,
     pub shared_sources: Vec<(ListId, CustomRing)>,
@@ -98,15 +98,19 @@ pub(crate) struct PolicyRows {
     pub rules: Vec<Rule>,
     pub assets: Vec<[u8; 32]>,
     pub limits: Vec<u64>,
-    pub outflow: Vec<OutflowLimit>,
+    pub outflow: Vec<([u8; 32], MintPolicy)>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum PolicyError {
+pub enum ListNameError {
     #[error("unknown list {name}")]
     UnknownList { name: String },
     #[error("the {name} list is written by its members, a rule cannot read it")]
     MemberWrittenList { name: String },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub(crate) enum PolicyError {
     #[error("the {name} list grants reads, a rule cannot read it")]
     ListNotPolicyReadable { name: String },
     #[error("a rule names no source, give one of require, forbid or any")]
@@ -213,12 +217,20 @@ impl ListName {
         self.0.name()
     }
 
-    pub fn of(list_id: ListId) -> Result<Self, PolicyError> {
+    pub fn from_list_id(list_id: ListId) -> Result<Self, ListNameError> {
         let name = list_id.name().to_owned();
         match list_id.writer() {
             Writer::Authority => Ok(Self(list_id)),
-            Writer::Member => Err(PolicyError::MemberWrittenList { name }),
+            Writer::Member => Err(ListNameError::MemberWrittenList { name }),
         }
+    }
+}
+
+impl TryFrom<ListId> for ListName {
+    type Error = ListNameError;
+
+    fn try_from(list_id: ListId) -> Result<Self, ListNameError> {
+        Self::from_list_id(list_id)
     }
 }
 
@@ -235,16 +247,16 @@ impl Ord for ListName {
 }
 
 impl FromStr for ListName {
-    type Err = PolicyError;
+    type Err = ListNameError;
 
-    fn from_str(name: &str) -> Result<Self, PolicyError> {
+    fn from_str(name: &str) -> Result<Self, ListNameError> {
         let list_id = ListId::ALL
             .into_iter()
             .find(|list_id| list_id.name() == name)
-            .ok_or_else(|| PolicyError::UnknownList {
+            .ok_or_else(|| ListNameError::UnknownList {
                 name: name.to_owned(),
             })?;
-        Self::of(list_id)
+        Self::from_list_id(list_id)
     }
 }
 
@@ -265,7 +277,7 @@ impl clap::ValueEnum for ListName {
 }
 
 impl SubjectName {
-    pub const fn subject(self) -> Subject {
+    pub(crate) const fn subject(self) -> Subject {
         match self {
             Self::OutputOwner => Subject::OutputOwner,
             Self::Sender => Subject::Sender,
@@ -359,7 +371,7 @@ impl From<Alternative> for RawAlternative {
 }
 
 impl Alternative {
-    pub const fn list(self) -> ListName {
+    pub(crate) const fn list(self) -> ListName {
         match self {
             Self::Require(list) | Self::Forbid(list) => list,
         }
@@ -368,7 +380,7 @@ impl Alternative {
 
 impl SourceSpec {
     /// The registry lists the rule reads.
-    pub fn lists(&self) -> Vec<ListName> {
+    pub(crate) fn lists(&self) -> Vec<ListName> {
         match self {
             Self::Require(list) | Self::Forbid(list) => vec![*list],
             Self::Any(alternatives) => alternatives.iter().map(|alt| alt.list()).collect(),
@@ -378,7 +390,7 @@ impl SourceSpec {
 
 impl RuleSpec {
     /// The row of `index`, its mint thresholds merged into `assets` and `limits`.
-    pub fn rule(
+    pub(crate) fn rule(
         &self,
         index: usize,
         assets: &mut Vec<[u8; 32]>,
@@ -467,7 +479,7 @@ impl PolicySpec {
         })
     }
 
-    pub fn compile(&self, cluster: Target) -> Result<CompiledPolicy, PolicyError> {
+    pub(crate) fn compile(&self, cluster: Target) -> Result<CompiledPolicy, PolicyError> {
         let rows = self.rows()?;
         let rules = compile_rows(&rows)?;
         let mint_policies = rows.mint_policies()?;
@@ -491,7 +503,7 @@ impl PolicySpec {
     }
 
     /// Compiles for every cluster, a file is accepted only when each passes.
-    pub fn check(&self) -> Result<(), PolicyError> {
+    pub(crate) fn check(&self) -> Result<(), PolicyError> {
         Target::ALL
             .into_iter()
             .try_for_each(|target| self.compile(target).map(drop))
@@ -500,7 +512,7 @@ impl PolicySpec {
 
 impl CompiledPolicy {
     /// The curator a referenced list reads, `None` for the ring's own registry.
-    pub fn curator(&self, list_id: ListId) -> Option<CustomRing> {
+    pub(crate) fn curator(&self, list_id: ListId) -> Option<CustomRing> {
         self.shared_sources
             .iter()
             .find(|(shared, _)| *shared == list_id)
@@ -509,13 +521,19 @@ impl CompiledPolicy {
 }
 
 impl PolicySpec {
-    fn outflow_limits(&self) -> Result<Vec<OutflowLimit>, PolicyError> {
+    fn outflow_limits(&self) -> Result<Vec<([u8; 32], MintPolicy)>, PolicyError> {
         let limit = |(row, spec): (usize, &LimitSpec)| {
             let mint = spec.asset.0;
             let refused = |source| PolicyError::LimitAsset { row, mint, source };
-            Ok(OutflowLimit::of(&Member::asset(&mint).map_err(refused)?)
-                .with_cap(spec.cap)
-                .with_cosign_above(spec.cosign_above))
+            let asset = *Member::asset(&mint).map_err(refused)?.as_bytes();
+            Ok((
+                asset,
+                MintPolicy {
+                    cap: spec.cap,
+                    cosign_above: spec.cosign_above,
+                    ..MintPolicy::EMPTY
+                },
+            ))
         };
         self.limits.iter().enumerate().map(limit).collect()
     }
@@ -543,8 +561,8 @@ impl PolicyRows {
             }
         }
         let mut seen = std::collections::BTreeSet::new();
-        for limit in &self.outflow {
-            if !seen.insert(*limit.asset()) {
+        for (asset, limit) in &self.outflow {
+            if !seen.insert(*asset) {
                 return Err(refused("outflow limits must name distinct assets"));
             }
             if limit.cap == 0 && limit.cosign_above == 0 {
@@ -552,7 +570,7 @@ impl PolicyRows {
                     "an outflow limit needs a cap or a cosign threshold",
                 ));
             }
-            let policy = policies.entry(*limit.asset()).or_default();
+            let policy = policies.entry(*asset).or_default();
             policy.cap = limit.cap;
             policy.cosign_above = limit.cosign_above;
         }
@@ -581,7 +599,7 @@ pub(crate) fn compile_rows(rows: &PolicyRows) -> Result<RuleTable, PolicyError> 
 }
 
 /// One sentence per row, the wording every listing shares.
-pub fn describe(rule: &Rule) -> String {
+pub(crate) fn describe(rule: &Rule) -> String {
     let subject = match rule.subject {
         Subject::OutputOwner => "each output owner",
         Subject::Sender => "the sender",
@@ -641,15 +659,15 @@ mod tests {
         }
         assert!(matches!(
             "ring-viewing".parse::<ListName>(),
-            Err(PolicyError::MemberWrittenList { name }) if name == "ring-viewing"
+            Err(ListNameError::MemberWrittenList { name }) if name == "ring-viewing"
         ));
         assert!(matches!(
             "Allow".parse::<ListName>(),
-            Err(PolicyError::UnknownList { name }) if name == "Allow"
+            Err(ListNameError::UnknownList { name }) if name == "Allow"
         ));
         assert!(matches!(
             "recovery".parse::<ListName>(),
-            Err(PolicyError::UnknownList { name }) if name == "recovery"
+            Err(ListNameError::UnknownList { name }) if name == "recovery"
         ));
         assert!(ListName(ListId::Allow) < ListName(ListId::Approval));
     }

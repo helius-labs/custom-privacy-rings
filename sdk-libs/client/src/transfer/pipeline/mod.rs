@@ -22,6 +22,8 @@ mod tests;
 mod voucher;
 pub use voucher::VouchSigner;
 
+use std::sync::Arc;
+
 use custom_ring_interface::{
     anonymous_party_identities,
     cosign::{ApprovalMask, CoSignOperation},
@@ -34,15 +36,16 @@ use custom_ring_interface::{
 use solana_address::Address;
 use solana_instruction::Instruction;
 use spr_client::{
-    AsyncRpc, ClientError, OwnerAuthorization, ProofAuthority, RingAuthorizer, Shape, TransferInput,
+    AsyncRpc, ClientError, OwnerAuthorization, ProofAuthority, RingAuthorizer,
+    SettlementAccountValidation, Shape, TransferInput,
 };
 use spr_event::is_confidential_encrypted_output;
 use spr_hasher::primitives::solana_owner_identity;
 use spr_interface::instruction::instruction_data::transact::CacheAccess;
 use spr_interface::{instruction::TreeContext, N_PUBLIC_SLOTS};
 use spr_keypair::{
-    random_salt, viewing_key::Salt, NullifierKey, PublicKey, ShieldedAddress, SigningKey,
-    ViewingKey, X25519Pubkey,
+    random_blinding, random_salt, viewing_key::Salt, NullifierKey, PublicKey, ShieldedAddress,
+    SigningKey, ViewingKey, X25519Pubkey,
 };
 use spr_program::instruction::TransactInterfaceTransferAccounts;
 use spr_transaction::{
@@ -52,16 +55,16 @@ use spr_transaction::{
     utxo::SppProofInputUtxo,
     ShieldedKeys, TransactionError,
 };
+use zolana_ring_keys::zero_nullifier_key;
 use zolana_ring_policy::{ApprovalTotals, Member, OwnerDebit};
 use zolana_ring_transaction::{
-    published_outputs, BodyForm, PublishedSlot, RingDelivery, RingOutputRail, ShapedSeal,
+    published_outputs, BodyForm, ClassifiedInput, PublishedSlot, RingDelivery, RingOutputRail,
 };
-use zolana_ring_transaction::{random_field_element, ClassifiedInput};
 
 pub use self::{
     anonymous::{
-        Anonymous, AnonymousMove, AnonymousPayment, AnonymousTransfer, ApplicationData, CachedNote,
-        CoOwner, EntrySpend, NoteData, OwnerExposure, ReadCache, RingPayment,
+        Anonymous, AnonymousMove, AnonymousPayment, AnonymousTransfer, ApplicationData, CachedUtxo,
+        CoOwner, EntrySpend, OwnerExposure, ReadCache, RingPayment, UtxoData,
     },
     delegate::{
         sole_mint, DelegateCandidates, DelegateFunding, DelegateMint, DelegateMintAccount,
@@ -69,7 +72,7 @@ pub use self::{
         DelegateTransferInput, DelegateWithdrawal, Delegated,
     },
     owner::{CustomRingTransfer, CustomRingTransferInput, Owner},
-    plan::SealRow,
+    plan::AuditRow,
     program_commitment::{ProgramCommitment, ProgramPlan},
     public_owners::{PublicOwnerTransfer, PublicOwners},
     relay::UnsignedRelay,
@@ -98,6 +101,7 @@ use crate::{
     client::{RingClient, RingIndexerBackend},
     co_signer::CoSignerChoice,
     heap::boxed,
+    key_catalog::{RowAuthorization, TransferAddresses},
     limits::Outflows,
     projection::retry_projection_lag,
     relay_message::ApprovalOpening,
@@ -105,17 +109,42 @@ use crate::{
     rpc::{ApprovedTransfer, SubjectListSalt},
     submission::{check_transaction_size, send_budget, BoundPolicy, BoundState},
     trees::{spend_trees, SpendTrees},
-    AsyncRingIndexer, CustomRing, CustomRingConfig, FittedSpend, RingError, RowAuthorization,
-    Settlement, SppExpansion, TransferAddresses, VouchMessage,
+    vouch::VouchMessage,
+    AsyncRingIndexer, CustomRing, CustomRingConfig, FittedSpend, RingError, Settlement,
+    SppExpansion,
 };
 
 mod sealed {
-    pub trait Sealed {}
+    use super::{Anonymous, Delegated, Owner, PublicOwners, Relayed};
+
+    #[derive(Clone, Copy)]
+    pub enum RailKind<'a> {
+        Owner(&'a Owner<'a>),
+        Anonymous(&'a Anonymous<'a>),
+        Delegated(&'a Delegated<'a>),
+        Relayed(&'a Relayed<'a>),
+        PublicOwners(&'a PublicOwners<'a>),
+    }
+
+    pub trait Sealed {
+        fn kind(&self) -> RailKind<'_>;
+    }
 }
+
+use sealed::RailKind;
 
 pub trait RingSender: ShieldedKeys + Send + Sync {}
 
 impl<T: ShieldedKeys + Send + Sync + ?Sized> RingSender for T {}
+
+#[async_trait::async_trait]
+pub trait ListSaltResolver: Send + Sync {
+    /// Returns the enrolled owner's list salt for `member`, or `None` when absent.
+    async fn list_salt(
+        &self,
+        member: [u8; 32],
+    ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, RingError>;
+}
 
 /// `Authorized` asks core again for each attempt's final proof inputs.
 #[derive(Clone, Copy)]
@@ -177,26 +206,58 @@ impl<'a> OwnerKey<'a> {
 }
 
 /// Who authorizes the spends, the owner, the hidden owner or the delegate.
-pub trait Rail: sealed::Sealed + Send + Sync {
-    #[doc(hidden)]
-    fn kind(&self) -> RailKind<'_>;
-}
+pub trait Rail: sealed::Sealed + Send + Sync {}
 
-#[doc(hidden)]
-pub enum RailKind<'a> {
-    Owner(&'a Owner<'a>),
-    Anonymous(&'a Anonymous<'a>),
-    Delegated(&'a Delegated<'a>),
-    Relayed(&'a Relayed<'a>),
-    PublicOwners(&'a PublicOwners<'a>),
-}
-
-impl RailKind<'_> {
-    fn payments(&self) -> &[AnonymousPayment] {
+impl<'a> RailKind<'a> {
+    fn voucher(self) -> Option<&'a dyn VouchSigner> {
         match self {
-            Self::Anonymous(rail) => &rail.payments,
-            Self::PublicOwners(rail) => &rail.payments,
-            Self::Owner(_) | Self::Delegated(_) | Self::Relayed(_) => &[],
+            Self::Owner(owner) => owner.voucher,
+            Self::Anonymous(rail) => rail.owner.voucher,
+            Self::PublicOwners(public) => public.owner.voucher,
+            Self::Delegated(_) | Self::Relayed(_) => None,
+        }
+    }
+
+    fn approval_blinder(self, approval: ApprovalDisclosure) -> Option<[u8; 32]> {
+        match (self, approval) {
+            (Self::Relayed(relayed), _) => relayed.approval_blinder(),
+            (Self::Delegated(_), _) | (_, ApprovalDisclosure::None) => None,
+            (_, ApprovalDisclosure::Totals) => Some(random_blinding()),
+        }
+    }
+
+    fn encrypt_for_program(
+        self,
+        config: &CustomRingConfig,
+        salt: Salt,
+    ) -> Result<EncryptedOutputs, RingError> {
+        match self {
+            Self::Owner(owner) => owner.encrypt_outputs(config, Some(salt)),
+            Self::PublicOwners(public) => public.encrypt_outputs(config, Some(salt)),
+            Self::Anonymous(_) | Self::Delegated(_) | Self::Relayed(_) => {
+                Err(RingError::ProgramRailUnsupported)
+            }
+        }
+    }
+
+    async fn stage<C: AsyncRpc + ?Sized>(
+        self,
+        ring: CustomRing,
+        client: &C,
+        config: &CustomRingConfig,
+        program_salt: Option<Salt>,
+    ) -> Result<Staged<'a>, RingError> {
+        match self {
+            Self::Anonymous(_) | Self::Delegated(_) | Self::Relayed(_)
+                if program_salt.is_some() =>
+            {
+                Err(RingError::ProgramRailUnsupported)
+            }
+            Self::Owner(owner) => boxed(|| owner.stage(ring, client, config, program_salt)).await,
+            Self::Anonymous(rail) => boxed(|| rail.stage(client, config)).await,
+            Self::Delegated(delegated) => boxed(|| delegated.stage(ring, client, config)).await,
+            Self::Relayed(relayed) => boxed(|| relayed.stage(ring, client, config)).await,
+            Self::PublicOwners(public) => boxed(|| public.stage(config, program_salt)).await,
         }
     }
 }
@@ -206,18 +267,17 @@ pub struct RingTransfer<R: Rail> {
     ring: CustomRing,
     rail: R,
     co_signers: Vec<Address>,
-    priority_fee: Option<u64>,
     list_salts: Vec<SubjectListSalt>,
-    ring_salt: Option<[u8; 32]>,
+    salt_resolver: Option<Arc<dyn ListSaltResolver>>,
     approval: ApprovalDisclosure,
-    /// `None` seals ahead of the relay's reads under the row the public counts select.
-    seal_row: Option<SealRow>,
+    /// `None` encrypts ahead of the relay's reads under the row the public counts select.
+    audit_row: Option<AuditRow>,
     program: Option<ProgramCommitment>,
 }
 
 /// A frame that discloses its totals carries a digest a named co-signer opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ApprovalDisclosure {
+pub(crate) enum ApprovalDisclosure {
     #[default]
     None,
     Totals,
@@ -325,12 +385,10 @@ pub(crate) struct CoOwnerKey {
 }
 
 impl CoOwnerKey {
-    fn of(co_owner: &CoOwner<'_>) -> Result<Self, RingError> {
+    fn from_co_owner(co_owner: &CoOwner<'_>) -> Result<Self, RingError> {
         Ok(Self {
             owner: co_owner.owner,
-            owner_pk_hash: spr_hasher::primitives::solana_owner_identity(
-                co_owner.owner.as_array(),
-            )?,
+            owner_pk_hash: solana_owner_identity(co_owner.owner.as_array())?,
             key: co_owner.nullifier_key.clone(),
         })
     }
@@ -344,7 +402,7 @@ pub(crate) struct TransferAuthority<'a> {
 
 impl ProofAuthority for TransferAuthority<'_> {
     fn complete_inputs(&self, inputs: &mut [TransferInput]) -> Result<(), ClientError> {
-        let zero_key = NullifierKey::from_secret([0; 31]);
+        let zero_key = zero_nullifier_key();
         for input in inputs {
             if input.nullifier_secret.is_some() {
                 continue;
@@ -382,6 +440,32 @@ fn trailing_eq(field: &[u8; 32], integer: &[u8]) -> bool {
 }
 
 impl<R: Rail> RingTransfer<R> {
+    pub(super) fn from_rail(ring: CustomRing, rail: R) -> Self {
+        Self {
+            ring,
+            rail,
+            co_signers: Vec::new(),
+            list_salts: Vec::new(),
+            salt_resolver: None,
+            approval: ApprovalDisclosure::None,
+            audit_row: None,
+            program: None,
+        }
+    }
+
+    pub(super) fn map_rail<T: Rail>(self, map: impl FnOnce(R) -> T) -> RingTransfer<T> {
+        RingTransfer {
+            ring: self.ring,
+            rail: map(self.rail),
+            co_signers: self.co_signers,
+            list_salts: self.list_salts,
+            salt_resolver: self.salt_resolver,
+            approval: self.approval,
+            audit_row: self.audit_row,
+            program: self.program,
+        }
+    }
+
     pub fn ring(&self) -> CustomRing {
         self.ring
     }
@@ -396,10 +480,9 @@ impl<R: Rail> RingTransfer<R> {
         self
     }
 
-    /// A salted list on a ring that commits a ring list tag refuses a proof with no ring salt.
     #[must_use = "use the updated transfer"]
-    pub fn with_ring_salt(mut self, ring_salt: [u8; 32]) -> Self {
-        self.ring_salt = Some(ring_salt);
+    pub fn with_list_salt_resolver(mut self, resolver: Arc<dyn ListSaltResolver>) -> Self {
+        self.salt_resolver = Some(resolver);
         self
     }
 
@@ -410,13 +493,6 @@ impl<R: Rail> RingTransfer<R> {
         self
     }
 
-    /// Lamports the v1 header carries, the size check measures the header it adds.
-    #[must_use = "use the updated transfer"]
-    pub const fn with_priority_fee(mut self, lamports: u64) -> Self {
-        self.priority_fee = Some(lamports);
-        self
-    }
-
     /// The frame carries a digest of its totals, the opening reads as `approval_opening`.
     #[must_use = "use the updated transfer"]
     pub const fn with_exact_approval(mut self) -> Self {
@@ -424,10 +500,11 @@ impl<R: Rail> RingTransfer<R> {
         self
     }
 
-    /// The row a relay's `ResealRequired` names, the owner then signs the new seal.
+    /// Audit row named by `ResealRequired` before signing.
+    #[cfg(test)]
     #[must_use = "use the updated transfer"]
-    pub const fn with_seal_row(mut self, row: SealRow) -> Self {
-        self.seal_row = Some(row);
+    pub(crate) const fn with_audit_row(mut self, row: AuditRow) -> Self {
+        self.audit_row = Some(row);
         self
     }
 
@@ -443,20 +520,16 @@ impl<R: Rail> RingTransfer<R> {
         &self,
         client: &RingClient<P, I>,
     ) -> Result<ProgramPlan, RingError> {
-        let config = self.ring.require_config(client.zolana()).await?;
+        let config = self.ring.require_config(client.spr()).await?;
         self.program_plan(&config)
     }
 
     pub(crate) fn program_plan(&self, config: &CustomRingConfig) -> Result<ProgramPlan, RingError> {
-        let salt = Some(random_salt());
-        let sealed = match self.rail.kind() {
-            RailKind::Owner(owner) => owner.seal(config, salt)?,
-            RailKind::PublicOwners(public) => public.seal(config, salt)?,
-            RailKind::Anonymous(_) | RailKind::Delegated(_) | RailKind::Relayed(_) => {
-                return Err(RingError::ProgramRailUnsupported);
-            }
-        };
-        ProgramPlan::of(&sealed.proof_inputs)
+        let encrypted = self
+            .rail
+            .kind()
+            .encrypt_for_program(config, random_salt())?;
+        ProgramPlan::from_proof_inputs(&encrypted.proof_inputs)
     }
 
     pub async fn prove<P: AsyncRpc, I: RingIndexerBackend>(
@@ -491,17 +564,17 @@ impl<R: Rail> RingTransfer<R> {
         &self,
         client: &RingClient<P, I>,
     ) -> Result<Unwitnessed<'_>, RingError> {
-        let prepared = boxed(|| self.prepare(client.zolana())).await?;
-        let policy = boxed(|| prepared.read_policy(client.zolana())).await?;
-        let sealed = prepared.seal(policy)?;
-        boxed(|| sealed.frame(client)).await
+        let prepared = boxed(|| self.prepare(client.spr())).await?;
+        let policy = boxed(|| prepared.read_policy(client.spr())).await?;
+        let encrypted = prepared.encrypt_audit(policy)?;
+        boxed(|| encrypted.frame(client)).await
     }
 
     /// Reads accounts only, no Merkle path and no record.
-    async fn seal_unread<C: AsyncRpc + ?Sized>(
+    async fn encrypt_unread<C: AsyncRpc + ?Sized>(
         &self,
         client: &C,
-    ) -> Result<Sealed<'_, PlannedTransfer>, RingError> {
+    ) -> Result<EncryptedTransfer<'_, PlannedTransfer>, RingError> {
         let prepared = boxed(|| self.prepare(client)).await?;
         if prepared.pipeline.voucher.is_some() {
             return Err(RingError::VouchedRelay);
@@ -510,59 +583,28 @@ impl<R: Rail> RingTransfer<R> {
         // A direct submission reads before it plans. The relay reads after the seal and keeps
         // it only where the read's key opens the same stream, so the seal takes the key the
         // public counts select and a later read never widens it in silence.
-        let plan = match self.seal_row {
+        let plan = match self.audit_row {
             Some(row) => planner.plan_at(row)?,
             None => planner.plan(RecordPools::default())?,
         };
-        prepared.seal(plan)
+        prepared.encrypt_audit(plan)
     }
 
     async fn prepare<C: AsyncRpc + ?Sized>(&self, client: &C) -> Result<Prepared<'_>, RingError> {
         let config = self.ring.require_config(client).await?;
         self.ring.require_active(client).await?;
         let program_salt = self.program.map(|program| program.salt);
-        let mut staged = match self.rail.kind() {
-            RailKind::Anonymous(_) | RailKind::Delegated(_) | RailKind::Relayed(_)
-                if program_salt.is_some() =>
-            {
-                return Err(RingError::ProgramRailUnsupported);
-            }
-            RailKind::Owner(owner) => {
-                boxed(|| owner.stage(self.ring, client, &config, program_salt)).await?
-            }
-            RailKind::Anonymous(rail) => boxed(|| rail.stage(client, &config)).await?,
-            RailKind::Delegated(delegated) => {
-                boxed(|| delegated.stage(self.ring, client, &config)).await?
-            }
-            RailKind::Relayed(relayed) => {
-                boxed(|| relayed.stage(self.ring, client, &config)).await?
-            }
-            RailKind::PublicOwners(public) => boxed(|| public.stage(&config, program_salt)).await?,
-        };
+        let kind = self.rail.kind();
+        let mut staged = kind.stage(self.ring, client, &config, program_salt).await?;
         if let Some(program) = &self.program {
-            program.check(&program_commitment::CommittedHashes::of(
+            program.check(&program_commitment::CommittedHashes::from_proof_inputs(
                 &staged.proof_inputs,
             )?)?;
         }
         check_ring_output_markers(&staged.proof_inputs)?;
-        // Each payment's address carries its recipient's salt, every rail reads it here.
-        staged
-            .list_salts
-            .extend(anonymous::payment_salts(self.rail.kind().payments())?);
         staged.list_salts.extend_from_slice(&self.list_salts);
-        let voucher = match self.rail.kind() {
-            RailKind::Owner(owner) => owner.voucher,
-            RailKind::Anonymous(rail) => rail.owner.voucher,
-            RailKind::PublicOwners(public) => public.owner.voucher,
-            RailKind::Delegated(_) | RailKind::Relayed(_) => None,
-        }
-        .map(Voucher::of)
-        .transpose()?;
-        let approval_blinder = match (self.rail.kind(), self.approval) {
-            (RailKind::Relayed(relayed), _) => relayed.approval_blinder(),
-            (RailKind::Delegated(_), _) | (_, ApprovalDisclosure::None) => None,
-            (_, ApprovalDisclosure::Totals) => Some(random_field_element()),
-        };
+        let voucher = kind.voucher().map(Voucher::from_signer).transpose()?;
+        let approval_blinder = kind.approval_blinder(self.approval);
         boxed(|| {
             Pipeline {
                 ring: self.ring,
@@ -573,10 +615,9 @@ impl<R: Rail> RingTransfer<R> {
                     Some(_) => CoSignerForm::Approval,
                     None => CoSignerForm::Signature,
                 },
-                priority_fee: self.priority_fee,
                 approval_blinder,
                 voucher,
-                ring_salt: self.ring_salt,
+                salt_resolver: self.salt_resolver.clone(),
             }
             .prepare(client)
         })
@@ -590,10 +631,9 @@ struct Pipeline<'a> {
     staged: Staged<'a>,
     co_signers: Vec<Address>,
     co_signer_form: CoSignerForm,
-    priority_fee: Option<u64>,
     approval_blinder: Option<[u8; 32]>,
     voucher: Option<Voucher<'a>>,
-    ring_salt: Option<[u8; 32]>,
+    salt_resolver: Option<Arc<dyn ListSaltResolver>>,
 }
 
 struct Frame {
@@ -621,12 +661,11 @@ struct Unwitnessed<'a> {
     authority: TransferAuthority<'a>,
     spend: Spend<'a>,
     trees: SpendTrees,
-    priority_fee: Option<u64>,
     voucher: Option<Voucher<'a>>,
 }
 
 /// A transfer whose external data is final.
-struct Sealed<'a, P = PolicyInputs> {
+struct EncryptedTransfer<'a, P = PolicyInputs> {
     pipeline: Pipeline<'a>,
     sealed: SealedAudit,
     trees: SpendTrees,
@@ -688,7 +727,7 @@ impl Preview {
             wide_owners: key.wide,
             inputs,
             published: &rail.published_slots(inputs, sender)?,
-            records: BodyForm::of(&inputs.output_utxos)?.records,
+            records: BodyForm::from_outputs(&inputs.output_utxos)?.records,
             tx_viewing_u: rail.tx_viewing_key().pubkey().u(),
         }))
     }
@@ -711,24 +750,17 @@ pub(crate) struct Assembled {
 }
 
 impl<'a> Pipeline<'a> {
-    async fn prepare<R: AsyncRpc + ?Sized>(self, client: &R) -> Result<Prepared<'a>, RingError> {
-        let Staged {
-            mut proof_inputs,
-            rail,
-            sender,
-            authority,
-            owner_signers,
-            interface_transfer_accounts,
-            spend,
-            presealed,
-            list_salts,
-        } = self.staged;
+    async fn prepare<R: AsyncRpc + ?Sized>(
+        mut self,
+        client: &R,
+    ) -> Result<Prepared<'a>, RingError> {
         let program = self.ring.program_id();
-        let ring_rail = spend.rail();
+        let ring_rail = self.staged.spend.rail();
         // The compact data carries a u32 expiry, an unbounded one keeps its farthest value.
-        let expiry_unix_ts =
-            u32::try_from(proof_inputs.external_data.expiry_unix_ts).unwrap_or(u32::MAX);
-        proof_inputs.external_data.expiry_unix_ts = u64::from(expiry_unix_ts);
+        let expiry_unix_ts = u32::try_from(self.staged.proof_inputs.external_data.expiry_unix_ts)
+            .unwrap_or(u32::MAX);
+        self.staged.proof_inputs.external_data.expiry_unix_ts = u64::from(expiry_unix_ts);
+        let proof_inputs = &self.staged.proof_inputs;
         check_distinct(&proof_inputs.input_utxos)?;
         if ring_rail.is_delegate()
             && proof_inputs
@@ -739,7 +771,7 @@ impl<'a> Pipeline<'a> {
         {
             return Err(CustomRingError::DelegatePublicLeg.into());
         }
-        if matches!(spend, Spend::InProofOwner(_)) {
+        if matches!(self.staged.spend, Spend::InProofOwner(_)) {
             if let Some(index) = default_ring_input(&proof_inputs.input_utxos) {
                 return Err(RingError::InProofDefaultRingInput { index });
             }
@@ -765,8 +797,8 @@ impl<'a> Pipeline<'a> {
             .count();
         let preview = Preview {
             rail: ring_rail,
-            in_proof_owner: spend.in_proof_owner()?,
-            public_owners: matches!(spend, Spend::PublicOwners),
+            in_proof_owner: self.staged.spend.in_proof_owner()?,
+            public_owners: matches!(self.staged.spend, Spend::PublicOwners),
             n_in,
             n_out,
             trees: trees.inputs.len(),
@@ -785,27 +817,7 @@ impl<'a> Pipeline<'a> {
         };
 
         Ok(Prepared {
-            pipeline: Pipeline {
-                priority_fee: self.priority_fee,
-                approval_blinder: self.approval_blinder,
-                voucher: self.voucher,
-                ring_salt: self.ring_salt,
-                ring: self.ring,
-                config: self.config,
-                co_signers: self.co_signers,
-                co_signer_form: self.co_signer_form,
-                staged: Staged {
-                    proof_inputs,
-                    rail,
-                    sender,
-                    authority,
-                    owner_signers,
-                    interface_transfer_accounts,
-                    spend,
-                    presealed,
-                    list_salts,
-                },
-            },
+            pipeline: self,
             trees,
             preview,
             published_inputs,
@@ -821,7 +833,7 @@ impl<'a> Prepared<'a> {
         let staged = &self.pipeline.staged;
         let proof_inputs = &staged.proof_inputs;
         let public = public_slots(&proof_inputs.external_data.interface_transfers)?;
-        let salts = KnownSalts::new(staged.list_salts.clone(), self.pipeline.ring_salt);
+        let salts = KnownSalts::new(staged.list_salts.clone());
         let planner = self.planner()?;
         // A relayed frame arrives sealed, a read keeps it only under the row its owner sealed.
         let sealed = staged
@@ -842,7 +854,8 @@ impl<'a> Prepared<'a> {
             config: &self.pipeline.config,
             inputs: proof_inputs,
             public: &public,
-            salts: &salts,
+            salts,
+            salt_resolver: self.pipeline.salt_resolver.as_deref(),
             planner,
             sealed,
         }
@@ -886,49 +899,27 @@ impl<'a> Prepared<'a> {
         })
     }
 
-    /// The external data is final after the seal, the owner signs its message hash.
-    fn seal<P: Planned>(self, policy: P) -> Result<Sealed<'a, P>, RingError> {
+    /// External data is final after audit encryption before owner signing.
+    fn encrypt_audit<P: Planned>(
+        mut self,
+        policy: P,
+    ) -> Result<EncryptedTransfer<'a, P>, RingError> {
         let plan = policy.plan();
-        let Prepared {
-            pipeline,
-            trees,
-            preview,
-            published_inputs,
-        } = self;
-        let Pipeline {
-            ring,
-            config,
-            staged,
-            co_signers,
-            co_signer_form,
-            priority_fee,
-            approval_blinder,
-            voucher,
-            ring_salt,
-        } = pipeline;
-        let Staged {
-            mut proof_inputs,
-            rail,
-            sender,
-            authority,
-            owner_signers,
-            interface_transfer_accounts,
-            spend,
-            presealed,
-            list_salts,
-        } = staged;
-        let ring_rail = preview.rail;
-        let auditor = config.auditor_pubkey;
+        let ring_rail = self.preview.rail;
+        let auditor = self.pipeline.config.auditor_pubkey;
+        let voucher = self.pipeline.voucher.map(|voucher| voucher.key);
+        let staged = &mut self.pipeline.staged;
 
         // The auditor message precedes every hash over the external data.
         let layout = plan.stream;
-        let flags = preview
-            .parts(&proof_inputs, &rail, &sender, plan.key)?
+        let flags = self
+            .preview
+            .parts(&staged.proof_inputs, &staged.rail, &staged.sender, plan.key)?
             .data()?
             .audit_layout();
-        let sealed = match presealed {
+        let sealed = match staged.presealed.take() {
             Some(presealed) => {
-                let exits = published_outputs(&proof_inputs.output_utxos)
+                let exits = published_outputs(&staged.proof_inputs.output_utxos)
                     .iter()
                     .filter(|output| {
                         output.owner_address.is_some() && output.ring_program_id.is_none()
@@ -936,64 +927,45 @@ impl<'a> Prepared<'a> {
                     .count();
                 let opened = presealed.open(layout, flags, &auditor, exits)?;
                 // The program expands the frame's viewing key, another costs a proof and fails the hash.
-                if opened.eph_u != rail.tx_viewing_key().pubkey().u() {
+                if opened.eph_u != staged.rail.tx_viewing_key().pubkey().u() {
                     return Err(RingError::RelayAuditorMessage);
                 }
                 opened
             }
             None => AuditSeal {
-                rail: &rail,
+                rail: &staged.rail,
                 layout,
                 flags,
-                inputs: &proof_inputs,
+                inputs: &staged.proof_inputs,
                 auditor: &auditor,
-                voucher: voucher.map(|voucher| voucher.key),
+                voucher,
             }
             .seal()?,
         };
-        proof_inputs
+        staged
+            .proof_inputs
             .external_data
             .messages
             .push(sealed.message(&auditor));
-        proof_inputs.external_data.instruction_discriminator = ring_rail.spp_tag();
+        staged.proof_inputs.external_data.instruction_discriminator = ring_rail.spp_tag();
 
-        Ok(Sealed {
-            pipeline: Pipeline {
-                priority_fee,
-                approval_blinder,
-                voucher,
-                ring_salt,
-                ring,
-                config,
-                co_signers,
-                co_signer_form,
-                staged: Staged {
-                    proof_inputs,
-                    rail,
-                    sender,
-                    authority,
-                    owner_signers,
-                    interface_transfer_accounts,
-                    spend,
-                    presealed: None,
-                    list_salts,
-                },
-            },
+        Ok(EncryptedTransfer {
+            pipeline: self.pipeline,
             sealed,
-            trees,
-            preview,
-            published_inputs,
+            trees: self.trees,
+            preview: self.preview,
+            published_inputs: self.published_inputs,
             policy,
         })
     }
 }
 
-impl<'a> Sealed<'a> {
+impl<'a> EncryptedTransfer<'a> {
     async fn frame<P: AsyncRpc, I: RingIndexerBackend>(
         self,
         client: &RingClient<P, I>,
     ) -> Result<Unwitnessed<'a>, RingError> {
-        let Sealed {
+        let EncryptedTransfer {
             pipeline:
                 Pipeline {
                     ring,
@@ -1001,10 +973,9 @@ impl<'a> Sealed<'a> {
                     staged,
                     co_signers: supplied_co_signers,
                     co_signer_form,
-                    priority_fee,
                     approval_blinder,
                     voucher,
-                    ring_salt: _,
+                    salt_resolver: _,
                 },
             sealed,
             trees,
@@ -1042,7 +1013,7 @@ impl<'a> Sealed<'a> {
         let spends_note = proof_inputs
             .input_utxos
             .iter()
-            .any(ClassifiedInput::is_note);
+            .any(ClassifiedInput::is_utxo);
         let demand = if ring_rail.is_delegate() {
             CoSignScope::NONE
         } else {
@@ -1059,7 +1030,7 @@ impl<'a> Sealed<'a> {
             demand,
             supplied: supplied_co_signers,
         }
-        .resolve(client.zolana())
+        .resolve(client.spr())
         .await?;
         let in_proof_owner = preview.in_proof_owner.map(Address::new_from_array);
         if co_signers.iter().any(|co_signer| {
@@ -1076,7 +1047,7 @@ impl<'a> Sealed<'a> {
         };
         // A hidden owner co-signing approves its own outflow, no exposure waiver admits it.
         if let Some(anonymous) = anonymous {
-            let hidden = HiddenOwner::of(&anonymous.signer.public_key())?;
+            let hidden = HiddenOwner::from_public_key(&anonymous.signer.public_key())?;
             if co_signers.contains(&hidden.0) {
                 return Err(CustomRingError::CoSignerIsOwner.into());
             }
@@ -1102,7 +1073,7 @@ impl<'a> Sealed<'a> {
             delegate_mint: delegate_mint.map(|mint| mint.address),
         };
         let mut parts = preview.parts(&proof_inputs, &rail, &sender, policy.plan.key)?;
-        parts.seal_audit(
+        parts.attach_audit_ciphertext(
             sealed.envelope.clone(),
             sealed.keys.clone(),
             &sealed.exit_records,
@@ -1112,7 +1083,7 @@ impl<'a> Sealed<'a> {
             Some(blinder) => {
                 let totals = approval_totals_of(&proof_inputs, policy.plan.stream.capacity)?;
                 parts.extensions.approval_totals = Some(totals.commitment(&blinder)?);
-                Some(ApprovalOpening::of(&totals, &blinder))
+                Some(ApprovalOpening::from_totals(&totals, &blinder))
             }
             None => None,
         };
@@ -1180,7 +1151,6 @@ impl<'a> Sealed<'a> {
             authority,
             spend,
             trees,
-            priority_fee,
             voucher,
         };
         unwitnessed.check_size()?;
@@ -1191,14 +1161,11 @@ impl<'a> Sealed<'a> {
 impl Unwitnessed<'_> {
     fn check_size(&self) -> Result<(), RingError> {
         let proof_inputs = &self.frame.proof_inputs;
-        let budget = send_budget(
-            if self.spend.rail().is_delegate() {
-                InstructionTag::AuthorityTransfer
-            } else {
-                InstructionTag::Transfer
-            },
-            self.priority_fee,
-        );
+        let budget = send_budget(if self.spend.rail().is_delegate() {
+            InstructionTag::AuthorityTransfer
+        } else {
+            InstructionTag::Transfer
+        });
         match check_transaction_size(&proof_inputs.payer, &self.instruction()?, budget) {
             Err(RingError::TransactionTooLarge { bytes, limit }) => {
                 let shape = proof_inputs.check_shape()?;
@@ -1286,6 +1253,7 @@ impl Unwitnessed<'_> {
             .transfer_statement(TransferBinding {
                 ring_id: &frame.ring_id,
                 auditor_pubkey: auditor.as_bytes(),
+                has_delegate: config.account().delegate().is_some(),
                 sender: &sender,
                 delegate_asset: &frame.delegate_asset,
                 signers,
@@ -1554,7 +1522,7 @@ fn preview_parts(parts: PreviewParts<'_>) -> TransactParts {
             .inputs
             .input_utxos
             .iter()
-            .any(ClassifiedInput::is_note),
+            .any(ClassifiedInput::is_utxo),
         expiry_unix_ts: preview.expiry_unix_ts,
         tx_viewing_u: parts.tx_viewing_u,
         salt: external.salt,
@@ -1579,7 +1547,7 @@ fn preview_parts(parts: PreviewParts<'_>) -> TransactParts {
         outputs: parts
             .published
             .iter()
-            .map(|slot| OwnedOutput::of(slot.wire()))
+            .map(|slot| OwnedOutput::from_ring_output(slot.wire()))
             .collect(),
         replies: owned_replies(parts.published),
         envelope: Vec::new(),
@@ -1642,19 +1610,41 @@ fn default_ring_input(inputs: &[SppProofInputUtxo]) -> Option<usize> {
     inputs.iter().position(audit::is_default_ring)
 }
 
-struct DeliveredRail {
-    outputs: usize,
-    rail: RingRail,
+pub(super) fn delivered_rail(outputs: usize, rail: RingRail) -> Result<RingDelivery, RingError> {
+    if TRANSFER_OUTPUT_CAPACITIES.contains(&outputs) {
+        Ok(RingDelivery::Delivered)
+    } else {
+        Err(RingError::ShapeUnkeyed { rail })
+    }
 }
 
-impl DeliveredRail {
-    fn delivery(self) -> Result<RingDelivery, RingError> {
-        if TRANSFER_OUTPUT_CAPACITIES.contains(&self.outputs) {
-            Ok(RingDelivery::Delivered)
-        } else {
-            Err(RingError::ShapeUnkeyed { rail: self.rail })
-        }
+pub(super) fn padded_owner_identities(
+    owners: &[Address],
+    width: usize,
+) -> Result<Vec<[u8; 32]>, RingError> {
+    let mut identities = owners
+        .iter()
+        .map(|owner| Ok(solana_owner_identity(owner.as_array())?))
+        .collect::<Result<Vec<_>, RingError>>()?;
+    identities.resize(width, [0; 32]);
+    Ok(identities)
+}
+
+pub(super) fn validate_settlement_accounts(
+    transfers: &[SettlementTransfer],
+    accounts: &[TransactInterfaceTransferAccounts],
+) -> Result<(), RingError> {
+    let transfers: Vec<_> = transfers
+        .iter()
+        .copied()
+        .map(SettlementTransfer::interface_transfer)
+        .collect();
+    SettlementAccountValidation {
+        transfers: &transfers,
+        accounts,
     }
+    .validate()?;
+    Ok(())
 }
 
 pub(crate) struct OwnerCapacity {
@@ -1767,7 +1757,7 @@ fn read_outflows<T>(
     let senders = inputs
         .input_utxos
         .iter()
-        .filter(|input| input.is_note())
+        .filter(|input| input.is_utxo())
         .map(|input| Ok(input.utxo.owner.owner_proof_input_hash()?))
         .collect::<Result<Vec<_>, RingError>>()?;
     read(&Outflows {
@@ -1812,8 +1802,8 @@ fn check_ring_output_markers(inputs: &SppProofInputs) -> Result<(), RingError> {
     Ok(())
 }
 
-/// One sealing path, a staged transfer and its program plan order the same outputs.
-pub(crate) struct OutputSeal<'a> {
+/// One encryption path orders outputs identically for staging and program planning.
+pub(crate) struct OutputEncryptor<'a> {
     pub keys: &'a dyn RingSender,
     pub sender: &'a ShieldedAddress,
     pub auditor: X25519Pubkey,
@@ -1823,28 +1813,30 @@ pub(crate) struct OutputSeal<'a> {
     pub program_salt: Option<Salt>,
 }
 
-pub(crate) struct SealedOutputs {
+pub(crate) struct EncryptedOutputs {
     pub rail: RingOutputRail,
     pub proof_inputs: SppProofInputs,
 }
 
-impl OutputSeal<'_> {
-    pub(crate) fn seal(
+impl OutputEncryptor<'_> {
+    pub(crate) fn encrypt(
         self,
         transaction: ConfidentialTransaction,
-    ) -> Result<SealedOutputs, RingError> {
+    ) -> Result<EncryptedOutputs, RingError> {
         let tx_viewing_key = transaction_key(self.keys, *transaction.first_nullifier())?;
         let rail = match self.program_salt {
-            Some(salt) => RingOutputRail::sealed(tx_viewing_key, salt, self.auditor, self.delivery),
+            Some(salt) => {
+                RingOutputRail::encrypted(tx_viewing_key, salt, self.auditor, self.delivery)
+            }
             None => RingOutputRail::new(tx_viewing_key, self.auditor, self.delivery),
         };
-        let proof_inputs = ShapedSeal {
+        let proof_inputs = zolana_ring_transaction::OutputEncryptor {
             rail: &rail,
             shape: self.shape,
             sender: self.sender,
         }
         .encrypt(transaction)?;
-        Ok(SealedOutputs { rail, proof_inputs })
+        Ok(EncryptedOutputs { rail, proof_inputs })
     }
 }
 

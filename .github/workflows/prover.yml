@@ -8,12 +8,16 @@ on:
       - "test-vectors/**"
       - "program-libs/**"
       - "programs/custom-ring/**"
+      - "programs/storage/**"
       - "sdk-libs/client/**"
       - "sdk-libs/keys/**"
       - "sdk-libs/ts/src/**"
       - "tools/*ring_keys.py"
+      - "tools/ring_key_layout.py"
+      - "justfile"
       - "zolana"
       - ".github/workflows/prover.yml"
+      - ".github/actions/install-tools/**"
       - ".github/actions/proving-keys/**"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -22,12 +26,16 @@ on:
       - "test-vectors/**"
       - "program-libs/**"
       - "programs/custom-ring/**"
+      - "programs/storage/**"
       - "sdk-libs/client/**"
       - "sdk-libs/keys/**"
       - "sdk-libs/ts/src/**"
       - "tools/*ring_keys.py"
+      - "tools/ring_key_layout.py"
+      - "justfile"
       - "zolana"
       - ".github/workflows/prover.yml"
+      - ".github/actions/install-tools/**"
       - ".github/actions/proving-keys/**"
   workflow_dispatch:
 
@@ -105,7 +113,7 @@ jobs:
       - name: Verify every committed verifier against its pinned proving key
         env:
           GH_TOKEN: ${{ github.token }}
-        run: just check-custom-ring-keys
+        run: just check-custom-ring-test-keys
 
   installed-keys:
     name: prover / installed keys

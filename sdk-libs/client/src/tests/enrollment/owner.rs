@@ -1,4 +1,5 @@
 use custom_ring_interface::RingMode;
+use solana_signer::Signer;
 use spr_keypair::{ShieldedKeypair, X25519Keypair};
 
 use super::*;
@@ -26,7 +27,7 @@ async fn member_records_come_back_in_member_order() {
         ring: ring(),
         members: &[owner_record(&stranger), owner_record(&registered)],
     }
-    .read(client.zolana())
+    .read(client.spr())
     .await
     .unwrap();
     assert!(reads[0].record().is_none());
@@ -44,7 +45,7 @@ async fn read(chain: Chain, owner: Address) -> Option<EnrolledLeaf> {
         tracking_registry: TRACKING,
         owner,
     }
-    .read(chain.client().zolana())
+    .read(chain.client().spr())
     .await
     .unwrap()
 }
@@ -105,29 +106,70 @@ async fn an_enrolled_owner_proves_a_rotation_and_another_key_is_refused() {
     ));
 }
 
-/// The request carries the owner's signature over the registry, a flipped byte fails it.
 #[test]
-fn only_the_owner_signs_its_write_and_the_signature_binds_every_byte() {
+fn enrollment_intent_and_cancel_instructions_bind_pda_and_accounts() {
+    use custom_ring_interface::storage_instruction::{
+        tag as storage_tag, SubmitEnrollmentIntentRequest,
+    };
+    use custom_ring_interface::STORAGE_PROGRAM_ID;
+    use solana_sdk_ids::system_program;
+
     let owner = keypair(74);
+    let payer = Address::new_unique();
+    let viewing_u = X25519Keypair::new().pubkey().u();
     let enrollment = OwnerEnrollment {
         ring: ring(),
         tracking_registry: TRACKING,
         owner: owner.pubkey(),
         change: OwnedChange::Rotate {
-            viewing_u: X25519Keypair::new().pubkey().u(),
+            viewing_u,
             prior_viewing_u: [9; 32],
             prior_seq: [0; 8],
         },
     };
-    assert!(matches!(
-        enrollment.sign(&keypair(75)),
-        Err(RingError::EnrollmentSigner { owner: refused }) if refused == owner.pubkey()
-    ));
-    let request = enrollment.sign(&owner).unwrap();
-    assert!(request.verify(&TRACKING).is_ok());
-    assert!(request.verify(&Address::new_unique()).is_err());
-    let mut flipped = request.clone();
-    let last = flipped.write.0.len() - 1;
-    flipped.write.0[last] ^= 1;
-    assert!(flipped.verify(&TRACKING).is_err());
+    let intent_pda = enrollment.intent_pda();
+    assert_eq!(
+        intent_pda,
+        EnrollmentIntent::find_address(&TRACKING, &owner.pubkey()).0
+    );
+    let submit = enrollment.submit_intent_instruction(payer);
+    assert_eq!(submit.program_id, STORAGE_PROGRAM_ID);
+    assert_eq!(
+        submit.accounts,
+        [
+            AccountMeta::new(payer, true),
+            AccountMeta::new_readonly(owner.pubkey(), true),
+            AccountMeta::new_readonly(TRACKING, false),
+            AccountMeta::new(intent_pda, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ]
+    );
+    assert_eq!(
+        SubmitEnrollmentIntentRequest::parse_instruction(&submit.data).unwrap(),
+        enrollment.request()
+    );
+    assert_eq!(
+        enrollment.notify_request(),
+        SubmitEnrollmentRequest {
+            ring: ring().program_id().into(),
+            owner: owner.pubkey().into(),
+        }
+    );
+    let cancel = CancelEnrollmentIntent {
+        owner: owner.pubkey(),
+        payer,
+        tracking_registry: TRACKING,
+    }
+    .instruction();
+    assert_eq!(cancel.program_id, STORAGE_PROGRAM_ID);
+    assert_eq!(cancel.data, [storage_tag::CANCEL_ENROLLMENT_INTENT]);
+    assert_eq!(
+        cancel.accounts,
+        [
+            AccountMeta::new_readonly(owner.pubkey(), true),
+            AccountMeta::new(payer, false),
+            AccountMeta::new_readonly(TRACKING, false),
+            AccountMeta::new(intent_pda, false),
+        ]
+    );
 }

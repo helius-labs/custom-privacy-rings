@@ -22,7 +22,7 @@ use super::{accounts::TransactCheck, verify::RingStatements};
 use crate::instructions::loader::{load, validate_spp_program};
 
 #[inline(never)]
-pub fn process_transfer_ix(
+pub(crate) fn process_transfer_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     instruction_data: &[u8],

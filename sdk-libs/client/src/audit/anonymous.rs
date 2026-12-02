@@ -4,38 +4,37 @@
 mod recovery;
 pub use recovery::RecoveryStatus;
 pub(crate) use recovery::{RecoverySession, RecoveryUpdate};
-use zolana_ring_keys::RecipientBodyForms;
+use zolana_ring_keys::RecipientOutputForms;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use custom_ring_interface::{AuditStreamLayout, RecordForm, RecordKind, RingMode};
+use custom_ring_interface::{AuditStreamLayout, RecordForm, RecordKind};
 use solana_address::Address;
 use solana_signature::Signature;
 use spr_client::{AsyncRpc, IndexerRpcConfig};
 use spr_keypair::{PublicKey, ShieldedAddress, ViewingKey, X25519Pubkey};
 use spr_transaction::{
-    instructions::merge::MergeOutputPlaintext, DecryptionResult, DeriveRequest, Mint,
-    OutputContext, ShieldedKeys, ShieldedTransaction, TransactionError, TransactionKeyRequest,
-    WalletUtxo,
+    DecryptionResult, Mint, ShieldedKeys, ShieldedTransaction, TransactionKeyRequest, WalletUtxo,
 };
-use zolana_ring_keys::ring_body_output;
-use zolana_ring_keys::RingKeys;
+use zolana_ring_keys::{ring_body_output, RingKeys};
 use zolana_ring_transaction::{
-    is_contributory, open_recipient_body, open_reply, AnonymousOutput, OpenedBody, OpenedNote,
-    ReplyClaim, RingAssets,
+    decrypt_recipient_output, is_contributory, AnonymousOutput, DecryptedOutput, DecryptedUtxo,
+    RingAssets, SenderMemoClaim,
 };
 
 use crate::history::HistoryPosition;
 use crate::{
     anonymous_wallet::{AnonymousWallet, PendingNote, WalletRevision},
-    confidential::is_ring_merge,
-    decrypt::SealedRecipientKeys,
+    decrypt::EncryptedRecipientKeys,
     delivered::{self, OpenedSlot, RingDeliveryContext, RingNoteCodec},
     error::RowDisposition,
-    merge_audit::RingMergeBody,
-    origin::TransactionOrigin,
+    scan::wallet_scan::{
+        assign_and_append_nullifiers, decrypt_slot_sender_claim, held_history_entries,
+        published_wallet_utxo, resolve_merge_output, verify_finalized_wallet_event, CandidateMerge,
+        RebuiltMerge, ResolvedMerge,
+    },
     tags::IndexerReads,
     viewing_history::{ViewingHistory, ViewingKeyEntry},
     wallet_sync::FinalizedWalletSources,
@@ -76,7 +75,7 @@ pub struct SentPayment {
 pub struct SenderClaim {
     pub utxo_hash: [u8; 32],
     pub viewing_pubkey: X25519Pubkey,
-    pub claim: ReplyClaim,
+    pub claim: SenderMemoClaim,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,38 +101,6 @@ pub trait SenderAuditFrames: Sync {
         &self,
         transaction: &ShieldedTransaction,
     ) -> Result<Option<SenderAuditFrame>, AuditError>;
-}
-
-/// One ring's frames, each layout parsed from the instruction the origin confirms.
-#[must_use]
-pub struct RingSenderAudit<'a, O> {
-    pub origin: &'a O,
-    pub ring: Address,
-    pub mode: RingMode,
-    pub auditor_pk: X25519Pubkey,
-}
-
-#[async_trait]
-impl<O: TransactionOrigin> SenderAuditFrames for RingSenderAudit<'_, O> {
-    async fn frame(
-        &self,
-        transaction: &ShieldedTransaction,
-    ) -> Result<Option<SenderAuditFrame>, AuditError> {
-        if transaction.ring_program_id != Some(self.ring) {
-            return Ok(None);
-        }
-        let event_index = transaction
-            .event_index
-            .ok_or(AuditError::MissingEventIndex)?;
-        let origin = self
-            .origin
-            .origin(transaction.tx_signature, event_index, self.ring)
-            .await?;
-        Ok(Some(SenderAuditFrame {
-            layout: origin.audit_frame(self.mode)?,
-            auditor_pk: self.auditor_pk,
-        }))
-    }
 }
 
 /// Bodies no held key rebuilt, an owner's note under a bad body opens only through an auditor read.
@@ -325,15 +292,6 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         sources: &'r FinalizedWalletSources<'_, I, O>,
         history: &ViewingHistory,
     ) -> Result<Scan<'s, 'a, 'r, I, O, K>, AnonymousError> {
-        // A held key with no entry would read nothing and report nothing missed.
-        if self
-            .keys
-            .viewing_public_keys()
-            .iter()
-            .any(|key| history.entry(key).is_none())
-        {
-            return Err(AnonymousError::HeldKeyNotInHistory);
-        }
         Ok(Scan {
             sync: self,
             address: self.keys.address()?,
@@ -346,7 +304,6 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
             found_hashes: HashSet::new(),
             owned_nullifiers: HashSet::new(),
             pending_assigned: Vec::new(),
-            resolved_assets: HashMap::new(),
             minimum_slot: None,
             utxos: Vec::new(),
             decrypted: DecryptionResult::default(),
@@ -379,7 +336,6 @@ struct Scan<'s, 'a, 'r, I: ?Sized, O: ?Sized, K: ?Sized> {
     found_hashes: HashSet<[u8; 32]>,
     owned_nullifiers: HashSet<[u8; 32]>,
     pending_assigned: Vec<WalletUtxo>,
-    resolved_assets: HashMap<u64, Mint>,
     minimum_slot: Option<u64>,
     utxos: Vec<AnonymousRingUtxo>,
     decrypted: DecryptionResult,
@@ -388,17 +344,17 @@ struct Scan<'s, 'a, 'r, I: ?Sized, O: ?Sized, K: ?Sized> {
     sender_claims: Vec<SenderClaim>,
 }
 
-struct Body<'t> {
+struct RingOutputBody<'t> {
     tx: &'t ShieldedTransaction,
     context: RingDeliveryContext,
 }
 
-impl<'t> Body<'t> {
-    fn of(tx: &'t ShieldedTransaction, position: usize) -> Option<Self> {
+impl<'t> RingOutputBody<'t> {
+    fn from_slot(tx: &'t ShieldedTransaction, position: usize) -> Option<Self> {
         ring_body_output(&tx.output_slots.get(position)?.payload)?;
         Some(Self {
             tx,
-            context: RingDeliveryContext::of(tx)?,
+            context: RingDeliveryContext::from_transaction(tx)?,
         })
     }
 }
@@ -411,21 +367,9 @@ impl<
 {
     /// `false` for a row the finalized chain does not hold.
     async fn finalized(&self, row: &mut ShieldedTransaction) -> Result<bool, AnonymousError> {
-        crate::origin::verify_finalized_event(self.origin, row)
+        verify_finalized_wallet_event(self.origin, row)
             .await
             .map(|kind| kind.is_some())
-            .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))
-    }
-
-    fn held_entries(&self) -> Vec<usize> {
-        let held = self.sync.keys.viewing_public_keys();
-        self.history
-            .entries()
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| held.contains(&entry.viewing_pubkey()))
-            .map(|(index, _)| index)
-            .collect()
     }
 
     /// Entries at one position of one ring share a read, a key added later is its own query.
@@ -471,22 +415,16 @@ impl<
         opened: OpenedSlot,
     ) -> Result<(), AnonymousError> {
         let position = opened.slot_index as usize;
+        let claim = decrypt_slot_sender_claim(&tx.output_slots[position], &opened)?;
         match opened.body {
-            OpenedBody::Note(note) => {
-                let utxo = published_note(tx, position, note)?;
+            DecryptedOutput::Note(note) => {
+                let utxo = published_wallet_utxo(tx, position, note)?;
                 self.keep(utxo, opened.viewing_pubkey, AnonymousStream::FullScan);
             }
-            OpenedBody::UnknownMint(note) => self.hold_back(tx, position, note)?,
+            DecryptedOutput::UnknownMint(note) => self.hold_back(tx, position, note)?,
         }
-        let slot = &tx.output_slots[position];
-        let claim = ring_body_output(&slot.payload)
-            .and_then(|(_, reply)| open_reply(reply, &opened.secret).ok().flatten());
         if let Some(claim) = claim {
-            self.sender_claims.push(SenderClaim {
-                utxo_hash: slot.output_context.hash,
-                viewing_pubkey: opened.viewing_pubkey,
-                claim,
-            });
+            self.sender_claims.push(claim);
         }
         Ok(())
     }
@@ -497,7 +435,10 @@ impl<
         viewing_pubkey: X25519Pubkey,
         tx: &ShieldedTransaction,
     ) -> Result<Option<ViewingKey>, AnonymousError> {
-        match (self.sync.sender_audit, RingDeliveryContext::of(tx)) {
+        match (
+            self.sync.sender_audit,
+            RingDeliveryContext::from_transaction(tx),
+        ) {
             (Some(_), Some(context)) => self.own_transaction_key(viewing_pubkey, &context),
             _ => Ok(None),
         }
@@ -515,12 +456,12 @@ impl<
         let keys = frames.frame(tx).await.and_then(|frame| {
             frame
                 .map(|frame| {
-                    SealedRecipientKeys {
+                    EncryptedRecipientKeys {
                         transaction: tx,
                         layout: frame.layout,
                         auditor_pk: &frame.auditor_pk,
                     }
-                    .open(tx_viewing_key)
+                    .decrypt(tx_viewing_key)
                 })
                 .transpose()
         });
@@ -542,7 +483,7 @@ impl<
                 continue;
             }
             // An exit carries no ring body.
-            let Some(body) = Body::of(tx, position) else {
+            let Some(body) = RingOutputBody::from_slot(tx, position) else {
                 continue;
             };
             if let Some(sent) = self.sent_payment(&body, position, &recipient, tx_viewing_key) {
@@ -554,7 +495,7 @@ impl<
 
     fn sent_payment(
         &self,
-        body: &Body<'_>,
+        body: &RingOutputBody<'_>,
         position: usize,
         recipient: &X25519Pubkey,
         tx_viewing_key: &ViewingKey,
@@ -574,8 +515,8 @@ impl<
         .secret()
         .ok()?;
         // The amount sits in the record's head, the same bytes under every form.
-        let plain = RecordForm::of_recipient_body(ciphertext.len())
-            .find_map(|form| open_recipient_body(ciphertext, &secret, form).ok())?;
+        let plain = RecordForm::from_output_len(ciphertext.len())
+            .find_map(|form| decrypt_recipient_output(ciphertext, &secret, form).ok())?;
         // A dummy's key is in the stream too, its proven record names no note.
         if plain.record.kind != RecordKind::Ring {
             return None;
@@ -589,12 +530,12 @@ impl<
             .find_map(|address| {
                 match self
                     .output_at(body, address, position)
-                    .open(ciphertext, &secret)
+                    .decrypt(ciphertext, &secret)
                     .ok()
                     .flatten()?
                 {
-                    OpenedBody::Note(note) => Some((address.signing_pubkey, note.utxo.asset)),
-                    OpenedBody::UnknownMint(_) => None,
+                    DecryptedOutput::Note(note) => Some((address.signing_pubkey, note.utxo.asset)),
+                    DecryptedOutput::UnknownMint(_) => None,
                 }
             });
         let (owner_pubkey, check) = match verified {
@@ -614,7 +555,7 @@ impl<
 
     fn output_at<'b>(
         &'b self,
-        body: &'b Body<'_>,
+        body: &'b RingOutputBody<'_>,
         owner: &'b ShieldedAddress,
         position: usize,
     ) -> AnonymousOutput<'b> {
@@ -633,9 +574,9 @@ impl<
         &mut self,
         tx: &ShieldedTransaction,
         position: usize,
-        note: OpenedNote,
+        note: DecryptedUtxo,
     ) -> Result<(), AnonymousError> {
-        let utxo = published_note(tx, position, note)?;
+        let utxo = published_wallet_utxo(tx, position, note)?;
         self.hold_back_note(utxo);
         Ok(())
     }
@@ -664,59 +605,39 @@ impl<
     }
 
     /// The nonzero key merge output the wallet's keys rebuild, `None` for a note found before.
-    fn rebuilt_merge(&self, tx: &ShieldedTransaction) -> Result<Option<OwnMerge>, AnonymousError> {
-        let Some(merge) = OwnerMerge::read(tx) else {
+    fn rebuilt_merge(
+        &self,
+        tx: &ShieldedTransaction,
+    ) -> Result<Option<RebuiltMerge>, AnonymousError> {
+        let Some(candidate) = CandidateMerge::parse(tx) else {
             return Ok(None);
         };
-        if self.is_found(merge.commitment()) {
+        if self.is_found(candidate.commitment()) {
             return Ok(None);
         }
-        let first_nullifier = merge.first_nullifier;
-        let derived = self.sync.keys.derive(&[
-            DeriveRequest::MergeOutputKey { first_nullifier },
-            DeriveRequest::MergeOutputBlinding { first_nullifier },
-        ])?;
-        let [key, blinding] = <[[u8; 32]; 2]>::try_from(derived).map_err(|derived| {
-            TransactionError::IncompleteDerivation {
-                got: derived.len(),
-                want: 2,
-            }
-        })?;
-        let note = merge.output.rebuild(MergeKeys {
-            owner: self.address.signing_pubkey,
-            nullifier_pk: self.address.nullifier_pubkey,
-            key,
-            blinding,
-        })?;
-        Ok(note.map(|note| OwnMerge {
-            first_nullifier,
-            note,
-        }))
+        candidate.rebuild_for(self.sync.keys, &self.address)
     }
 
     /// `tx` is a row the finalized chain holds.
     fn keep_merge(
         &mut self,
         tx: &ShieldedTransaction,
-        merge: OwnMerge,
+        merge: RebuiltMerge,
     ) -> Result<(), AnonymousError> {
-        let OwnMerge {
-            first_nullifier,
-            mut note,
-        } = merge;
-        match self.sync.assets.by_mint(&note.utxo.asset.asset) {
-            Some(asset) => {
-                note.utxo.asset = asset;
-                let utxo = published_note(tx, 0, note)?;
+        match resolve_merge_output(tx, self.sync.assets, merge)? {
+            ResolvedMerge::Registered {
+                first_nullifier,
+                utxo,
+            } => {
                 self.keep(
                     utxo,
                     self.address.viewing_pubkey,
                     AnonymousStream::Merge { first_nullifier },
                 );
-                Ok(())
             }
-            None => self.hold_back(tx, 0, note),
+            ResolvedMerge::UnknownMint(utxo) => self.hold_back_note(utxo),
         }
+        Ok(())
     }
 
     /// A held back note carries its nullifier, an absorb stores it with the position past its row.
@@ -735,9 +656,9 @@ impl<
             pending_assigned,
             ..
         } = self;
-        assign_nullifiers(keys, &mut decrypted, found)?;
+        assign_and_append_nullifiers(keys, &mut decrypted, found)?;
         let mut held = DecryptionResult::default();
-        assign_nullifiers(keys, &mut held, held_back)?;
+        assign_and_append_nullifiers(keys, &mut held, held_back)?;
         held.utxos.extend(pending_assigned);
         delivered::sort_by_publication(&mut decrypted.utxos);
         delivered::sort_by_publication(&mut held.utxos);
@@ -772,116 +693,4 @@ impl<
     fn entry_mut(&mut self, index: usize) -> &mut ViewingKeyEntry {
         &mut self.history.entries_mut()[index]
     }
-}
-
-struct OwnMerge {
-    first_nullifier: [u8; 32],
-    note: OpenedNote,
-}
-
-/// Nothing of it is authentic until its commitment rebuilds.
-struct OwnerMerge<'t> {
-    first_nullifier: [u8; 32],
-    output: MergeOutput<'t>,
-}
-
-pub(crate) struct MergeOutput<'t> {
-    pub(crate) ring: Address,
-    pub(crate) body: RingMergeBody,
-    pub(crate) context: &'t OutputContext,
-}
-
-pub(crate) struct MergeKeys {
-    pub(crate) owner: PublicKey,
-    pub(crate) nullifier_pk: [u8; 32],
-    pub(crate) key: [u8; 32],
-    pub(crate) blinding: [u8; 32],
-}
-
-impl<'t> OwnerMerge<'t> {
-    /// The single output of a ring merge under any view tag.
-    fn read(tx: &'t ShieldedTransaction) -> Option<Self> {
-        let [slot] = tx.output_slots.as_slice() else {
-            return None;
-        };
-        if !is_ring_merge(tx) {
-            return None;
-        }
-        Some(Self {
-            first_nullifier: *tx.nullifiers.first()?,
-            output: MergeOutput {
-                ring: tx.ring_program_id?,
-                body: RingMergeBody::of(slot)?,
-                context: &slot.output_context,
-            },
-        })
-    }
-
-    fn commitment(&self) -> &'t [u8; 32] {
-        &self.output.context.hash
-    }
-}
-
-impl MergeOutput<'_> {
-    /// `None` under another wallet's secrets, the cipher is unauthenticated and only the commitment decides.
-    pub(crate) fn rebuild(&self, keys: MergeKeys) -> Result<Option<OpenedNote>, TransactionError> {
-        let Ok(plaintext) = MergeOutputPlaintext::decrypt(&self.body.encrypted, &keys.key) else {
-            return Ok(None);
-        };
-        let utxo = plaintext.into_utxo(
-            keys.owner,
-            Mint::new(plaintext.mint, 0),
-            keys.blinding,
-            Some(self.ring),
-        );
-        let hash = utxo.hash(
-            &keys.nullifier_pk,
-            &[0; 32],
-            &self.body.ring_data_hash,
-            self.context.tree_id,
-        )?;
-        Ok((hash == self.context.hash).then_some(OpenedNote {
-            utxo,
-            nullifier_pk: keys.nullifier_pk,
-            data_hash: None,
-            ring_data_hash: Some(self.body.ring_data_hash),
-        }))
-    }
-}
-
-pub(crate) fn published_note(
-    tx: &ShieldedTransaction,
-    position: usize,
-    note: OpenedNote,
-) -> Result<WalletUtxo, AnonymousError> {
-    let context = &tx.output_slots[position].output_context;
-    Ok(WalletUtxo {
-        utxo: note.utxo,
-        nullifier_pubkey: note.nullifier_pk,
-        utxo_hash: context.hash,
-        nullifier: [0; 32],
-        tx_viewing_key: None,
-        data_hash: note.data_hash,
-        ring_data_hash: note.ring_data_hash,
-        tree_id: context.tree_id,
-        leaf_index: context.leaf_index,
-        latest_tree_id: None,
-        slot: tx.slot,
-        tx_signature: tx.tx_signature,
-        slot_index: u32::try_from(position).map_err(|_| TransactionError::TooManyOutputs)?,
-    })
-}
-
-/// Derives the nullifiers of `found` and adds them to `decrypted` in publication order.
-fn assign_nullifiers<K: ShieldedKeys + ?Sized>(
-    keys: &K,
-    decrypted: &mut DecryptionResult,
-    mut found: Vec<WalletUtxo>,
-) -> Result<(), AnonymousError> {
-    if found.is_empty() {
-        return Ok(());
-    }
-    delivered::assign_nullifiers(keys, &mut found)?;
-    decrypted.utxos.extend(found);
-    Ok(())
 }

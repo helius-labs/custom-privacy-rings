@@ -1,14 +1,17 @@
 /** The rails of a ring transfer, Rust `RingTransfer<Owner>`, `<Anonymous>`, `<PublicOwners>` and `<Delegated>`. */
 
+import { getMintDecoder, getMintSize, getMultisigSize, getTokenSize } from "@solana-program/token";
+
 import {
+  encodeBase58,
   equalBytes,
   isZero,
   prepareRingAuthorityTransfer,
   addressBytes,
 } from "@heliuslabs/spr/internal";
 import type { AnonymousRingTransactProver } from "../../rpc/ports.js";
-import type { ProofAuthority, Prover, WalletKeys } from "@heliuslabs/spr/client";
-import { type Shape, InstructionTag } from "@heliuslabs/spr/interface";
+import type { ProofAuthority, Prover, RpcAccount, WalletKeys } from "@heliuslabs/spr/client";
+import { SPL_TOKEN_2022_PROGRAM_ID, type Shape, InstructionTag } from "@heliuslabs/spr/interface";
 import type {
   Address,
   Bytes32,
@@ -26,6 +29,7 @@ import type {
   WalletUtxo,
 } from "@heliuslabs/spr/transaction";
 import {
+  assetField,
   createProofOutput,
   SOL_MINT,
   SppProofInputs,
@@ -33,6 +37,7 @@ import {
   type PreparedTransfer,
   type WithdrawalTarget,
 } from "@heliuslabs/spr/transaction";
+import type { RingPolicy } from "../../protocol/codec/ring-codecs.js";
 import { type RelayLeg } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import type { RelayQuote, TokenAccountSetup } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import { UnsignedRelay } from "../../rpc/relay.js";
@@ -54,19 +59,22 @@ import { saltsByOwner } from "../../proof/policy-proof.js";
 import { type RingListSalt } from "../../protocol/membership/policy.js";
 import { anonymousPartyIdentities } from "../../protocol/membership/parties.js";
 import {
+  type DelegateMint,
   type ProvenRingTransfer,
   type RingProvingClient,
   type RingTransactionFrame,
   type TransactDeposit,
 } from "../workflow/pipeline.js";
+
+export type { DelegateMint };
 import { ProgramPlan, type ProgramCommitment } from "../workflow/program-commitment.js";
-import type { SealRow } from "../workflow/transfer-plan.js";
-import { declarePayment } from "./output-rail.js";
+import type { CircuitWidth } from "../workflow/transfer-plan.js";
+import { declarePayment, type ReadCache } from "./output-rail.js";
 import { AnonymousPlan } from "../../protocol/transaction/anonymous-plan.js";
-import { current, openLine, step } from "./transfer-line.js";
 import {
   activeConfig,
   approvedStage,
+  baseOutputCount,
   checkWithdrawalAccounts,
   inProofSpend,
   programPlan,
@@ -80,19 +88,17 @@ import {
   type AnonymousRail,
   type ConfidentialRail,
   type Owned,
-  type PublicOwnersRail,
   type RailTransfer,
+  type TransferSteps,
 } from "./rail-staging.js";
-import { checkCoOwnerKeys, ringSpendAuthority, standIn } from "./ring-spend.js";
+import { checkCoOwnerKeys, placeholderInput, ringSpendAuthority } from "./ring-spend.js";
 import { type CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.js";
+import { checkedViewingSecret, isSmallOrder } from "../../crypto/keys/x25519.js";
+import { defined } from "../../protocol/defined.js";
 import type { TransferTags } from "../../state/viewing-history.js";
 
-/** Notes SPP reads from a cache account instead of proving their inclusion, Rust `ReadCache`. */
-export interface ReadCache {
-  readonly cache: Address;
-  readonly notes: readonly Readonly<{ nullifier: Bytes32; slot: number }>[];
-}
+export type { ReadCache } from "./output-rail.js";
 
 /** @internal */
 export interface RingTransferApproval {
@@ -118,6 +124,19 @@ export type DelegateTransferClient = RingProvingClient & Pick<Prover, "proveRing
 /** Public owners settle on SPP's confidential rail on either ring mode. */
 export type PublicOwnerTransferClient = RingProvingClient & Pick<Prover, "proveRingTransact">;
 
+export type RingTransferMode = "confidential" | "anonymous" | "publicOwners" | "delegate";
+
+export interface RingTransferClients {
+  readonly confidential: CustomRingTransferClient;
+  readonly anonymous: AnonymousTransferClient;
+  readonly publicOwners: PublicOwnerTransferClient;
+  readonly delegate: DelegateTransferClient;
+}
+
+export type RelayResult<M extends "confidential" | "anonymous"> = M extends "anonymous"
+  ? PreparedRingRelay
+  : UnsignedRelay;
+
 /** Rust `CustomRingTransferInput`. */
 export interface CustomRingTransferInput {
   readonly ringProgramId: Address;
@@ -130,8 +149,6 @@ export interface CustomRingTransferInput {
   readonly coSigners?: readonly Address[];
   /** Every enrolled owner a salted list reads, the sender and the recipients alike. */
   readonly listSalts?: readonly RingListSalt[];
-  /** A direct proof reads the private lists under it on a ring that commits its tag. */
-  readonly ringSalt?: Bytes32;
   /** SPP's optional fields the frame carries through, the proof's own digests are set per attempt. */
   readonly extensions?: Omit<FrameExtensions, "approvalTotals" | "cache">;
   /** The frame carries a digest of its totals, Rust `with_exact_approval`. */
@@ -144,524 +161,6 @@ export interface CustomRingTransferInput {
   readonly voucher?: VouchSigner;
   /** The commitment of the program calling the transfer, Rust `with_program`. */
   readonly program?: ProgramCommitment;
-}
-
-/** A payment's address carries its recipient's list salt, none under the zero key, a salt the builder holds otherwise is refused. */
-function withPaymentSalt(owner: Owned, payment: AnonymousPayment): Owned {
-  const { recipient, listSalt } = payment.to;
-  if (isZero(listSalt)) return owner;
-  const salt = { owner: recipient.signingPublicKey.ownerProofInputHash(), salt: listSalt };
-  const listSalts = [...(owner.listSalts ?? []), salt];
-  saltsByOwner(listSalts);
-  return { ...owner, listSalts };
-}
-
-/** Every ring output owner other than the sender is paid through one step, Rust `with_payment`. */
-function payOn(line: Owned, payment: AnonymousPayment) {
-  return step(
-    line,
-    (owner) => {
-      checkPaymentRing(payment, owner.ringProgramId);
-      return withPaymentSalt(owner, payment);
-    },
-    (salted) => declarePayment(salted.transfer, payment),
-  );
-}
-
-/** The confidential rail, the owner signs its spends in public or inside the proof, Rust `RingTransfer<Owner>`. */
-export class CustomRingTransfer {
-  readonly #held: Owned;
-  readonly #withdrawal: TransactWithdrawal | undefined;
-  readonly #inProofOwner: AnonymousSpendSigner | undefined;
-  readonly #coOwners: readonly CoOwner[];
-
-  private constructor(
-    input: Owned,
-    withdrawal: TransactWithdrawal | undefined,
-    inProofOwner: AnonymousSpendSigner | undefined,
-    coOwners: readonly CoOwner[] = [],
-  ) {
-    this.#held = input;
-    this.#withdrawal = withdrawal;
-    this.#inProofOwner = inProofOwner;
-    this.#coOwners = coOwners;
-    Object.freeze(this);
-  }
-
-  get #input(): Owned {
-    return current(this.#held);
-  }
-
-  /** A second line supersedes the first until a ring step wrote into `transfer`, then it is refused. */
-  static new(input: CustomRingTransferInput): CustomRingTransfer {
-    const line = openLine(input, (transfer) => {
-      transfer.withRingProgramId(input.ringProgramId);
-    });
-    return new CustomRingTransfer(line, undefined, undefined);
-  }
-
-  /** @internal The line writes the output tree and then holds `transfer`, a later line over it is refused. */
-  withOutputTree(outputTreeId: number): CustomRingTransfer {
-    return this.#with(
-      step(
-        this.#held,
-        (owner) => owner,
-        ({ transfer }) => {
-          transfer.withOutputTreeId(outputTreeId);
-        },
-      ).line,
-    );
-  }
-
-  /** @internal A delivered payment of the signer rail, written by the line that holds `transfer`. */
-  withOutput(
-    output: Readonly<{ recipient: ShieldedAddress; asset: Address; amount: bigint }>,
-  ): CustomRingTransfer {
-    return this.#with(
-      step(
-        this.#held,
-        (owner) => owner,
-        ({ transfer }) => {
-          transfer.send(output.recipient, output.asset, output.amount);
-        },
-      ).line,
-    );
-  }
-
-  /** The frame carries a digest of its totals, the opening reads as `approvalOpening`. */
-  withExactApproval(): CustomRingTransfer {
-    return this.#with({ ...this.#input, exactApproval: true });
-  }
-
-  /** `voucher` signs the transfer inside the proof, its allow entry stands in for every sender and payment owner. */
-  withVoucher(voucher: VouchSigner): CustomRingTransfer {
-    return this.#with({ ...this.#input, voucher });
-  }
-
-  /** Staging seals under the committed salt and refuses another hash, each co-signer approves the program's call. */
-  withProgram(commitment: ProgramCommitment): CustomRingTransfer {
-    return this.#with({ ...this.#input, program: commitment });
-  }
-
-  /** Draws the salt, a transfer changed after the plan stages another hash, Rust `plan_for_program`. */
-  async planForProgram(
-    client: Pick<RingProvingClient, "getAccount">,
-    context?: RequestContext,
-  ): Promise<ProgramPlan> {
-    return programPlan(await stageTransfer(this.#rail(), client, context, randomSalt()));
-  }
-
-  /** The settlement accounts of the transfer's public withdrawal, Rust `with_interface_transfer_accounts`. */
-  withWithdrawalAccounts(withdrawal: TransactWithdrawal, owner?: Address): CustomRingTransfer {
-    const input = owner === undefined ? this.#input : { ...this.#input, withdrawalOwner: owner };
-    return new CustomRingTransfer(input, withdrawal, this.#inProofOwner, this.#coOwners);
-  }
-
-  /** The sender's signing key signs inside the proof, any fee payer sends the transaction, Rust `with_in_proof_owner`. */
-  withInProofOwner(signer: AnonymousSpendSigner): CustomRingTransfer {
-    return new CustomRingTransfer(this.#input, this.#withdrawal, signer, this.#coOwners);
-  }
-
-  /** A co-owner of `ringSpendTransfer` inputs signs the transaction. */
-  withCoOwner(coOwner: CoOwner): CustomRingTransfer {
-    return new CustomRingTransfer(this.#input, this.#withdrawal, this.#inProofOwner, [
-      ...this.#coOwners,
-      Object.freeze({ ...coOwner }),
-    ]);
-  }
-
-  /** `wallet` signs in public and may spend its zero-key notes, nothing selects them for it, Rust `spend_public`. */
-  spendPublic(wallet: Address): PublicOwnerTransfer {
-    return PublicOwnerTransfer.of({
-      owner: this.#input,
-      ...(this.#withdrawal === undefined ? {} : { withdrawal: this.#withdrawal }),
-      wallet,
-      inProofOwner: this.#inProofOwner !== undefined,
-      coOwners: this.#coOwners,
-    });
-  }
-
-  /** The hidden Ed25519 owner an anonymous ring proves, it must be the sender's signing key. */
-  withAnonymousSigner(signer: AnonymousSpendSigner): AnonymousTransfer {
-    return AnonymousTransfer.of({
-      owner: this.#input,
-      ...(this.#withdrawal === undefined ? {} : { withdrawal: this.#withdrawal }),
-      signer,
-      coOwners: this.#coOwners,
-    });
-  }
-
-  prove(client: CustomRingTransferClient, context?: RequestContext): Promise<ProvenRingTransfer> {
-    return this.#prove(client, undefined, context);
-  }
-
-  /** @internal */
-  proveApproved(
-    client: CustomRingTransferClient,
-    approval: RingTransferApproval,
-    context?: RequestContext,
-  ): Promise<ProvenRingTransfer> {
-    return this.#prove(client, approval, context);
-  }
-
-  /** Rust `prepare_relay`, the wallet reads no Merkle path and no record. */
-  prepareRelay(
-    client: Pick<RingProvingClient, "getAccount">,
-    input: RingRelayInput,
-    context?: RequestContext,
-  ): Promise<UnsignedRelay> {
-    return this.#prepareRelay(client, input, undefined, context);
-  }
-
-  /** @internal */
-  prepareRelayApproved(
-    client: Pick<RingProvingClient, "getAccount">,
-    input: RingRelayInput,
-    approval: RingTransferApproval,
-    context?: RequestContext,
-  ): Promise<UnsignedRelay> {
-    return this.#prepareRelay(client, input, approval, context);
-  }
-
-  /** @internal Rust `deposit_relay`, the wallet reads no record. */
-  async depositRelay(
-    client: Pick<RingProvingClient, "getAccount">,
-    input: DepositRelayInput,
-    context?: RequestContext,
-  ): Promise<DepositRelayFrame> {
-    return relayDeposit({ transfer: this.#rail(), client, relay: input }, context);
-  }
-
-  async #prepareRelay(
-    client: Pick<RingProvingClient, "getAccount">,
-    input: RingRelayInput,
-    approval: RingTransferApproval | undefined,
-    context: RequestContext | undefined,
-  ): Promise<UnsignedRelay> {
-    return relaySpend({ transfer: this.#rail(), client, relay: input, approval }, context);
-  }
-
-  async #prove(
-    client: CustomRingTransferClient,
-    approval: RingTransferApproval | undefined,
-    context: RequestContext | undefined,
-  ): Promise<ProvenRingTransfer> {
-    const transfer = this.#rail();
-    const signer = this.#inProofOwner;
-    const prover =
-      signer === undefined
-        ? signedSpend(transfer, client)
-        : inProofSpend({ transfer, client, signer });
-    return proveRail({ transfer, client, prover, approval }, context);
-  }
-
-  #with(input: Owned): CustomRingTransfer {
-    return new CustomRingTransfer(input, this.#withdrawal, this.#inProofOwner, this.#coOwners);
-  }
-
-  #rail(): RailTransfer<ConfidentialRail> {
-    return {
-      owner: this.#input,
-      withdrawal: this.#withdrawal,
-      coOwners: this.#coOwners,
-      rail: { kind: "confidential", inProofOwner: this.#inProofOwner },
-    };
-  }
-}
-
-/** The hidden owner's spends on an anonymous ring, no transaction signer names the owner, Rust `RingTransfer<Anonymous>`. */
-export class AnonymousTransfer {
-  readonly #transfer: RailTransfer<AnonymousRail>;
-
-  private constructor(transfer: RailTransfer<AnonymousRail>) {
-    this.#transfer = transfer;
-    Object.freeze(this);
-  }
-
-  #rail(): RailTransfer<AnonymousRail> {
-    current(this.#transfer.owner);
-    return this.#transfer;
-  }
-
-  /** @internal */
-  static of(
-    input: Readonly<{
-      owner: Owned;
-      withdrawal?: TransactWithdrawal;
-      signer: AnonymousSpendSigner;
-      coOwners?: readonly CoOwner[];
-    }>,
-  ): AnonymousTransfer {
-    return new AnonymousTransfer({
-      owner: input.owner,
-      withdrawal: input.withdrawal,
-      coOwners: input.coOwners ?? [],
-      rail: {
-        kind: "anonymous",
-        signer: input.signer,
-        payments: [],
-        tags: undefined,
-        exitTokenOwner: undefined,
-        readCache: undefined,
-        exposure: "refused",
-      },
-    });
-  }
-
-  /** A public co-owner of later `ringSpendTransfer` inputs signs the transaction. */
-  withCoOwner(coOwner: CoOwner): AnonymousTransfer {
-    const transfer = this.#rail();
-    return new AnonymousTransfer({
-      ...transfer,
-      coOwners: [...transfer.coOwners, Object.freeze({ ...coOwner })],
-    });
-  }
-
-  /** Every ring output owner other than the sender is paid here, Rust `with_payment`. */
-  withPayment(payment: AnonymousPayment): AnonymousTransfer {
-    const transfer = this.#rail();
-    const paid = payOn(transfer.owner, payment);
-    return new AnonymousTransfer({
-      ...transfer,
-      owner: paid.line,
-      rail: { ...transfer.rail, payments: [...transfer.rail.payments, paid.written] },
-    });
-  }
-
-  /** The wallet's sender tag, Rust `with_tags`. */
-  withTags(tags: TransferTags): AnonymousTransfer {
-    return this.#with({ tags });
-  }
-
-  /** Named notes spend from `cache`, SPP checks each slot against the frame's selector, Rust `with_read_cache`. */
-  withReadCache(readCache: ReadCache): AnonymousTransfer {
-    return this.#with({ readCache });
-  }
-
-  /** The frame carries a digest of its totals, the opening reads as `approvalOpening`. */
-  withExactApproval(): AnonymousTransfer {
-    const transfer = this.#rail();
-    return new AnonymousTransfer({
-      ...transfer,
-      owner: { ...transfer.owner, exactApproval: true },
-    });
-  }
-
-  /** `voucher` signs the transfer inside the proof, its allow entry stands in for every sender and payment owner. */
-  withVoucher(voucher: VouchSigner): AnonymousTransfer {
-    const transfer = this.#rail();
-    return new AnonymousTransfer({ ...transfer, owner: { ...transfer.owner, voucher } });
-  }
-
-  /** Pads to `shape`, else the transfer takes the smallest supported shape. */
-  withShape(shape: Shape): AnonymousTransfer {
-    const transfer = this.#rail();
-    const shaped = step(
-      transfer.owner,
-      (owner) => owner,
-      ({ transfer }) => {
-        transfer.withShape(shape);
-      },
-    );
-    return new AnonymousTransfer({ ...transfer, owner: shaped.line });
-  }
-
-  /** A missing exit token account must be the owner's associated token account. */
-  withExitTokenOwner(owner: Address): AnonymousTransfer {
-    return this.#with({ exitTokenOwner: owner });
-  }
-
-  /** Admits the parties and zero-key spends `OwnerExposure` names, a co-signer stays refused, Rust `with_owner_exposure`. */
-  withOwnerExposure(exposure: OwnerExposure): AnonymousTransfer {
-    return this.#with({ exposure });
-  }
-
-  prove(client: AnonymousTransferClient, context?: RequestContext): Promise<ProvenRingTransfer> {
-    return this.#prove(client, undefined, context);
-  }
-
-  /** @internal */
-  proveApproved(
-    client: AnonymousTransferClient,
-    approval: RingTransferApproval,
-    context?: RequestContext,
-  ): Promise<ProvenRingTransfer> {
-    return this.#prove(client, approval, context);
-  }
-
-  /** Rust `prepare_relay`, the wallet reads no Merkle path and no record. */
-  async prepareRelay(
-    client: Pick<RingProvingClient, "getAccount">,
-    input: RingRelayInput,
-    context?: RequestContext,
-  ): Promise<PreparedRingRelay> {
-    return this.#prepareRelay(client, input, undefined, context);
-  }
-
-  /** @internal */
-  prepareRelayApproved(
-    client: Pick<RingProvingClient, "getAccount">,
-    input: RingRelayInput,
-    approval: RingTransferApproval,
-    context?: RequestContext,
-  ): Promise<PreparedRingRelay> {
-    return this.#prepareRelay(client, input, approval, context);
-  }
-
-  async #prove(
-    client: AnonymousTransferClient,
-    approval: RingTransferApproval | undefined,
-    context: RequestContext | undefined,
-  ): Promise<ProvenRingTransfer> {
-    const transfer = this.#rail();
-    const prover = inProofSpend({ transfer, client, signer: transfer.rail.signer });
-    return proveRail({ transfer, client, prover, approval }, context);
-  }
-
-  async #prepareRelay(
-    client: Pick<RingProvingClient, "getAccount">,
-    input: RingRelayInput,
-    approval: RingTransferApproval | undefined,
-    context: RequestContext | undefined,
-  ): Promise<PreparedRingRelay> {
-    return Object.freeze({
-      relay: await relaySpend({ transfer: this.#rail(), client, relay: input, approval }, context),
-    });
-  }
-
-  #with(changed: Partial<AnonymousRail>): AnonymousTransfer {
-    const transfer = this.#rail();
-    return new AnonymousTransfer({ ...transfer, rail: { ...transfer.rail, ...changed } });
-  }
-}
-
-/** Every live owner signs in public, recipients stay hidden on an anonymous ring, Rust `RingTransfer<PublicOwners>`. */
-export class PublicOwnerTransfer {
-  readonly #transfer: RailTransfer<PublicOwnersRail>;
-
-  private constructor(transfer: RailTransfer<PublicOwnersRail>) {
-    this.#transfer = transfer;
-    Object.freeze(this);
-  }
-
-  #rail(): RailTransfer<PublicOwnersRail> {
-    current(this.#transfer.owner);
-    return this.#transfer;
-  }
-
-  /** @internal */
-  static of(
-    input: Readonly<{
-      owner: Owned;
-      withdrawal?: TransactWithdrawal;
-      wallet: Address;
-      inProofOwner: boolean;
-      coOwners: readonly CoOwner[];
-    }>,
-  ): PublicOwnerTransfer {
-    return new PublicOwnerTransfer({
-      owner: input.owner,
-      withdrawal: input.withdrawal,
-      coOwners: input.coOwners,
-      rail: {
-        kind: "publicOwners",
-        wallet: input.wallet,
-        inProofOwner: input.inProofOwner,
-        payments: [],
-        tags: undefined,
-      },
-    });
-  }
-
-  /** Every ring output owner other than the wallet is paid here, Rust `with_payment`. */
-  withPayment(payment: AnonymousPayment): PublicOwnerTransfer {
-    const transfer = this.#rail();
-    const paid = payOn(transfer.owner, payment);
-    return new PublicOwnerTransfer({
-      ...transfer,
-      owner: paid.line,
-      rail: { ...transfer.rail, payments: [...transfer.rail.payments, paid.written] },
-    });
-  }
-
-  /** The wallet's sender tag, Rust `with_tags`. */
-  withTags(tags: TransferTags): PublicOwnerTransfer {
-    const transfer = this.#rail();
-    return new PublicOwnerTransfer({ ...transfer, rail: { ...transfer.rail, tags } });
-  }
-
-  /** The frame carries a digest of its totals, the opening reads as `approvalOpening`. */
-  withExactApproval(): PublicOwnerTransfer {
-    const transfer = this.#rail();
-    return new PublicOwnerTransfer({
-      ...transfer,
-      owner: { ...transfer.owner, exactApproval: true },
-    });
-  }
-
-  /** `voucher` signs the transfer inside the proof, its allow entry stands in for every sender and payment owner. */
-  withVoucher(voucher: VouchSigner): PublicOwnerTransfer {
-    const transfer = this.#rail();
-    return new PublicOwnerTransfer({ ...transfer, owner: { ...transfer.owner, voucher } });
-  }
-
-  /** Staging seals under the committed salt and refuses another hash, each co-signer approves the program's call. */
-  withProgram(commitment: ProgramCommitment): PublicOwnerTransfer {
-    const transfer = this.#rail();
-    return new PublicOwnerTransfer({
-      ...transfer,
-      owner: { ...transfer.owner, program: commitment },
-    });
-  }
-
-  /** Draws the salt, a transfer changed after the plan stages another hash, Rust `plan_for_program`. */
-  async planForProgram(
-    client: Pick<RingProvingClient, "getAccount">,
-    context?: RequestContext,
-  ): Promise<ProgramPlan> {
-    return programPlan(await stageTransfer(this.#rail(), client, context, randomSalt()));
-  }
-
-  prove(client: PublicOwnerTransferClient, context?: RequestContext): Promise<ProvenRingTransfer> {
-    return this.#prove(client, undefined, context);
-  }
-
-  /** @internal */
-  proveApproved(
-    client: PublicOwnerTransferClient,
-    approval: RingTransferApproval,
-    context?: RequestContext,
-  ): Promise<ProvenRingTransfer> {
-    return this.#prove(client, approval, context);
-  }
-
-  /** @internal Rust `deposit_relay`, the wallet reads no record. */
-  async depositRelay(
-    client: Pick<RingProvingClient, "getAccount">,
-    input: DepositRelayInput,
-    context?: RequestContext,
-  ): Promise<DepositRelayFrame> {
-    return relayDeposit({ transfer: this.#rail(), client, relay: input }, context);
-  }
-
-  async #prove(
-    client: PublicOwnerTransferClient,
-    approval: RingTransferApproval | undefined,
-    context: RequestContext | undefined,
-  ): Promise<ProvenRingTransfer> {
-    const transfer = this.#rail();
-    return proveRail(
-      { transfer, client, prover: signedSpend(transfer, client), approval },
-      context,
-    );
-  }
-}
-
-function checkPaymentRing(payment: AnonymousPayment, ringProgramId: Address): void {
-  if (payment.to.ringProgramId !== ringProgramId)
-    throw new RingError("RING_FOREIGN_RING", {
-      details: { address: payment.to.ringProgramId, ring: ringProgramId },
-    });
 }
 
 /** One output of a delegate move. */
@@ -705,153 +204,647 @@ export interface DelegateTransferInput {
   readonly outputTreeId?: number;
 }
 
-/** The delegate moves members' notes with their keys, no member signs, Rust `RingTransfer<Delegated>`. */
-export class DelegateTransfer {
-  readonly #input: DelegateTransferInput;
+export interface RingRelayInput {
+  /** Names the fee payer the transfer pays from. */
+  readonly quote: RelayQuote;
+  /** Ring RPC proves with it and so links every spend of the owner. */
+  readonly nullifierKey: NullifierKey;
+  /** The wallet notes the transfer spends, each names its leaf. */
+  readonly notes: readonly WalletUtxo[];
+  /** Ring RPC creates each account before the withdrawal pays it. */
+  readonly tokenAccountSetup?: readonly TokenAccountSetup[];
+  /** The row a Ring RPC reseal refusal names, unset seals under the public counts' row. */
+  readonly sealRow?: CircuitWidth;
+}
 
-  private constructor(input: DelegateTransferInput) {
-    this.#input = input;
+/** Rust `deposit_relay`'s inputs, the frame's sender proves nothing. */
+export interface DepositRelayInput {
+  readonly quote: RelayQuote;
+  readonly nullifierKey: NullifierKey;
+}
+
+/** A sealed deposit frame, the caller wipes `payload`. */
+export interface DepositRelayFrame {
+  readonly payload: Uint8Array;
+  readonly legs: readonly RelayLeg[];
+  readonly expected: ExpectedSealed;
+}
+
+export interface PreparedRingRelay {
+  readonly relay: UnsignedRelay;
+}
+
+type DelegateState = Readonly<{ kind: "delegate"; input: DelegateTransferInput }>;
+type TransferState = Readonly<{ kind: "owner"; transfer: RailTransfer }> | DelegateState;
+
+const EMPTY_STEPS: TransferSteps = Object.freeze({ outputs: Object.freeze([]) });
+const RING_TRANSFER_TOKEN = Symbol("RingTransfer");
+
+/** @internal */
+export interface RingTransferInternal {
+  withOutputTree(
+    transfer: RingTransfer<"confidential">,
+    outputTreeId: number,
+  ): RingTransfer<"confidential">;
+  withOutput(
+    transfer: RingTransfer<"confidential">,
+    output: Readonly<{ recipient: ShieldedAddress; asset: Address; amount: bigint }>,
+  ): RingTransfer<"confidential">;
+  proveApproved<M extends RingTransferMode>(
+    transfer: RingTransfer<M>,
+    client: RingTransferClients[M],
+    approval: RingTransferApproval,
+    context?: RequestContext,
+  ): Promise<ProvenRingTransfer>;
+  prepareRelayApproved<Self extends "confidential" | "anonymous">(
+    transfer: RingTransfer<Self>,
+    client: Pick<RingProvingClient, "getAccount">,
+    input: RingRelayInput,
+    approval: RingTransferApproval,
+    context?: RequestContext,
+  ): Promise<RelayResult<Self>>;
+  depositRelay<Self extends "confidential" | "publicOwners">(
+    transfer: RingTransfer<Self>,
+    client: Pick<RingProvingClient, "getAccount">,
+    input: DepositRelayInput,
+    context?: RequestContext,
+  ): Promise<DepositRelayFrame>;
+}
+
+let ringTransferOps!: RingTransferInternal;
+
+export class RingTransfer<M extends RingTransferMode = RingTransferMode> {
+  readonly mode: M;
+  readonly #state: TransferState;
+
+  private constructor(token: symbol, mode: M, state: TransferState) {
+    if (token !== RING_TRANSFER_TOKEN) throw new TypeError("RingTransfer constructor is internal");
+    this.mode = mode;
+    this.#state = state;
     Object.freeze(this);
   }
 
-  static new(input: DelegateTransferInput): DelegateTransfer {
-    return new DelegateTransfer(input);
-  }
-
-  withTxViewingKey(txViewingKey: Bytes32): DelegateTransfer {
-    return new DelegateTransfer({ ...this.#input, txViewingKey });
-  }
-
-  withCoSource(coSource: CoOwner): DelegateTransfer {
-    return new DelegateTransfer({
-      ...this.#input,
-      coSources: [...(this.#input.coSources ?? []), Object.freeze({ ...coSource })],
+  static {
+    ringTransferOps = Object.freeze<RingTransferInternal>({
+      withOutputTree: (transfer, outputTreeId) => transfer.#withOutputTree(outputTreeId),
+      withOutput: (transfer, output) => transfer.#withOutput(output),
+      proveApproved: (transfer, client, approval, context) =>
+        transfer.#prove(client, approval, context),
+      prepareRelayApproved: (transfer, client, input, approval, context) =>
+        transfer.#prepareRelay(client, input, approval, context),
+      depositRelay: (transfer, client, input, context) =>
+        transfer.#depositRelay(client, input, context),
     });
   }
 
-  prove(client: DelegateTransferClient, context?: RequestContext): Promise<ProvenRingTransfer> {
+  static confidential(input: CustomRingTransferInput): RingTransfer<"confidential"> {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "confidential", {
+      kind: "owner",
+      transfer: {
+        owner: { ...input, steps: EMPTY_STEPS },
+        withdrawal: undefined,
+        coOwners: [],
+        rail: { kind: "confidential", inProofOwner: undefined },
+      },
+    });
+  }
+
+  static anonymous(
+    input: CustomRingTransferInput,
+    signer: AnonymousSpendSigner,
+  ): RingTransfer<"anonymous"> {
+    return RingTransfer.confidential(input).withAnonymousSigner(signer);
+  }
+
+  static publicOwner(
+    input: CustomRingTransferInput,
+    wallet: Address,
+  ): RingTransfer<"publicOwners"> {
+    return RingTransfer.confidential(input).spendPublic(wallet);
+  }
+
+  static delegate(input: DelegateTransferInput): RingTransfer<"delegate"> {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "delegate", { kind: "delegate", input });
+  }
+
+  #withOutputTree(
+    this: RingTransfer<"confidential">,
+    outputTreeId: number,
+  ): RingTransfer<"confidential"> {
+    return this.#withOwner((owner) => ({ ...owner, steps: { ...owner.steps, outputTreeId } }));
+  }
+
+  #withOutput(
+    this: RingTransfer<"confidential">,
+    output: Readonly<{ recipient: ShieldedAddress; asset: Address; amount: bigint }>,
+  ): RingTransfer<"confidential"> {
+    return this.#withOwner((owner) => {
+      const afterBaseOutputs = baseOutputCount(owner.transfer);
+      return {
+        ...owner,
+        steps: {
+          ...owner.steps,
+          outputs: [
+            ...owner.steps.outputs,
+            { kind: "send", ...output, ...defined({ afterBaseOutputs }) },
+          ],
+        },
+      };
+    });
+  }
+
+  withExactApproval<Self extends "confidential" | "anonymous" | "publicOwners">(
+    this: RingTransfer<Self>,
+  ): RingTransfer<Self> {
+    return this.#withOwner((owner) => ({ ...owner, exactApproval: true }));
+  }
+
+  withVoucher<Self extends "confidential" | "anonymous" | "publicOwners">(
+    this: RingTransfer<Self>,
+    voucher: VouchSigner,
+  ): RingTransfer<Self> {
+    return this.#withOwner((owner) => ({ ...owner, voucher }));
+  }
+
+  withProgram<Self extends "confidential" | "publicOwners">(
+    this: RingTransfer<Self>,
+    commitment: ProgramCommitment,
+  ): RingTransfer<Self> {
+    return this.#withOwner((owner) => ({ ...owner, program: commitment }));
+  }
+
+  async planForProgram<Self extends "confidential" | "publicOwners">(
+    this: RingTransfer<Self>,
+    client: Pick<RingProvingClient, "getAccount">,
+    context?: RequestContext,
+  ): Promise<ProgramPlan> {
+    return programPlan(await stageTransfer(this.#ownerTransfer(), client, context, randomSalt()));
+  }
+
+  withWithdrawalAccounts(
+    this: RingTransfer<"confidential">,
+    withdrawal: TransactWithdrawal,
+    owner?: Address,
+  ): RingTransfer<"confidential"> {
+    const current = this.#ownerTransfer();
+    const updated =
+      owner === undefined ? current.owner : { ...current.owner, withdrawalOwner: owner };
+    return new RingTransfer(RING_TRANSFER_TOKEN, "confidential", {
+      kind: "owner",
+      transfer: { ...current, owner: updated, withdrawal },
+    });
+  }
+
+  withInProofOwner(
+    this: RingTransfer<"confidential">,
+    signer: AnonymousSpendSigner,
+  ): RingTransfer<"confidential"> {
+    const current = this.#ownerTransfer();
+    return new RingTransfer(RING_TRANSFER_TOKEN, "confidential", {
+      kind: "owner",
+      transfer: { ...current, rail: { kind: "confidential", inProofOwner: signer } },
+    });
+  }
+
+  withCoOwner<Self extends "confidential" | "anonymous">(
+    this: RingTransfer<Self>,
+    coOwner: CoOwner,
+  ): RingTransfer<Self> {
+    const current = this.#ownerTransfer();
+    return new RingTransfer(RING_TRANSFER_TOKEN, this.mode, {
+      kind: "owner",
+      transfer: { ...current, coOwners: [...current.coOwners, Object.freeze({ ...coOwner })] },
+    });
+  }
+
+  spendPublic(this: RingTransfer<"confidential">, wallet: Address): RingTransfer<"publicOwners"> {
+    const current = this.#ownerTransfer();
+    const inProofOwner =
+      current.rail.kind === "confidential" && current.rail.inProofOwner !== undefined;
+    return new RingTransfer(RING_TRANSFER_TOKEN, "publicOwners", {
+      kind: "owner",
+      transfer: {
+        ...current,
+        rail: {
+          kind: "publicOwners",
+          wallet,
+          inProofOwner,
+          payments: [],
+          tags: undefined,
+        },
+      },
+    });
+  }
+
+  withAnonymousSigner(
+    this: RingTransfer<"confidential">,
+    signer: AnonymousSpendSigner,
+  ): RingTransfer<"anonymous"> {
+    const current = this.#ownerTransfer();
+    return new RingTransfer(RING_TRANSFER_TOKEN, "anonymous", {
+      kind: "owner",
+      transfer: {
+        ...current,
+        rail: {
+          kind: "anonymous",
+          signer,
+          payments: [],
+          tags: undefined,
+          exitTokenOwner: undefined,
+          readCache: undefined,
+          exposure: "refused",
+        },
+      },
+    });
+  }
+
+  withPayment<Self extends "anonymous" | "publicOwners">(
+    this: RingTransfer<Self>,
+    payment: AnonymousPayment,
+  ): RingTransfer<Self> {
+    const current = this.#ownerTransfer();
+    if (current.rail.kind === "confidential") throw new RingError("RING_PROGRAM_RAIL_UNSUPPORTED");
+    checkPaymentRing(payment, current.owner.ringProgramId);
+    const salted = withPaymentSalt(current.owner, payment);
+    const declared = declarePayment(payment);
+    const afterBaseOutputs = baseOutputCount(salted.transfer);
+    const owner: Owned = {
+      ...salted,
+      steps: {
+        ...salted.steps,
+        outputs: [
+          ...salted.steps.outputs,
+          { kind: "payment", payment: declared, ...defined({ afterBaseOutputs }) },
+        ],
+      },
+    };
+    return new RingTransfer(RING_TRANSFER_TOKEN, this.mode, {
+      kind: "owner",
+      transfer: {
+        ...current,
+        owner,
+        rail: { ...current.rail, payments: [...current.rail.payments, declared] },
+      },
+    });
+  }
+
+  withTags<Self extends "anonymous" | "publicOwners">(
+    this: RingTransfer<Self>,
+    tags: TransferTags,
+  ): RingTransfer<Self> {
+    const current = this.#ownerTransfer();
+    if (current.rail.kind === "confidential") throw new RingError("RING_PROGRAM_RAIL_UNSUPPORTED");
+    return new RingTransfer(RING_TRANSFER_TOKEN, this.mode, {
+      kind: "owner",
+      transfer: { ...current, rail: { ...current.rail, tags } },
+    });
+  }
+
+  withReadCache(this: RingTransfer<"anonymous">, readCache: ReadCache): RingTransfer<"anonymous"> {
+    return this.#withAnonymous({ readCache });
+  }
+
+  withShape(this: RingTransfer<"anonymous">, shape: Shape): RingTransfer<"anonymous"> {
+    return this.#withOwner((owner) => ({ ...owner, steps: { ...owner.steps, shape } }));
+  }
+
+  withExitTokenOwner(this: RingTransfer<"anonymous">, owner: Address): RingTransfer<"anonymous"> {
+    return this.#withAnonymous({ exitTokenOwner: owner });
+  }
+
+  withOwnerExposure(
+    this: RingTransfer<"anonymous">,
+    exposure: OwnerExposure,
+  ): RingTransfer<"anonymous"> {
+    return this.#withAnonymous({ exposure });
+  }
+
+  withTxViewingKey(
+    this: RingTransfer<"delegate">,
+    txViewingKey: Bytes32,
+  ): RingTransfer<"delegate"> {
+    return new RingTransfer(RING_TRANSFER_TOKEN, "delegate", {
+      kind: "delegate",
+      input: { ...this.#delegateInput(), txViewingKey },
+    });
+  }
+
+  withCoSource(this: RingTransfer<"delegate">, coSource: CoOwner): RingTransfer<"delegate"> {
+    const input = this.#delegateInput();
+    return new RingTransfer(RING_TRANSFER_TOKEN, "delegate", {
+      kind: "delegate",
+      input: { ...input, coSources: [...(input.coSources ?? []), Object.freeze({ ...coSource })] },
+    });
+  }
+
+  prove(client: RingTransferClients[M], context?: RequestContext): Promise<ProvenRingTransfer> {
     return this.#prove(client, undefined, context);
   }
 
-  /** @internal */
-  proveApproved(
-    client: DelegateTransferClient,
-    approval: RingTransferApproval,
+  prepareRelay<Self extends "confidential" | "anonymous">(
+    this: RingTransfer<Self>,
+    client: Pick<RingProvingClient, "getAccount">,
+    input: RingRelayInput,
     context?: RequestContext,
-  ): Promise<ProvenRingTransfer> {
-    return this.#prove(client, approval, context);
+  ): Promise<RelayResult<Self>> {
+    return this.#prepareRelay(client, input, undefined, context);
+  }
+
+  async #depositRelay<Self extends "confidential" | "publicOwners">(
+    this: RingTransfer<Self>,
+    client: Pick<RingProvingClient, "getAccount">,
+    input: DepositRelayInput,
+    context?: RequestContext,
+  ): Promise<DepositRelayFrame> {
+    return relayDeposit({ transfer: this.#ownerTransfer(), client, relay: input }, context);
   }
 
   async #prove(
-    client: DelegateTransferClient,
+    client: RingTransferClients[M],
     approval: RingTransferApproval | undefined,
     context: RequestContext | undefined,
   ): Promise<ProvenRingTransfer> {
-    const input = this.#input;
-    // The pinned core holds no exit key.
-    if (input.outputs.some((output) => output.exit === true))
-      throw new RingError("RING_EXIT_PROOF_UNAVAILABLE");
-    const { ringProgramId } = input;
-    const config = await activeConfig(client, ringProgramId, context);
-    if (config.delegate === undefined)
-      throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "missing" } });
-    if (config.delegate !== input.delegate)
-      throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "unauthorized" } });
-    const railKind = ringRail(RingInstructionTag.authorityTransfer, config);
-    const coSources = input.coSources ?? [];
-    if (
-      input.inputs.some(
-        (spent) =>
-          !spent.utxo.owner.equals(input.source.signingPublicKey) &&
-          !coSources.some((coSource) => ownedBy(spent, coSource.owner)),
-      )
-    )
-      throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "mixedOwners" } });
-    const first = input.inputs[0];
-    if (first === undefined)
-      throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "inputs" } });
-    const prepared = prepareDelegateTransfer({
-      input,
-      outputTreeId: input.outputTreeId ?? first.treeId,
-    });
-    checkWithdrawalAccounts(prepared, input.withdrawal?.accounts);
-    const anonymous = isAnonymousFrame(railKind);
-    // The confidential rail publishes each recipient's bootstrap tag and no other.
-    if (
-      !anonymous &&
-      input.outputs.some(
-        ({ tag, recipient }) =>
-          tag !== undefined &&
-          !equalBytes(slotTag(tag), bootstrapSlotTag(recipient.viewingPublicKey.u())),
-      )
-    )
-      throw new RingError("RING_REQUESTED_TAG_UNPUBLISHED");
-    // The member never signs, the transaction key seals the move to the auditor.
-    const sealed = sealOutputs(
+    if (this.#state.kind === "delegate") {
+      return proveDelegate(this.#state.input, client as DelegateTransferClient, approval, context);
+    }
+    const { transfer } = this.#state;
+    const prover =
+      transfer.rail.kind === "anonymous"
+        ? inProofSpend({
+            transfer,
+            client: client as AnonymousTransferClient,
+            signer: transfer.rail.signer,
+          })
+        : transfer.rail.kind === "confidential" && transfer.rail.inProofOwner !== undefined
+          ? inProofSpend({
+              transfer,
+              client: client as CustomRingTransferClient,
+              signer: transfer.rail.inProofOwner,
+            })
+          : signedSpend(transfer, client as PublicOwnerTransferClient);
+    return proveRail({ transfer, client, prover, approval }, context);
+  }
+
+  async #prepareRelay<Self extends "confidential" | "anonymous">(
+    this: RingTransfer<Self>,
+    client: Pick<RingProvingClient, "getAccount">,
+    input: RingRelayInput,
+    approval: RingTransferApproval | undefined,
+    context: RequestContext | undefined,
+  ): Promise<RelayResult<Self>> {
+    const transfer = this.#ownerTransfer();
+    if (transfer.rail.kind === "publicOwners") throw new RingError("RING_PROGRAM_RAIL_UNSUPPORTED");
+    const relay = await relaySpend(
       {
-        key:
-          input.txViewingKey === undefined
-            ? ViewingKey.generate()
-            : ViewingKey.fromBytes(input.txViewingKey.slice() as Bytes32),
-        prepared,
-        delivery: () =>
-          anonymous ? { kind: "anonymous", plan: delegatePlan(input) } : { kind: "delivered" },
-        payments: [],
-        salt: undefined,
-        sender: input.source,
-        assets: input.assets,
-        auditor: config.auditorPublicKey,
-        instructionDiscriminator: InstructionTag.ringAuthorityTransact,
-        zeroChangeAsset: undefined,
-      },
-      (rail, proofInputs) => {
-        checkCoOwnerKeys(proofInputs, input.source, coSources);
-        return { rail, proofInputs };
-      },
-    );
-    return proveSealed(
-      sealed.rail,
-      () => ({
+        transfer: transfer as RailTransfer<ConfidentialRail | AnonymousRail>,
         client,
-        ringProgramId,
-        config,
-        staged: {
-          proofInputs: sealed.proofInputs,
-          rail: sealed.rail,
-          sender: input.source,
-          ownerSigners: [],
-          ...(input.withdrawal === undefined ? {} : { withdrawal: input.withdrawal.accounts }),
-          spend: {
-            rail: railKind,
-            delegate: input.delegate,
-            ...(anonymous
-              ? {
-                  anonymous: {
-                    partyIdentities: (coSigners: readonly Address[]) =>
-                      anonymousPartyIdentities(coSigners),
-                  },
-                }
-              : {}),
-            prove: (inputs, proveContext) =>
-              client.proveRingAuthorityTransact(
-                inputs,
-                ringProgramId,
-                ringSpendAuthority({
-                  keys: input.sourceProofs,
-                  coOwners: coSources,
-                  proofInputs: inputs,
-                  sender: input.source,
-                }),
-                proveContext,
-                client,
-              ),
-          },
-        },
-        ...approvedStage(approval, prepared),
-      }),
+        relay: input,
+        approval,
+      },
       context,
     );
+    return (
+      transfer.rail.kind === "anonymous" ? Object.freeze({ relay }) : relay
+    ) as RelayResult<Self>;
   }
+
+  #withOwner<Self extends "confidential" | "anonymous" | "publicOwners">(
+    this: RingTransfer<Self>,
+    update: (owner: Owned) => Owned,
+  ): RingTransfer<Self> {
+    const current = this.#ownerTransfer();
+    return new RingTransfer(RING_TRANSFER_TOKEN, this.mode, {
+      kind: "owner",
+      transfer: { ...current, owner: update(current.owner) },
+    });
+  }
+
+  #withAnonymous(
+    this: RingTransfer<"anonymous">,
+    changed: Partial<AnonymousRail>,
+  ): RingTransfer<"anonymous"> {
+    const current = this.#ownerTransfer();
+    if (current.rail.kind !== "anonymous") throw new RingError("RING_PROGRAM_RAIL_UNSUPPORTED");
+    return new RingTransfer(RING_TRANSFER_TOKEN, "anonymous", {
+      kind: "owner",
+      transfer: { ...current, rail: { ...current.rail, ...changed } },
+    });
+  }
+
+  #ownerTransfer(): RailTransfer {
+    if (this.#state.kind !== "owner") throw new RingError("RING_PROGRAM_RAIL_UNSUPPORTED");
+    return this.#state.transfer;
+  }
+
+  #delegateInput(): DelegateTransferInput {
+    if (this.#state.kind !== "delegate") throw new RingError("RING_PROGRAM_RAIL_UNSUPPORTED");
+    return this.#state.input;
+  }
+}
+
+/** @internal */
+export const ringTransferInternal: RingTransferInternal = ringTransferOps;
+
+function withPaymentSalt(owner: Owned, payment: AnonymousPayment): Owned {
+  if (payment.listSalt === undefined) return owner;
+  const salt = {
+    owner: payment.to.recipient.signingPublicKey.ownerProofInputHash(),
+    salt: payment.listSalt,
+  };
+  const listSalts = [...(owner.listSalts ?? []), salt];
+  saltsByOwner(listSalts);
+  return { ...owner, listSalts };
+}
+
+function checkPaymentRing(payment: AnonymousPayment, ringProgramId: Address): void {
+  if (payment.to.ringProgramId !== ringProgramId)
+    throw new RingError("RING_FOREIGN_RING", {
+      details: { address: payment.to.ringProgramId, ring: ringProgramId },
+    });
+}
+
+const ACCOUNT_TYPE_MINT = 1;
+const EXTENSION_PERMANENT_DELEGATE = 12;
+
+/** Token 2022 permanent delegate moves only its own mint without a ring delegate. */
+export function mintPermanentDelegate(account: RpcAccount): Address | undefined {
+  if (account.owner !== SPL_TOKEN_2022_PROGRAM_ID) return undefined;
+  const { data } = account;
+  const mintSize = getMintSize();
+  const base = getTokenSize();
+  if (data.length < mintSize || data.length === getMultisigSize()) return undefined;
+  try {
+    if (!getMintDecoder().decode(data.subarray(0, mintSize)).isInitialized) return undefined;
+  } catch {
+    return undefined;
+  }
+  if (data.length <= base || data[base] !== ACCOUNT_TYPE_MINT) return undefined;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let offset = base + 1;
+  while (offset + 4 <= data.length) {
+    const extension = view.getUint16(offset, true);
+    if (extension === 0) break;
+    const length = view.getUint16(offset + 2, true);
+    const start = offset + 4;
+    const end = start + length;
+    if (end > data.length) return undefined;
+    if (extension === EXTENSION_PERMANENT_DELEGATE) {
+      if (length !== 32) return undefined;
+      const delegate = data.subarray(start, end);
+      return isZero(delegate) ? undefined : (encodeBase58(delegate) as Address);
+    }
+    offset = end;
+  }
+  return undefined;
+}
+
+function soleMint(inputs: readonly ProofInputUtxo[]): Address | undefined {
+  let mint: Address | undefined;
+  for (const spent of inputs) {
+    if (spent.isDummy()) continue;
+    const asset = spent.utxo.asset;
+    if (asset === SOL_MINT) return undefined;
+    if (mint === undefined) mint = asset;
+    else if (mint !== asset) return undefined;
+  }
+  return mint;
+}
+
+async function resolveDelegateMint(
+  input: Readonly<{
+    client: Pick<DelegateTransferClient, "getAccount">;
+    config: RingPolicy;
+    delegate: Address;
+    inputs: readonly ProofInputUtxo[];
+  }>,
+  context: RequestContext | undefined,
+): Promise<DelegateMint | undefined> {
+  if (input.config.delegate === input.delegate) return undefined;
+  const refused = () =>
+    new RingError("RING_DELEGATE_INVALID", {
+      details: { reason: input.config.delegate === undefined ? "missing" : "unauthorized" },
+    });
+  const address = soleMint(input.inputs);
+  if (address === undefined) throw refused();
+  const account = await input.client.getAccount(address, context);
+  if (account === undefined || mintPermanentDelegate(account) !== input.delegate) throw refused();
+  return Object.freeze({ address, asset: assetField(address) });
+}
+
+async function proveDelegate(
+  input: DelegateTransferInput,
+  client: DelegateTransferClient,
+  approval: RingTransferApproval | undefined,
+  context: RequestContext | undefined,
+): Promise<ProvenRingTransfer> {
+  // The pinned core holds no exit key.
+  if (input.outputs.some((output) => output.exit === true))
+    throw new RingError("RING_EXIT_PROOF_UNAVAILABLE");
+  const { ringProgramId } = input;
+  const config = await activeConfig(client, ringProgramId, context);
+  const delegateMint = await resolveDelegateMint(
+    { client, config, delegate: input.delegate, inputs: input.inputs },
+    context,
+  );
+  const railKind = ringRail(RingInstructionTag.authorityTransfer, config);
+  const coSources = input.coSources ?? [];
+  if (
+    input.inputs.some(
+      (spent) =>
+        !spent.utxo.owner.equals(input.source.signingPublicKey) &&
+        !coSources.some((coSource) => ownedBy(spent, coSource.owner)),
+    )
+  )
+    throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "mixedOwners" } });
+  const first = input.inputs[0];
+  if (first === undefined)
+    throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "inputs" } });
+  if (
+    isSmallOrder(input.source.viewingPublicKey) ||
+    input.outputs.some((output) => isSmallOrder(output.recipient.viewingPublicKey))
+  )
+    throw new RingError("RING_RECIPIENT_KEY_NOT_CONTRIBUTORY");
+  const prepared = prepareDelegateTransfer({
+    input,
+    outputTreeId: input.outputTreeId ?? first.treeId,
+  });
+  checkWithdrawalAccounts(prepared, input.withdrawal?.accounts);
+  const anonymous = isAnonymousFrame(railKind);
+  // The confidential rail publishes each recipient's bootstrap tag and no other.
+  if (
+    !anonymous &&
+    input.outputs.some(
+      ({ tag, recipient }) =>
+        tag !== undefined &&
+        !equalBytes(slotTag(tag), bootstrapSlotTag(recipient.viewingPublicKey.u())),
+    )
+  )
+    throw new RingError("RING_REQUESTED_TAG_UNPUBLISHED");
+  // The member never signs, the transaction key seals the move to the auditor.
+  const sealed = sealOutputs(
+    {
+      key:
+        input.txViewingKey === undefined
+          ? ViewingKey.generate()
+          : ViewingKey.fromBytes(checkedViewingSecret(input.txViewingKey)),
+      prepared,
+      delivery: () =>
+        anonymous ? { kind: "anonymous", plan: delegatePlan(input) } : { kind: "delivered" },
+      payments: [],
+      salt: undefined,
+      sender: input.source,
+      assets: input.assets,
+      auditor: config.auditorPublicKey,
+      instructionDiscriminator: InstructionTag.ringAuthorityTransact,
+    },
+    (rail, proofInputs) => {
+      checkCoOwnerKeys(proofInputs, input.source, coSources);
+      return { rail, proofInputs };
+    },
+  );
+  return proveSealed(
+    sealed,
+    () => ({
+      client,
+      ringProgramId,
+      config,
+      staged: {
+        proofInputs: sealed.proofInputs,
+        rail: sealed.rail,
+        sender: input.source,
+        ownerSigners: [],
+        ...(input.withdrawal === undefined ? {} : { withdrawal: input.withdrawal.accounts }),
+        spend: {
+          rail: railKind,
+          delegate: input.delegate,
+          ...defined({ delegateMint }),
+          ...(anonymous
+            ? {
+                anonymous: {
+                  partyIdentities: (coSigners: readonly Address[]) =>
+                    anonymousPartyIdentities(coSigners),
+                },
+              }
+            : {}),
+          prove: (inputs, proveContext) =>
+            client.proveRingAuthorityTransact(
+              inputs,
+              ringProgramId,
+              ringSpendAuthority({
+                keys: input.sourceProofs,
+                coOwners: coSources,
+                proofInputs: inputs,
+                sender: input.source,
+              }),
+              proveContext,
+              client,
+            ),
+        },
+      },
+      ...approvedStage(approval, prepared),
+    }),
+    context,
+  );
 }
 
 /** An output back to the source reads as change, its tag goes to the next change slot. */
@@ -878,7 +871,7 @@ function prepareDelegateTransfer(
   const { withdrawal } = input;
   const planned = {
     owner: input.source,
-    inputs: input.inputs.map((spent) => standIn(spent, input.source)),
+    inputs: input.inputs.map((spent) => placeholderInput(spent, input.source)),
     payer: input.payer,
     ringProgramId: input.ringProgramId,
     outputTreeId,
@@ -931,34 +924,4 @@ function settlementLeg(withdrawal: DelegateWithdrawal): SettlementTransfer {
 /** A Solana address names a wallet or a PDA alike, a key rebuilt as Ed25519 never equals a PDA owner. */
 function ownedBy(spent: ProofInputUtxo, owner: Address): boolean {
   return equalBytes(spent.utxo.owner.confidentialViewTag(), addressBytes(owner));
-}
-
-export interface RingRelayInput {
-  /** Names the fee payer the transfer pays from. */
-  readonly quote: RelayQuote;
-  /** Ring RPC proves with it and so links every spend of the owner. */
-  readonly nullifierKey: NullifierKey;
-  /** The wallet notes the transfer spends, each names its leaf. */
-  readonly notes: readonly WalletUtxo[];
-  /** Ring RPC creates each account before the withdrawal pays it. */
-  readonly tokenAccountSetup?: readonly TokenAccountSetup[];
-  /** The row a Ring RPC reseal refusal names, unset seals under the public counts' row. */
-  readonly sealRow?: SealRow;
-}
-
-/** Rust `deposit_relay`'s inputs, the frame's sender proves nothing. */
-export interface DepositRelayInput {
-  readonly quote: RelayQuote;
-  readonly nullifierKey: NullifierKey;
-}
-
-/** A sealed deposit frame, the caller wipes `payload`. */
-export interface DepositRelayFrame {
-  readonly payload: Uint8Array;
-  readonly legs: readonly RelayLeg[];
-  readonly expected: ExpectedSealed;
-}
-
-export interface PreparedRingRelay {
-  readonly relay: UnsignedRelay;
 }

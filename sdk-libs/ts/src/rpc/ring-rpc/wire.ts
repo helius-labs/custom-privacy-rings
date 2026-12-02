@@ -1,5 +1,5 @@
 import { getBase58Decoder, getBase58Encoder, getBase64Decoder } from "@solana/kit";
-import type { Address, Bytes32, Bytes33 } from "@heliuslabs/spr/interface";
+import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 import {
   isCanonicalField,
   wireDecoder,
@@ -7,7 +7,8 @@ import {
   assetField,
   type indexerTypes,
 } from "@heliuslabs/spr/internal";
-import { X25519PublicKey, KeypairError } from "@heliuslabs/spr/keypair";
+import type { X25519PublicKey } from "@heliuslabs/spr/keypair";
+import { checkedViewingKey } from "../../crypto/keys/x25519.js";
 import { RingError } from "../../protocol/error.js";
 import {
   invalidObjectField,
@@ -25,7 +26,10 @@ export const encoder = new TextEncoder();
 /** A BN254 scalar the reader hashes, a non-canonical encoding is malformed. */
 export function canonicalHash(input: unknown, path: string): Bytes32 {
   const bytes = hash(input, path);
-  if (!isCanonicalField(bytes)) throw invalid(path);
+  if (!isCanonicalField(bytes)) {
+    bytes.fill(0);
+    throw invalid(path);
+  }
   return bytes;
 }
 
@@ -62,7 +66,8 @@ export function invalidRequest(field: string): RingError {
   });
 }
 
-export const { address: requestAddress, record: requestRecord } = wireDecoder(invalidRequest);
+const requestWire = wireDecoder(invalidRequest);
+export const requestAddress = requestWire.address;
 
 export function exactRequestRecord(
   value: unknown,
@@ -70,7 +75,7 @@ export function exactRequestRecord(
   required: ReadonlySet<string>,
   field: string,
 ): Record<string, unknown> {
-  return exactFields(requestRecord(value, field), allowed, required, invalidRequest, field);
+  return exactFields(requestWire.record(value, field), allowed, required, invalidRequest, field);
 }
 
 /** Rust `deny_unknown_fields` on a response. */
@@ -110,11 +115,9 @@ export function checkedUnixTimestamp(value: unknown, field: string): bigint {
 
 export function x25519Key(value: unknown, path: string): X25519PublicKey {
   const bytes = base64(value, path);
-  if (bytes.length !== 33) throw invalid(path);
   try {
-    return X25519PublicKey.fromBytes(bytes as Bytes33);
-  } catch (cause) {
-    if (!(cause instanceof KeypairError)) throw cause;
+    return checkedViewingKey(bytes);
+  } catch {
     throw invalid(path);
   }
 }

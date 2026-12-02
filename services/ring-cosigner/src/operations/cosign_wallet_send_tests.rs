@@ -88,7 +88,7 @@ fn transfer(owner: u8, amount: u64, nullifiers: &[[u8; 32]]) -> TransferRead {
                 withdrawn: 0,
             },
         }],
-        spends_note: true,
+        spends_utxo: true,
         approval_bits: None,
         co_signers: Vec::new(),
         inputs: WalletInputs {
@@ -102,7 +102,7 @@ fn deposit(asset: Address, funders: &[Address], nullifier: [u8; 32]) -> Transfer
     let mut frame = transfer(7, 0, &[nullifier]);
     frame.flows[0].flow.asset = asset;
     frame.flows[0].flow.deposited = 1;
-    frame.spends_note = false;
+    frame.spends_utxo = false;
     frame
         .inputs
         .funding_accounts
@@ -139,7 +139,7 @@ impl Wallet {
             },
             store: Arc::new(store.clone()),
             approval: CoSignerApproval::new([ApproveClass::Transfers, ApproveClass::Deposits]),
-            exit_caps: Vec::new(),
+            outflow_caps: Vec::new(),
         }
         .build();
         Self { co_signer, store }
@@ -421,7 +421,7 @@ async fn check_deposit_funder_reservations(url: &str) {
     wallet.carry(deposit(winning_asset, &[substitute], winning_note));
     assert!(refused(&wallet.send(4, 520).await));
     let mut mixed = deposit(winning_asset, &[other, substitute], PADDING);
-    mixed.spends_note = true;
+    mixed.spends_utxo = true;
     mixed.flows[0].flow.debit = 1;
     mixed.flows[0].flow.charged_outflow = 1;
     wallet.carry(mixed);
@@ -504,7 +504,7 @@ async fn a_reserved_funder_refuses_another_deposit_ahead_of_the_limit() {
     let funder = Address::new_from_array([0x70; 32]);
     let over_half = |note| {
         let mut frame = deposit(ASSET, &[funder], note);
-        frame.spends_note = true;
+        frame.spends_utxo = true;
         frame.flows[0].flow.debit = (CAP / 2 + 1).into();
         frame.flows[0].flow.charged_outflow = (CAP / 2 + 1).into();
         frame

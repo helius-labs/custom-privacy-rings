@@ -1,10 +1,8 @@
 /** The ring side of SPP's output blinding, Rust `custom_ring_interface::blinding`. */
 import type { Address, Bytes16, Bytes32 } from "@heliuslabs/spr";
 import {
-  addressBytes,
   checkedBytes,
   equalBytes,
-  hashBytes,
   isCanonicalField,
   isZero,
   rightAlign,
@@ -12,6 +10,7 @@ import {
 } from "@heliuslabs/spr/internal";
 import type { ShieldedPublicKey } from "@heliuslabs/spr/keypair";
 import {
+  assetField,
   Data,
   outputBlindingSeed,
   transactOutputBlinding,
@@ -23,17 +22,19 @@ import {
 
 import { RecordKind } from "../../protocol/codec/audit-stream.js";
 import { recipientBodyForms } from "../../protocol/codec/ring-disclosure-layout.js";
-import { openOutputSlot, type OpenedOutput } from "../audit/ring-disclosure.js";
+import { decryptOutputSlot, type OpenedOutput } from "../audit/ring-disclosure.js";
 import { domainHash, RingDomain } from "./ring-domain.js";
+import { borrowedBytes } from "../error.js";
 import { packedSecret } from "./ring-stream.js";
 import { withOutputFields } from "../../protocol/proof/proof-output.js";
 import { defined } from "../../protocol/defined.js";
 
 /** SPP's `blinding_seed`, the seed of every ring output's TXOB blinding. */
 export function ringBlindingSeed(txViewingSecret: Bytes32, salt: Bytes16): Bytes32 {
+  const saltField = rightAlign(borrowedBytes(salt, 16, "salt"));
   return domainHash(RingDomain.blindingSeed, [
     ...packedSecret(txViewingSecret, "transaction viewing secret"),
-    rightAlign(checkedBytes<Bytes16>(salt, 16, "salt")),
+    saltField,
   ]);
 }
 
@@ -45,10 +46,7 @@ export class OutputBlindings {
   /** `blindingSeed` is the rail's `CRBS(tx_viewing_sk, salt)`. */
   constructor(firstNullifier: Bytes32, blindingSeed: Bytes32) {
     this.#firstNullifier = checkedBytes<Bytes32>(firstNullifier, 32, "first nullifier");
-    this.#outputSeed = outputBlindingSeed(
-      this.#firstNullifier,
-      checkedBytes<Bytes32>(blindingSeed, 32, "blinding seed"),
-    );
+    this.#outputSeed = outputBlindingSeed(this.#firstNullifier, blindingSeed);
   }
 
   at(position: number): Bytes32 {
@@ -81,12 +79,20 @@ export function ringBlindedOutputs(
   }>,
 ): readonly ProofOutputUtxo[] {
   const blindings = new OutputBlindings(input.firstNullifier, input.blindingSeed);
+  const outputs: ProofOutputUtxo[] = [];
   try {
-    return Object.freeze(
-      input.outputs.map((output, index) =>
-        withOutputFields(output, { blinding: blindings.at(index) }),
-      ),
-    );
+    for (const [index, output] of input.outputs.entries()) {
+      const blinding = blindings.at(index);
+      try {
+        outputs.push(withOutputFields(output, { blinding }));
+      } finally {
+        blinding.fill(0);
+      }
+    }
+    return Object.freeze(outputs);
+  } catch (cause) {
+    for (const output of outputs) output.blinding.fill(0);
+    throw cause;
   } finally {
     blindings.destroy();
   }
@@ -107,15 +113,15 @@ export interface RingNoteOwner {
   readonly nullifierPublicKey: Bytes32;
 }
 
-/** A record whose rebuilt commitment names the reader, a match establishes ownership, Rust `OpenedNote`. */
-export interface OpenedRingNote {
+/** Ownership holds only when the rebuilt commitment matches the published one. */
+export interface DecryptedRingUtxo {
   readonly utxo: Utxo;
   readonly utxoHash: Bytes32;
   /** The reader's key or zero, as the record's bit names it. */
   readonly nullifierPublicKey: Bytes32;
   readonly dataHash?: Bytes32;
   readonly ringDataHash?: Bytes32;
-  /** Clear under a mint the registry does not name, the note stays spendable once it does. */
+  /** Clear under a mint absent from the registry, spendable once registered. */
   readonly registered: boolean;
 }
 
@@ -127,21 +133,35 @@ export function openRecipientBody(
   reader: RingOutputReader,
   slotSecret: Bytes32,
   body: Uint8Array,
-): OpenedRingNote | undefined {
-  let withoutData: OpenedRingNote | undefined;
-  for (const form of recipientBodyForms(body.length)) {
-    let opened: OpenedOutput;
-    try {
-      opened = openOutputSlot(slotSecret, body, form);
-    } catch {
-      continue;
+): DecryptedRingUtxo | undefined {
+  let withoutData: DecryptedRingUtxo | undefined;
+  try {
+    for (const form of recipientBodyForms(body.length)) {
+      let opened: OpenedOutput;
+      try {
+        opened = decryptOutputSlot(slotSecret, body, form);
+      } catch {
+        continue;
+      }
+      try {
+        const utxo = openRecipientNote(reader, opened);
+        if (utxo === undefined) continue;
+        if (opened.payload.kind !== "malformed") {
+          withoutData?.utxo.blinding.fill(0);
+          return utxo;
+        }
+        if (withoutData === undefined) withoutData = utxo;
+        else utxo.utxo.blinding.fill(0);
+      } finally {
+        opened.record.blinding.fill(0);
+        if (opened.payload.kind === "opened") opened.payload.payload.data.fill(0);
+      }
     }
-    const note = openRecipientNote(reader, opened);
-    if (note === undefined) continue;
-    if (opened.payload.kind !== "malformed") return note;
-    withoutData ??= note;
+    return withoutData;
+  } catch (error) {
+    withoutData?.utxo.blinding.fill(0);
+    throw error;
   }
-  return withoutData;
 }
 
 /**
@@ -153,7 +173,7 @@ export function openRecipientBody(
 export function openRecipientNote(
   reader: RingOutputReader,
   opened: OpenedOutput,
-): OpenedRingNote | undefined {
+): DecryptedRingUtxo | undefined {
   const { record, payload } = opened;
   if (record.kind !== RecordKind.ring) return undefined;
   if (!isCanonicalField(record.blinding)) return undefined;
@@ -177,14 +197,15 @@ export function openRecipientNote(
     ringProgramId: reader.ring,
   });
   const utxoHash = utxo.hash(candidate, reader.treeId, dataHash, ringDataHash);
-  if (!equalBytes(utxoHash, reader.commitment)) return undefined;
+  if (!equalBytes(utxoHash, reader.commitment)) {
+    utxo.blinding.fill(0);
+    return undefined;
+  }
   return Object.freeze({
     utxo,
     utxoHash,
     nullifierPublicKey: candidate,
     ...defined({ dataHash, ringDataHash }),
-    registered:
-      reader.assets.addressForField(hashBytes(addressBytes(record.mint, "mint")) as Bytes32) !==
-      undefined,
+    registered: reader.assets.addressForField(assetField(record.mint)) !== undefined,
   });
 }

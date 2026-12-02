@@ -19,7 +19,7 @@ use spr_hasher::{sha256::Sha256, Hasher};
 use crate::{cosign::MAX_CO_SIGNERS, tag, CustomRingError, MAX_SPP_CPI_ACCOUNTS};
 
 /// The ring account, three registries and the co-signer pairs lead SPP's list.
-pub const MAX_TRANSFER_ACCOUNTS: usize = 1 + 3 + 2 * MAX_CO_SIGNERS + MAX_SPP_CPI_ACCOUNTS;
+pub(crate) const MAX_TRANSFER_ACCOUNTS: usize = 1 + 3 + 2 * MAX_CO_SIGNERS + MAX_SPP_CPI_ACCOUNTS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransferApproval {

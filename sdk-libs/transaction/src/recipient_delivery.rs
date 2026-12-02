@@ -6,18 +6,17 @@
 
 use custom_ring_interface::{RecordForm, RecordKind};
 use solana_address::Address;
-use spr_hasher::primitives::is_canonical_x25519_public_key;
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
-use spr_keypair::{ShieldedAddress, X25519Keypair, X25519Pubkey};
+use spr_keypair::{ShieldedAddress, X25519Pubkey};
 use spr_transaction::{
     derive_output_blinding_seed, utxo::derive_transact_output_blinding, Blinding, Data, DataRecord,
     Mint, SppProofOutputUtxo, Utxo,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use zolana_ring_keys::symmetric_apply_audit;
 use zolana_ring_keys::OutputRecord;
-use zolana_ring_keys::RecipientBodyForms;
-use zolana_ring_keys::RecipientPayload;
+use zolana_ring_keys::RecipientAppData;
+use zolana_ring_keys::RecipientOutputForms;
 use zolana_ring_keys::RecordKey;
 use zolana_ring_keys::SlotSecret;
 use zolana_ring_keys::RECIPIENT_BODY_LABEL;
@@ -29,9 +28,9 @@ use crate::{RingAssets, RingRailError};
 /// `viewing_u || owner_key || nullifier_pk`.
 const REPLY_HEAD_LEN: usize = 3 * 32;
 
-/// Opt in per frame, the statement binds its bytes and proves nothing about its meaning.
+/// Untrusted wallet hint, circuit proofs never constrain sender memo or reply metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplyMetadata {
+pub struct SenderMemo {
     pub viewing_key: X25519Pubkey,
     pub owner_key: [u8; 32],
     pub nullifier_pk: [u8; 32],
@@ -40,15 +39,15 @@ pub struct ReplyMetadata {
 
 /// A decrypted reply, its sender claim stays unverified until the wallet confirms it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplyClaim(ReplyMetadata);
+pub struct SenderMemoClaim(SenderMemo);
 
-impl ReplyClaim {
-    pub fn claimed(&self) -> &ReplyMetadata {
+impl SenderMemoClaim {
+    pub fn claimed(&self) -> &SenderMemo {
         &self.0
     }
 }
 
-impl ReplyMetadata {
+impl SenderMemo {
     /// The head and the wincode of the data, no padding.
     pub(crate) fn encoded_len(&self) -> Result<usize, RingRailError> {
         let data = wincode::serialized_size(&self.data)
@@ -80,9 +79,9 @@ impl ReplyMetadata {
     /// A nonzero padding byte or a zero or non-canonical `viewing_u` opens nothing, as enrollment refuses it.
     fn decode(bytes: &[u8]) -> Option<Self> {
         let (viewing_u, rest) = bytes.split_first_chunk::<32>()?;
-        if *viewing_u == [0; 32] || !is_canonical_x25519_public_key(viewing_u) {
-            return None;
-        }
+        let viewing_key = X25519Pubkey::from_u(*viewing_u)
+            .ok()
+            .filter(is_contributory)?;
         let (owner_key, rest) = rest.split_first_chunk::<32>()?;
         let (nullifier_pk, rest) = rest.split_first_chunk::<32>()?;
         let data: Data = wincode::deserialize(rest).ok()?;
@@ -92,7 +91,7 @@ impl ReplyMetadata {
             return None;
         }
         Some(Self {
-            viewing_key: X25519Pubkey::from_u(*viewing_u).ok()?,
+            viewing_key,
             owner_key: *owner_key,
             nullifier_pk: *nullifier_pk,
             data,
@@ -102,17 +101,17 @@ impl ReplyMetadata {
 
 /// A body its reader decrypted, the record still unchecked against the commitment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpenedRecipientBody {
+pub struct DecryptedRecipientOutput {
     pub record: OutputRecord,
-    pub payload: PayloadRead,
+    pub payload: AppDataRead,
 }
 
 /// The unproven bytes past the record, a malformed one leaves the proven record whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PayloadRead {
+pub enum AppDataRead {
     /// A frame without data.
     Absent,
-    Opened(RecipientPayload),
+    Opened(RecipientAppData),
     Malformed,
 }
 
@@ -149,36 +148,35 @@ pub fn published_nullifier_pk(record: &OutputRecord) -> Option<[u8; 32]> {
 /// One slot's record under the frame's form, then the payload padded to the frame's width.
 #[must_use]
 #[derive(Clone, Copy, Debug)]
-pub struct RecipientBody<'a> {
+pub struct RecipientOutput<'a> {
     pub record: &'a OutputRecord,
     pub form: RecordForm,
     /// The payload and the frame's width, absent on an exit and on a frame without data.
-    pub payload: Option<(&'a RecipientPayload, usize)>,
+    pub payload: Option<(&'a RecipientAppData, usize)>,
 }
 
-impl RecipientBody<'_> {
+impl RecipientOutput<'_> {
     /// One slot secret keys one body.
-    pub fn seal(self, slot_secret: &SlotSecret) -> Result<Vec<u8>, RingRailError> {
-        let mut plaintext = Zeroizing::new(self.record.published(self.form));
-        if let Some((payload, width)) = self.payload {
-            plaintext.extend_from_slice(&payload.encode_padded(width)?);
-        }
-        let mut ciphertext = plaintext.to_vec();
-        symmetric_apply_audit(
-            slot_secret.as_bytes(),
-            RECIPIENT_BODY_LABEL,
-            &mut ciphertext,
-        )?;
-        Ok(ciphertext)
+    pub fn encrypt(self, slot_secret: &SlotSecret) -> Result<Vec<u8>, RingRailError> {
+        let record = self.record.published(self.form);
+        let mut buffer = match self.payload {
+            Some((payload, width)) => {
+                let encoded = Zeroizing::new(payload.encode_padded(width)?);
+                Zeroizing::new([record.as_slice(), encoded.as_slice()].concat())
+            }
+            None => record,
+        };
+        symmetric_apply_audit(slot_secret.as_bytes(), RECIPIENT_BODY_LABEL, &mut buffer)?;
+        Ok(core::mem::take(&mut *buffer))
     }
 }
 
 /// The cipher is unauthenticated, only the commitment a reader rebuilds proves ownership.
-pub fn open_recipient_body(
+pub fn decrypt_recipient_output(
     ciphertext: &[u8],
     slot_secret: &SlotSecret,
     form: RecordForm,
-) -> Result<OpenedRecipientBody, RingRailError> {
+) -> Result<DecryptedRecipientOutput, RingRailError> {
     let mut plaintext = Zeroizing::new(ciphertext.to_vec());
     symmetric_apply_audit(slot_secret.as_bytes(), RECIPIENT_BODY_LABEL, &mut plaintext)?;
     let kind = match plaintext.first() {
@@ -188,51 +186,57 @@ pub fn open_recipient_body(
     let (record, payload) = plaintext
         .split_at_checked(form.published_len(kind))
         .ok_or(custom_ring_interface::CustomRingError::RingTransactLength)?;
-    Ok(OpenedRecipientBody {
+    Ok(DecryptedRecipientOutput {
         record: OutputRecord::decode(record, form)?,
         payload: if payload.is_empty() {
-            PayloadRead::Absent
+            AppDataRead::Absent
         } else {
-            RecipientPayload::decode(payload).map_or(PayloadRead::Malformed, PayloadRead::Opened)
+            RecipientAppData::decode(payload).map_or(AppDataRead::Malformed, AppDataRead::Opened)
         },
     })
 }
 
 /// The application data `output` sends beside its record.
-pub fn recipient_payload(output: &SppProofOutputUtxo) -> RecipientPayload {
-    RecipientPayload {
+pub(crate) fn recipient_app_data(output: &SppProofOutputUtxo) -> RecipientAppData {
+    RecipientAppData {
         data: output.data.utxo_data().unwrap_or_default().to_vec(),
     }
 }
 
 /// Shares slot `i`'s secret, its own label keeps the body's counter from restarting.
-pub fn seal_reply(
-    reply: &ReplyMetadata,
-    reply_len: usize,
+pub fn encrypt_sender_memo(
+    memo: &SenderMemo,
+    memo_len: usize,
     slot_secret: &SlotSecret,
 ) -> Result<Vec<u8>, RingRailError> {
-    sealed_reply(reply.encode(reply_len)?.to_vec(), slot_secret)
+    apply_sender_memo_stream(memo.encode(memo_len)?, slot_secret)
 }
 
 /// The reply bytes of a slot that names no sender. Its zero `viewing_u` never decodes, where
 /// random bytes would decode as a reply by chance.
-pub fn seal_no_reply(reply_len: usize, slot_secret: &SlotSecret) -> Result<Vec<u8>, RingRailError> {
-    sealed_reply(vec![0; reply_len], slot_secret)
+pub(crate) fn encrypt_empty_sender_memo(
+    memo_len: usize,
+    slot_secret: &SlotSecret,
+) -> Result<Vec<u8>, RingRailError> {
+    apply_sender_memo_stream(Zeroizing::new(vec![0; memo_len]), slot_secret)
 }
 
-fn sealed_reply(mut bytes: Vec<u8>, slot_secret: &SlotSecret) -> Result<Vec<u8>, RingRailError> {
+fn apply_sender_memo_stream(
+    mut bytes: Zeroizing<Vec<u8>>,
+    slot_secret: &SlotSecret,
+) -> Result<Vec<u8>, RingRailError> {
     symmetric_apply_audit(slot_secret.as_bytes(), REPLY_LABEL, &mut bytes)?;
-    Ok(bytes)
+    Ok(core::mem::take(&mut *bytes))
 }
 
 /// `None` on a slot that names no sender.
-pub fn open_reply(
+pub fn decrypt_sender_memo(
     ciphertext: &[u8],
     slot_secret: &SlotSecret,
-) -> Result<Option<ReplyClaim>, RingRailError> {
+) -> Result<Option<SenderMemoClaim>, RingRailError> {
     let mut plaintext = Zeroizing::new(ciphertext.to_vec());
     symmetric_apply_audit(slot_secret.as_bytes(), REPLY_LABEL, &mut plaintext)?;
-    Ok(ReplyMetadata::decode(&plaintext).map(ReplyClaim))
+    Ok(SenderMemo::decode(&plaintext).map(SenderMemoClaim))
 }
 
 /// One published anonymous output, rebuilt from a body and the reader's keys.
@@ -247,7 +251,7 @@ pub struct AnonymousOutput<'a> {
 
 /// A note its reader rebuilt, a match establishes ownership.
 #[derive(Clone, PartialEq, Eq)]
-pub struct OpenedNote {
+pub struct DecryptedUtxo {
     pub utxo: Utxo,
     /// The reader's own key or the zero key, the owner spends the note once that key is its registered one.
     pub nullifier_pk: [u8; 32],
@@ -255,43 +259,43 @@ pub struct OpenedNote {
     pub ring_data_hash: Option<[u8; 32]>,
 }
 
-zolana_ring_keys::redacted_debug!(OpenedNote {
+zolana_ring_keys::redacted_debug!(DecryptedUtxo {
     shown: [nullifier_pk, data_hash, ring_data_hash],
     hidden: [utxo],
 });
 
 /// A body whose rebuilt commitment names the reader.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OpenedBody {
-    Note(OpenedNote),
+pub enum DecryptedOutput {
+    Note(DecryptedUtxo),
     /// The commitment rebuilds under a mint the registry does not name, `utxo` holds its asset id at zero.
-    UnknownMint(OpenedNote),
+    UnknownMint(DecryptedUtxo),
 }
 
 /// `TXOB(first_nullifier, TXOS(first_nullifier, blinding_seed), position)` per output.
-pub struct OutputBlindings {
+pub(crate) struct OutputBlindings {
     first_nullifier: [u8; 32],
     output_seed: Zeroizing<[u8; 32]>,
 }
 
 impl AnonymousOutput<'_> {
     /// Opens a body with no frame at hand, each form its length admits tried against the commitment.
-    pub fn open(
+    pub fn decrypt(
         &self,
         ciphertext: &[u8],
         slot_secret: &SlotSecret,
-    ) -> Result<Option<OpenedBody>, RingRailError> {
+    ) -> Result<Option<DecryptedOutput>, RingRailError> {
         let mut without_data = None;
-        for form in RecordForm::of_recipient_body(ciphertext.len()) {
-            let Ok(body) = open_recipient_body(ciphertext, slot_secret, form) else {
+        for form in RecordForm::from_output_len(ciphertext.len()) {
+            let Ok(output) = decrypt_recipient_output(ciphertext, slot_secret, form) else {
                 continue;
             };
             // A form whose payload decodes wins, a malformed one still yields the note.
-            match (self.open_body(&body)?, &body.payload) {
-                (Some(opened), PayloadRead::Malformed) => {
-                    without_data = without_data.or(Some(opened));
+            match (self.decrypt_output(&output)?, &output.payload) {
+                (Some(decrypted), AppDataRead::Malformed) => {
+                    without_data = without_data.or(Some(decrypted));
                 }
-                (Some(opened), _) => return Ok(Some(opened)),
+                (Some(decrypted), _) => return Ok(Some(decrypted)),
                 (None, _) => {}
             }
         }
@@ -300,11 +304,11 @@ impl AnonymousOutput<'_> {
 
     /// `None` unless the record names the reader as a ring output's owner and the commitment rebuilds
     /// from the record's proven hashes under the reader's own key, or the zero key the record's kind names.
-    pub fn open_body(
+    fn decrypt_output(
         &self,
-        body: &OpenedRecipientBody,
-    ) -> Result<Option<OpenedBody>, RingRailError> {
-        let record = &body.record;
+        output: &DecryptedRecipientOutput,
+    ) -> Result<Option<DecryptedOutput>, RingRailError> {
+        let record = &output.record;
         if record.kind != RecordKind::Ring
             || record.owner_key != self.owner.signing_pubkey.confidential_view_tag()?
         {
@@ -318,13 +322,13 @@ impl AnonymousOutput<'_> {
         let data_hash = published(record.data_hash);
         let ring_data_hash = published(record.ring_data_hash);
         // Data under a zero hash binds to no commitment, a lost payload leaves the note without it.
-        let data = match (&body.payload, data_hash) {
-            (PayloadRead::Opened(payload), Some(_)) => {
+        let data = match (&output.payload, data_hash) {
+            (AppDataRead::Opened(payload), Some(_)) => {
                 Data::new(vec![DataRecord::UtxoData(payload.data.clone())])
             }
             _ => Data::default(),
         };
-        let note = |asset: Mint| Utxo {
+        let build_utxo = |asset: Mint| Utxo {
             owner: self.owner.signing_pubkey,
             asset,
             amount: record.amount,
@@ -333,7 +337,7 @@ impl AnonymousOutput<'_> {
             data: data.clone(),
         };
         // The commitment reads the mint alone, the id only names a registered one.
-        let probe = note(asset.unwrap_or(Mint {
+        let mut probe = build_utxo(asset.unwrap_or(Mint {
             asset: mint,
             asset_id: 0,
         }));
@@ -346,24 +350,25 @@ impl AnonymousOutput<'_> {
             )
             .is_ok_and(|hash| hash == *self.utxo_hash);
         if !rebuilds {
+            probe.blinding.zeroize();
             return Ok(None);
         }
-        let opened = |utxo| OpenedNote {
+        let decrypted = |utxo| DecryptedUtxo {
             utxo,
             nullifier_pk,
             data_hash,
             ring_data_hash,
         };
         Ok(Some(match asset {
-            Some(asset) => OpenedBody::Note(opened(note(asset))),
-            None => OpenedBody::UnknownMint(opened(probe.clone())),
+            Some(_) => DecryptedOutput::Note(decrypted(probe)),
+            None => DecryptedOutput::UnknownMint(decrypted(probe)),
         }))
     }
 }
 
 impl OutputBlindings {
     /// `blinding_seed` is the rail's `CRBS(tx_viewing_sk, salt)`.
-    pub fn new(
+    pub(crate) fn new(
         first_nullifier: &[u8; 32],
         blinding_seed: &[u8; 32],
     ) -> Result<Self, RingRailError> {
@@ -376,7 +381,7 @@ impl OutputBlindings {
         })
     }
 
-    pub fn at(&self, position: u32) -> Result<Blinding, RingRailError> {
+    pub(crate) fn at(&self, position: u32) -> Result<Blinding, RingRailError> {
         Ok(derive_transact_output_blinding(
             &self.first_nullifier,
             &self.output_seed,
@@ -387,7 +392,231 @@ impl OutputBlindings {
 
 /// False for a low-order transaction key, every clamped secret refuses the same keys.
 pub fn is_contributory(tx_viewing_pk: &X25519Pubkey) -> bool {
-    X25519Keypair::from_bytes(&[0; 32])
-        .ecdh(tx_viewing_pk)
-        .is_ok()
+    custom_ring_interface::is_contributory_viewing_u(&tx_viewing_pk.u())
+}
+
+#[cfg(test)]
+mod tests {
+    use spr_keypair::{ShieldedKeypair, SigningKey};
+
+    use super::*;
+
+    const RING: Address = Address::new_from_array([42; 32]);
+    const TREE: u16 = 7;
+    const USDC: Mint = Mint {
+        asset: Address::new_from_array([9; 32]),
+        asset_id: 2,
+    };
+    const DATA_HASH: [u8; 32] = [1; 32];
+    const RING_DATA_HASH: [u8; 32] = [2; 32];
+
+    fn address(seed: u8) -> ShieldedAddress {
+        ShieldedKeypair::from_keypair(SigningKey::from_ed25519_bytes(&[seed; 32]))
+            .unwrap()
+            .shielded_address()
+            .unwrap()
+    }
+
+    fn record(
+        owner: &ShieldedAddress,
+        mint: Address,
+        amount: u64,
+        blinding: [u8; 32],
+    ) -> OutputRecord {
+        OutputRecord {
+            kind: RecordKind::Ring,
+            amount,
+            owner_key: owner.signing_pubkey.confidential_view_tag().unwrap(),
+            mint: mint.to_bytes(),
+            blinding,
+            key: record_key(RecordKind::Ring, owner.nullifier_pubkey),
+            ..OutputRecord::default()
+        }
+    }
+
+    #[test]
+    fn decrypt_output_opens_under_own_or_zero_key_alone() {
+        let owner = address(2);
+        let blinding = [5; 32];
+        let assets = RingAssets::new([USDC]).unwrap();
+        let body = |key: RecordKey| DecryptedRecipientOutput {
+            record: OutputRecord {
+                key,
+                ..record(&owner, USDC.asset, 9, blinding)
+            },
+            payload: AppDataRead::Absent,
+        };
+        let hash_under = |nullifier_pk: &[u8; 32]| {
+            Utxo {
+                owner: owner.signing_pubkey,
+                asset: USDC,
+                amount: 9,
+                blinding,
+                ring_program_id: Some(RING),
+                data: Data::default(),
+            }
+            .hash(nullifier_pk, &[0; 32], &[0; 32], TREE)
+            .unwrap()
+        };
+        let open = |hash: &[u8; 32], body: &DecryptedRecipientOutput| {
+            AnonymousOutput {
+                owner: &owner,
+                assets: &assets,
+                ring: RING,
+                tree_id: TREE,
+                utxo_hash: hash,
+            }
+            .decrypt_output(body)
+            .unwrap()
+        };
+        for (key, published) in [
+            (owner.nullifier_pubkey, RecordKey::Unpublished),
+            (ZERO_NULLIFIER_PUBKEY, RecordKey::Zero),
+        ] {
+            assert!(matches!(
+                open(&hash_under(&key), &body(published)),
+                Some(DecryptedOutput::Note(DecryptedUtxo { nullifier_pk, .. })) if nullifier_pk == key
+            ));
+        }
+        assert_eq!(
+            open(&hash_under(&[0x11; 32]), &body(RecordKey::Unpublished)),
+            None
+        );
+        assert_eq!(
+            open(&hash_under(&owner.nullifier_pubkey), &body(RecordKey::Zero)),
+            None
+        );
+    }
+
+    #[test]
+    fn data_note_rebuilds_with_malformed_payload_and_refuses_mismatched_hashes() {
+        let owner = address(2);
+        let blinding = [7; 32];
+        let utxo = Utxo {
+            owner: owner.signing_pubkey,
+            asset: Mint::SOL,
+            amount: 3,
+            blinding,
+            ring_program_id: Some(RING),
+            data: Data::default(),
+        };
+        let hash = utxo
+            .hash(&owner.nullifier_pubkey, &DATA_HASH, &RING_DATA_HASH, TREE)
+            .unwrap();
+        let assets = RingAssets::new([]).unwrap();
+        let output = AnonymousOutput {
+            owner: &owner,
+            assets: &assets,
+            ring: RING,
+            tree_id: TREE,
+            utxo_hash: &hash,
+        };
+        let base_record = OutputRecord {
+            data_hash: DATA_HASH,
+            ring_data_hash: RING_DATA_HASH,
+            ..record(&owner, Mint::SOL.asset, 3, blinding)
+        };
+        let body = DecryptedRecipientOutput {
+            record: base_record.clone(),
+            payload: AppDataRead::Malformed,
+        };
+        let Some(DecryptedOutput::Note(note)) = output.decrypt_output(&body).unwrap() else {
+            panic!("note expected")
+        };
+        assert_eq!(note.data_hash, Some(DATA_HASH));
+        assert_eq!(note.ring_data_hash, Some(RING_DATA_HASH));
+        assert_eq!(note.utxo.data, Data::default());
+        for bad in [
+            OutputRecord {
+                data_hash: [3; 32],
+                ..base_record.clone()
+            },
+            OutputRecord {
+                ring_data_hash: [3; 32],
+                ..base_record.clone()
+            },
+            OutputRecord {
+                data_hash: [0; 32],
+                ..base_record
+            },
+        ] {
+            assert_eq!(
+                output
+                    .decrypt_output(&DecryptedRecipientOutput {
+                        record: bad,
+                        payload: AppDataRead::Absent,
+                    })
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn rebuilt_body_of_unregistered_mint_names_the_mint() {
+        let owner = address(2);
+        let mint = Address::new_from_array([0x44; 32]);
+        let utxo = Utxo {
+            owner: owner.signing_pubkey,
+            asset: Mint::new(mint, 0),
+            amount: 9,
+            blinding: [5; 32],
+            ring_program_id: Some(RING),
+            data: Data::default(),
+        };
+        let hash = utxo
+            .hash(&owner.nullifier_pubkey, &[0; 32], &[0; 32], TREE)
+            .unwrap();
+        let assets = RingAssets::new([USDC]).unwrap();
+        let opened = AnonymousOutput {
+            owner: &owner,
+            assets: &assets,
+            ring: RING,
+            tree_id: TREE,
+            utxo_hash: &hash,
+        }
+        .decrypt_output(&DecryptedRecipientOutput {
+            record: record(&owner, mint, 9, [5; 32]),
+            payload: AppDataRead::Absent,
+        })
+        .unwrap();
+        assert!(matches!(
+            opened,
+            Some(DecryptedOutput::UnknownMint(DecryptedUtxo { utxo, .. })) if utxo.asset.asset == mint && utxo.amount == 9
+        ));
+    }
+
+    #[test]
+    fn body_with_data_under_zero_hash_opens_without_data() {
+        let owner = address(1);
+        let utxo = Utxo {
+            owner: owner.signing_pubkey,
+            asset: Mint::SOL,
+            amount: 5,
+            blinding: [7; 32],
+            ring_program_id: Some(RING),
+            data: Data::default(),
+        };
+        let hash = utxo
+            .hash(&owner.nullifier_pubkey, &[0; 32], &[0; 32], TREE)
+            .unwrap();
+        let assets = RingAssets::new([]).unwrap();
+        let output = AnonymousOutput {
+            owner: &owner,
+            assets: &assets,
+            ring: RING,
+            tree_id: TREE,
+            utxo_hash: &hash,
+        };
+        let body = DecryptedRecipientOutput {
+            record: record(&owner, Mint::SOL.asset, 5, [7; 32]),
+            payload: AppDataRead::Opened(RecipientAppData {
+                data: b"unbound".to_vec(),
+            }),
+        };
+        let Some(DecryptedOutput::Note(opened)) = output.decrypt_output(&body).unwrap() else {
+            panic!("note expected")
+        };
+        assert_eq!(opened.utxo, utxo);
+    }
 }

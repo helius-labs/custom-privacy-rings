@@ -7,7 +7,7 @@ import {
   type TransactWithdrawal,
 } from "@heliuslabs/spr/interface";
 import { getAssociatedTokenAddress } from "@heliuslabs/spr/addresses";
-import { encodeBase58, equalBytes, splInterfaceWithBump } from "@heliuslabs/spr/internal";
+import { encodeBase58, equalBytes, isZero, splInterfaceWithBump } from "@heliuslabs/spr/internal";
 import type { NullifierKey, ShieldedAddress, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import { ProofInputUtxo, SOL_MINT, type WalletUtxo } from "@heliuslabs/spr/transaction";
 import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.js";
@@ -115,44 +115,70 @@ export class AllowedNullifiers {
    * set holds must count every spent note.
    */
   checkSpends(spent: number, published: Iterable<Bytes32>): SourceSpends {
+    const seen = new Set<string>();
     const left = new Map<string, bigint>();
     let allowed = 0;
     for (const nullifier of published) {
-      const note = this.#notes.get(encodeBase58(nullifier));
+      if (isZero(nullifier)) continue;
+      const key = encodeBase58(nullifier);
+      if (seen.has(key)) throw mismatch("SpendsUnrequestedNote");
+      seen.add(key);
+      const note = this.#notes.get(key);
       if (note === undefined) continue;
       allowed++;
       left.set(note.spend, (left.get(note.spend) ?? 0n) + note.amount);
     }
     if (allowed !== spent) throw mismatch("SpendsUnrequestedNote");
-    return new SourceSpends(left);
+    return sourceSpendsInternal.create(left);
   }
 }
+
+const SOURCE_SPENDS_TOKEN = Symbol("SourceSpends");
+
+/** @internal */
+export interface SourceSpendsInternal {
+  create(left: Map<string, bigint>): SourceSpends;
+  credit(spends: SourceSpends, source: SpendSource, mint: Address, amount: bigint): void;
+  debit(spends: SourceSpends, source: SpendSource, mint: Address, amount: bigint): void;
+  checkChange(spends: SourceSpends): void;
+}
+
+let sourceSpendsOps!: SourceSpendsInternal;
 
 /** Rust `SourceSpends`, what a frame spends of each requested source per mint less its change there. */
 export class SourceSpends {
   readonly #left: Map<string, bigint>;
 
-  /** @internal */
-  constructor(left: Map<string, bigint>) {
+  private constructor(token: symbol, left: Map<string, bigint>) {
+    if (token !== SOURCE_SPENDS_TOKEN) throw new TypeError("SourceSpends constructor is internal");
     this.#left = left;
   }
 
-  /** @internal */
-  credit(source: SpendSource, mint: Address, amount: bigint): void {
+  static {
+    sourceSpendsOps = Object.freeze<SourceSpendsInternal>({
+      create: (left) => new SourceSpends(SOURCE_SPENDS_TOKEN, left),
+      credit: (spends, source, mint, amount) => spends.#credit(source, mint, amount),
+      debit: (spends, source, mint, amount) => spends.#debit(source, mint, amount),
+      checkChange: (spends) => spends.#checkChange(),
+    });
+  }
+
+  #credit(source: SpendSource, mint: Address, amount: bigint): void {
     const spend = spendKey(source, mint);
     this.#left.set(spend, (this.#left.get(spend) ?? 0n) + amount);
   }
 
-  /** @internal */
-  debit(source: SpendSource, mint: Address, amount: bigint): void {
-    this.credit(source, mint, -amount);
+  #debit(source: SpendSource, mint: Address, amount: bigint): void {
+    this.#credit(source, mint, -amount);
   }
 
-  /** @internal A source's change in a mint is at most what the frame spends of it there. */
-  checkChange(): void {
+  #checkChange(): void {
     if ([...this.#left.values()].some((left) => left < 0n)) throw mismatch("ChangeExceedsSpend");
   }
 }
+
+/** @internal */
+export const sourceSpendsInternal: SourceSpendsInternal = sourceSpendsOps;
 
 type SpendSource = Pick<ExpectedOwner, "ownerKey" | "nullifierPk">;
 
@@ -562,9 +588,6 @@ export async function expectedCoSigner(
     rule: input.rule,
   });
 }
-
-/** The owner and mint of a dummy slot opening. */
-export const ZERO_ADDRESS = encodeBase58(new Uint8Array(32)) as Address;
 
 export function mismatch(reason: RelayMessageMismatch): RingError {
   return new RingError("RING_RELAY_MESSAGE_INVALID", { details: { mismatch: reason } });

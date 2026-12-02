@@ -5,18 +5,17 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { initializePoseidon } from "@heliuslabs/spr";
 import { encodeBase58 } from "@heliuslabs/spr/internal";
-import { SPP_SUPPORTED_SHAPES } from "@heliuslabs/spr/interface";
+import { SPP_SUPPORTED_SHAPES, encodeTransactInstructionData } from "@heliuslabs/spr/interface";
 import type { Bytes16, Bytes32, Bytes33 } from "@heliuslabs/spr/interface";
 
 import approvalFrames from "../../../../../test-vectors/proof/approval_totals_frame.json" with { type: "json" };
 import expansion from "../../../../../test-vectors/proof/ring-transact-expansion.json" with { type: "json" };
 import keyed from "../../../../../test-vectors/proof/ring_keyed_shapes.json" with { type: "json" };
 import statements from "../../../../../test-vectors/audit/transfer_statement.json" with { type: "json" };
-import { encodeRingTransactInstructionData } from "../../../src/protocol/proof/circuit.js";
 import { vectorLayout } from "../../helpers/vector-records.js";
 import {
   applyEnrollmentsStatementHash,
-  signerBinding,
+  signerCommitment,
   transferStatementElements,
   transferStatementHash,
   type TransferStatement,
@@ -60,9 +59,9 @@ describe("ring-transact-expansion.json", () => {
     if (rail === undefined) throw new Error(vector.rail);
     const data = RingTransactData.parse(hexToBytes(vector.compact), rail);
     expect(bytesToHex(RingTransactData.encode(data))).toBe(vector.compact);
-    expect(
-      bytesToHex(encodeRingTransactInstructionData(RingTransactData.expand(data, config))),
-    ).toBe(vector.transact_ix_data);
+    expect(bytesToHex(encodeTransactInstructionData(RingTransactData.expand(data, config)))).toBe(
+      vector.transact_ix_data,
+    );
     expect(bytesToHex(RingTransactData.sppInstructionData(data, config))).toBe(
       vector.spp_instruction_data,
     );
@@ -177,6 +176,7 @@ describe("transfer_statement.json", () => {
               publicOwners: vector.public_owners,
               delegate: vector.delegate,
             },
+      hasDelegate: (vector as Readonly<{ has_delegate?: boolean }>).has_delegate ?? false,
       approvalMask: vector.approval_mask,
       approvalTotals: field(vector.approval_totals),
       noSpend: vector.no_spend,
@@ -188,7 +188,7 @@ describe("transfer_statement.json", () => {
       inputCount: vector.input_count,
       privateTxHash: field(vector.private_tx_hash),
       delegateAsset: field(vector.delegate_asset),
-      signers: signerBinding(vector.signers.map(field), vector.signer_slots),
+      signers: signerCommitment(vector.signers.map(field), vector.signer_slots),
       roots: {
         policyHash: field(vector.policy_hash),
         ownRoot: field(vector.own_root),

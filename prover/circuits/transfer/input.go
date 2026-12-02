@@ -79,7 +79,7 @@ type SignerSet struct {
 	Chain frontend.Variable
 }
 
-func OpenSigners(api frontend.API, members []frontend.Variable, signerCount frontend.Variable) SignerSet {
+func openSigners(api frontend.API, members []frontend.Variable, signerCount frontend.Variable) SignerSet {
 	count := ringgadget.SelectCount(api, signerCount, 0, len(members)+1)
 	for k, member := range members {
 		// A member past the count would extend the chain the program hashed.

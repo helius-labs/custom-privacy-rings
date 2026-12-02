@@ -16,7 +16,7 @@ use solana_sdk_ids::sysvar;
 use spr_hasher::primitives::hash_bytes;
 use spr_interface::SOL_ASSET_FIELD;
 use spr_interface::{instruction::InterfaceTransfer, pda, PROGRAM_ID_PUBKEY};
-use spr_transaction::{instructions::transact::SettlementTransfer, SOL_MINT};
+use spr_transaction::SOL_MINT;
 use tokio::sync::OnceCell;
 use zolana_ring_client::{
     located_layout, AuditedTransaction, CoSignerPairs, CustomRing, FramedRow, OutputOpening,
@@ -47,7 +47,7 @@ pub(crate) struct FrameSource<'a> {
     message: &'a VersionedMessage,
     approved_transfer: Option<&'a ApprovedCall>,
     sender: Sender,
-    opening: OnceCell<Option<OpenedFrame>>,
+    decoded: OnceCell<Option<DecodedFrame>>,
 }
 
 impl<'a> From<&'a CoSignRequest> for FrameSource<'a> {
@@ -57,7 +57,7 @@ impl<'a> From<&'a CoSignRequest> for FrameSource<'a> {
             message: &request.message,
             approved_transfer: request.approved_transfer.as_ref(),
             sender: request.sender,
-            opening: OnceCell::new(),
+            decoded: OnceCell::new(),
         }
     }
 }
@@ -80,16 +80,16 @@ struct Approver {
     signer: Address,
 }
 
-/// An instruction able to reach the ring or SPP, a CPI target sits in the invoking accounts.
-struct Reaching<'m> {
+/// CPI targets appear in the invoking instruction accounts.
+struct ResolvedInstruction<'m> {
     position: usize,
     program: Address,
     accounts: Vec<Address>,
     data: &'m [u8],
 }
 
-enum Carried<'m> {
-    Instruction(Reaching<'m>),
+enum DecodedRingCall<'m> {
+    Instruction(ResolvedInstruction<'m>),
     /// The program at the approved position calls it.
     Approved {
         approval: TransferApproval,
@@ -97,8 +97,7 @@ enum Carried<'m> {
     },
 }
 
-impl<'m> Carried<'m> {
-    /// Refuses a second reaching instruction beside the transfer or the approved caller.
+impl<'m> DecodedRingCall<'m> {
     fn decode(message: &'m VersionedMessage, ring: Address) -> Result<Self, RingCosignerError> {
         // Version 1 carries no lookup table, one could hide the ring from the check.
         let VersionedMessage::V1(_) = message else {
@@ -110,7 +109,7 @@ impl<'m> Carried<'m> {
         let mut approvals: Vec<(TransferApproval, Approver)> = Vec::new();
         let mut holding = None;
         for (position, instruction) in message.instructions().iter().enumerate() {
-            let reaching = Reaching {
+            let resolved = ResolvedInstruction {
                 position,
                 program: key(instruction.program_id_index)?,
                 accounts: instruction
@@ -120,15 +119,15 @@ impl<'m> Carried<'m> {
                     .collect::<Result<_, _>>()?,
                 data: &instruction.data,
             };
-            if !reaching.names(ring) && !reaching.names(PROGRAM_ID_PUBKEY) {
+            if !resolved.contains_address(ring) && !resolved.contains_address(PROGRAM_ID_PUBKEY) {
                 continue;
             }
-            let approval = (reaching.program == ring)
-                .then(|| TransferApproval::parse(reaching.data))
+            let approval = (resolved.program == ring)
+                .then(|| TransferApproval::parse(resolved.data))
                 .flatten();
             match approval {
                 Some(approval) => {
-                    let [named, record, signer] = reaching.accounts[..] else {
+                    let [named, record, signer] = resolved.accounts[..] else {
                         return Err(scope());
                     };
                     if named != policy {
@@ -136,7 +135,7 @@ impl<'m> Carried<'m> {
                     }
                     approvals.push((approval, Approver { record, signer }));
                 }
-                None if holding.replace(reaching).is_some() => return Err(scope()),
+                None if holding.replace(resolved).is_some() => return Err(scope()),
                 None => {}
             }
         }
@@ -164,8 +163,8 @@ impl<'m> Carried<'m> {
     }
 }
 
-impl Reaching<'_> {
-    fn names(&self, address: Address) -> bool {
+impl ResolvedInstruction<'_> {
+    fn contains_address(&self, address: Address) -> bool {
         self.program == address || self.accounts.contains(&address)
     }
 }
@@ -193,8 +192,8 @@ impl FrameSource<'_> {
         &self,
         shared: &Arc<Shared<S>>,
     ) -> Result<FrameRead, RingCosignerError> {
-        match self.opened(shared).await? {
-            Some(opened) => Ok(FrameRead::Transfer(opened.flows()?)),
+        match self.decoded_frame(shared).await? {
+            Some(decoded) => Ok(FrameRead::Transfer(decoded.flows()?)),
             None => Ok(FrameRead::Delegate),
         }
     }
@@ -203,28 +202,28 @@ impl FrameSource<'_> {
         &self,
         shared: &Arc<Shared<S>>,
     ) -> Result<FrameParties, RingCosignerError> {
-        match self.opened(shared).await? {
-            Some(opened) => Ok(FrameParties::Transfer(opened.parties()?)),
+        match self.decoded_frame(shared).await? {
+            Some(decoded) => Ok(FrameParties::Transfer(decoded.parties()?)),
             None => Ok(FrameParties::Delegate),
         }
     }
 
-    async fn opened<S: TransactionSource + 'static>(
+    async fn decoded_frame<S: TransactionSource + 'static>(
         &self,
         shared: &Arc<Shared<S>>,
-    ) -> Result<Option<&OpenedFrame>, RingCosignerError> {
+    ) -> Result<Option<&DecodedFrame>, RingCosignerError> {
         Ok(self
-            .opening
-            .get_or_try_init(|| self.open(shared))
+            .decoded
+            .get_or_try_init(|| self.decode_frame(shared))
             .await?
             .as_ref())
     }
 
-    async fn open<S: TransactionSource + 'static>(
+    async fn decode_frame<S: TransactionSource + 'static>(
         &self,
         shared: &Arc<Shared<S>>,
-    ) -> Result<Option<OpenedFrame>, RingCosignerError> {
-        let frame = RingFrame::of(self)?;
+    ) -> Result<Option<DecodedFrame>, RingCosignerError> {
+        let frame = RingFrame::from_source(self)?;
         let service = shared.service(Some(self.ring))?;
         let config = service.served_config().await?.ok_or_else(unavailable)?;
         if frame.tag == tag::AUTHORITY_TRANSFER {
@@ -260,7 +259,7 @@ impl FrameSource<'_> {
         let mints = settlement_mints(transfers, frame.window(layout.settlement.clone())?)
             .map(|mint| mint.map(|mint| mint.copied()).map_err(|_| unavailable()))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(OpenedFrame {
+        Ok(Some(DecodedFrame {
             ring: self.ring,
             co_signers: frame.co_signers(self.ring, &layout)?,
             owner_signers: frame
@@ -272,16 +271,16 @@ impl FrameSource<'_> {
             public: fold_public_flows(transfers.iter().copied().zip(mints))?,
             approval_bits: data.approval.bits(),
             hidden_sender: data.authorization != RailAuthorization::ConfidentialSigner,
-            notes: real_input_notes(&shared.store(self.ring), &audited).await?,
-            assets: shared.cached_assets().await,
+            input_utxos: load_input_utxos(&shared.store(self.ring), &audited).await?,
+            assets: shared.due_assets().await,
             audited,
         }))
     }
 }
 
-struct OpenedFrame {
+struct DecodedFrame {
     ring: Address,
-    notes: InputNotes,
+    input_utxos: InputUtxos,
     assets: RingAssets,
     audited: AuditedTransaction,
     /// In pair order.
@@ -294,11 +293,11 @@ struct OpenedFrame {
     hidden_sender: bool,
 }
 
-impl OpenedFrame {
+impl DecodedFrame {
     fn frame_flows(&self) -> FrameFlows<'_> {
         FrameFlows {
             audited: &self.audited,
-            notes: &self.notes,
+            input_utxos: &self.input_utxos,
             owner_signers: &self.owner_signers,
             public: &self.public,
             assets: &self.assets,
@@ -361,14 +360,11 @@ struct PublicAccounts {
 
 impl<'m> RingFrame<'m> {
     /// The signature covers the whole message, debits derive from all of it or it refuses.
-    fn of(source: &FrameSource<'m>) -> Result<Self, RingCosignerError> {
+    fn from_source(source: &FrameSource<'m>) -> Result<Self, RingCosignerError> {
         let ring = source.ring;
-        let beside = |frame_instructions: usize| {
-            matches!(source.sender, Sender::Wallet { .. })
-                && source.message.instructions().len() != frame_instructions
-        };
-        match Carried::decode(source.message, ring)? {
-            Carried::Instruction(transfer) => {
+        let is_wallet = matches!(source.sender, Sender::Wallet { .. });
+        match DecodedRingCall::decode(source.message, ring)? {
+            DecodedRingCall::Instruction(transfer) => {
                 let (tag, data) = transfer.data.split_first().ok_or_else(scope)?;
                 if source.approved_transfer.is_some()
                     || transfer.program != ring
@@ -381,10 +377,10 @@ impl<'m> RingFrame<'m> {
                     data,
                     accounts: transfer.accounts,
                     approvers: Vec::new(),
-                    funded_outside: beside(1),
+                    funded_outside: is_wallet && source.message.instructions().len() != 1,
                 })
             }
-            Carried::Approved {
+            DecodedRingCall::Approved {
                 approval,
                 approvers,
             } => {
@@ -398,7 +394,7 @@ impl<'m> RingFrame<'m> {
                     tag: *tag,
                     data,
                     accounts: call.accounts().to_vec(),
-                    funded_outside: beside(approvers.len() + 1),
+                    funded_outside: is_wallet,
                     approvers,
                 })
             }
@@ -463,41 +459,15 @@ impl<'m> RingFrame<'m> {
                     let [_, source] = leg.asset_and_user(&self.accounts).ok_or_else(unavailable)?;
                     accounts.funding_accounts.extend([*signer, *source]);
                 }
-                None => accounts
-                    .withdrawals
-                    .extend_from_slice(self.window(leg.accounts)?),
+                None => {
+                    let [_, destination] =
+                        leg.asset_and_user(&self.accounts).ok_or_else(unavailable)?;
+                    accounts.withdrawals.push(*destination);
+                }
             }
         }
         Ok(accounts)
     }
-}
-
-/// The rows of a relayed deposit, the frame the relay proves from these legs carries the same.
-pub fn deposit_flows(
-    ring: Address,
-    transfers: &[SettlementTransfer],
-) -> Result<Vec<OwnerFlow>, RingCosignerError> {
-    let public = fold_public_flows(transfers.iter().map(|transfer| {
-        let mint = match transfer {
-            SettlementTransfer::Spl { mint, .. } => Some(*mint),
-            SettlementTransfer::Sol { .. } => None,
-        };
-        (transfer.interface_transfer(), mint)
-    }))?;
-    OwnerFlows {
-        inputs: &[],
-        outputs: &[],
-        owner_signers: &[],
-        public: &public,
-        no_spend_owner: Member::owner_tag(ring.as_array()).map_err(|_| unavailable())?,
-    }
-    .rows(|asset| {
-        public
-            .iter()
-            .find(|flow| flow.asset == *asset)
-            .map(|flow| flow.mint)
-            .ok_or_else(unavailable)
-    })
 }
 
 /// The program's fold bounds each net to a u64 magnitude, a gross past `u64::MAX` stays exact.
@@ -666,21 +636,19 @@ impl OwnerFlows<'_> {
     }
 }
 
-/// The note of each published nullifier the index holds, the rest spend no note it opened.
-type InputNotes = HashMap<[u8; 32], ([u8; 32], StoredUtxo)>;
+type InputUtxos = HashMap<[u8; 32], ([u8; 32], StoredUtxo)>;
 
-/// Read before the flow math, a note the cache evicted answers from storage.
-async fn real_input_notes(
+async fn load_input_utxos(
     store: &AuditStore,
     audited: &AuditedTransaction,
-) -> Result<InputNotes, RingCosignerError> {
-    Ok(store.notes_of_nullifiers(&audited.nullifiers).await?)
+) -> Result<InputUtxos, RingCosignerError> {
+    Ok(store.utxos_by_nullifiers(&audited.nullifiers).await?)
 }
 
 struct FrameFlows<'a> {
     audited: &'a AuditedTransaction,
-    notes: &'a InputNotes,
-    /// The public run a public-funded transfer screens, it spends no note.
+    input_utxos: &'a InputUtxos,
+    /// Public signers screened on a transfer with no UTXO spend.
     owner_signers: &'a [[u8; 32]],
     public: &'a [PublicFlow],
     assets: &'a RingAssets,
@@ -699,24 +667,23 @@ impl FrameFlows<'_> {
         };
         Ok(TransferRead {
             flows: moved.rows(|asset| self.mint_of(asset))?,
-            spends_note: !inputs.is_empty(),
+            spends_utxo: !inputs.is_empty(),
             approval_bits: Some(approval_bits),
             co_signers: Vec::new(),
             inputs: WalletInputs::default(),
         })
     }
 
-    /// The proof's `R` must equal the notes the index names plus the entry records, one note the
-    /// index cannot name refuses the read.
+    /// Proof `R` must match resolved UTXOs plus entry records.
     fn inputs(&self) -> Result<Vec<DebitInput>, RingCosignerError> {
         let audited = self.audited;
         let mut inputs = Vec::new();
         for nullifier in &audited.nullifiers {
-            if let Some((_, note)) = self.notes.get(nullifier) {
+            if let Some((_, stored)) = self.input_utxos.get(nullifier) {
                 inputs.push(DebitInput {
-                    owner: identity(&note.utxo.owner_key)?,
-                    asset: note.utxo.asset,
-                    amount: note.utxo.amount,
+                    owner: identity(&stored.utxo.owner_key)?,
+                    asset: stored.utxo.asset,
+                    amount: stored.utxo.amount,
                 });
             }
         }
@@ -766,9 +733,11 @@ impl FrameFlows<'_> {
     }
 
     fn mint_of(&self, asset: &[u8; 32]) -> Result<Address, RingCosignerError> {
-        self.assets
-            .by_field(asset)
-            .map(|mint| mint.asset)
+        self.public
+            .iter()
+            .find(|public| public.asset == *asset)
+            .map(|public| public.mint)
+            .or_else(|| self.assets.by_field(asset).map(|mint| mint.asset))
             .ok_or_else(unavailable)
     }
 }
@@ -827,13 +796,13 @@ mod tests {
             sender: Sender::Wallet {
                 last_valid_block_height: 0,
             },
-            opening: OnceCell::new(),
+            decoded: OnceCell::new(),
         }
     }
 
     fn refuses_scope(instructions: &[Instruction]) {
         assert!(matches!(
-            RingFrame::of(&direct(&message(instructions))).err(),
+            RingFrame::from_source(&direct(&message(instructions))).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }
@@ -1098,13 +1067,13 @@ mod tests {
                 let funder = pinned["funder"].as_u64().map(|funder| funder as usize);
                 assert_eq!(leg.accounts, range(&pinned["accounts"]), "{}", case.name);
                 assert_eq!(leg.funder, funder, "{}", case.name);
+                let user =
+                    range(&pinned["accounts"]).start + if leg.transfer.is_spl() { 3 } else { 1 };
                 match funder {
                     Some(index) => {
-                        let user = range(&pinned["accounts"]).start
-                            + if leg.transfer.is_spl() { 3 } else { 1 };
                         funding_accounts.extend([case.accounts[index], case.accounts[user]]);
                     }
-                    None => withdrawn.extend_from_slice(&case.accounts[range(&pinned["accounts"])]),
+                    None => withdrawn.push(case.accounts[user]),
                 }
             }
             let accounts = frame
@@ -1205,7 +1174,7 @@ mod tests {
                 sender,
                 ..direct(&message)
             };
-            let frame = RingFrame::of(&source)?;
+            let frame = RingFrame::from_source(&source)?;
             let layout = frame.layout(RING, &case.policy, parsed.data())?;
             frame
                 .settlements(&layout, &parsed.data().interface_transfers)
@@ -1228,6 +1197,309 @@ mod tests {
     }
 
     #[test]
+    fn a_wallet_approved_deposit_inside_a_wrapper_program_refuses() {
+        let case = LayoutCase::named("deposit and withdrawal legs");
+        let parsed = case.parsed();
+        let funder = case.windows["legs"][0]["funder"].as_u64().expect("funder") as usize;
+        let transfer = Instruction {
+            program_id: RING,
+            accounts: case
+                .accounts
+                .iter()
+                .map(|account| AccountMeta::new(*account, false))
+                .collect(),
+            data: case.data.clone(),
+        };
+        let wrapper = Instruction {
+            program_id: OTHER_PROGRAM,
+            accounts: vec![
+                AccountMeta::new(PAYER, true),
+                AccountMeta::new(case.accounts[funder], false),
+                AccountMeta::new_readonly(RING, false),
+            ],
+            data: vec![9],
+        };
+        let call = approved(0, &transfer);
+        let wrapped = message(&[wrapper, approval(0, &transfer)]);
+        let settle = |sender| {
+            let source = FrameSource {
+                sender,
+                approved_transfer: Some(&call),
+                ..direct(&wrapped)
+            };
+            let frame = RingFrame::from_source(&source)?;
+            let layout = frame.layout(RING, &case.policy, parsed.data())?;
+            frame.settlements(&layout, &parsed.data().interface_transfers)
+        };
+        assert!(matches!(
+            settle(Sender::Wallet {
+                last_valid_block_height: 0,
+            }),
+            Err(RingCosignerError::CoSign(CoSignError::MessageScope))
+        ));
+        assert!(settle(Sender::Relay).is_ok());
+
+        let shielded = LayoutCase::named("confidential signer with a co-signer");
+        let shielded_parsed = shielded.parsed();
+        let shielded_ix = Instruction {
+            program_id: RING,
+            accounts: shielded
+                .accounts
+                .iter()
+                .map(|account| AccountMeta::new(*account, false))
+                .collect(),
+            data: shielded.data.clone(),
+        };
+        let shielded_call = approved(0, &shielded_ix);
+        let shielded_msg = message(&[caller(RING), approval(0, &shielded_ix)]);
+        let shielded_source = FrameSource {
+            approved_transfer: Some(&shielded_call),
+            ..direct(&shielded_msg)
+        };
+        let shielded_frame = RingFrame::from_source(&shielded_source).expect("shielded frame");
+        let shielded_layout = shielded_frame
+            .layout(RING, &shielded.policy, shielded_parsed.data())
+            .expect("layout");
+        assert!(shielded_frame
+            .settlements(
+                &shielded_layout,
+                &shielded_parsed.data().interface_transfers
+            )
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_cold_co_signer_resolves_a_newly_registered_spl_mint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ring_audit::{shared::SharedInit, wallet_snapshots::WalletSnapshotLimits};
+        use ring_service_core::{
+            clock::Clock,
+            database::ServiceStore,
+            keys::KeySource,
+            origins::CorsOrigins,
+            upstream::{
+                MergeAuditRequest, RecordsTip, RingConfiguration, RingFrame as UpstreamRingFrame,
+                RingHistoryPage, TransactionPage,
+            },
+        };
+        use ring_writer::record_update::ReaderGrantStore;
+        use solana_signature::Signature;
+        use spr_client::{ClientError, GetShieldedTransactionsByTagsResponse, ShieldedTransaction};
+        use spr_keypair::{ViewingKey, X25519Keypair};
+        use spr_transaction::Mint;
+        use zolana_ring_client::{
+            rpc::RingChainStatus, AuditError, AuditStreamEncryptor, FrameEncode, MergeAuditPage,
+            RingError, RingIndexerError, RingOrigin,
+        };
+        use zolana_ring_indexer::rpc::{
+            GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse,
+            GetStorageMemberRecordsRequest, GetStorageMemberRecordsResponse,
+        };
+        use zolana_ring_keys::AuditEvidence;
+
+        struct ColdAssetSource {
+            config: RingConfiguration,
+            mint: Address,
+            asset_reads: AtomicUsize,
+        }
+
+        impl TransactionSource for ColdAssetSource {
+            async fn transactions_by_tag(
+                &self,
+                _request: TransactionPage,
+            ) -> Result<GetShieldedTransactionsByTagsResponse, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn ring_frame(
+                &self,
+                _frame: UpstreamRingFrame,
+            ) -> Result<Vec<ShieldedTransaction>, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn ring_history(
+                &self,
+                _request: RingHistoryPage,
+            ) -> Result<GetShieldedTransactionsByTagsResponse, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn merge_audit_page<'a>(
+                &'a self,
+                _request: MergeAuditRequest<'a>,
+            ) -> Result<MergeAuditPage, AuditError> {
+                unreachable!("unused")
+            }
+
+            async fn transaction_origin(
+                &self,
+                _signature: Signature,
+                _event_index: u16,
+                _ring: Address,
+            ) -> Result<RingOrigin, AuditError> {
+                unreachable!("unused")
+            }
+
+            async fn ring_config(
+                &self,
+                ring: Address,
+            ) -> Result<Option<RingConfiguration>, ClientError> {
+                Ok((ring == RING).then_some(self.config))
+            }
+
+            async fn ring_chain_status(
+                &self,
+                _ring: Address,
+            ) -> Result<RingChainStatus, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn slot(&self) -> Result<u64, ClientError> {
+                Ok(1)
+            }
+
+            async fn records_root(&self, _ring: Address) -> Result<RecordsTip, ClientError> {
+                unreachable!("unused")
+            }
+
+            async fn storage_member_openings(
+                &self,
+                _request: GetStorageMemberOpeningsRequest,
+            ) -> Result<GetStorageMemberOpeningsResponse, RingIndexerError> {
+                unreachable!("unused")
+            }
+
+            async fn storage_member_records(
+                &self,
+                _request: GetStorageMemberRecordsRequest,
+            ) -> Result<GetStorageMemberRecordsResponse, RingIndexerError> {
+                unreachable!("unused")
+            }
+
+            async fn is_mint_delegate(
+                &self,
+                _mint: Address,
+                _signer: Address,
+            ) -> Result<bool, ClientError> {
+                Ok(false)
+            }
+
+            async fn upgrade_authority(
+                &self,
+                _program: Address,
+            ) -> Result<Option<Address>, ClientError> {
+                Ok(None)
+            }
+
+            async fn health(&self) -> Result<(), ClientError> {
+                Ok(())
+            }
+
+            async fn genesis_hash(&self) -> Result<[u8; 32], ClientError> {
+                Ok([1; 32])
+            }
+
+            async fn ring_assets(&self) -> Result<RingAssets, ClientError> {
+                self.asset_reads.fetch_add(1, Ordering::Relaxed);
+                Ok(RingAssets::new([Mint::new(self.mint, 6)]).expect("assets"))
+            }
+
+            async fn tree_id(&self, _tree: Address) -> Result<u16, RingError> {
+                Ok(1)
+            }
+        }
+
+        let case = LayoutCase::named("confidential signer");
+        let auditor = X25519Keypair::from_bytes(&[0x41; 32]);
+        let mut policy = case.policy;
+        policy.auditor_pubkey = *auditor.pubkey().as_bytes();
+        let spl_mint = Address::new_from_array([0x77; 32]);
+        let spl_field = RingAssets::new([Mint::new(spl_mint, 6)])
+            .expect("assets")
+            .fields()
+            .find(|(_, mint)| mint.asset == spl_mint)
+            .expect("spl asset")
+            .0;
+
+        let parsed = case.parsed();
+        let tx_viewing_key = ViewingKey::new();
+        let recipient_keys: Vec<[u8; 32]> = (0..parsed.data().outputs.len())
+            .map(|_| ViewingKey::new().pubkey().u())
+            .collect();
+        let encrypted = AuditStreamEncryptor {
+            layout: parsed.audit_stream(),
+            tx_viewing_key: &tx_viewing_key,
+            salt: parsed.data().salt,
+            real_inputs: 0,
+            evidence: AuditEvidence::None,
+            recipient_keys,
+            voucher: None,
+        }
+        .encrypt(&auditor.pubkey())
+        .expect("encrypt audit stream");
+        let mut framed = parsed.data().clone();
+        framed.tx_viewing_u = &encrypted.eph_u;
+        framed.envelope = &encrypted.envelope;
+        framed.recipient_keys = &encrypted.keys;
+        let mut frame_data = vec![case.data[0]];
+        frame_data.extend(framed.encode().expect("encode frame"));
+
+        let shared = Arc::new(
+            SharedInit {
+                source: ColdAssetSource {
+                    config: RingConfiguration {
+                        auditor_pubkey: auditor.pubkey(),
+                        mode: policy.mode().expect("mode"),
+                        policy,
+                    },
+                    mint: spl_mint,
+                    asset_reads: AtomicUsize::new(0),
+                },
+                genesis_hash: [1; 32],
+                service: Address::default(),
+                keys: KeySource::Local {
+                    ring: RING,
+                    auditor,
+                },
+                clock: Clock::Fixed(1_700_000_000),
+                origins: CorsOrigins::default(),
+                store: ServiceStore::internal().await.expect("store"),
+                snapshot_limits: WalletSnapshotLimits::default(),
+                reader_grants: ReaderGrantStore::Tree,
+                grant_rows: None,
+            }
+            .build()
+            .await
+            .expect("shared"),
+        );
+
+        let transfer = Instruction {
+            program_id: RING,
+            accounts: case
+                .accounts
+                .iter()
+                .map(|account| AccountMeta::new(*account, false))
+                .collect(),
+            data: frame_data,
+        };
+        let compiled = message(&[transfer]);
+        let source = direct(&compiled);
+        let decoded = source
+            .decode_frame(&shared)
+            .await
+            .expect("decoded")
+            .expect("transfer frame");
+
+        assert_eq!(shared.source.asset_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            decoded.frame_flows().mint_of(&spl_field).expect("spl mint"),
+            spl_mint
+        );
+    }
+
+    #[test]
     fn one_transfer_alone_is_the_frame() {
         let transfer = ring_instruction(tag::TRANSFER);
         let unrelated = Instruction {
@@ -1241,7 +1513,7 @@ mod tests {
             vec![transfer.clone(), unrelated],
         ] {
             let message = message(&instructions);
-            let frame = RingFrame::of(&direct(&message)).expect("one transfer");
+            let frame = RingFrame::from_source(&direct(&message)).expect("one transfer");
             assert_eq!(frame.tag, tag::TRANSFER);
             assert_eq!(frame.data, [1, 2]);
         }
@@ -1319,14 +1591,14 @@ mod tests {
             approved_transfer,
             ..direct(message)
         };
-        RingFrame::of(&source)
+        RingFrame::from_source(&source)
     }
 
     #[test]
     fn an_approved_call_reads_as_the_frame_of_its_direct_form() {
         let signed = co_signed_transfer(AccountMeta::new_readonly(CO_SIGNER, true));
         let signed_message = message(std::slice::from_ref(&signed));
-        let direct_frame = RingFrame::of(&direct(&signed_message)).expect("direct");
+        let direct_frame = RingFrame::from_source(&direct(&signed_message)).expect("direct");
 
         let transfer = called_transfer();
         let call = approved(1, &transfer);
@@ -1466,7 +1738,7 @@ mod tests {
     fn a_message_that_can_hide_an_account_refuses() {
         for hidden_slot in [0, 1] {
             assert!(matches!(
-                RingFrame::of(&direct(&v0_with_a_table(hidden_slot))).err(),
+                RingFrame::from_source(&direct(&v0_with_a_table(hidden_slot))).err(),
                 Some(RingCosignerError::CoSign(CoSignError::MessageScope))
             ));
         }
@@ -1475,7 +1747,7 @@ mod tests {
             Some(&PAYER),
         ));
         assert!(matches!(
-            RingFrame::of(&direct(&legacy)).err(),
+            RingFrame::from_source(&direct(&legacy)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }
@@ -1493,7 +1765,7 @@ mod tests {
         };
         held.instructions[1].accounts.push(200);
         assert!(matches!(
-            RingFrame::of(&direct(&wrapper_account)).err(),
+            RingFrame::from_source(&direct(&wrapper_account)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
         let mut wrapper_program = message(&[ring_instruction(tag::TRANSFER), unrelated]);
@@ -1502,7 +1774,7 @@ mod tests {
         };
         held.instructions[1].program_id_index = 200;
         assert!(matches!(
-            RingFrame::of(&direct(&wrapper_program)).err(),
+            RingFrame::from_source(&direct(&wrapper_program)).err(),
             Some(RingCosignerError::CoSign(CoSignError::MessageScope))
         ));
     }
@@ -1516,5 +1788,109 @@ mod tests {
             data: vec![9],
         };
         refuses_scope(&[unrelated]);
+    }
+
+    #[test]
+    fn destination_lists_screen_only_withdrawal_recipients_for_sol_and_spl() {
+        use std::collections::HashSet;
+
+        use crate::{
+            cosign::CoSignRefusal,
+            cosigner::{ApprovalDecision, List, ListDecision, ListEntry, Lists, Subject},
+        };
+
+        let sol_pool = Address::new_from_array([0x10; 32]);
+        let sol_dest = Address::new_from_array([0x11; 32]);
+        let spl_interface = Address::new_from_array([0x20; 32]);
+        let spl_mint = Address::new_from_array([0x21; 32]);
+        let spl_vault = Address::new_from_array([0x22; 32]);
+        let spl_dest = Address::new_from_array([0x23; 32]);
+        let token_program = Address::new_from_array([0x24; 32]);
+        let infra = [sol_pool, spl_interface, spl_mint, spl_vault, token_program];
+
+        let accounts = vec![
+            sol_pool,
+            sol_dest,
+            spl_interface,
+            spl_mint,
+            spl_vault,
+            spl_dest,
+            token_program,
+        ];
+        let transfers = [
+            InterfaceTransfer::SolWithdrawal { amount: 50 },
+            InterfaceTransfer::SplWithdrawal {
+                amount: 75,
+                spl_interface_bump: 255,
+            },
+        ];
+        let layout = TransferLayout {
+            settlement: 0..accounts.len(),
+            ..TransferLayout::default()
+        };
+        let frame = RingFrame {
+            tag: tag::TRANSFER,
+            data: &[],
+            accounts,
+            approvers: Vec::new(),
+            funded_outside: false,
+        };
+        let settled = frame.settlements(&layout, &transfers).expect("settlements");
+        assert_eq!(settled.withdrawals, [sol_dest, spl_dest]);
+        for account in &infra {
+            assert!(!settled.withdrawals.contains(account));
+        }
+
+        let parties = Parties {
+            destinations: settled.withdrawals,
+            ..Parties::default()
+        };
+        let decide = |entries: &[(List, Address)]| {
+            let lists = Lists {
+                entries: entries
+                    .iter()
+                    .map(|(list, address)| ListEntry {
+                        list: *list,
+                        subject: Subject::destination(*address),
+                    })
+                    .collect(),
+                allowing: entries
+                    .iter()
+                    .filter(|(list, _)| *list == List::Allow)
+                    .map(|_| zolana_ring_client::rpc::CoSignSubjectKind::Destination)
+                    .collect::<HashSet<_>>(),
+            };
+            ListDecision {
+                parties: &parties,
+                lists: &lists,
+            }
+            .evaluate()
+        };
+
+        assert_eq!(
+            decide(&[(List::Allow, sol_dest), (List::Allow, spl_dest)]),
+            ApprovalDecision::Allowed
+        );
+        assert_eq!(
+            decide(&[(List::Allow, sol_dest)]),
+            ApprovalDecision::Refused(CoSignRefusal::NotAllowed)
+        );
+        assert_eq!(
+            decide(&[(List::Allow, spl_dest)]),
+            ApprovalDecision::Refused(CoSignRefusal::NotAllowed)
+        );
+        assert_eq!(
+            decide(&[(List::Block, sol_dest)]),
+            ApprovalDecision::Refused(CoSignRefusal::Blocked)
+        );
+        assert_eq!(
+            decide(&[(List::Block, spl_dest)]),
+            ApprovalDecision::Refused(CoSignRefusal::Blocked)
+        );
+        let blocked_infra: Vec<_> = infra
+            .iter()
+            .map(|account| (List::Block, *account))
+            .collect();
+        assert_eq!(decide(&blocked_infra), ApprovalDecision::Allowed);
     }
 }

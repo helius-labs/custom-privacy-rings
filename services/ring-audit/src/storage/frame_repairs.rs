@@ -21,11 +21,11 @@ pub(crate) struct RepairAttempt {
 
 /// Mutated only under the backfill lock.
 #[derive(Debug, Default)]
-pub(crate) struct RepairBook {
+pub(crate) struct RepairQueueStore {
     attempts: BTreeMap<CreatedIn, RepairAttempt>,
 }
 
-impl RepairBook {
+impl RepairQueueStore {
     pub(crate) fn failed(&mut self, frame: CreatedIn, now: u64) -> RepairAttempt {
         let attempt = self.attempts.entry(frame).or_default();
         attempt.attempts = attempt.attempts.saturating_add(1);
@@ -39,7 +39,7 @@ impl RepairBook {
     }
 }
 
-impl FromIterator<(CreatedIn, RepairAttempt)> for RepairBook {
+impl FromIterator<(CreatedIn, RepairAttempt)> for RepairQueueStore {
     fn from_iter<I: IntoIterator<Item = (CreatedIn, RepairAttempt)>>(iter: I) -> Self {
         Self {
             attempts: iter.into_iter().collect(),

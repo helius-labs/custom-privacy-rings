@@ -17,7 +17,7 @@ use crate::{
     MergeArgs,
 };
 
-pub fn run(ctx: &Context, args: MergeArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: MergeArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     let sender = ShieldedKeypair::from_keypair(&ctx.sender()?)?;
     let mint = args.mint.map_or(SOL_MINT, |mint| mint.0);
@@ -125,7 +125,7 @@ mod tests {
 
     const RING: Address = Address::new_from_array([9; 32]);
 
-    fn note(owner: &ShieldedKeypair, tree_id: u16, amount: u64, leaf_index: u64) -> WalletUtxo {
+    fn utxo(owner: &ShieldedKeypair, tree_id: u16, amount: u64, leaf_index: u64) -> WalletUtxo {
         WalletUtxo {
             utxo: Utxo {
                 owner: owner.signing_pubkey(),
@@ -151,21 +151,21 @@ mod tests {
     }
 
     #[test]
-    fn selection_uses_one_tree_and_the_smallest_clean_notes() {
+    fn selection_uses_one_tree_and_the_smallest_clean_utxos() {
         let owner = ShieldedKeypair::new_ed25519().expect("owner");
         let mut spendable = SpendableDecryptionResult::default();
         spendable.utxos_with_data.extend([
-            note(&owner, 1, 30, 1),
+            utxo(&owner, 1, 30, 1),
             {
-                let mut deposited = note(&owner, 1, 10, 2);
+                let mut deposited = utxo(&owner, 1, 10, 2);
                 deposited.ring_data_hash = Some([0; 32]);
                 deposited.utxo.data = Data::new(vec![DataRecord::RingData(Vec::new())]);
                 deposited
             },
-            note(&owner, 1, 20, 3),
-            note(&owner, 2, 1, 4),
+            utxo(&owner, 1, 20, 3),
+            utxo(&owner, 2, 1, 4),
         ]);
-        let mut dirty = note(&owner, 1, 2, 5);
+        let mut dirty = utxo(&owner, 1, 2, 5);
         dirty.ring_data_hash = Some([1; 32]);
         spendable.utxos_with_data.push(dirty);
 
@@ -181,13 +181,13 @@ mod tests {
     }
 
     #[test]
-    fn one_note_is_not_a_merge() {
+    fn one_utxo_is_not_a_merge() {
         let owner = ShieldedKeypair::new_ed25519().expect("owner");
         let spendable = SpendableDecryptionResult {
-            utxos_with_data: vec![note(&owner, 0, 10, 1)],
+            utxos_with_data: vec![utxo(&owner, 0, 10, 1)],
             ..Default::default()
         };
-        let refused = select(&spendable, RING, SOL_MINT, 54).expect_err("one note");
+        let refused = select(&spendable, RING, SOL_MINT, 54).expect_err("one utxo");
         assert!(
             refused
                 .to_string()
@@ -195,7 +195,7 @@ mod tests {
             "{refused}"
         );
         let empty = SpendableDecryptionResult::default();
-        let refused = select(&empty, RING, SOL_MINT, 2).expect_err("no note");
+        let refused = select(&empty, RING, SOL_MINT, 2).expect_err("no utxo");
         assert!(refused
             .to_string()
             .starts_with("found only 0 mergeable notes"));

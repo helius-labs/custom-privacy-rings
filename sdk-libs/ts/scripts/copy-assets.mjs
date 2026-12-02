@@ -1,7 +1,6 @@
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile } from "node:fs/promises";
 
-const licenseSource = new URL("../../../LICENSE", import.meta.url);
-const distDirectory = new URL("../dist/", import.meta.url);
-
-await mkdir(distDirectory, { recursive: true });
-await copyFile(licenseSource, new URL("LICENSE", distDirectory));
+await copyFile(
+  new URL("../../../LICENSE", import.meta.url),
+  new URL("../dist/LICENSE", import.meta.url),
+);

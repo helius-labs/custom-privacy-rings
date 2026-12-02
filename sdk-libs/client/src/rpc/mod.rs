@@ -16,6 +16,7 @@ use spr_interface::{state::RingConfig, RING_AUTH_PDA_SEED, SHIELDED_POOL_PROGRAM
 use spr_keypair::{KeypairError, X25519Keypair, X25519Pubkey};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use zolana_ring_policy::Member;
 use zolana_secret_file::{create_new, read_private, Access, SecretFileError, Visibility};
 
 mod authority_transfer;
@@ -23,6 +24,7 @@ mod co_sign;
 mod delegate_read;
 mod enrollment;
 mod list_salt_read;
+
 mod merge_settings;
 mod policy_authority;
 mod reader_grant;
@@ -69,8 +71,6 @@ pub const SUBMIT_RELAY: &str = "submitRelay";
 pub const GET_RELAY_STATUS: &str = "getRelayStatus";
 pub const SUBMIT_RECORD_UPDATE: &str = "submitRecordUpdate";
 pub const SUBMIT_ENROLLMENT: &str = "submitEnrollment";
-pub const PREPARE_VAULT_ENROLLMENT: &str = "prepareVaultEnrollment";
-pub const SUBMIT_VAULT_ENROLLMENT: &str = "submitVaultEnrollment";
 pub const GET_RECORD_UPDATE_STATUS: &str = "getRecordUpdateStatus";
 pub const SET_MERGE_SETTINGS: &str = "setMergeSettings";
 pub const SET_READER_GRANT: &str = "setReaderGrant";
@@ -81,7 +81,7 @@ pub const CREATE_RECORDS_REGISTRY: &str = "createRecordsRegistry";
 pub const REGISTER_ENROLLMENT_RING: &str = "registerEnrollmentRing";
 /// The most UTXO hashes one `getAuditedUtxos` request names.
 pub const AUDITED_UTXOS_LIMIT: usize = 100;
-pub const AUDIT_CURSOR_LIMIT: usize = 256;
+const AUDIT_CURSOR_LIMIT: usize = 256;
 pub const AUDIT_PAGE_LIMIT: u64 = 100;
 pub const PENDING_LIST_APPROVALS_PAGE_LIMIT: usize = 100;
 const ATTESTATION_DOMAIN: &[u8] = b"zolana/ring-auditor-key";
@@ -798,6 +798,12 @@ impl TryFrom<&DecryptedKnownUtxo> for KnownUtxo {
     type Error = AuditError;
 
     fn try_from(utxo: &DecryptedKnownUtxo) -> Result<Self, AuditError> {
+        let mint = utxo.mint.map(|mint| mint.0);
+        if let Some(mint_addr) = mint {
+            if *Member::asset(&mint_addr)?.as_bytes() != utxo.asset.0 {
+                return Err(AuditError::DisclosureField);
+            }
+        }
         let owner = match &utxo.nullifier_pk {
             Some(nullifier_pk) => UtxoOwner::Keyed {
                 nullifier_pk: nullifier_pk.0,
@@ -808,7 +814,7 @@ impl TryFrom<&DecryptedKnownUtxo> for KnownUtxo {
             owner_key: utxo.owner_key.0.to_bytes(),
             owner,
             asset: utxo.asset.0,
-            mint: utxo.mint.map(|mint| mint.0),
+            mint,
             amount: utxo.amount,
             blinding: utxo.blinding.0,
             data_hash: utxo.data_hash.as_ref().map(|hash| hash.0),
@@ -1061,7 +1067,7 @@ impl ReadRequest {
         Ok(self)
     }
 
-    pub fn with_wallet(mut self, wallet: Address) -> Self {
+    pub(crate) fn with_wallet(mut self, wallet: Address) -> Self {
         self.attestation.wallet = Some(wallet);
         self
     }
@@ -1094,11 +1100,6 @@ impl AuditedUtxosRequest {
             signed: self.signed.at(timestamp),
             ..self
         }
-    }
-
-    pub fn with_wallet(mut self, wallet: Address) -> Self {
-        self.signed.attestation.wallet = Some(wallet);
-        self
     }
 
     pub fn sign<S: ReadSigner + ?Sized>(
@@ -1185,17 +1186,28 @@ impl From<AuditorPubkey> for Base64String {
     }
 }
 
+#[derive(Debug, Error)]
+pub enum AuditorPubkeyError {
+    #[error("auditor public key length is invalid")]
+    InvalidLength,
+    #[error("auditor public key is invalid")]
+    InvalidKey,
+}
+
 impl TryFrom<Base64String> for AuditorPubkey {
-    type Error = &'static str;
+    type Error = AuditorPubkeyError;
 
     fn try_from(encoded: Base64String) -> Result<Self, Self::Error> {
-        let bytes = encoded
+        let bytes: [u8; 33] = encoded
             .0
             .try_into()
-            .map_err(|_| "auditor public key length is invalid")?;
+            .map_err(|_| AuditorPubkeyError::InvalidLength)?;
+        if !custom_ring_interface::is_auditor_key(&bytes) {
+            return Err(AuditorPubkeyError::InvalidKey);
+        }
         X25519Pubkey::from_bytes(bytes)
             .map(Self)
-            .map_err(|_| "auditor public key is invalid")
+            .map_err(|_| AuditorPubkeyError::InvalidKey)
     }
 }
 
@@ -1218,7 +1230,7 @@ pub fn unix_now() -> Result<u64, RequestBuildError> {
         .map_err(|_| RequestBuildError::Clock)
 }
 
-const PUBKEY_FILE_MAX_BYTES: u64 = 128;
+const PUBKEY_FILE_MAX_BYTES: u64 = 1024;
 
 /// Clamping keeps every scalar off the identity, the unset all-zero secret is the only refusal.
 pub fn auditor_keypair(secret: &[u8; 32]) -> Result<X25519Keypair, KeyFileError> {
@@ -1238,6 +1250,7 @@ pub fn read_auditor_pubkey(path: &Path) -> Result<X25519Pubkey, KeyFileError> {
     let bytes = hex::decode(text.trim())
         .ok()
         .and_then(|bytes| <[u8; 33]>::try_from(bytes).ok())
+        .filter(custom_ring_interface::is_auditor_key)
         .ok_or(KeyFileError::PubkeyEncoding)?;
     Ok(X25519Pubkey::from_bytes(bytes)?)
 }
@@ -1250,6 +1263,34 @@ fn base64(bytes: &[u8]) -> String {
 /// Empty for a ring-wide read, its attestation keeps the bytes the TypeScript twin signs.
 fn wallet_line(wallet: Option<Address>) -> String {
     wallet.map_or_else(String::new, |wallet| format!("\nwallet: {wallet}"))
+}
+
+macro_rules! wipe_blinding {
+    ($($note:ty),+ $(,)?) => {$(
+        impl Drop for $note {
+            fn drop(&mut self) {
+                zeroize::Zeroize::zeroize(&mut self.blinding.0);
+            }
+        }
+
+        impl zeroize::ZeroizeOnDrop for $note {}
+    )+};
+}
+
+wipe_blinding!(
+    MintInputOpening,
+    DecryptedUtxo,
+    DecryptedKnownUtxo,
+    WalletNote
+);
+
+fn same_secret(left: &Option<Hash>, right: &Option<Hash>) -> bool {
+    use subtle::ConstantTimeEq;
+    match (left, right) {
+        (Some(left), Some(right)) => left.0.ct_eq(&right.0).into(),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

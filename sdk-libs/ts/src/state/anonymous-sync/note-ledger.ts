@@ -1,5 +1,5 @@
 import { getBase58Encoder, type ReadonlyUint8Array } from "@solana/kit";
-import { bytesKey, equalBytes, treeAddress, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
+import { bytesKey, treeAddress } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey, ShieldedAddress } from "@heliuslabs/spr/keypair";
 import type {
@@ -11,9 +11,10 @@ import type {
   WalletUtxo,
 } from "@heliuslabs/spr/transaction";
 import { answered, unseen } from "../batch.js";
-import { zeroKeyNullifier } from "../exposed-notes.js";
+import { isZeroNullifierPk, zeroKeyNullifier } from "../exposed-notes.js";
 import { registeredMint } from "../../operations/workflow/recover.js";
 import { openRingMerges } from "../ring-sync.js";
+import { walkNullifierFrontier } from "../shared-nullifier-frontier.js";
 import type {
   AnonymousRingUtxo,
   SenderClaim,
@@ -24,7 +25,7 @@ import type {
 import type { BodyRead } from "./body-read.js";
 
 /** A note whose rebuilt hash matched, before its nullifier. */
-interface Found {
+interface DecryptedOutput {
   readonly utxo: Utxo;
   readonly dataHash?: Bytes32;
   readonly ringDataHash?: Bytes32;
@@ -47,6 +48,7 @@ interface Decrypted {
   readonly order: Publication;
 }
 
+/** @internal */
 export interface MergeReads {
   readonly keys: ShieldedKeys;
   readonly owner: ShieldedAddress;
@@ -58,38 +60,39 @@ export interface MergeReads {
   readonly context: RequestContext | undefined;
 }
 
+/** @internal */
 export async function noteBackedSpends(
   input: Pick<MergeReads, "ledger" | "backs">,
   rows: readonly IndexedShieldedTransaction[],
 ): Promise<void> {
   const spends = [];
-  for (const row of input.ledger.ownSpends(rows)) if (await input.backs(row)) spends.push(row);
-  input.ledger.noteSpends(spends);
+  for (const row of filterOwnSpends(input.ledger, rows))
+    if (await input.backs(row)) spends.push(row);
+  recordSpends(input.ledger, spends);
 }
 
-/** The merges spending the found and held ring notes, round after round. */
-export async function openMerges(
+/** @internal The merges spending the found and held ring notes, round after round. */
+export function openMerges(
   input: MergeReads,
   spendsOf: (frontier: readonly Bytes32[]) => Promise<readonly IndexedShieldedTransaction[]>,
   heldRing: readonly Bytes32[],
 ): Promise<void> {
-  const queried = new Set<string>();
-  let seed = heldRing;
-  for (;;) {
-    await input.ledger.assignNullifiers(input.context);
-    const frontier = [...input.ledger.takeNullifiers(), ...seed].filter((nullifier) =>
-      unseen(queried, bytesKey(nullifier)),
-    );
-    seed = [];
-    if (frontier.length === 0) return;
-    const spends = await spendsOf(frontier);
-    await keepRingMerges(input, spends);
-    await input.ledger.assignNullifiers(input.context);
-    await noteBackedSpends(input, spends);
-  }
+  return walkNullifierFrontier({
+    initialNullifiers: heldRing,
+    nextNullifiers: async () => {
+      await input.ledger.assignNullifiers(input.context);
+      return input.ledger.takeNullifiers();
+    },
+    fetchSpends: spendsOf,
+    processSpends: async (spends) => {
+      await keepRingMerges(input, spends);
+      await input.ledger.assignNullifiers(input.context);
+      await noteBackedSpends(input, spends);
+    },
+  });
 }
 
-/** Keeps each merge output of `rows` the owner's keys open and no held or found note holds. */
+/** @internal Keeps each merge output of `rows` the owner's keys open and no held or found note holds. */
 export async function keepRingMerges(
   input: MergeReads,
   rows: readonly IndexedShieldedTransaction[],
@@ -110,7 +113,7 @@ export async function keepRingMerges(
       if (utxo === undefined || input.held.has(key) || ledger.isFound(hash)) continue;
       if (!(await input.backs(merge))) break;
       const pending = registeredMint(input.assets, utxo.utxo.asset) === undefined;
-      if (pending) ledger.unknownMint(utxo.utxo.asset);
+      if (pending) addUnknownMint(ledger, utxo.utxo.asset);
       ledger.keep(
         {
           utxo: utxo.utxo,
@@ -126,12 +129,22 @@ export async function keepRingMerges(
   }
 }
 
+let addUnknownMint!: (ledger: NoteLedger, mint: Address) => void;
+let filterOwnSpends!: (
+  ledger: NoteLedger,
+  transactions: readonly IndexedShieldedTransaction[],
+) => readonly IndexedShieldedTransaction[];
+let recordSpends!: (
+  ledger: NoteLedger,
+  transactions: readonly IndexedShieldedTransaction[],
+) => void;
+
 /** @internal The notes one sync or recovery keeps, each once, under the stream that found it. */
 export class NoteLedger {
   readonly #keys: ShieldedKeys;
   /** Only a spend of these or of a found note leaves the ledger, a ring's other spends are not the wallet's. */
   readonly #held: readonly WalletUtxo[];
-  #found: Found[] = [];
+  #found: DecryptedOutput[] = [];
   readonly #decrypted: Decrypted[] = [];
   readonly #pending: Decrypted[] = [];
   /** Output hash keys of every kept note, one lookup per candidate. */
@@ -157,19 +170,24 @@ export class NoteLedger {
     }
   }
 
+  static {
+    addUnknownMint = (ledger, mint) => ledger.#unknownMint(mint);
+    filterOwnSpends = (ledger, transactions) => ledger.#ownSpends(transactions);
+    recordSpends = (ledger, transactions) => ledger.#noteSpends(transactions);
+  }
+
   /** A claim stays with its note, a note found twice adds none. */
-  absorb(viewingPublicKey: X25519PublicKey, read: BodyRead): void {
+  applyRead(viewingPublicKey: X25519PublicKey, read: BodyRead): void {
     for (const { utxo, nullifierPublicKey, body, claim, pending } of read.notes) {
-      const { position } = body;
-      const slot = body.tx.outputSlots[position];
-      if (slot === undefined || this.isFound(slot.outputContext.hash)) continue;
+      const { slot, slotIndex } = body;
+      if (this.isFound(slot.outputContext.hash)) continue;
       this.keep(
         {
           utxo,
           nullifierPublicKey,
           pending,
           outputContext: walletContext(slot),
-          order: publication(body.tx, position),
+          order: publication(body.tx, slotIndex),
         },
         viewingPublicKey,
         body.found,
@@ -181,14 +199,14 @@ export class NoteLedger {
     for (const payment of read.sent)
       if (unseen(this.#sentKeys, `${payment.txSignature}:${bytesKey(payment.utxoHash)}`))
         this.#sent.push(payment);
-    for (const mint of read.unknownMints) this.unknownMint(mint);
+    for (const mint of read.unknownMints) this.#unknownMint(mint);
   }
 
   get observedSlot(): bigint {
     return this.#observedSlot;
   }
 
-  keep(note: Found, viewingPublicKey: X25519PublicKey, stream: AnonymousStream): void {
+  keep(note: DecryptedOutput, viewingPublicKey: X25519PublicKey, stream: AnonymousStream): void {
     this.#observedSlot = maxSlot(this.#observedSlot, note.order.slot);
     this.#known.add(bytesKey(note.outputContext.hash));
     this.#found.push(note);
@@ -202,7 +220,7 @@ export class NoteLedger {
     );
   }
 
-  unknownMint(mint: Address): void {
+  #unknownMint(mint: Address): void {
     this.#unknownMints.add(mint);
   }
 
@@ -210,7 +228,7 @@ export class NoteLedger {
     return this.#known.has(bytesKey(hash));
   }
 
-  ownSpends(
+  #ownSpends(
     transactions: readonly IndexedShieldedTransaction[],
   ): readonly IndexedShieldedTransaction[] {
     return transactions.filter((tx) =>
@@ -218,7 +236,7 @@ export class NoteLedger {
     );
   }
 
-  noteSpends(transactions: readonly IndexedShieldedTransaction[]): void {
+  #noteSpends(transactions: readonly IndexedShieldedTransaction[]): void {
     for (const tx of transactions)
       for (const nullifier of tx.nullifiers)
         if (this.#ownedNullifiers.has(bytesKey(nullifier)))
@@ -229,7 +247,7 @@ export class NoteLedger {
   async assignNullifiers(context: RequestContext | undefined): Promise<void> {
     const found = this.#found;
     this.#found = [];
-    const registered = found.filter((note) => !hasZeroNullifierKey(note));
+    const registered = found.filter((note) => !isZeroNullifierPk(note.nullifierPublicKey));
     const derived =
       registered.length === 0
         ? []
@@ -291,10 +309,6 @@ export class NoteLedger {
   }
 }
 const base58 = getBase58Encoder();
-
-function hasZeroNullifierKey(note: Found): boolean {
-  return equalBytes(note.nullifierPublicKey, ZERO_NULLIFIER_PK);
-}
 
 function walletContext(slot: OutputSlot): WalletUtxo["outputContext"] {
   return Object.freeze({

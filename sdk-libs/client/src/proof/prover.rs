@@ -83,35 +83,10 @@ impl<T: Serialize + Sync> ProveRequest for RingRequest<'_, T> {
     }
 }
 
-/// Sized before it is written, a reallocation would leave the secrets in freed memory.
 pub fn secret_json_body<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<Zeroizing<String>, ClientError> {
-    let encoding = |error: serde_json::Error| ClientError::Prover(error.to_string());
-    let mut length = ByteCount::default();
-    serde_json::to_writer(&mut length, value).map_err(encoding)?;
-    let mut body = Zeroizing::new(Vec::with_capacity(length.0));
-    serde_json::to_writer(&mut *body, value).map_err(encoding)?;
-    String::from_utf8(core::mem::take(&mut *body))
-        .map(Zeroizing::new)
-        .map_err(|error| {
-            drop(Zeroizing::new(error.into_bytes()));
-            ClientError::Prover("the request body is not UTF-8".to_string())
-        })
-}
-
-#[derive(Default)]
-struct ByteCount(usize);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    crate::secret_json::encode(value).map_err(|err| ClientError::Prover(err.to_string()))
 }
 
 fn ring_key(circuit: RingCircuit) -> Result<RingKey, RingError> {

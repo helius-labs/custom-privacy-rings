@@ -7,7 +7,7 @@ use crate::{
     clock::Clock,
     database::Store,
     error::ServiceError,
-    replay_nonces::NonceBook,
+    replay_nonces::NonceStore,
 };
 
 /// Every replica that shares the store refuses a nonce one of them accepted.
@@ -52,10 +52,10 @@ impl ReplayGuard {
     pub async fn accept(&self, authorized: AuthorizedNonce) -> Result<(), ServiceError> {
         let check = authorized.into_check(self.clock.now()?);
         check.fresh()?;
-        let book = NonceBook {
+        let nonces = NonceStore {
             conn: self.store.connection(),
         };
-        if book.spend(&check, &self.last_pruned).await? {
+        if nonces.spend(&check, &self.last_pruned).await? {
             Ok(())
         } else {
             Err(Unauthorized::Replay.into())

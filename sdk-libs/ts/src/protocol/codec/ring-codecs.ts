@@ -1,6 +1,13 @@
-import { Reader, encodeBase58, ZERO_32, equalBytes } from "@heliuslabs/spr/internal";
+import {
+  Reader,
+  SYSTEM_PROGRAM,
+  encodeBase58,
+  ZERO_32,
+  equalBytes,
+} from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, Bytes33 } from "@heliuslabs/spr/interface";
 import { X25519PublicKey } from "@heliuslabs/spr/keypair";
+import { checkedViewingKey } from "../../crypto/keys/x25519.js";
 import { QUAD_CAPACITY, ROOT_HISTORY } from "../membership/member-registry.js";
 
 import { RingError } from "../error.js";
@@ -122,8 +129,6 @@ export interface RingPolicy {
   readonly rules: EncodedRuleTable;
   readonly generation: number;
   readonly generationSlot: bigint;
-  /** `listTagOf` the ring salt, zero commits none. */
-  readonly ringListTag: Bytes32;
 }
 
 /** The instructions that bind roots, Rust `RootRead::transfer` and `merge`. */
@@ -138,7 +143,7 @@ export const RING_CO_SIGNER_SIZE = 35;
 /** Rust `CoSignerCounts::CLASSES`. */
 const RING_COSIGN_CLASSES = [RING_COSIGN_TRANSFERS, RING_COSIGN_DEPOSITS, RING_COSIGN_WITHDRAWALS];
 export const RING_POLICY_DISCRIMINATOR = 15;
-export const RING_POLICY_SIZE = 1189;
+export const RING_POLICY_SIZE = 1157;
 export const STORAGE_REGISTRY_DISCRIMINATOR = 1;
 export const STORAGE_REGISTRY_SIZE = 1657;
 
@@ -295,7 +300,7 @@ function accountReader(
 /** A key the program would refuse to encrypt to reads as an invalid ring account. */
 function auditorKey(bytes: Bytes33): X25519PublicKey {
   try {
-    return X25519PublicKey.fromBytes(bytes);
+    return checkedViewingKey(bytes);
   } catch (cause) {
     throw new RingError("RING_POLICY_INVALID", {
       details: { field: "auditorPubkey" },
@@ -324,14 +329,12 @@ function readPolicyFields(reader: Reader, code: AccountInvalidCode) {
   const rules = readEncodedRuleTable(reader, code);
   const generation = reader.u32("generation");
   const generationSlot = reader.u64("generationSlot");
-  const ringListTag = reader.bytes(32, "ringListTag") as Bytes32;
   return {
     policyHash,
     sources: Object.freeze(sources),
     rules,
     generation,
     generationSlot,
-    ringListTag,
   };
 }
 
@@ -367,7 +370,5 @@ function countedRows(
 }
 
 export function isZeroAddress(address: Address): boolean {
-  return address === ZERO_ADDRESS;
+  return address === SYSTEM_PROGRAM;
 }
-
-const ZERO_ADDRESS = encodeBase58(ZERO_32);

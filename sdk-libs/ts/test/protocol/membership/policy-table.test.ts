@@ -85,6 +85,7 @@ describe("ring-policy-rules.json", () => {
       })),
       {
         sender: lists(vector.sender),
+        hasDelegate: true,
         ringInputs: (
           vector.ring_inputs as readonly { owner: string; asset: string; amount: number }[]
         ).map((input) => ({
@@ -130,8 +131,8 @@ describe("sender, payment and input asset evaluation", () => {
         },
       ],
     });
-  const payment = (ownerLists: RecordLists, assetLists: RecordLists) => ({
-    ring: true,
+  const payment = (ownerLists: RecordLists, assetLists: RecordLists, ring = true) => ({
+    ring,
     owner: member(1),
     asset: member(2),
     amount: 5n,
@@ -139,10 +140,11 @@ describe("sender, payment and input asset evaluation", () => {
     assetLists,
     mintPolicy: EMPTY_MINT_POLICY,
   });
-  const noSenders = (subject: "outputOwner" | "asset", lists: RecordLists) =>
+  const noSenders = (subject: "outputOwner" | "asset", lists: RecordLists, hasDelegate = true) =>
     evaluatePayments(table(subject), sources, {
       ringInputs: [],
       outputs: [payment(lists, lists)],
+      hasDelegate,
     });
 
   it("refuses a blocked recipient and asset with no sender row", () => {
@@ -159,12 +161,16 @@ describe("sender, payment and input asset evaluation", () => {
     expect(evaluateSenders(table("sender"), sources, [off])).toBeUndefined();
     expect(evaluateSenders(table("sender"), sources, [])).toBeUndefined();
     expect(
-      evaluatePayments(table("sender"), sources, { ringInputs: [], outputs: [payment(on, on)] }),
+      evaluatePayments(table("sender"), sources, {
+        ringInputs: [],
+        outputs: [payment(on, on)],
+        hasDelegate: true,
+      }),
     ).toBeUndefined();
   });
 
   it("refuses a delisted input asset under an unconditional asset rule alone", () => {
-    const inputs = [{ input: 1, lists: on }];
+    const inputs = { hasDelegate: true, inputs: [{ input: 1, ring: true, lists: on }] };
     expect(evaluateInputAssets(table("asset"), sources, inputs)?.subject).toEqual({
       kind: "inputAsset",
       input: 1,
@@ -174,6 +180,56 @@ describe("sender, payment and input asset evaluation", () => {
       rules: [{ ...table("asset").rules[0]!, guard: { kind: "aboveAmount" as const, amount: 9n } }],
     };
     expect(evaluateInputAssets(guarded, sources, inputs)).toBeUndefined();
+  });
+
+  it("allows delisted asset exit and ring input without delegate while refusing ring output and entry", () => {
+    const assetTable = table("asset");
+    // 1. Delisted exit/withdrawal payment passes when hasDelegate is false.
+    expect(
+      evaluatePayments(assetTable, sources, {
+        ringInputs: [],
+        outputs: [payment(off, on, false)],
+        hasDelegate: false,
+      }),
+    ).toBeUndefined();
+    // Same delisted exit is refused when hasDelegate is true.
+    expect(
+      evaluatePayments(assetTable, sources, {
+        ringInputs: [],
+        outputs: [payment(off, on, false)],
+        hasDelegate: true,
+      })?.subject,
+    ).toEqual({ kind: "asset", output: 0 });
+    // 2. Delisted ring output is still refused when hasDelegate is false.
+    expect(
+      evaluatePayments(assetTable, sources, {
+        ringInputs: [],
+        outputs: [payment(off, on, true)],
+        hasDelegate: false,
+      })?.subject,
+    ).toEqual({ kind: "asset", output: 0 });
+    // 3. Delisted ring input passes when hasDelegate is false.
+    expect(
+      evaluateInputAssets(assetTable, sources, {
+        hasDelegate: false,
+        inputs: [{ input: 0, ring: true, lists: on }],
+      }),
+    ).toBeUndefined();
+    // 4. Delisted default-ring entry input is still refused when hasDelegate is false.
+    expect(
+      evaluateInputAssets(assetTable, sources, {
+        hasDelegate: false,
+        inputs: [{ input: 0, ring: false, lists: on }],
+      })?.subject,
+    ).toEqual({ kind: "inputAsset", input: 0 });
+    // Owner rules still apply on non-ring payments when hasDelegate is false.
+    expect(
+      evaluatePayments(table("outputOwner"), sources, {
+        ringInputs: [],
+        outputs: [payment(on, on, false)],
+        hasDelegate: false,
+      })?.subject,
+    ).toEqual({ kind: "owner", output: 0 });
   });
 });
 
@@ -254,6 +310,7 @@ describe("a vouched screen", () => {
     const paid = (ownerLists: RecordLists) =>
       evaluatePayments(owners, sources, {
         ringInputs: [],
+        hasDelegate: true,
         outputs: [
           {
             ring: true,

@@ -80,7 +80,7 @@ impl Landing<'_> {
 }
 
 impl Context {
-    pub fn submit<'a>(
+    pub(crate) fn submit<'a>(
         &self,
         operation: impl Into<RingOperation<'a>>,
         payer: &(dyn Signer + Sync),
@@ -154,7 +154,7 @@ impl MemberSigners<'_> {
 }
 
 impl<'a> Operators<'a> {
-    pub(crate) fn solo(payer: &'a dyn OperatorSigner) -> Self {
+    pub(crate) fn payer_only(payer: &'a dyn OperatorSigner) -> Self {
         Self {
             payer,
             signers: &[],

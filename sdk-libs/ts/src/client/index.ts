@@ -14,7 +14,6 @@ export {
 } from "../rpc/ring-capabilities.js";
 export { ringInputOpening, ringOutputOpening } from "../rpc/prover/assembly.js";
 export { customRingProof } from "../rpc/prover/proof.js";
-export { CUSTOM_RING_PROOF_LENGTH } from "../protocol/codec/ring-codecs.js";
 export {
   RING_KEYS,
   RING_PROVING_KEY_SHA256S,
@@ -23,7 +22,6 @@ export {
 } from "../protocol/proof/proving-keys.js";
 export type { RingKeyCircuit } from "../protocol/proof/proving-keys.js";
 export type { TransferKeyCircuit } from "../protocol/proof/transfer-shapes.js";
-export { RING_RULE_SLOTS, RING_SOURCE_SLOTS } from "../protocol/codec/ring-codecs.js";
 export type {
   ApplyEnrollmentsProofRequest,
   ApplyRecordsProofRequest,
@@ -43,6 +41,7 @@ export type {
   RingProofRequest,
   RingSlotOpening,
   TrackingPoolProofInput,
+  TrackingProofInputs,
   TrackingWriteProofInput,
   TransferProofInputs,
   VoucherProofInput,
@@ -69,3 +68,32 @@ export type {
   StorageRecordPoolRequest,
   StorageRoot,
 } from "../rpc/ports.js";
+export type {
+  ApplyProofInputs,
+  IndexedOpening,
+  MemberRecord,
+  OrderedRecord,
+  PoolSubject,
+  QuadPath,
+  RecordOpening,
+  RecordPool,
+  RecordWrite,
+  RecordWriteProofInput,
+} from "../protocol/membership/member-registry.js";
+export type { AssetLimits, MintPolicy } from "../protocol/membership/mint-policy.js";
+export type { AuditLayout, RecordForm } from "../protocol/codec/ring-disclosure-layout.js";
+export type {
+  ServedTrackingPool,
+  ServedTrackingRecord,
+  TrackingEntry,
+  TrackingFields,
+  TrackingOpening,
+  TrackingRecord,
+} from "../protocol/membership/tracking.js";
+export type {
+  ServedTrackingOpening,
+  TrackingOpenings,
+  TrackingOpeningsRequest,
+  TrackingRecordPoolRequest,
+  TrackingSeal,
+} from "../protocol/indexer/tracking-codec.js";

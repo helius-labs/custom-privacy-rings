@@ -11,7 +11,7 @@ import {
   exactRequestRecord,
   requestBytes,
 } from "./wire.js";
-import { AttestationRequest } from "./signed-request.js";
+import { requestStamp } from "./signed-request.js";
 import { signMessage } from "../../protocol/ring-rpc/read-signer.js";
 
 const AUDITOR_KEY_DOMAIN = "zolana/ring-auditor-key";
@@ -65,26 +65,37 @@ export interface SignedAuditorKeyRequest {
   readonly signature: Bytes64;
 }
 
+const RING_AUDITOR_KEY_REQUEST_TOKEN = Symbol("RingAuditorKeyRequest");
+
 /** Mirrors Rust `AuditorKeyRequest`. */
-export class RingAuditorKeyRequest extends AttestationRequest {
+export class RingAuditorKeyRequest {
   readonly #ringProgramId: Address;
   readonly #genesisHash: Bytes32;
+  #timestamp?: bigint;
 
-  private constructor(ringProgramId: Address, genesisHash: Bytes32) {
-    super();
+  private constructor(token: symbol, ringProgramId: Address, genesisHash: Bytes32) {
+    if (token !== RING_AUDITOR_KEY_REQUEST_TOKEN)
+      throw new TypeError("RingAuditorKeyRequest constructor is internal");
     this.#ringProgramId = ringProgramId;
     this.#genesisHash = genesisHash;
   }
 
   static forRing(ringProgramId: Address, genesisHash: Bytes32): RingAuditorKeyRequest {
     return new RingAuditorKeyRequest(
+      RING_AUDITOR_KEY_REQUEST_TOKEN,
       requestAddress(ringProgramId, "ringProgramId"),
       copyBytes(genesisHash, 32, "genesisHash") as Bytes32,
     );
   }
 
+  /** Unix seconds, rejected past RPC clock skew. */
+  at(timestamp: bigint): this {
+    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
+    return this;
+  }
+
   async sign(authority: MessagePartialSigner): Promise<SignedAuditorKeyRequest> {
-    const { timestamp, nonce } = this.stamp();
+    const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signMessage(
       authority,
       auditorKeyRequestAttestation({

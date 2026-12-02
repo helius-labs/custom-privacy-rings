@@ -30,18 +30,18 @@ func init() {
 
 func (k Key) extension() common.ExtensionCircuit {
 	switch k.Family {
-	case Transfer:
+	case familyTransfer:
 		return bind(k, transfer.NewTransferCircuit, k.transferShape(), (*TransferParams).checkPools)
-	case ApplyRecords:
+	case familyApplyRecords:
 		if k.Private {
 			return bind(k, registry.NewPrivateApplyRecordsCircuit, k.Inputs, (*PrivateApplyRecordsParams).checkSlots)
 		}
 		return bind(k, registry.NewApplyRecordsCircuit, k.Inputs, (*ApplyRecordsParams).checkWrites)
-	case ApplyEnrollments:
+	case familyApplyEnrollments:
 		return bind(k, registry.NewApplyEnrollmentsCircuit, k.Inputs, (*ApplyEnrollmentsParams).checkWrites)
-	case RegisterKey:
+	case familyRegisterKey:
 		return bind[RegisterKeyParams](k, unsized[registry.RegisterKeyCircuit], struct{}{}, nil)
-	case Merge:
+	case familyMerge:
 		return bind[MergeParams](k, unsized[circuits.MergeCircuit], struct{}{}, nil)
 	}
 	panic(fmt.Sprintf("ring: no circuit for ring family %d", k.Family))
@@ -51,7 +51,7 @@ func bind[P headed, S any, C frontend.Circuit](k Key, constructor func(S) (C, er
 	build := func() (frontend.Circuit, error) { return constructor(shape) }
 	return common.ExtensionCircuit{
 		Type:    k.Circuit,
-		KeyFile: k.KeyFile(),
+		KeyFile: k.keyFile(),
 		Circuit: func() frontend.Circuit {
 			circuit, err := build()
 			if err != nil {
@@ -70,16 +70,16 @@ func unsized[C any](struct{}) (*C, error) {
 
 // request decodes strictly on the server's encoding/json path.
 type request[P headed] struct {
-	key    Key
-	build  func() (frontend.Circuit, error)
-	check  func(*P, Key) error
-	params *P
+	key        Key
+	build      func() (frontend.Circuit, error)
+	check      func(*P, Key) error
+	assignment frontend.Circuit
 }
 
 func (r *request[P]) UnmarshalJSON(data []byte) error {
-	r.params = nil
+	r.assignment = nil
 	var params P
-	if err := Unmarshal(data, &params); err != nil {
+	if err := unmarshal(data, &params); err != nil {
 		return err
 	}
 	if got := params.head().CircuitType; got != r.key.Circuit {
@@ -90,7 +90,15 @@ func (r *request[P]) UnmarshalJSON(data []byte) error {
 			return err
 		}
 	}
-	r.params = &params
+	// Validate witness shape before the server loads a proving key.
+	assignment, err := r.build()
+	if err != nil {
+		return err
+	}
+	if err := assign(assignment, &params); err != nil {
+		return err
+	}
+	r.assignment = assignment
 	return nil
 }
 
@@ -215,10 +223,7 @@ func (e PooledOwnerEntry) validateOwnerIndices(pools policy.RecordPoolShape) err
 	if err := poolIndex("own salted subject", e.OwnSalted, pools.OwnSubjects); err != nil {
 		return err
 	}
-	if err := poolIndex("own ring subject", e.OwnRing, pools.OwnSubjects); err != nil {
-		return err
-	}
-	for _, index := range slices.Concat(e.CuratorSalted, e.CuratorRing) {
+	for _, index := range e.CuratorSalted {
 		if err := poolIndex("curator salted subject", index, pools.CuratorSubjects); err != nil {
 			return err
 		}
@@ -233,14 +238,9 @@ func poolIndex(name string, index uint32, size int) error {
 	return nil
 }
 
-// Assignment fails for a request that leaves a circuit value unset or sizes a slice off the key's shape.
 func (r *request[P]) Assignment() (frontend.Circuit, error) {
-	if r.params == nil {
+	if r.assignment == nil {
 		return nil, errors.New("missing proof request")
 	}
-	assignment, err := r.build()
-	if err != nil {
-		return nil, err
-	}
-	return assignment, assign(assignment, r.params)
+	return r.assignment, nil
 }

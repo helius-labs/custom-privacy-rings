@@ -437,3 +437,20 @@ async fn postgres_migrates_both_ways_and_serves_the_ring_queries() {
     assert_eq!(low.index, 0);
     Migrator::reset(&db).await.unwrap();
 }
+
+#[test]
+fn args_debug_redacts_db_and_rpc_credentials() {
+    use clap::Parser;
+    let args = crate::Args::parse_from([
+        "ring-indexer",
+        "--db-url",
+        "postgres://ring_indexer:dbpass123@db.example/ring_indexer",
+        "--rpc-url",
+        "https://rpc.example/?api-key=rpc-secret-999",
+        "--photon-url",
+        "https://photon.example/",
+    ]);
+    let rendered = format!("{args:?}");
+    assert!(!rendered.contains("dbpass123"), "{rendered}");
+    assert!(!rendered.contains("rpc-secret-999"), "{rendered}");
+}

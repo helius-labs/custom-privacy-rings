@@ -8,7 +8,11 @@ import {
 import type { RingPolicy } from "../../../src/protocol/codec/ring-codecs.js";
 import { fetchRingPolicy } from "../../../src/protocol/membership/config.js";
 import { initializePoseidon, SHIELDED_POOL_PROGRAM_ID } from "@heliuslabs/spr";
-import { StateDiscriminator } from "@heliuslabs/spr/interface";
+import {
+  SPL_TOKEN_2022_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  StateDiscriminator,
+} from "@heliuslabs/spr/interface";
 import type { Address, Bytes32, Instruction } from "@heliuslabs/spr/interface";
 import {
   addressBytes,
@@ -24,6 +28,7 @@ import {
   ViewingKey,
 } from "@heliuslabs/spr/keypair";
 import {
+  assetField,
   AssetRegistry,
   Data,
   SOL_MINT,
@@ -38,7 +43,8 @@ import { RecordKind } from "../../../src/protocol/codec/audit-stream.js";
 import { ringComputeUnitLimit } from "../../../src/operations/management/admin.js";
 import { buildRingDelegateRecoveredTransaction } from "../../../src/operations/management/delegate.js";
 import {
-  DelegateTransfer,
+  mintPermanentDelegate,
+  RingTransfer,
   type DelegateOutput,
 } from "../../../src/operations/payments/transfer-rails.js";
 import { ringProofInput } from "../../../src/operations/workflow/selection.js";
@@ -59,6 +65,7 @@ import {
   expectedDelegate,
   frameOutputRecords,
 } from "../../../src/rpc/relay-message.js";
+import { sourceSpendsInternal } from "../../../src/rpc/relay-message/expected.js";
 import { BLOCKHASH, kitReads } from "../../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
 import {
   noteInput,
@@ -126,7 +133,7 @@ function movingFrom(
   sources: readonly ShieldedKeypair[],
   payee: ShieldedKeypair,
   amount: bigint,
-): Readonly<{ transfer: DelegateTransfer; notes: readonly ProofInputUtxo[] }> {
+): Readonly<{ transfer: RingTransfer<"delegate">; notes: readonly ProofInputUtxo[] }> {
   const notes = sources.map((source) => noteInput(source, 10n, fixture.ringProgramId));
   const change = sources.at(-1);
   if (change === undefined) throw new Error("a source");
@@ -138,7 +145,7 @@ function movingFrom(
           owner: source.shieldedAddress().solanaAddress(),
           nullifierKey: source.nullifierKey(),
         }),
-      DelegateTransfer.new({
+      RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -216,6 +223,20 @@ function liveRecords(fixture: Fixture, instruction: Instruction, rail: RingRail)
 describe("delegate sources", () => {
   beforeAll(async () => {
     await initializePoseidon();
+  });
+
+  it("refuses a noncanonical transaction viewing secret before proving", async () => {
+    const source = ShieldedKeypair.generate();
+    const payee = ShieldedKeypair.generate();
+    const { fixture, delegate } = await moveRing("anonymous", [source, payee]);
+    const { transfer } = movingFrom(fixture, delegate, [source], payee, 4n);
+    const secret = new Uint8Array(TX_VIEWING_KEY) as Bytes32;
+    secret[0] = 1;
+    await expect(transfer.withTxViewingKey(secret).prove(fixture.client)).rejects.toMatchObject({
+      code: "RING_AUDIT_NONCANONICAL_KEY",
+    });
+    expect(secret[0]).toBe(1);
+    expect(fixture.sppCalls).toHaveLength(0);
   });
 
   describe.each(["confidential", "anonymous"] as const)("on the %s rail", (mode) => {
@@ -357,7 +378,7 @@ describe("delegate sources", () => {
       const owned = noteInput(member, 10n, fixture.ringProgramId);
       const stolen = noteInput(victim, 10n, fixture.ringProgramId);
       // The change returns to the requested source as its own output.
-      const transfer = DelegateTransfer.new({
+      const transfer = RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -385,7 +406,19 @@ describe("delegate sources", () => {
 
       const unchecked = {
         checkSources: () => undefined,
-        checkSpends: () => ({ debit: () => undefined, checkChange: () => undefined }),
+        checkSpends: () => {
+          const spends = sourceSpendsInternal.create(new Map());
+          sourceSpendsInternal.credit(
+            spends,
+            {
+              ownerKey: member.shieldedAddress().signingPublicKey.confidentialViewTag(),
+              nullifierPk: member.shieldedAddress().nullifierPublicKey,
+            },
+            SOL_MINT,
+            1n << 64n,
+          );
+          return spends;
+        },
       } as unknown as AllowedNullifiers;
       const outputsOnly = await expectedDelegate({ ...asked, allowed: unchecked });
       expect(checkRelayMessage(outputsOnly, message, delegate as never).signer).toBe(delegate);
@@ -411,7 +444,7 @@ describe("delegate sources", () => {
       const spent = noteInput(spender, 10n, fixture.ringProgramId);
       const held = noteInput(idle, 10n, fixture.ringProgramId);
       // The change of the spender's note returns to the idle source.
-      const transfer = DelegateTransfer.new({
+      const transfer = RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -474,7 +507,7 @@ describe("delegate sources", () => {
     const requested = new Uint8Array(32).fill(0x5a) as Bytes32;
     const note = noteInput(source, 10n, fixture.ringProgramId);
     const moved = async (tag?: Bytes32) => {
-      const transfer = DelegateTransfer.new({
+      const transfer = RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -533,7 +566,7 @@ describe("delegate sources", () => {
       noteInput(sender, 10n, fixture.ringProgramId),
     ];
     const moved = async (outputs: readonly DelegateOutput[]) => {
-      const proven = await DelegateTransfer.new({
+      const proven = await RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -604,7 +637,7 @@ describe("delegate sources", () => {
     const [source, payee] = [ShieldedKeypair.generate(), ShieldedKeypair.generate()];
     const { fixture, delegate } = await moveRing("confidential", [source, payee]);
     const move = (tag: Bytes32) =>
-      DelegateTransfer.new({
+      RingTransfer.delegate({
         ringProgramId: fixture.ringProgramId,
         delegate: delegate as never,
         payer: fixture.authority,
@@ -999,7 +1032,7 @@ describe("delegate sources", () => {
       ShieldedKeypair.generate(),
     ];
     const { fixture, delegate } = await moveRing("confidential", [member, other, payee]);
-    const transfer = DelegateTransfer.new({
+    const transfer = RingTransfer.delegate({
       ringProgramId: fixture.ringProgramId,
       delegate: delegate as never,
       payer: fixture.authority,
@@ -1039,5 +1072,161 @@ describe("delegate sources", () => {
     expect(() => new AllowedNullifiers().admit(source, [stolen])).toThrow(
       expect.objectContaining({ details: { reason: "foreignNote", index: 0 } }),
     );
+  });
+
+  it("rejects duplicate non-zero nullifiers in checkSpends while keeping zero padding", () => {
+    const [member, foreign] = [ShieldedKeypair.generate(), ShieldedKeypair.generate()];
+    const first = noteInput(member, 5n);
+    const second = noteInput(member, 7n);
+    const rogue = noteInput(foreign, 100n);
+    const allowed = new AllowedNullifiers().admit(
+      { address: member.shieldedAddress(), nullifierKey: member.nullifierKey() },
+      [first, second],
+    );
+    expect(() => allowed.checkSpends(2, [first.nullifier(), first.nullifier()])).toThrow(
+      expect.objectContaining({
+        code: "RING_RELAY_MESSAGE_INVALID",
+        details: { mismatch: "SpendsUnrequestedNote" },
+      }),
+    );
+    expect(() =>
+      allowed.checkSpends(2, [first.nullifier(), first.nullifier(), rogue.nullifier()]),
+    ).toThrow(
+      expect.objectContaining({
+        code: "RING_RELAY_MESSAGE_INVALID",
+        details: { mismatch: "SpendsUnrequestedNote" },
+      }),
+    );
+    const zero = new Uint8Array(32) as Bytes32;
+    const spends = allowed.checkSpends(1, [first.nullifier(), zero, zero]);
+    const spendSource = {
+      ownerKey: member.shieldedAddress().signingPublicKey.confidentialViewTag(),
+      nullifierPk: member.shieldedAddress().nullifierPublicKey,
+    };
+    sourceSpendsInternal.debit(spends, spendSource, SOL_MINT, 5n);
+    expect(() => sourceSpendsInternal.checkChange(spends)).not.toThrow();
+    sourceSpendsInternal.debit(spends, spendSource, SOL_MINT, 1n);
+    expect(() => sourceSpendsInternal.checkChange(spends)).toThrow(
+      expect.objectContaining({ details: { mismatch: "ChangeExceedsSpend" } }),
+    );
+  });
+
+  describe("Token 2022 permanent delegate", () => {
+    function permanentDelegateMintAccount(
+      delegate: Address | undefined,
+      owner: Address = SPL_TOKEN_2022_PROGRAM_ID,
+    ) {
+      const data = new Uint8Array(166 + 4 + 32);
+      // Token-2022 mint initialized flag.
+      data[45] = 1;
+      // Token-2022 AccountType::Mint tag.
+      data[165] = 1;
+      const view = new DataView(data.buffer);
+      view.setUint16(166, 12, true);
+      view.setUint16(168, 32, true);
+      if (delegate !== undefined) data.set(addressBytes(delegate), 170);
+      return { owner, lamports: 1n, data };
+    }
+
+    it("moves the sole Token 2022 mint with mint account after delegate and binds delegateAsset", async () => {
+      const [source, payee] = [ShieldedKeypair.generate(), ShieldedKeypair.generate()];
+      const issuer = randomAddress();
+      const fixture = await ringFixture({
+        mode: "confidential",
+        table: buildRuleTable({ rules: [] }),
+      });
+      fixture.enroll(source.shieldedAddress());
+      fixture.enroll(payee.shieldedAddress());
+      const mintAccount = permanentDelegateMintAccount(issuer);
+      expect(mintPermanentDelegate(mintAccount)).toBe(issuer);
+      expect(mintPermanentDelegate(permanentDelegateMintAccount(undefined))).toBeUndefined();
+      expect(
+        mintPermanentDelegate(permanentDelegateMintAccount(issuer, SPL_TOKEN_PROGRAM_ID)),
+      ).toBeUndefined();
+
+      const client = {
+        ...fixture.client,
+        getAccount: async (account: Address) =>
+          account === USDC ? mintAccount : fixture.client.getAccount(account),
+      };
+      const splAssets = new AssetRegistry([[2n, USDC]]);
+      const note = noteInput(source, 10n, fixture.ringProgramId, USDC);
+      const proven = await RingTransfer.delegate({
+        ringProgramId: fixture.ringProgramId,
+        delegate: issuer,
+        payer: fixture.authority,
+        source: source.shieldedAddress(),
+        sourceProofs: walletKeys(source),
+        inputs: [note],
+        outputs: [
+          {
+            recipient: payee.shieldedAddress(),
+            asset: USDC,
+            amount: 4n,
+            tag: payee.viewingPublicKey().u(),
+          },
+        ],
+        assets: splAssets,
+      })
+        .withTxViewingKey(TX_VIEWING_KEY)
+        .prove(client);
+
+      expect(proven.accounts.delegate).toBe(issuer);
+      expect(proven.accounts.delegateMint).toBe(USDC);
+      const instruction = await proven.instruction();
+      const accounts = (instruction.accounts ?? []).map(({ address, role }) => [address, role]);
+      const delegateIndex = accounts.findIndex(([account]) => account === issuer);
+      expect(delegateIndex).toBeGreaterThan(0);
+      expect(accounts[delegateIndex]).toEqual([issuer, 2]);
+      expect(accounts[delegateIndex + 1]).toEqual([USDC, 0]);
+
+      const request = fixture.ringRequests.at(-1);
+      expect(request?.kind).toBe("transfer");
+      if (request?.kind !== "transfer") throw new Error("expected transfer request");
+      expect(request.delegate).toBe(true);
+      expect(request.hasDelegate).toBe(false);
+      expect(request.delegateAsset).toEqual(assetField(USDC));
+
+      // Refuses wrong delegate signer and multi-mint input sets.
+      await expect(
+        RingTransfer.delegate({
+          ringProgramId: fixture.ringProgramId,
+          delegate: randomAddress(),
+          payer: fixture.authority,
+          source: source.shieldedAddress(),
+          sourceProofs: walletKeys(source),
+          inputs: [note],
+          outputs: [
+            {
+              recipient: payee.shieldedAddress(),
+              asset: USDC,
+              amount: 4n,
+              tag: payee.viewingPublicKey().u(),
+            },
+          ],
+          assets: splAssets,
+        }).prove(client),
+      ).rejects.toMatchObject({ code: "RING_DELEGATE_INVALID", details: { reason: "missing" } });
+
+      await expect(
+        RingTransfer.delegate({
+          ringProgramId: fixture.ringProgramId,
+          delegate: issuer,
+          payer: fixture.authority,
+          source: source.shieldedAddress(),
+          sourceProofs: walletKeys(source),
+          inputs: [note, noteInput(source, 5n, fixture.ringProgramId, SOL_MINT)],
+          outputs: [
+            {
+              recipient: payee.shieldedAddress(),
+              asset: USDC,
+              amount: 4n,
+              tag: payee.viewingPublicKey().u(),
+            },
+          ],
+          assets: splAssets,
+        }).prove(client),
+      ).rejects.toMatchObject({ code: "RING_DELEGATE_INVALID", details: { reason: "missing" } });
+    });
   });
 });

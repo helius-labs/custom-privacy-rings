@@ -125,6 +125,10 @@ export function transferProofRequest(
     sender: Bytes32;
     inProof: boolean;
     publicOwners: boolean;
+    /** Set when the ring account names a ring delegate. */
+    hasDelegate: boolean;
+    /** Asset field of the signing permanent delegate mint. */
+    delegateAsset?: Bytes32;
     /** Payer, each co-signer and exit destination, zero when absent, unread off the anonymous frame. */
     partyIdentities: readonly Bytes32[];
     /** SPP's owner signer run by owner identity, in-proof and authority bind none. */
@@ -141,12 +145,6 @@ export function transferProofRequest(
   return Object.freeze({
     kind: "transfer",
     publicInputHash: input.publicInputHash,
-    ...auditEnvelope({
-      rail: input.rail,
-      sealed: input.sealed,
-      firstNullifier: proofInputs.firstNullifier(),
-      auditor: input.auditor,
-    }),
     approvalMask: policy.approvalMask,
     approvalTotals: input.approval?.digest ?? ZERO_32,
     approvalBlinder: input.approval?.opening.blinder ?? ZERO_32,
@@ -177,8 +175,9 @@ export function transferProofRequest(
     inProof: input.inProof,
     hidden: input.ringRail === "anonymous" && !input.publicOwners,
     delegate: input.ringRail === "delegate" || input.ringRail === "anonymousDelegate",
+    hasDelegate: input.hasDelegate,
     sender: input.sender,
-    delegateAsset: ZERO_32,
+    delegateAsset: input.delegateAsset ?? ZERO_32,
     partyIdentities: anonymousFrame
       ? [
           ...input.partyIdentities,
@@ -188,5 +187,11 @@ export function transferProofRequest(
           ),
         ]
       : Array.from({ length: ANONYMOUS_PARTIES }, () => ZERO_32),
+    ...auditEnvelope({
+      rail: input.rail,
+      sealed: input.sealed,
+      firstNullifier: proofInputs.firstNullifier(),
+      auditor: input.auditor,
+    }),
   });
 }

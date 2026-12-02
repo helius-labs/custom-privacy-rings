@@ -109,13 +109,11 @@ fn a_private_write_reads_the_pinned_tracking_registry() {
     assert!(!accounts[2].is_writable && !accounts[2].is_signer);
 }
 
-/// Ring RPC sends this transaction with its writer as the fee payer, each text at its widest.
 #[test]
 fn a_full_batch_of_first_enrollments_fits_one_transaction() {
     use crate::compute_unit_limit;
     use custom_ring_interface::{
-        storage_instruction::{ENROLLMENT_BATCH, SIGNED_MESSAGE_MAX_LEN},
-        CustomRingProof, InstructionTag,
+        storage_instruction::ENROLLMENT_BATCH, EnrollmentIntent, InstructionTag,
     };
     use solana_message::v1::MAX_TRANSACTION_SIZE;
     use solana_signer::Signer;
@@ -123,53 +121,43 @@ fn a_full_batch_of_first_enrollments_fits_one_transaction() {
 
     use crate::{
         tests::support::{keypair, ServedLeaf},
-        FitSigners, OwnedChange, OwnerEnrollment, TransactionFit,
+        EnrollmentIntentHost, FitSigners, TransactionFit,
     };
 
-    let requests: Vec<_> = (0..ENROLLMENT_BATCH as u8)
+    let intents: Vec<_> = (0..ENROLLMENT_BATCH as u8)
         .map(|seed| {
             let owner = keypair(seed + 90);
             let leaf = ServedLeaf::sealed(owner.pubkey(), &owner.nullifier_key, &[8; 32]);
-            OwnerEnrollment {
-                ring: ring(),
-                tracking_registry: TRACKING,
-                owner: owner.pubkey(),
-                change: OwnedChange::Enroll {
-                    ix: leaf.enroll(),
-                    proof: Box::new(CustomRingProof::zeroed()),
-                },
+            let entry = TrackingEntry::from_enroll(&owner.pubkey(), &leaf.enroll()).unwrap();
+            PendingEnrollmentIntent {
+                intent: EnrollmentIntent::find_address(&TRACKING, &owner.pubkey()).0,
+                payer: owner.pubkey(),
+                entry,
             }
-            .sign(&owner)
-            .unwrap()
         })
         .collect();
     let batch = EnrollBatch {
         ring: ring(),
         writer: AUTHORITY,
         tracking_registry: TRACKING,
-        writes: &requests,
+        intents: &intents,
     };
-    let writes = batch.verified().unwrap();
-    let widening: usize = writes
-        .iter()
-        .map(|write| SIGNED_MESSAGE_MAX_LEN - write.signed(&TRACKING).unwrap().message.len())
-        .sum();
-    let [precompile, enroll] = batch
-        .instructions(&ApplyEnrollmentsIxData::zeroed(), writes)
-        .unwrap();
+    let enroll = batch.instruction(&ApplyEnrollmentsIxData::zeroed());
+    assert_eq!(enroll.data.len(), 1 + ApplyEnrollmentsIxData::SIZE);
+    assert_eq!(enroll.accounts.len(), 5 + 2 * ENROLLMENT_BATCH);
     let ring_auth = enroll
         .accounts
         .iter()
         .find(|meta| meta.pubkey == ring().ring_auth_pda())
         .expect("ring auth");
     assert!(!ring_auth.is_writable);
-    let fit = TransactionFit::of(
+    let fit = TransactionFit::check(
         &enroll,
-        FitSigners::new(AUTHORITY).with_setup(core::slice::from_ref(&precompile)),
+        FitSigners::new(AUTHORITY),
         ComputeBudgetConfig::new(compute_unit_limit(InstructionTag::EnrollBatch)),
     )
     .unwrap();
-    assert!(fit.bytes + widening <= MAX_TRANSACTION_SIZE);
+    assert!(fit.bytes <= MAX_TRANSACTION_SIZE);
 }
 
 mod owner_request {
@@ -183,9 +171,9 @@ mod owner_request {
 
     const OWNER: solana_address::Address = solana_address::Address::new_from_array([7; 32]);
     const OWN_SALT: [u8; 32] = [4; 32];
-    const RING_SALT: [u8; 32] = [6; 32];
+    const OTHER_SALT: [u8; 32] = [6; 32];
 
-    fn bound(list_salt: [u8; 32], ring: bool) -> BoundOwner {
+    fn bound(list_salt: [u8; 32]) -> BoundOwner {
         BoundOwner {
             write: SaltedOwnerWrite {
                 write_index: 0,
@@ -193,7 +181,6 @@ mod owner_request {
                 list_salt,
             },
             member: solana_owner_identity(OWNER.as_array()).unwrap(),
-            ring,
         }
     }
 
@@ -233,54 +220,40 @@ mod owner_request {
     }
 
     #[test]
-    fn a_ring_salted_write_opens_the_committed_tag_for_an_owner_with_or_without_a_row() {
-        let tag = domain::list_tag(&RING_SALT).unwrap();
-        let unregistered = bound(RING_SALT, true).request(absent(), &tag).unwrap();
-        assert!(unregistered.ring && unregistered.absent.is_some());
-        let registered = bound(RING_SALT, true).request(present(), &tag).unwrap();
-        assert!(registered.ring && registered.absent.is_none());
-        for (salt, committed) in [(RING_SALT, [0; 32]), ([9; 32], tag), (OWN_SALT, tag)] {
-            for opening in [absent(), present()] {
-                assert!(matches!(
-                    bound(salt, true).request(opening, &committed),
-                    Err(RingError::RingSaltUncommitted { write_index: 0 })
-                ));
-            }
-        }
-    }
-
-    #[test]
     fn a_write_under_the_owners_salt_needs_its_enrolled_row_and_tag() {
-        let tag = domain::list_tag(&RING_SALT).unwrap();
-        let own = bound(OWN_SALT, false).request(present(), &tag).unwrap();
-        assert!(!own.ring && own.absent.is_none());
+        let own = bound(OWN_SALT).request(present()).unwrap();
+        assert_eq!(*own.list_salt, OWN_SALT);
         assert!(matches!(
-            bound(OWN_SALT, false).request(absent(), &tag),
+            bound(OWN_SALT).request(absent()),
             Err(RingError::WriteOwnerNotEnrolled { write_index: 0 })
         ));
         assert!(matches!(
-            bound(RING_SALT, false).request(present(), &tag),
+            bound(OTHER_SALT).request(present()),
             Err(RingError::ListSaltMismatch { .. })
         ));
     }
 
     #[test]
-    fn a_written_key_binds_to_its_family_or_is_refused() {
+    fn a_written_key_binds_to_the_owner_salted_key_or_is_refused() {
         let member = Member::from_bytes(solana_owner_identity(OWNER.as_array()).unwrap()).unwrap();
         let write = SaltedOwnerWrite {
             write_index: 0,
             owner: OWNER,
-            list_salt: RING_SALT,
+            list_salt: OWN_SALT,
         };
-        let ring_key = *Member::ring_salted(&member, &RING_SALT).unwrap().as_bytes();
-        let own_key = *Member::salted(&member, &RING_SALT).unwrap().as_bytes();
-        assert!(BoundOwner::keyed(&write, Some(ring_key)).unwrap().ring);
-        assert!(!BoundOwner::keyed(&write, Some(own_key)).unwrap().ring);
+        let own_key = *Member::salted(&member, &OWN_SALT).unwrap().as_bytes();
+        assert!(BoundOwner::keyed(&write, Some(own_key)).is_ok());
         for other in [Some([1; 32]), None] {
             assert!(matches!(
                 BoundOwner::keyed(&write, other),
                 Err(RingError::ListKeyMismatch { write_index: 0 })
             ));
         }
+    }
+
+    #[test]
+    fn salted_owner_write_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SaltedOwnerWrite>();
     }
 }

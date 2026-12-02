@@ -9,6 +9,7 @@ use ring_writer::record_update::MAX_LIMIT_WINDOW_SLOTS;
 use solana_message::VersionedMessage;
 use solana_signer::null_signer::NullSigner;
 use solana_transaction::versioned::VersionedTransaction;
+use spr_keypair::NullifierKey;
 use spr_program::{
     hasher::{data_hash, DataHasher},
     proof::compressed_proof,
@@ -21,7 +22,7 @@ use zk_ring_program::{
     client::{owner, ProvenInstruction},
 };
 use zolana_ring_client::{
-    rpc::CoSignTransactionRequest, ApplicationData, ApprovalEncode, NoteData, ProgramCommitment,
+    rpc::CoSignTransactionRequest, ApplicationData, ApprovalEncode, ProgramCommitment, UtxoData,
 };
 use zolana_ring_policy::AssetLimits;
 
@@ -74,12 +75,11 @@ impl ProgramStep<'_> {
             to: RingAddress {
                 recipient: to,
                 ring_program_id: self.ring.program_id(),
-                list_salt: [0; 32],
             },
             asset: Mint::SOL,
             amount,
             reply: None,
-            data: NoteData {
+            data: UtxoData {
                 ring_data_hash: None,
                 application,
             },
@@ -379,7 +379,7 @@ impl Updated {
 
         // 2. A wallet deposits to the program's PDA, the program then creates its counter.
         let keys = pda_keys(owner(&ring.program_id()).pda(), &env.recipient.keypair)?;
-        let zero_key = NullifierKey::from_secret([0; 31]);
+        let zero_key = zero_nullifier_key();
         let address = keys.address()?;
         let payer = &env.sender.keypair;
         let deposit = RingDeposit {
@@ -625,6 +625,489 @@ fn the_auditor_checks_the_updated_note_commitment_without_its_payload() -> Resul
     ensure!(
         commitment == updated.outputs[STATE_SLOT].hash(env.tree_id(env.tree)?)?,
         "the record rebuilds the note's commitment"
+    );
+    Ok(())
+}
+
+enum RingDataOutput {
+    Preserve,
+    Clear,
+}
+
+struct RingDataStateUpdate<'a> {
+    state: &'a WalletUtxo,
+    recipient: &'a ShieldedAddress,
+    output_ring_data: RingDataOutput,
+}
+
+struct RingDataProgramCommit<'a> {
+    ring_program: Address,
+    address: &'a ShieldedAddress,
+    token: &'a WalletUtxo,
+    blinding_seed: &'a [u8; 32],
+    output_tree_id: u16,
+    salt: spr_keypair::viewing_key::Salt,
+}
+
+impl RingDataProgramCommit<'_> {
+    fn create(&self, output_ring_hash: spr_program::Field) -> Result<ProgramCommitment> {
+        use spr_program::circuit::{
+            require_eq, ConfidentialTransaction as CircuitTransaction, DataUtxo as CircuitDataUtxo,
+            TokenUtxos, UtxoTrait,
+        };
+
+        let mut records = InputRecords::new();
+        let tx_context = InputRecords::context(self.blinding_seed, Some(self.output_tree_id))?;
+        let tokens = records.utxos::<2>(std::slice::from_ref(self.token))?;
+        let public = OwnerPublicInputs {
+            owner: *records.address(self.address)?.owner(),
+            ring: records.ring(self.ring_program)?,
+        };
+        let checked = spr_program::checked(|| {
+            let tokens = TokenUtxos::new_mut_on(&public.ring, &tokens)?.with_zero_output();
+            require_eq(tokens.owner(), public.owner);
+            let state = CircuitDataUtxo::<Counter>::new_init(&public.owner)
+                .with_asset(&tokens.asset())?
+                .with_ring_data_hash(output_ring_hash);
+            CircuitTransaction::new(&tx_context, &public)
+                .with_ring(public.ring)
+                .with(tokens)
+                .with(state)
+                .check()
+        })?;
+        Ok(ProgramCommitment {
+            salt: self.salt,
+            private_tx_hash: to_bytes(checked.private_tx_hash()),
+            transaction_hash: to_bytes(checked.transaction_hash()),
+        })
+    }
+
+    fn update(&self, input: RingDataStateUpdate<'_>) -> Result<ProgramCommitment> {
+        use spr_program::circuit::{
+            require_eq, ConfidentialTransaction as CircuitTransaction, DataUtxo as CircuitDataUtxo,
+            TokenUtxos, UtxoTrait,
+        };
+
+        let mut records = InputRecords::new();
+        let tx_context = InputRecords::context(self.blinding_seed, Some(self.output_tree_id))?;
+        let input_state = records.utxo(input.state)?;
+        let tokens = records.utxos::<2>(std::slice::from_ref(self.token))?;
+        let payee = records.address(input.recipient)?;
+        let public = OwnerPublicInputs {
+            owner: *records.address(self.address)?.owner(),
+            ring: records.ring(self.ring_program)?,
+        };
+        let checked = spr_program::checked(|| {
+            let mut state =
+                CircuitDataUtxo::new_mut_on(&public.ring, &input_state, &Counter { count: 0 })?;
+            let mut tokens = TokenUtxos::new_mut_on(&public.ring, &tokens)?.with_zero_output();
+            require_eq(state.owner(), public.owner);
+            require_eq(tokens.owner(), public.owner);
+            state.count = 1;
+            let mut payment = TokenUtxos::new_init(&payee, &tokens.asset());
+            tokens.transfer(&mut payment, &PAID)?;
+            let next_ring_hash = match input.output_ring_data {
+                RingDataOutput::Preserve => input_state.ring_data_hash,
+                RingDataOutput::Clear => spr_program::Field::zero(),
+            };
+            CircuitTransaction::new(&tx_context, &public)
+                .with_ring(public.ring)
+                .with(tokens)
+                .with(state.with_ring_data_hash(next_ring_hash))
+                .with(payment)
+                .check()
+        })?;
+        Ok(ProgramCommitment {
+            salt: self.salt,
+            private_tx_hash: to_bytes(checked.private_tx_hash()),
+            transaction_hash: to_bytes(checked.transaction_hash()),
+        })
+    }
+}
+
+#[test]
+fn a_program_state_update_commitment_binds_a_nonzero_ring_data_hash() -> Result<()> {
+    use super::program_owner::VAULT_PROGRAM;
+    use spr_program::Field;
+    use zolana_ring_transaction::{RingDelivery, RingOutputRail};
+
+    let ring_program = Address::new_from_array([0x41; 32]);
+    let vault = Address::find_program_address(&[b"owner"], &VAULT_PROGRAM).0;
+    let operator = ShieldedKeypair::new_ed25519()?;
+    let recipient = ShieldedKeypair::new_ed25519()?.shielded_address()?;
+    let auditor = X25519Keypair::new();
+    let keys = pda_keys(&vault, &operator)?;
+    let zero_key = zero_nullifier_key();
+    let address = keys.address()?;
+    let tree_id = 7u16;
+    let ring_meta = Field::from(73u64);
+    let ring_data_hash = to_bytes(&ring_meta);
+
+    let token = spr_test_utils::utxo::wallet(
+        Utxo {
+            owner: address.signing_pubkey,
+            asset: Mint::SOL,
+            amount: HELD,
+            blinding: spr_keypair::random_blinding(),
+            ring_program_id: Some(ring_program),
+            data: Data::default(),
+        },
+        &zero_key,
+        tree_id,
+        0,
+        None,
+        None,
+    )?;
+
+    let encrypt_step = |token: &WalletUtxo,
+                        state: Option<&WalletUtxo>,
+                        next: Counter,
+                        paid: u64|
+     -> Result<(
+        spr_keypair::viewing_key::Salt,
+        spr_transaction::instructions::transact::SppProofInputs,
+    )> {
+        let inputs = std::iter::once(token).chain(state).cloned().collect();
+        let mut tx =
+            ConfidentialTransaction::new_with_ring(inputs, operator.pubkey(), ring_program)?
+                .with_output_tree_id(tree_id)?;
+        tx.add_output_utxo(SppProofOutputUtxo {
+            owner_address: Some(address),
+            asset: Mint::SOL,
+            amount: token.utxo.amount - paid,
+            ring_program_id: Some(ring_program),
+            ..Default::default()
+        })?;
+        let state_output = SppProofOutputUtxo {
+            owner_address: Some(address),
+            asset: Mint::SOL,
+            amount: 0,
+            ring_program_id: Some(ring_program),
+            ring_data_hash: Some(ring_data_hash),
+            ..Default::default()
+        }
+        .with_utxo_data(borsh::to_vec(&next)?, data_hash(&DataHasher::hash(&next)?)?);
+        tx.add_output_utxo(state_output)?;
+        if paid > 0 {
+            tx.add_output_utxo(SppProofOutputUtxo {
+                owner_address: Some(recipient),
+                asset: Mint::SOL,
+                amount: paid,
+                ring_program_id: Some(ring_program),
+                ..Default::default()
+            })?;
+        }
+        let tx_key = keys
+            .transaction_keys(&[spr_transaction::TransactionKeyRequest {
+                viewing_pubkey: address.viewing_pubkey,
+                first_nullifier: *tx.first_nullifier(),
+            }])?
+            .pop()
+            .context("tx viewing key")?;
+        let rail = RingOutputRail::new(tx_key, auditor.pubkey(), RingDelivery::Delivered);
+        let salt = rail.salt();
+        let proof_inputs = rail.encrypt(tx, &address)?;
+        Ok((salt, proof_inputs))
+    };
+
+    let (create_salt, create_inputs) = encrypt_step(&token, None, Counter { count: 0 }, 0)?;
+    let create_hash = create_inputs.padding_independent_private_tx_hash()?;
+    let create_commit = RingDataProgramCommit {
+        ring_program,
+        address: &address,
+        token: &token,
+        blinding_seed: &create_inputs.blinding_seed,
+        output_tree_id: create_inputs.output_tree_id,
+        salt: create_salt,
+    };
+    ensure!(create_commit.create(Field::zero())?.private_tx_hash != create_hash);
+    ensure!(create_commit.create(ring_meta)?.private_tx_hash == create_hash);
+
+    let created_token = &create_inputs.output_utxos[CHANGE_SLOT];
+    let created_state = &create_inputs.output_utxos[STATE_SLOT];
+    ensure!(created_state.ring_data_hash == Some(ring_data_hash));
+    let next_token = spr_test_utils::utxo::wallet(
+        Utxo {
+            owner: address.signing_pubkey,
+            asset: created_token.asset,
+            amount: created_token.amount,
+            blinding: created_token.blinding,
+            ring_program_id: created_token.ring_program_id,
+            data: created_token.data.clone(),
+        },
+        &zero_key,
+        tree_id,
+        1,
+        created_token.data_hash,
+        created_token.ring_data_hash,
+    )?;
+    let state_note = spr_test_utils::utxo::wallet(
+        Utxo {
+            owner: address.signing_pubkey,
+            asset: created_state.asset,
+            amount: created_state.amount,
+            blinding: created_state.blinding,
+            ring_program_id: created_state.ring_program_id,
+            data: created_state.data.clone(),
+        },
+        &zero_key,
+        tree_id,
+        2,
+        created_state.data_hash,
+        created_state.ring_data_hash,
+    )?;
+
+    let (update_salt, update_inputs) =
+        encrypt_step(&next_token, Some(&state_note), Counter { count: 1 }, PAID)?;
+    let update_hash = update_inputs.padding_independent_private_tx_hash()?;
+    let update_commit = RingDataProgramCommit {
+        ring_program,
+        address: &address,
+        token: &next_token,
+        blinding_seed: &update_inputs.blinding_seed,
+        output_tree_id: update_inputs.output_tree_id,
+        salt: update_salt,
+    };
+    ensure!(
+        update_commit
+            .update(RingDataStateUpdate {
+                state: &state_note,
+                recipient: &recipient,
+                output_ring_data: RingDataOutput::Clear,
+            })?
+            .private_tx_hash
+            != update_hash
+    );
+    ensure!(
+        update_commit
+            .update(RingDataStateUpdate {
+                state: &state_note,
+                recipient: &recipient,
+                output_ring_data: RingDataOutput::Preserve,
+            })?
+            .private_tx_hash
+            == update_hash
+    );
+    ensure!(update_inputs.output_utxos[STATE_SLOT].ring_data_hash == Some(ring_data_hash));
+    Ok(())
+}
+
+#[test]
+fn a_program_state_update_preserves_a_nonzero_ring_data_hash() -> Result<()> {
+    use super::program_owner::{through_vault, VAULT_PROGRAM};
+    use spr_program::Field;
+
+    let env = setup_with_programs(&[(VAULT_PROGRAM, "target/deploy/enrollment_vault.so")])?;
+    let rpc = env.client.rpc();
+    let ring_program = custom_ring_program_id()?;
+    let ring = CustomRing::new(ring_program);
+    let auditor = X25519Keypair::new();
+    RegisterRing {
+        ring,
+        payer: &env.payer,
+        auditor_pubkey: auditor.pubkey(),
+        tier: Tier::policy(&EMPTY),
+    }
+    .send(&env.client)?;
+    enroll_actors(&env, ring)?;
+
+    let manager = env.payer.pubkey();
+    let vault = Address::find_program_address(&[b"owner"], &VAULT_PROGRAM).0;
+    let vault_state = [manager, ring_program, ring.tracking_registry()?].map(|key| key.to_bytes());
+    env.create_account(vault, VAULT_PROGRAM, vault_state.as_flattened())?;
+
+    let keys = pda_keys(&vault, &env.recipient.keypair)?;
+    let zero_key = zero_nullifier_key();
+    let address = keys.address()?;
+    let recipient = env.sender.keypair.shielded_address()?;
+    let deposit = RingDeposit {
+        ring,
+        payer: &env.sender.keypair,
+        recipient: DepositRecipient::Confidential(address),
+        tree: env.tree,
+        asset: DepositAsset::Sol,
+        amount: HELD,
+        cosigner: None,
+        list_salt: None,
+        tags: None,
+    };
+    let RingDepositReceipt { utxo, .. } = env.run(deposit.send(env.client.ring_client()))?;
+    let token = pda_note(&env, utxo, None)?;
+
+    let ring_meta = Field::from(73u64);
+    let ring_data_hash = to_bytes(&ring_meta);
+
+    let build_transfer = |token: &WalletUtxo,
+                          state: Option<&WalletUtxo>,
+                          next: Counter,
+                          paid: u64|
+     -> Result<zolana_ring_client::PublicOwnerTransfer<'_>> {
+        let inputs = std::iter::once(token).chain(state).cloned().collect();
+        let mut transaction =
+            ConfidentialTransaction::new_with_ring(inputs, manager, ring_program)?;
+        transaction.add_output_utxo(SppProofOutputUtxo {
+            owner_address: Some(address),
+            asset: Mint::SOL,
+            amount: token.utxo.amount - paid,
+            ring_program_id: Some(ring_program),
+            ..Default::default()
+        })?;
+        let state_payment = zolana_ring_client::AnonymousPayment {
+            to: RingAddress {
+                recipient: address,
+                ring_program_id: ring_program,
+            },
+            asset: Mint::SOL,
+            amount: 0,
+            reply: None,
+            data: UtxoData {
+                ring_data_hash: Some(ring_data_hash),
+                application: Some(ApplicationData {
+                    hash: data_hash(&DataHasher::hash(&next)?)?,
+                    bytes: borsh::to_vec(&next)?,
+                }),
+            },
+            request_tag: None,
+        };
+        let transfer = CustomRingTransfer::new(CustomRingTransferInput {
+            ring,
+            sender: &keys,
+            nullifier_key: Some(&zero_key),
+            transaction,
+        })
+        .spend_public(vault)
+        .with_payment(state_payment)?;
+        Ok(match paid {
+            0 => transfer,
+            paid => transfer.with_payment(zolana_ring_client::AnonymousPayment {
+                to: RingAddress {
+                    recipient,
+                    ring_program_id: ring_program,
+                },
+                asset: Mint::SOL,
+                amount: paid,
+                reply: None,
+                data: UtxoData::default(),
+                request_tag: None,
+            })?,
+        })
+    };
+
+    let create_plan = env.run(
+        build_transfer(&token, None, Counter { count: 0 }, 0)?
+            .plan_for_program(env.client.ring_client()),
+    )?;
+    let create_commit = RingDataProgramCommit {
+        ring_program,
+        address: &address,
+        token: &token,
+        blinding_seed: &create_plan.blinding_seed,
+        output_tree_id: create_plan.output_tree_id,
+        salt: create_plan.salt,
+    };
+    ensure!(matches!(
+        create_plan.check(&create_commit.create(Field::zero())?),
+        Err(RingError::ProgramCommitmentMismatch { .. })
+    ));
+    let committed_create = create_commit.create(ring_meta)?;
+    create_plan.check(&committed_create)?;
+    let created = env.run(
+        build_transfer(&token, None, Counter { count: 0 }, 0)?
+            .with_program(committed_create)
+            .prove(env.client.ring_client()),
+    )?;
+    send(
+        rpc,
+        &env.payer,
+        &[through_vault(created.instruction()?, manager, vault)],
+    )?;
+    let token = pda_output(&env, &created.outputs[CHANGE_SLOT], &address)?;
+    let state = pda_output(&env, &created.outputs[STATE_SLOT], &address)?;
+    ensure!(
+        state.ring_data_hash == Some(ring_data_hash),
+        "created state preserves nonzero ring_data_hash"
+    );
+
+    let update_plan = env.run(
+        build_transfer(&token, Some(&state), Counter { count: 1 }, PAID)?
+            .plan_for_program(env.client.ring_client()),
+    )?;
+    let update_commit = RingDataProgramCommit {
+        ring_program,
+        address: &address,
+        token: &token,
+        blinding_seed: &update_plan.blinding_seed,
+        output_tree_id: update_plan.output_tree_id,
+        salt: update_plan.salt,
+    };
+    ensure!(matches!(
+        update_plan.check(&update_commit.update(RingDataStateUpdate {
+            state: &state,
+            recipient: &recipient,
+            output_ring_data: RingDataOutput::Clear,
+        })?),
+        Err(RingError::ProgramCommitmentMismatch { .. })
+    ));
+    let committed_update = update_commit.update(RingDataStateUpdate {
+        state: &state,
+        recipient: &recipient,
+        output_ring_data: RingDataOutput::Preserve,
+    })?;
+    update_plan.check(&committed_update)?;
+    let updated = env.run(
+        build_transfer(&token, Some(&state), Counter { count: 1 }, PAID)?
+            .with_program(committed_update)
+            .prove(env.client.ring_client()),
+    )?;
+    let signature = send(
+        rpc,
+        &env.payer,
+        &[through_vault(updated.instruction()?, manager, vault)],
+    )?;
+
+    let updated_state = pda_output(&env, &updated.outputs[STATE_SLOT], &address)?;
+    ensure!(
+        updated_state.ring_data_hash == Some(ring_data_hash),
+        "updated state preserves nonzero ring_data_hash"
+    );
+    let audited = AuditLookup {
+        scan: RingScan::new(ring_program, auditor.pubkey()).with_mode(RingMode::Confidential),
+        auditor: &auditor,
+        signature,
+    }
+    .run(&env)?;
+    let opened = audited
+        .outputs
+        .iter()
+        .find(|output| usize::try_from(output.slot_index) == Ok(STATE_SLOT))
+        .and_then(|output| output.opening.utxo())
+        .context("the updated state slot opens")?;
+    let next_data_hash = data_hash(&DataHasher::hash(&Counter { count: 1 })?)?;
+    ensure!(
+        opened.data_hash == Some(next_data_hash),
+        "the record proves the updated counter"
+    );
+    ensure!(
+        opened.ring_data_hash == Some(ring_data_hash),
+        "the record preserves the nonzero ring_data_hash"
+    );
+    let commitment = Utxo {
+        owner: address.signing_pubkey,
+        asset: env.assets.mint(&opened.mint.context("a recorded mint")?)?,
+        amount: opened.amount,
+        blinding: opened.blinding,
+        ring_program_id: Some(ring_program),
+        data: Data::default(),
+    }
+    .hash(
+        &opened.owner.nullifier_pk().context("a keyed owner")?,
+        &next_data_hash,
+        &ring_data_hash,
+        env.tree_id(env.tree)?,
+    )?;
+    ensure!(
+        commitment == updated.outputs[STATE_SLOT].hash(env.tree_id(env.tree)?)?,
+        "the record rebuilds the updated state commitment"
     );
     Ok(())
 }

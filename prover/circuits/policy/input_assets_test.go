@@ -166,3 +166,69 @@ func TestUnmatchedInputAssetsTakeFreeRows(t *testing.T) {
 	}
 	requireSolved(t, w.Build(t))
 }
+
+func TestDelistWithdrawalOnlyEscape(t *testing.T) {
+	delistedExit := func(noDelegate bool) ringpolicy.World {
+		w := requireListedAssets(ringpolicy.Confidential())
+		w.Table.Limits = nil
+		w.NoDelegate = noDelegate
+		w.Inputs = []ringpolicy.Slot{{Owner: ringpolicy.Sender, Asset: ringpolicy.AssetA, Amount: 500}}
+		w.Slots = []ringpolicy.Slot{{Owner: ringpolicy.Alice, Asset: ringpolicy.AssetA, Amount: 500, Exit: true}}
+		return w
+	}
+	delistedWithdrawal := func(noDelegate bool) ringpolicy.World {
+		w := requireListedAssets(ringpolicy.Confidential())
+		w.Table.Limits = nil
+		w.NoDelegate = noDelegate
+		w.WithdrawalCapacity = 4
+		w.Inputs = []ringpolicy.Slot{{Owner: ringpolicy.Sender, Asset: ringpolicy.AssetA, Amount: 500}}
+		w.Slots = nil
+		w.Withdrawals = []ringpolicy.Slot{{Owner: ringpolicy.Alice, Asset: ringpolicy.AssetA, Amount: 500}}
+		w.Public = []ringpolicy.PublicSlot{{Asset: ringpolicy.AssetA, Amount: -500}}
+		return w
+	}
+	t.Run("hasDelegate 0 delisted ring input full exit passes", func(t *testing.T) {
+		requireSolved(t, delistedExit(true).Build(t))
+	})
+	t.Run("hasDelegate 0 delisted ring input full withdrawal passes", func(t *testing.T) {
+		requireSolved(t, delistedWithdrawal(true).Build(t))
+	})
+	t.Run("hasDelegate 0 delisted ring output refused", func(t *testing.T) {
+		w := delistedExit(true)
+		w.Slots = []ringpolicy.Slot{
+			{Owner: ringpolicy.Alice, Asset: ringpolicy.AssetA, Amount: 400, Exit: true},
+			{Owner: ringpolicy.Sender, Asset: ringpolicy.AssetA, Amount: 100},
+		}
+		ringtest.RequireRefused(t, solve(w.Build(t)), "policy.paymentScreen.assert")
+	})
+	t.Run("hasDelegate 0 delisted ring deposit refused", func(t *testing.T) {
+		w := requireListedAssets(ringpolicy.Confidential())
+		w.Table.Limits = nil
+		w.NoDelegate = true
+		w.Inputs = []ringpolicy.Slot{}
+		w.Slots = []ringpolicy.Slot{{Owner: ringpolicy.Alice, Asset: ringpolicy.AssetA, Amount: 500}}
+		w.Public = []ringpolicy.PublicSlot{{Asset: ringpolicy.AssetA, Amount: 500}}
+		ringtest.RequireRefused(t, solve(w.Build(t)), "policy.paymentScreen.assert")
+	})
+	t.Run("hasDelegate 0 delisted default ring entry input refused", func(t *testing.T) {
+		w := delistedExit(true)
+		w.Inputs[0].Exit = true
+		ringtest.RequireRefused(t, solve(w.Build(t)), inputAssetRules)
+	})
+	t.Run("hasDelegate 1 delisted exit refused", func(t *testing.T) {
+		ringtest.RequireRefused(t, solve(delistedExit(false).Build(t)), "policy.paymentScreen.assert")
+	})
+	t.Run("hasDelegate 1 delisted withdrawal refused", func(t *testing.T) {
+		ringtest.RequireRefused(t, solve(delistedWithdrawal(false).Build(t)), "policy.paymentScreen.assert")
+	})
+	t.Run("hasDelegate 0 owner rules still refuse unlisted exit owner", func(t *testing.T) {
+		w := delistedExit(true)
+		delete(w.Own, ringpolicy.Alice)
+		ringtest.RequireRefused(t, solve(w.Build(t)), "policy.paymentScreen.assert")
+	})
+	t.Run("hasDelegate 0 sender rules still refuse frozen sender", func(t *testing.T) {
+		w := delistedExit(true)
+		w.Own[ringpolicy.Sender] = ringpolicy.Record{Lists: ringregistry.AllowBit | ringregistry.FrozenBit}
+		ringtest.RequireRefused(t, solve(w.Build(t)), "policy.assertSenderRules")
+	})
+}

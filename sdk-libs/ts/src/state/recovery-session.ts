@@ -9,7 +9,8 @@ import {
   isUnsignedBigint,
   wirePrimitives,
 } from "../protocol/wire-primitives.js";
-import { ViewingHistory } from "./viewing-history.js";
+import { contributoryViewingKey } from "../crypto/keys/x25519.js";
+import { storedViewingKey, ViewingHistory } from "./viewing-history.js";
 
 const SESSION_FIELDS = new Set([
   "owner",
@@ -47,14 +48,12 @@ export interface RecoveryPage {
   workOffset: number;
 }
 
-export interface RecoveryRing extends RecoveryPage {
+export interface RecoveryTask extends RecoveryPage {
   kind: "ring";
   ring: string;
   keys: string[];
   afterSlot: bigint | null;
 }
-
-export type RecoveryTask = RecoveryRing;
 
 export interface RecoverySession {
   owner: string;
@@ -101,7 +100,7 @@ export function restoreRecoverySession(value: unknown): RecoverySession | null {
     owner: ownerHex(stored.owner),
     keys,
     rescan: stored.rescan === true,
-    ring: stored.ring === null ? null : address(string(stored.ring)),
+    ring: stored.ring === null ? null : ringAddress(stored.ring),
     history,
     targetSlot: optionalSlot(stored.targetSlot),
     tasks,
@@ -160,7 +159,7 @@ function task(value: unknown): RecoveryTask {
   return {
     ...page(stored),
     kind: "ring",
-    ring: address(string(stored.ring)),
+    ring: ringAddress(stored.ring),
     keys: strings(stored.keys).map(key),
     afterSlot: optionalSlot(stored.afterSlot),
   };
@@ -205,6 +204,14 @@ function list(value: unknown): readonly unknown[] {
 function string(value: unknown): string {
   return text(value, "text");
 }
+function ringAddress(value: unknown): string {
+  const parsed = string(value);
+  try {
+    return address(parsed);
+  } catch {
+    throw invalid();
+  }
+}
 function hash(value: unknown): string {
   const parsed = string(value);
   if (!/^[0-9a-f]{64}$/.test(parsed)) throw invalid();
@@ -212,14 +219,15 @@ function hash(value: unknown): string {
 }
 function key(value: unknown): string {
   const parsed = string(value);
-  if (!/^[0-9a-f]{66}$/.test(parsed)) throw invalid();
+  if (parsed !== parsed.toLowerCase()) throw invalid();
+  storedViewingKey(parsed, invalid);
   return parsed;
 }
 function ownerHex(value: unknown): string {
   const parsed = string(value);
   if (parsed.length !== SHIELDED_ADDRESS_LENGTH * 2 || !/^[0-9a-f]+$/.test(parsed)) throw invalid();
   try {
-    ShieldedAddress.fromBytes(hexToBytes(parsed));
+    contributoryViewingKey(ShieldedAddress.fromBytes(hexToBytes(parsed)).viewingPublicKey);
   } catch {
     throw invalid();
   }

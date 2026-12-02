@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{process::ExitCode, sync::Arc};
 
 use anyhow::Context;
 use clap::Parser;
@@ -9,20 +9,21 @@ use ring_relay::managed_merge::MANAGED_MERGE_INTERVAL;
 use ring_relay::relay_reservations::RelayBudget;
 use ring_relay::relay_services::RelayServicesInit;
 use ring_relay::role_pins::RolePins;
-use ring_service_core::database::{ServiceStore, Store, STORE_CONNECTIONS};
+use ring_service_core::database::{ServiceStore, Store};
 use ring_service_core::keys::KeySource;
 use ring_service_core::origins::OriginPolicy;
 use ring_service_core::upstream::{TransactionSource, Upstreams};
-use ring_writer::enrollment_applier::EnrollmentApplierParts;
+use ring_writer::enrollment_applier::{EnrollmentApplierParts, EnrollmentRegistrations};
 use ring_writer::record_writer::RECORD_FLUSH_INTERVAL;
 use ring_writer::storage_chain::LiveStorageChain;
 use zolana_ring_client::rpc::KeyMode;
+use zolana_ring_indexer::redact::redacted;
 use zolana_ring_rpc::{
     run_server, Announce, Cli, Command, Hub, ServeArgs, ServeKeys, ServerOptions, ServiceIdentity,
 };
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -30,6 +31,16 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", redacted(&format!("{error:#}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve(args) => serve(*args).await,
         Command::Provision(args) => print_json(&args.provision().await?),
@@ -99,7 +110,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     };
     let store = match &args.store_url {
         Some(url) => {
-            let store = Store::open(url, STORE_CONNECTIONS)
+            let store = Store::open(url, args.store_max_connections(url))
                 .await
                 .context("opening the service store")?;
             ServiceStore::Durable(match &args.replica_id {
@@ -152,13 +163,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
                 rings: args.enrollment_apply_rings.clone(),
                 budget_lamports: args.enrollment_budget_lamports,
                 ring_budget_lamports: enrollment_ring_budget,
-                max_rings: enrollment_max_rings,
-                store: store.store().clone(),
+                registrations: store.durable().map(|store| EnrollmentRegistrations {
+                    store: store.clone(),
+                    max_rings: enrollment_max_rings,
+                }),
             }
-            .applier()
-            .await
-            .context("loading the registered enrollment rings")?
-            .with_vault_programs(args.enrollment_vault_programs.iter().copied()),
+            .applier(),
         );
         info!("enrollment writer {}", applier.payer());
         if args.enrollment_budget_lamports == 0 {

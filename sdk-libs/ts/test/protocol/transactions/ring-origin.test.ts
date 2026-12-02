@@ -10,7 +10,6 @@ import {
   type Address,
   type Signature,
 } from "@solana/kit";
-import { encodeRingTransactInstructionData } from "../../../src/protocol/proof/circuit.js";
 
 import {
   encodeMergeOutputData,
@@ -26,6 +25,7 @@ import {
   SHIELDED_POOL_CPI_AUTHORITY,
   SHIELDED_POOL_PROGRAM_ID,
   SOL_INTERFACE,
+  encodeTransactInstructionData,
 } from "@heliuslabs/spr/interface";
 import type {
   Bytes16,
@@ -385,14 +385,14 @@ describe("cached ring settlement wire vectors", () => {
 /** A real `ring_transact` payload, so the tail is read against decoded transfers. */
 function transactData(
   transfers: readonly InterfaceTransfer[],
-  circuit: Parameters<typeof encodeRingTransactInstructionData>[0]["circuit"] = {
+  circuit: Parameters<typeof encodeTransactInstructionData>[0]["circuit"] = {
     kind: "confidentialRingEddsa",
     inputs: 1,
     outputs: 2,
     publicAssetSlots: 1,
   },
 ): string {
-  const encoded = encodeRingTransactInstructionData({
+  const encoded = encodeTransactInstructionData({
     expiryUnixTs: 0n,
     privateTxHash: zeros(32) as Bytes32,
     circuit,
@@ -730,7 +730,7 @@ function transferFixture(
       },
     ],
   };
-  const instruction = encodeRingTransactInstructionData({
+  const instruction = encodeTransactInstructionData({
     expiryUnixTs: 0n,
     privateTxHash: field(12),
     circuit:

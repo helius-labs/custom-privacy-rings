@@ -1,4 +1,5 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { relayId } from "../../../src/rpc/relay.js";
 import { RingListSaltRequest, RingRpc, listSaltAttestation } from "../../../src/rpc/ring-rpc.js";
 import {
   RingMergeSettingsRequest,
@@ -81,7 +82,7 @@ describe("prepareRelay", () => {
         "utf8",
       ),
     ) as { wire: string };
-    const wire = encodePrepareRelayRequest({
+    const request = {
       ring: filled(1, 32) as Address,
       quote: { feePayer: filled(2, 32) as Address, validUntilSlot: 4242n },
       intent: {
@@ -89,8 +90,9 @@ describe("prepareRelay", () => {
         proofInputs: "AwQF" as indexerTypes.Base64String,
         ownerSignature: filled(7, 64) as Signature,
       },
-    });
-    expect(JSON.stringify(wire)).toBe(vector.wire);
+    } as const;
+    expect(JSON.stringify(encodePrepareRelayRequest(request))).toBe(vector.wire);
+    expect(relayId(request)).toBe("6FiRG8p8AwC1hAgkQyDL35GfEPvMzHAFkCsTjFWB1RP3");
   });
 });
 
@@ -197,38 +199,28 @@ describe("getListSalt", () => {
     expect(JSON.stringify(encodeGetListSaltRequest(request))).toBe(vector.wire);
   });
 
-  it("returns both salts as served and rejects a non-canonical one", async () => {
+  it("returns listSalt as served and rejects a non-canonical or unknown field", async () => {
     const { request } = await signed();
     const listSalt = new Uint8Array(32).fill(9);
-    const ringSalt = new Uint8Array(32).fill(7);
     const listText = getBase58Decoder().decode(listSalt);
-    const ringText = getBase58Decoder().decode(ringSalt);
 
-    const both = await answering({
-      result: { listSalt: listText, ringSalt: ringText },
-    }).getListSalt(request);
-    expect(both).toEqual({ listSalt, ringSalt });
-    expect(Object.isFrozen(both)).toBe(true);
-    // A ring salt never reads as the owner's salt.
-    const ringOnly = await answering({ result: { ringSalt: ringText } }).getListSalt(request);
-    expect(ringOnly).toEqual({ ringSalt });
-    expect("listSalt" in ringOnly).toBe(false);
     const ownerOnly = await answering({ result: { listSalt: listText } }).getListSalt(request);
     expect(ownerOnly).toEqual({ listSalt });
-    expect("ringSalt" in ownerOnly).toBe(false);
+    expect(Object.isFrozen(ownerOnly)).toBe(true);
     expect(await answering({ result: {} }).getListSalt(request)).toEqual({});
 
     const nonCanonical = getBase58Decoder().decode(new Uint8Array(32).fill(0xff));
-    for (const [result, path] of [
-      [{ listSalt: nonCanonical }, "result.listSalt"],
-      [{ ringSalt: nonCanonical }, "result.ringSalt"],
-      [{ listSalt: listText, ringSalt: nonCanonical }, "result.ringSalt"],
-      [{ listSalt: nonCanonical, ringSalt: ringText }, "result.listSalt"],
-    ] as const)
-      await expect(answering({ result }).getListSalt(request)).rejects.toMatchObject({
-        code: "RING_RPC",
-        details: { path },
-      });
+    await expect(
+      answering({ result: { listSalt: nonCanonical } }).getListSalt(request),
+    ).rejects.toMatchObject({
+      code: "RING_RPC",
+      details: { path: "result.listSalt" },
+    });
+    await expect(
+      answering({ result: { ringSalt: listText } }).getListSalt(request),
+    ).rejects.toMatchObject({
+      code: "RING_RPC",
+    });
     expect(() => RingListSaltRequest.forOwner(target, "bad-owner" as Address)).toThrow("RING_RPC");
   });
 
@@ -303,11 +295,12 @@ describe("prepareAuthorityTransfer", () => {
     const signed = await request.sign(delegate).finally(() => nonce.mockRestore());
     expect(signed.txViewingKey).toEqual(expectedKey);
     expect(JSON.stringify(encodePrepareAuthorityTransferRequest(signed))).toBe(vector.wire);
-    expect(() =>
-      RingAuthorityTransferRequest.forTransfer(target, transfer).withTxViewingKey(
-        new Uint8Array(31) as Bytes32,
-      ),
-    ).toThrow("RING_RPC");
+    for (const invalid of [new Uint8Array(31), new Uint8Array(32)] as Bytes32[]) {
+      expect(() => request.withTxViewingKey(invalid)).toThrow("RING_AUDIT_NONCANONICAL_KEY");
+      expect(() =>
+        encodePrepareAuthorityTransferRequest({ ...signed, txViewingKey: invalid }),
+      ).toThrow("RING_AUDIT_NONCANONICAL_KEY");
+    }
   });
 });
 
@@ -925,21 +918,19 @@ describe("ring rpc refusals", () => {
     expect(ringRpcRefusalName(-32216)).toBe("oversized");
   });
 
-  it("names -32180 to -32187 as the enrollment refusals and frees the relayed enrollment codes", () => {
-    expect(
-      [-32180, -32181, -32182, -32183, -32184, -32185, -32186, -32187].map(ringRpcRefusalName),
-    ).toEqual([
+  it("names the active enrollment refusals and frees retired refusal codes", () => {
+    expect([-32180, -32181, -32182, -32184, -32185, -32186].map(ringRpcRefusalName)).toEqual([
       "enrollmentNotServed",
       "enrollmentRingMissing",
-      "invalidEnrollmentWrite",
-      "registerKeyProof",
+      "invalidEnrollmentIntent",
       "enrollmentsFull",
       "enrollmentBudget",
       "enrollmentRingsFull",
-      "enrollmentInFlight",
     ]);
     expect(
-      [-32202, -32205, -32213, -32214, -32215].map(ringRpcRefusalName).filter(Boolean),
+      [-32183, -32187, -32202, -32205, -32213, -32214, -32215, -32279, -32280]
+        .map(ringRpcRefusalName)
+        .filter(Boolean),
     ).toEqual([]);
   });
 });

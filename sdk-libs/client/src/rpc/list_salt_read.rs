@@ -22,27 +22,29 @@ pub struct GetListSaltRequest {
     pub signature: SerializableSignature,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GetListSaltResponse {
     /// Absent while the owner has no tracking row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_salt: Option<Hash>,
-    /// Present whenever the ring commits a ring list tag.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ring_salt: Option<Hash>,
 }
 
 zolana_ring_keys::redacted_debug!(GetListSaltResponse {
-    present: [list_salt, ring_salt],
+    present: [list_salt],
 });
+
+impl PartialEq for GetListSaltResponse {
+    fn eq(&self, other: &Self) -> bool {
+        super::same_secret(&self.list_salt, &other.list_salt)
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for GetListSaltResponse {}
 
 impl Drop for GetListSaltResponse {
     fn drop(&mut self) {
         if let Some(salt) = &mut self.list_salt {
-            salt.0.zeroize();
-        }
-        if let Some(salt) = &mut self.ring_salt {
             salt.0.zeroize();
         }
     }
@@ -99,19 +101,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn get_list_salt_response_debug_redacts_both_salts() {
+    fn get_list_salt_response_debug_redacts_list_salt() {
         let response = GetListSaltResponse {
             list_salt: Some(Hash([0xab; 32])),
-            ring_salt: Some(Hash([0xcd; 32])),
         };
         let rendered = format!("{response:?}");
         assert!(rendered.contains(REDACTED), "{rendered}");
         assert!(
             !rendered.contains(&response.list_salt.as_ref().unwrap().to_string()),
-            "{rendered}"
-        );
-        assert!(
-            !rendered.contains(&response.ring_salt.as_ref().unwrap().to_string()),
             "{rendered}"
         );
     }

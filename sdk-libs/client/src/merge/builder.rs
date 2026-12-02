@@ -25,7 +25,6 @@ use spr_transaction::{
     utxo::SppProofInputUtxo,
     ShieldedKeys, SppProofOutputUtxo, WalletUtxo,
 };
-use zeroize::Zeroizing;
 use zolana_ring_keys::MergeRecord;
 use zolana_ring_keys::OutputRecord;
 use zolana_ring_transaction::MergeSeed;
@@ -42,8 +41,8 @@ use crate::{
         RelayRequestAttestation, ServiceTarget,
     },
     submission::{check_transaction_size, send_budget, BoundRoot},
-    tree_id, CustomRing, CustomRingConfig, CustomRingMergeIxData, MergeRecordSeal, PreparedRelay,
-    RingError, SealedMergeRecord,
+    tree_id, CustomRing, CustomRingConfig, CustomRingMergeIxData, MergeRecordEncryptor,
+    PreparedRelay, RingError, SealedMergeRecord,
 };
 
 pub use spr_transaction::instructions::merge::MERGE_DEFAULT_INPUT_COUNT;
@@ -75,7 +74,7 @@ impl<K: ShieldedKeys + ?Sized> FittedMerge<'_, K> {
         rpc: &(impl AsyncRpc + ?Sized),
     ) -> Result<PreparedCustomRingMerge, RingError> {
         let config = self.ring.require_config(rpc).await?;
-        let budget = send_budget(InstructionTag::Merge, None);
+        let budget = send_budget(InstructionTag::Merge);
         let site = MergeSite {
             ring: self.ring,
             input: self.proof_input,
@@ -91,7 +90,7 @@ impl<K: ShieldedKeys + ?Sized> FittedMerge<'_, K> {
                 .iter()
                 .map(|input| input.nullifier)
                 .collect();
-            match site.check_size(MergeLayout::unsealed(nullifiers), budget) {
+            match site.check_size(MergeLayout::placeholder(nullifiers), budget) {
                 Ok(()) => break,
                 Err(RingError::TransactionTooLarge { .. } | RingError::TooManyAddresses { .. }) => {
                     count -= 1
@@ -127,11 +126,6 @@ impl CustomRingMerge {
         Ok(Self { ring, inner })
     }
 
-    pub fn with_expiry(mut self, expiry_unix_ts: u64) -> Self {
-        self.inner = self.inner.with_expiry(expiry_unix_ts);
-        self
-    }
-
     pub fn with_output_tree_id(mut self, tree_id: u16) -> Self {
         self.inner = self.inner.with_output_tree_id(tree_id);
         self
@@ -148,7 +142,6 @@ impl CustomRingMerge {
         Ok(PreparedCustomRingMerge {
             ring: self.ring,
             inner: self.inner.encrypt(keys)?,
-            priority_fee: None,
         })
     }
 }
@@ -159,7 +152,6 @@ impl CustomRingMerge {
 pub struct PreparedCustomRingMerge {
     pub(crate) ring: CustomRing,
     pub(crate) inner: MergeProofInputs,
-    pub(crate) priority_fee: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -182,12 +174,6 @@ pub struct ProvenCustomRingMerge {
 }
 
 impl PreparedCustomRingMerge {
-    /// Lamports the v1 header carries, the size check measures the header it adds.
-    pub const fn with_priority_fee(mut self, lamports: u64) -> Self {
-        self.priority_fee = Some(lamports);
-        self
-    }
-
     pub const fn ring(&self) -> CustomRing {
         self.ring
     }
@@ -273,24 +259,24 @@ impl PreparedCustomRingMerge {
         payer: Address,
         client: &RingClient<R, I>,
     ) -> Result<ProvenCustomRingMerge, RingError> {
-        let config = self.ring.require_config(client.zolana()).await?;
-        self.ring.require_active(client.zolana()).await?;
+        let config = self.ring.require_config(client.spr()).await?;
+        self.ring.require_active(client.spr()).await?;
         self.hidden_owner()?.check_signers([payer])?;
         self.check_width()?;
         check_transaction_size(
             &payer,
             &self.preview_instruction(&input, payer, &config)?,
-            send_budget(InstructionTag::Merge, self.priority_fee),
+            send_budget(InstructionTag::Merge),
         )?;
         let owner_pk_hash = self.inner.signing_pubkey.owner_proof_input_hash()?;
-        let root = BoundRoot::tracking(config.account(), client.zolana()).await?;
+        let root = BoundRoot::tracking(config.account(), client.spr()).await?;
         let opening = TrackingMemberRead {
             root,
             member: owner_pk_hash,
         }
-        .read(client.zolana())
+        .read(client.spr())
         .await?;
-        let input_tree_id = tree_id(client.zolana(), input.input_tree).await?;
+        let input_tree_id = tree_id(client.spr(), input.input_tree).await?;
         if self
             .inner
             .input_utxos
@@ -299,7 +285,7 @@ impl PreparedCustomRingMerge {
         {
             return Err(RingError::InputTreeMismatch);
         }
-        self.inner.output_tree_id = tree_id(client.zolana(), input.output_tree).await?;
+        self.inner.output_tree_id = tree_id(client.spr(), input.output_tree).await?;
         let commitments = self.inner.input_utxo_hashes()?;
         let witnesses = AsyncWitnessReader::input_witnesses(
             client.indexer(),
@@ -333,7 +319,7 @@ impl PreparedCustomRingMerge {
             .owner_address
             .ok_or(TransactionError::OutputWithoutOwner { slot_index: 0 })?;
         // The record seals to the merged owner's viewing key, the envelope names it to the auditor.
-        let sealed = MergeRecordSeal {
+        let sealed = MergeRecordEncryptor {
             record: MergeRecord {
                 record: OutputRecord {
                     kind: RecordKind::Ring,
@@ -344,12 +330,12 @@ impl PreparedCustomRingMerge {
                     key: zolana_ring_transaction::carried_key(merged_owner.nullifier_pubkey),
                     ..OutputRecord::default()
                 },
-                seed: seed.to_bytes(),
+                seed: *seed.to_bytes(),
             },
             recipient: merged_owner.viewing_pubkey,
             first_nullifier,
         }
-        .seal(&config.auditor_pubkey)?;
+        .encrypt(&config.auditor_pubkey)?;
         let ring_id = self.ring.ring_id()?;
         let payer_identity = solana_owner_identity(payer.as_array())?;
         let auditor = config.auditor_pubkey;
@@ -385,7 +371,7 @@ impl PreparedCustomRingMerge {
                 .owner_address
                 .map(|owner| owner.nullifier_pubkey)
                 .unwrap_or_default(),
-            seed: Zeroizing::new(seed.to_bytes()),
+            seed: seed.to_bytes(),
             output_tree_id: tree_id_field(inner.output_tree_id),
             output_ring_data_hash: output.ring_data_hash.unwrap_or_default(),
             output_ciphertext_salt: right_align(&inner.output_ciphertext_salt),
@@ -439,8 +425,7 @@ struct MergeLayout {
 }
 
 impl MergeLayout {
-    /// Sealed fields at their fixed width, values arbitrary.
-    fn unsealed(nullifiers: Vec<[u8; 32]>) -> Self {
+    fn placeholder(nullifiers: Vec<[u8; 32]>) -> Self {
         Self {
             nullifiers,
             expiry_unix_ts: u64::MAX,

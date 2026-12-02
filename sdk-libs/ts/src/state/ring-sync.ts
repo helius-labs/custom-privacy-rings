@@ -1,7 +1,7 @@
 /**
  * Ring notes opened into a wallet through the core commitment check, Rust `zolana_ring_client::RingWalletSync`.
  *
- * Read `syncRingWallet` first. Each held key's `tagPosition` and stream counters resume the tag read beside the core sync's checkpoints, `AnonymousWallet._absorbSync` stores them with the notes.
+ * Read `syncRingWallet` first. Each held key's `tagPosition` and stream counters resume the tag read beside the core sync's checkpoints, and `anonymousWalletInternal.absorbSync` stores them with the notes.
  */
 import { syncWallet, type SyncReport, type SyncWalletInput } from "@heliuslabs/spr";
 import type {
@@ -13,18 +13,12 @@ import {
   bytesKey,
   fetchSplAssetRegistrations,
   createIndexerRpcConfig,
-  isCanonicalField,
   type CheckpointStream,
   type SyncCheckpointAdvances,
 } from "@heliuslabs/spr/internal";
 import { bootstrapSlotTag } from "../crypto/derivation/ring-stream.js";
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
-import {
-  bytes16,
-  SALT_LENGTH,
-  type ShieldedAddress,
-  type X25519PublicKey,
-} from "@heliuslabs/spr/keypair";
+import type { ShieldedAddress, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import {
   assetField,
   decryptTransactions,
@@ -38,19 +32,8 @@ import {
 } from "@heliuslabs/spr/transaction";
 
 import { RpcTransactionOrigin, type FinalizedRingHistory } from "../protocol/transaction/origin.js";
-import { ringBodyOutput } from "../protocol/transaction/output.js";
-import { openReply, type ReplyClaim } from "../protocol/codec/anonymous-delivery.js";
-import { openRecipientBody } from "../crypto/derivation/blinding.js";
-import { spendingTransactions } from "../operations/workflow/recover.js";
-import { outputTreeId } from "../protocol/membership/trees.js";
-import {
-  isRingKeys,
-  type RingDeliveryRequest,
-  type RingKeys,
-  type ViewTagRequest,
-} from "./ring-keys.js";
-import { isSmallOrder } from "../crypto/keys/x25519.js";
-import { answered, decoded, unseen } from "./batch.js";
+import { isRingKeys, type RingKeys, type ViewTagRequest } from "./ring-keys.js";
+import { answered, unseen } from "./batch.js";
 import {
   finalizedReads,
   HalvingPageLimit,
@@ -59,10 +42,33 @@ import {
 } from "../rpc/history.js";
 import { isPendingNote } from "./ring-wallet.js";
 import type { SenderClaim } from "./anonymous-sync.js";
-import type { AnonymousWallet, FoundTag, SyncCommit } from "./anonymous-wallet.js";
-import type { ViewingHistory, ViewingKeyEntry } from "./viewing-history.js";
+import {
+  anonymousWalletInternal,
+  type AnonymousWallet,
+  type FoundTag,
+  type SyncCommit,
+} from "./anonymous-wallet.js";
+import {
+  streamCounterInternal,
+  viewingHistoryInternal,
+  viewingKeyEntryInternal,
+  type RingViewingKeyEntry,
+  type ViewingHistory,
+} from "./viewing-history.js";
 import { RingError } from "../protocol/error.js";
 import { defined } from "../protocol/defined.js";
+import {
+  batchRingDeliverySecrets,
+  decryptRingOutputSlot,
+  extractOutputSlots,
+  withZeroizedSecrets,
+  type IndexedOutputSlot,
+} from "./shared-output-decrypt.js";
+import {
+  DEFAULT_NULLIFIER_CHUNK,
+  fetchNullifierSpends,
+  walkNullifierFrontier,
+} from "./shared-nullifier-frontier.js";
 
 export type RingNoteCodecInput = Readonly<{
   ringProgramId: Address;
@@ -78,91 +84,47 @@ export function ringNoteCodec(input: RingNoteCodecInput): RingCodec {
 /** What each slot a held key rebuilt leaves, core has not checked its note yet. */
 type SlotReads = Readonly<{
   claims: SenderClaim[];
-  openedUnder: WeakMap<OutputSlot, X25519PublicKey>;
+  openedUnder: WeakMap<IndexedOutputSlot, X25519PublicKey>;
 }>;
 
 function claimingCodec(input: RingNoteCodecInput, reads: SlotReads): RingCodec {
   return {
     ringProgramId: input.ringProgramId,
     open: async (event, context) => {
-      const delivery = ringDeliveryContext(event);
-      if (delivery === undefined) return [];
-      const { ring, txViewingPublicKey, salt, firstNullifier } = delivery;
-      const sites = event.outputSlots.flatMap((slot, slotIndex) => {
-        const parts = ringBodyOutput(slot.payload);
-        return parts === undefined ? [] : [{ ring, slot, slotIndex, ...parts }];
-      });
-      // One key's requests run together, the holder agrees once per key.
-      const requests = input.keys.viewingPublicKeys().flatMap((viewingPublicKey) =>
-        sites.map((site): Readonly<{ site: Site; request: RingDeliveryRequest }> => ({
-          site,
-          request: {
-            viewingPublicKey,
-            txViewingPublicKey,
-            salt,
-            outputIndex: site.slotIndex,
-            firstNullifier,
-          },
-        })),
-      );
-      if (requests.length === 0) return [];
-      const secrets = await input.keys.ringDeliverySecrets(
-        requests.map(({ request }) => request),
+      const slots = extractOutputSlots(event);
+      if (slots.length === 0) return [];
+      const delivered = await batchRingDeliverySecrets(
+        input.keys,
+        input.keys.viewingPublicKeys(),
+        slots,
         context,
       );
-      const openings: RingOpening[] = [];
-      for (const [{ site, request }, secret] of answered(requests, secrets)) {
-        const opened = openedSlot(input, site, secret);
-        if (opened === undefined) continue;
-        const { utxo, nullifierPublicKey, dataHash, ringDataHash } = opened.note;
-        reads.openedUnder.set(site.slot, request.viewingPublicKey);
-        if (opened.claim !== undefined)
-          reads.claims.push({ utxoHash: site.slot.outputContext.hash, claim: opened.claim });
-        openings.push({
-          slotIndex: site.slotIndex,
-          nullifierPublicKey,
-          mint: utxo.asset,
-          amount: utxo.amount,
-          blinding: utxo.blinding,
-          data: utxo.data,
-          ...defined({ dataHash, ringDataHash }),
-        });
-      }
-      return openings;
+      return withZeroizedSecrets(delivered, (pairs) => {
+        const openings: RingOpening[] = [];
+        const owner = input.keys.address();
+        for (const [{ item, viewingPublicKey }, secret] of pairs) {
+          const opened = decryptRingOutputSlot(
+            { owner, assets: input.assets, output: item },
+            secret,
+          );
+          if (opened === undefined) continue;
+          const { utxo, nullifierPublicKey, dataHash, ringDataHash } = opened.note;
+          reads.openedUnder.set(item.slot, viewingPublicKey);
+          if (opened.claim !== undefined)
+            reads.claims.push({ utxoHash: item.slot.outputContext.hash, claim: opened.claim });
+          openings.push({
+            slotIndex: item.slotIndex,
+            nullifierPublicKey,
+            mint: utxo.asset,
+            amount: utxo.amount,
+            blinding: utxo.blinding,
+            data: utxo.data,
+            ...defined({ dataHash, ringDataHash }),
+          });
+        }
+        return openings;
+      });
     },
-  };
-}
-
-/** `undefined` without a reply or on bytes that never decode. */
-export function claimOf(reply: Uint8Array, secret: Bytes32): ReplyClaim | undefined {
-  return reply.length === 0 ? undefined : decoded(() => openReply(secret, reply));
-}
-
-export interface RingDeliveryContext {
-  readonly ring: Address;
-  readonly txViewingPublicKey: X25519PublicKey;
-  readonly salt: RingDeliveryRequest["salt"];
-  readonly firstNullifier: Bytes32;
-}
-
-export function ringDeliveryContext(
-  tx: IndexedShieldedTransaction,
-): RingDeliveryContext | undefined {
-  const { ringProgramId: ring, txViewingPublicKey } = tx;
-  const firstNullifier = tx.nullifiers[0];
-  if (
-    ring === undefined ||
-    txViewingPublicKey === undefined ||
-    firstNullifier === undefined ||
-    isSmallOrder(txViewingPublicKey) ||
-    !isCanonicalField(firstNullifier)
-  )
-    return undefined;
-  return {
-    ring,
-    txViewingPublicKey,
-    firstNullifier,
-    salt: tx.salt ?? bytes16(new Uint8Array(SALT_LENGTH)),
   };
 }
 
@@ -202,37 +164,35 @@ export async function syncRingWallet(
     const promoted = ring
       .pendingOpenings()
       .filter((note) => !isPendingNote(staging.registry, note));
-    const retries = ring._mergeRetries();
+    const retries = anonymousWalletInternal.mergeRetries(ring);
     const read = new Set<string>();
     const owner = keys.address();
-    const budget = { remaining: Number.MAX_SAFE_INTEGER };
-    const chunkSize = input.config?.queryChunk ?? 64;
-    let spends = reads.spendRows();
-    let unread = [...[...fresh, ...promoted].map((note) => note.nullifier), ...retries];
-    for (;;) {
-      for (let offset = 0; offset < unread.length; offset += chunkSize)
-        spends = [
-          ...spends,
-          ...(await spendingTransactions(
-            reads.client,
-            unread.slice(offset, offset + chunkSize),
-            budget,
-            context,
-          )),
-        ];
-      const rows = spends.filter((row) => unseen(read, eventKey(row)));
-      const merged = await openRingMerges(
-        { keys, owner, assets: staging.registry, spends: rows },
-        context,
-      );
-      // A spend can return change no listed tag names, under a random tag or from a delegate's move.
-      const returned = await reads.open(keys, rows);
-      const next = [...merged.utxos, ...returned].filter((note) => unseen(held, outputKey(note)));
-      if (next.length === 0) break;
-      fresh.push(...next);
-      spends = [];
-      unread = next.map((note) => note.nullifier);
-    }
+    const chunkSize = input.config?.queryChunk ?? DEFAULT_NULLIFIER_CHUNK;
+    await walkNullifierFrontier({
+      initialSpends: reads.spendRows(),
+      initialNullifiers: [...[...fresh, ...promoted].map((note) => note.nullifier), ...retries],
+      fetchSpends: (frontier) =>
+        fetchNullifierSpends({
+          client: reads.client,
+          nullifiers: frontier,
+          chunkSize,
+          pageLimit: reads.pageLimit,
+          ...defined({ context }),
+        }),
+      processSpends: async (spends) => {
+        const rows = spends.filter((row) => unseen(read, eventKey(row)));
+        const merged = await openRingMerges(
+          { keys, owner, assets: staging.registry, spends: rows },
+          context,
+        );
+        // A spend can return change no listed tag names, under a random tag or from a delegate's move.
+        const returned = await reads.open(keys, rows);
+        const next = [...merged.utxos, ...returned].filter((note) => unseen(held, outputKey(note)));
+        if (next.length === 0) return [];
+        fresh.push(...next);
+        return next.map((note) => note.nullifier);
+      },
+    });
     // 4. The core rows, the ring notes, the positions, the claims and the retries land in one commit.
     const spentNullifiers = reads.spentNullifiers();
     const published = new Set(spentNullifiers.map(bytesKey));
@@ -241,7 +201,8 @@ export async function syncRingWallet(
     const opened = new Set(fresh.map(outputKey));
     let storedUtxos = 0;
     if (ring.history() !== history) throw new RingError("RING_SCAN_PROGRESS_MOVED");
-    ring._absorbSync(
+    anonymousWalletInternal.absorbSync(
+      ring,
       {
         notes: fresh,
         spentNullifiers,
@@ -326,16 +287,6 @@ export type RingSyncClient = SyncWalletInput["client"] &
   FinalizedHistorySource &
   Pick<IndexerReader, "getShieldedTransactionsByNullifiers" | "getShieldedTransactionsByTags">;
 
-interface Site {
-  readonly ring: Address;
-  readonly body: Uint8Array;
-  readonly reply: Uint8Array;
-  readonly slotIndex: number;
-  readonly slot: OutputSlot;
-}
-
-type OutputSlot = IndexedShieldedTransaction["outputSlots"][number];
-
 function outputKey(note: WalletUtxo): string {
   return bytesKey(note.outputContext.hash);
 }
@@ -399,36 +350,6 @@ async function openedByCore(
   return { report, utxos: opened._state().utxos };
 }
 
-/** Wipes `slotSecret`, `undefined` unless the body opens to the published commitment. */
-function openedSlot(
-  input: Readonly<{ keys: RingKeys; assets: AssetRegistry }>,
-  site: Site,
-  slotSecret: Bytes32,
-):
-  | Readonly<{ note: NonNullable<ReturnType<typeof openRecipientBody>>; claim?: ReplyClaim }>
-  | undefined {
-  try {
-    const note = decoded(() =>
-      openRecipientBody(
-        {
-          owner: input.keys.address(),
-          ring: site.ring,
-          treeId: outputTreeId(site.slot.outputContext),
-          commitment: site.slot.outputContext.hash,
-          assets: input.assets,
-        },
-        slotSecret,
-        site.body,
-      ),
-    );
-    if (note === undefined) return undefined;
-    const claim = claimOf(site.reply, slotSecret);
-    return claim === undefined ? { note } : { note, claim };
-  } finally {
-    slotSecret.fill(0);
-  }
-}
-
 type TagRead = Pick<SyncCommit, "tagPosition" | "foundTags">;
 
 interface TagGroup {
@@ -449,7 +370,7 @@ class TagListing {
 
   async list(
     keys: RingKeys,
-    entries: readonly ViewingKeyEntry[],
+    entries: readonly RingViewingKeyEntry[],
     context: RequestContext | undefined,
   ): Promise<readonly TagGroup[]> {
     const first = this.#first;
@@ -468,13 +389,13 @@ class TagListing {
         bootstrap.tags.push(bootstrapSlotTag(viewingPublicKey.u()));
         bootstrap.deposits.push(viewingPublicKey.u());
       }
-      for (const [stream, counter] of entry._streams()) {
+      for (const [stream, counter] of viewingKeyEntryInternal.streams(entry)) {
         const bound = `${bytesKey(viewingPublicKey.toBytes())}:${stream}`;
         const start = this.#bounds.get(bound) ?? 0n;
-        const { end } = counter._listed();
+        const { end } = streamCounterInternal.listed(counter);
         this.#bounds.set(bound, end);
         // A later round lists only tags no sync read.
-        const readBefore = first ? counter._readBefore().end : 0n;
+        const readBefore = first ? streamCounterInternal.readBefore(counter).end : 0n;
         const upper = readBefore < end ? readBefore : end;
         const split = upper > start ? upper : start;
         const parts = [
@@ -520,7 +441,7 @@ class TagListing {
 
   observe(
     row: IndexedShieldedTransaction,
-    openedUnder: WeakMap<OutputSlot, X25519PublicKey>,
+    openedUnder: WeakMap<IndexedOutputSlot, X25519PublicKey>,
   ): void {
     for (const slot of row.outputSlots) {
       const viewing = openedUnder.get(slot);
@@ -551,11 +472,11 @@ class RingReads {
   readonly notes: WalletUtxo[] = [];
   /** Unchecked until its note is among `notes`. */
   readonly claims: SenderClaim[] = [];
-  readonly #openedUnder = new WeakMap<OutputSlot, X25519PublicKey>();
+  readonly #openedUnder = new WeakMap<IndexedOutputSlot, X25519PublicKey>();
   readonly #staging: Wallet;
   readonly #context: RequestContext | undefined;
   readonly #rpcConfig: IndexerRpcConfig;
-  readonly #pageLimit: HalvingPageLimit;
+  readonly pageLimit: HalvingPageLimit;
   readonly #spends: IndexedShieldedTransaction[] = [];
   readonly #finalizedSpends = new Set<string>();
   readonly #ringOutputs = new Set<string>();
@@ -575,7 +496,7 @@ class RingReads {
       config?.requireSlot ?? client.indexerConfig?.requireSlot,
     );
     const limit = config?.pageLimit ?? 1_000;
-    this.#pageLimit = new HalvingPageLimit(limit);
+    this.pageLimit = new HalvingPageLimit(limit);
     for (const note of [...staging.utxos(), ...input.wallet.pendingOpenings()]) {
       const ring = note.utxo.ringProgramId;
       if (ring === undefined) continue;
@@ -696,7 +617,7 @@ class RingReads {
     const held = keys.viewingPublicKeys();
     if (held.some((key) => history.entry(key) === undefined))
       throw new RingError("RING_HELD_KEY_NOT_IN_HISTORY");
-    const holds = (entry: ViewingKeyEntry): boolean =>
+    const holds = (entry: RingViewingKeyEntry): boolean =>
       held.some((key) => key.equals(entry.viewingPublicKey));
     const listing = new TagListing();
     const seen = new Set<string>();
@@ -728,7 +649,12 @@ class RingReads {
         listing.observe(row, this.#openedUnder);
       }
       for (const found of listing.takeMatches()) {
-        counted = counted._withFound(found.viewingPublicKey, found.stream, found.index);
+        counted = viewingHistoryInternal.withFound(
+          counted,
+          found.viewingPublicKey,
+          found.stream,
+          found.index,
+        );
         foundTags.push(found);
       }
     }
@@ -836,7 +762,7 @@ class RingReads {
       };
       const page =
         stream === "transactions"
-          ? await this.#pageLimit.read(async (limit) => {
+          ? await this.pageLimit.read(async (limit) => {
               const read = await this.client.getShieldedTransactionsByTags(
                 { ...asked, limit },
                 this.#rpcConfig,
@@ -845,7 +771,7 @@ class RingReads {
               rows.push(...read.data.flatMap((item) => item.events));
               return read;
             })
-          : await this.#pageLimit.read(async (limit) => {
+          : await this.pageLimit.read(async (limit) => {
               const read = await this.client.getEncryptedUtxosByTags(
                 { ...asked, limit },
                 this.#rpcConfig,
@@ -865,7 +791,7 @@ function ringSpend(ring: Address, nullifier: Bytes32): string {
   return ring + "|" + bytesKey(nullifier);
 }
 
-function ringLeaf(ring: Address, output: OutputSlot["outputContext"]): string {
+function ringLeaf(ring: Address, output: IndexedOutputSlot["outputContext"]): string {
   return [ring, output.tree, output.treeId, output.leafIndex, bytesKey(output.hash)].join("|");
 }
 

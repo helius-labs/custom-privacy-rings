@@ -15,6 +15,7 @@ describe("ring error codes", () => {
 describe("RING_KEY_ERROR_RUST_VARIANT", () => {
   const sources = new Map([
     ["RingKeyError", "../../../../keys/src/error.rs"],
+    ["KeypairError", "../../../../../zolana/sdk-libs/keypair/src/error.rs"],
     ["StreamError", "../../../../keys/src/slot_secret.rs"],
     ["AuditError", "../../../../client/src/error.rs"],
   ]);

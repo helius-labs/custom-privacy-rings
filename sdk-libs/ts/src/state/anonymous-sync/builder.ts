@@ -4,7 +4,7 @@ import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface
 import type { ShieldedAddress } from "@heliuslabs/spr/keypair";
 import type { AssetRegistry, ShieldedKeys, WalletUtxo } from "@heliuslabs/spr/transaction";
 import { finalizedReads, scanLimits } from "../../rpc/history.js";
-import type { AnonymousWallet } from "../anonymous-wallet.js";
+import { anonymousWalletInternal, type AnonymousWallet } from "../anonymous-wallet.js";
 import { isZeroKeyNote } from "../exposed-notes.js";
 import type { RingKeys } from "../ring-keys.js";
 import { finalizedHistoryOf, requireFinalized } from "../ring-sync.js";
@@ -22,17 +22,21 @@ import {
 } from "./scan-result.js";
 import { Scan } from "./scan-session.js";
 
+const ANONYMOUS_SYNC_TOKEN = Symbol("AnonymousSync");
+
 /** The every-site read of each ring of the history, each body tried under every held key with no use of its tag. */
 export class AnonymousSync {
   readonly #fields: SyncFields;
 
-  private constructor(fields: SyncFields) {
+  private constructor(token: symbol, fields: SyncFields) {
+    if (token !== ANONYMOUS_SYNC_TOKEN)
+      throw new TypeError("AnonymousSync constructor is internal");
     this.#fields = fields;
     Object.freeze(this);
   }
 
   static create(keys: ShieldedKeys & RingKeys, assets: AssetRegistry): AnonymousSync {
-    return new AnonymousSync({
+    return new AnonymousSync(ANONYMOUS_SYNC_TOKEN, {
       keys,
       assets,
       config: undefined,
@@ -44,17 +48,17 @@ export class AnonymousSync {
   }
 
   withIndexerConfig(config: IndexerRpcConfig): AnonymousSync {
-    return new AnonymousSync({ ...this.#fields, config });
+    return new AnonymousSync(ANONYMOUS_SYNC_TOKEN, { ...this.#fields, config });
   }
 
   /** Every stream from index 0 and every ring from its start, for a wallet that keeps no notes between syncs. */
   withFullRescan(): AnonymousSync {
-    return new AnonymousSync({ ...this.#fields, fullRescan: true });
+    return new AnonymousSync(ANONYMOUS_SYNC_TOKEN, { ...this.#fields, fullRescan: true });
   }
 
   /** Include pending openings to retain their later spends. */
   withHeldNotes(held: readonly WalletUtxo[]): AnonymousSync {
-    return new AnonymousSync({
+    return new AnonymousSync(ANONYMOUS_SYNC_TOKEN, {
       ...this.#fields,
       held: Object.freeze([...held]),
     });
@@ -62,14 +66,14 @@ export class AnonymousSync {
 
   /** The recipients' addresses the wallet holds, a sent payment verifies only against one. */
   withRecipientAddresses(recipients: readonly ShieldedAddress[]): AnonymousSync {
-    return new AnonymousSync({
+    return new AnonymousSync(ANONYMOUS_SYNC_TOKEN, {
       ...this.#fields,
       recipients: Object.freeze([...recipients]),
     });
   }
 
   withScanLimits(input: Readonly<{ pageSize?: number; maxPages?: number }>): AnonymousSync {
-    return new AnonymousSync({ ...this.#fields, limits: scanLimits(input) });
+    return new AnonymousSync(ANONYMOUS_SYNC_TOKEN, { ...this.#fields, limits: scanLimits(input) });
   }
 
   /** An entry whose key the holder lacks stays as stored, a held key without an entry is refused until the history adds it. */
@@ -113,11 +117,11 @@ export class AnonymousSync {
     ring: Address | undefined,
     context: RequestContext | undefined,
   ): Promise<AnonymousScan> {
-    const original = wallet._recoveryState();
+    const original = anonymousWalletInternal.recoveryState(wallet);
     const history = wallet.history();
     const fields = {
       ...this.#fields,
-      minimumSlot: wallet._recoveryMinimumSlot(),
+      minimumSlot: anonymousWalletInternal.recoveryMinimumSlot(wallet),
       held: [...wallet.notes(), ...wallet.pendingOpenings()],
     };
     if (!equalBytes(fields.keys.address().toBytes(), wallet.wallet.identity.toBytes()))

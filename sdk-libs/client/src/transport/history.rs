@@ -59,7 +59,7 @@ pub(crate) struct RecoveryWindow {
 }
 
 impl RecoveryWindow {
-    pub fn filters(self) -> HistoryFilters {
+    pub(crate) fn filters(self) -> HistoryFilters {
         let mut filters = self
             .after_slot
             .map_or_else(HistoryFilters::default, HistoryFilters::after_slot);
@@ -67,7 +67,7 @@ impl RecoveryWindow {
         filters
     }
 
-    pub fn advance<T: Positioned>(
+    pub(crate) fn advance<T: Positioned>(
         &mut self,
         page: &Page<T>,
         limit: u32,

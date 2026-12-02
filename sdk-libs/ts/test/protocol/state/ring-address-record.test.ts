@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 
 import emptyVector from "../../../../../test-vectors/registry/empty_root.json" with { type: "json" };
 import { initializePoseidon } from "@heliuslabs/spr";
-import { encodeBase58, poseidon } from "@heliuslabs/spr/internal";
+import { addressBytes, encodeBase58, poseidon } from "@heliuslabs/spr/internal";
 import type { Bytes32, Bytes64 } from "@heliuslabs/spr/interface";
 
 import {
@@ -15,17 +15,19 @@ import {
   quadPathRoot,
 } from "../../../src/protocol/membership/member-opening.js";
 import { QUAD_HEIGHT, chainLink } from "../../../src/protocol/membership/member-registry.js";
+import { memberOfTag } from "../../../src/protocol/membership/policy.js";
 import { TRACKING_QUAD_HEIGHT } from "../../../src/protocol/membership/tracking.js";
 import {
   TRACKING_EMPTY_ROOT,
   TRACKING_SENTINEL,
   trackingEntryHash,
+  trackingEntryOf,
   trackingRecordHash,
+  trackingRotationOf,
 } from "../../../src/protocol/membership/tracking.js";
 import {
+  encodeEnrollmentChange,
   encodeEnrollmentRecord,
-  encodeEnrollmentWrite,
-  enrollmentWriteEntry,
 } from "../../../src/protocol/ring-rpc/enrollment-write.js";
 import { recordTree } from "../../helpers/member-registry.js";
 
@@ -93,7 +95,8 @@ const rotate = () =>
     },
   }) as const;
 /** Hashed after `initializePoseidon`. */
-const entry = () => enrollmentWriteEntry(WRITE);
+const member = () => memberOfTag(addressBytes(OWNER, "owner"));
+const entry = () => trackingEntryOf({ member: member(), ...WRITE.change.record });
 
 beforeAll(initializePoseidon);
 
@@ -130,17 +133,19 @@ describe("empty_root.json", () => {
 });
 
 describe("tracking_enroll.json", () => {
-  it("encodes each write byte for byte", () => {
-    expect(hex(encodeEnrollmentWrite(WRITE))).toBe(enroll.enroll_write);
+  it("encodes each change byte for byte", () => {
+    expect(hex(encodeEnrollmentChange(WRITE.change))).toBe(enroll.enroll_write.slice(64));
     expect(hex(encodeEnrollmentRecord(WRITE.change.record))).toBe(
       enroll.enroll_write.slice(2 * 33, 2 * 225),
     );
-    expect(hex(encodeEnrollmentWrite(rotate()))).toBe(enroll.rotate_write);
+    expect(hex(encodeEnrollmentChange(rotate().change))).toBe(enroll.rotate_write.slice(64));
   });
 
   it("hashes both entries and chains them from the apply's start", () => {
     const first = trackingEntryHash(entry());
-    const rotation = trackingEntryHash(enrollmentWriteEntry(rotate()));
+    const rotation = trackingEntryHash(
+      trackingRotationOf({ member: member(), ...rotate().change }),
+    );
     expect(hex(first)).toBe(enroll.enroll_entry_hash);
     expect(hex(rotation)).toBe(enroll.rotate_entry_hash);
     expect(hex(chainLink(chainLink(field(enroll.chain_start), first), rotation))).toBe(

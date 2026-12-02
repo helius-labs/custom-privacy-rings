@@ -17,7 +17,7 @@ use spr_interface::instruction::{
     instruction_data::merge_transact::MergeOutputEncryption, tag::RING_MERGE_TRANSACT,
 };
 
-pub const MERGE_PUBLIC_INPUT_ELEMENTS: usize = 16;
+const MERGE_PUBLIC_INPUT_ELEMENTS: usize = 16;
 /// `expiry_unix_ts u64 || proof.a` open the SPP merge body ahead of `proof.b`.
 pub const MERGE_B_OFFSET: usize = core::mem::size_of::<u64>() + 32;
 

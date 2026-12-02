@@ -32,15 +32,12 @@ pub const WITHDRAWALS: u32 = 0x4352_5057;
 /// `"CRRU"`
 pub const RECORD_UPDATE: u32 = 0x4352_5255;
 /// `"CRPT"`
-pub const LIST_TAG: u32 = 0x4352_5054;
+const LIST_TAG: u32 = 0x4352_5054;
 /// `"CRVC"`
 pub const VOUCH: u32 = 0x4352_5643;
 
 /// `"CRTX"`
 pub const TRANSFER_STATEMENT: u32 = 0x4352_5458;
-
-/// First line of the text an owner's wallet signs for one enrollment write.
-pub const ENROLLMENT_SIGNATURE_DOMAIN: &str = "zolana/ring-enrollment";
 
 pub fn field(domain: u32) -> [u8; 32] {
     right_align(&domain.to_be_bytes())

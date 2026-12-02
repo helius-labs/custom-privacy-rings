@@ -3,7 +3,7 @@ use zolana_ring_client::rpc::{HealthResponse, ReaderGrantMode};
 use ring_service_core::upstream::TransactionSource;
 
 use crate::hub::Hub;
-pub use ring_audit::grants::Grants;
+use ring_audit::grants::Grants;
 
 pub(crate) fn health<S: TransactionSource>(hub: &Hub<S>) -> HealthResponse {
     let relay = hub.relay();
@@ -76,7 +76,7 @@ mod tests {
         Hub::builder(ChainSource::connect(UPSTREAMS).expect("source"), identity)
     }
 
-    async fn enrollment_writer(budget_lamports: u64) -> Arc<EnrollmentApplier> {
+    fn enrollment_writer(budget_lamports: u64) -> Arc<EnrollmentApplier> {
         Arc::new(
             EnrollmentApplierParts {
                 chain: chain(),
@@ -84,12 +84,9 @@ mod tests {
                 rings: Vec::new(),
                 budget_lamports,
                 ring_budget_lamports: budget_lamports,
-                max_rings: 1,
-                store: Store::in_memory().await.expect("store"),
+                registrations: None,
             }
-            .applier()
-            .await
-            .expect("applier"),
+            .applier(),
         )
     }
 
@@ -118,7 +115,7 @@ mod tests {
             .with_reader_grants(ReaderGrantStore::Database)
             .with_grant_rows_key(GrantRowsSecret::from_bytes([6; 32]))
             .with_relay(relay)
-            .with_enrollment_applier(enrollment_writer(1).await);
+            .with_enrollment_applier(enrollment_writer(1));
         assert_eq!(
             body(full).await,
             json!({
@@ -135,7 +132,7 @@ mod tests {
             })
         );
 
-        let unfunded = body(builder().with_enrollment_applier(enrollment_writer(0).await)).await;
+        let unfunded = body(builder().with_enrollment_applier(enrollment_writer(0))).await;
         assert_eq!(
             unfunded["enrollmentWriterPubkey"],
             json!(key(5).pubkey().to_string())

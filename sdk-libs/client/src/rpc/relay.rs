@@ -5,6 +5,7 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use solana_address::Address;
 use spr_indexer_api::{Base64String, Hash, SerializablePubkey, SerializableSignature};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::{ReadTarget, RelayProofInputs};
@@ -135,7 +136,7 @@ pub struct TokenAccountSetup {
 }
 
 /// Base64 on the wire, zeroized on drop and never printed.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct ProofInputBytes(Zeroizing<Vec<u8>>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,13 +302,9 @@ impl PrepareRelayRequest {
 }
 
 pub(super) fn relay_id(request: &impl Serialize) -> Result<RelayId, serde_json::Error> {
-    let request = Zeroizing::new(serde_json::to_vec(request)?);
-    let digest: [u8; 32] = Sha256::new()
-        .chain_update(RELAY_DOMAIN)
-        .chain_update(&request)
-        .finalize()
-        .into();
-    Ok(RelayId(Hash(digest)))
+    let mut digest = Sha256::new().chain_update(RELAY_DOMAIN);
+    serde_json::to_writer(&mut digest, request)?;
+    Ok(RelayId(Hash(digest.finalize().into())))
 }
 
 impl ProofInputBytes {
@@ -345,18 +342,38 @@ impl core::fmt::Debug for ProofInputBytes {
     }
 }
 
+impl PartialEq for ProofInputBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
+pub(super) fn serialize_secret<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&Zeroizing::new(STANDARD.encode(bytes)))
+}
+
+pub(super) fn deserialize_secret<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+    let encoded = Zeroizing::new(String::deserialize(deserializer)?);
+    let mut bytes = Zeroizing::new(Vec::new());
+    STANDARD
+        .decode_vec(encoded.as_bytes(), &mut bytes)
+        .map_err(de::Error::custom)?;
+    Ok(bytes)
+}
+
 impl Serialize for ProofInputBytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&Zeroizing::new(STANDARD.encode(&*self.0)))
+        serialize_secret(&self.0, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for ProofInputBytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = Zeroizing::new(String::deserialize(deserializer)?);
-        STANDARD
-            .decode(encoded.as_bytes())
-            .map(|bytes| Self(Zeroizing::new(bytes)))
-            .map_err(de::Error::custom)
+        deserialize_secret(deserializer).map(Self)
     }
 }

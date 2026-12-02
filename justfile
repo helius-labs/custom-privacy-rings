@@ -47,6 +47,8 @@ default:
 
 build-programs: build-spp-programs build-ring-program
 
+build-test-programs: build-spp-programs build-test-ring-program
+
 # Only the zolana programs the ring stack deploys.
 build-spp-programs:
     #!/usr/bin/env bash
@@ -64,10 +66,16 @@ build-ring-program: build-storage-program
     SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
         --manifest-path programs/custom-ring/Cargo.toml -- --locked --features bpf-entrypoint
 
+build-test-ring-program: build-test-storage-program
+    #!/usr/bin/env bash
+    [[ -z "${ZOLANA_PREBUILT:-}" ]] || exit 0
+    SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
+        --manifest-path programs/custom-ring/Cargo.toml -- --locked --features bpf-entrypoint,insecure-test-setup
+
 # The ring's bump allocator peak.
 build-ring-heap-report:
     SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
-        --manifest-path programs/custom-ring/tests/heap-report/Cargo.toml -- --locked
+        --manifest-path programs/custom-ring/tests/heap-report/Cargo.toml -- --locked --features insecure-test-setup
 
 build-storage-program:
     #!/usr/bin/env bash
@@ -75,6 +83,17 @@ build-storage-program:
     [[ -z "${ZOLANA_PREBUILT:-}" ]] || exit 0
     SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
         --manifest-path programs/storage/Cargo.toml -- --locked --features bpf-entrypoint
+    SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
+        --manifest-path programs/storage/tests/cpi-owner/Cargo.toml -- --locked
+    SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
+        --manifest-path examples/enrollment-vault/Cargo.toml -- --locked
+
+build-test-storage-program:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -z "${ZOLANA_PREBUILT:-}" ]] || exit 0
+    SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
+        --manifest-path programs/storage/Cargo.toml -- --locked --features bpf-entrypoint,insecure-test-setup
     SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
         --manifest-path programs/storage/tests/cpi-owner/Cargo.toml -- --locked
     SBF_TOOLS_VERSION={{sbf-tools-version}} zolana/tools/build-programs.sh \
@@ -101,40 +120,40 @@ build-ring-tools:
     #!/usr/bin/env bash
     [[ -z "${ZOLANA_PREBUILT:-}" ]] || exit 0
     cargo build --locked -p ring-indexer -p custom-ring-cli -p zolana-ring-rpc \
-        --features surfpool-fixture --target-dir target
+        --features surfpool-fixture,custom-ring-interface/insecure-test-setup --target-dir target
 
 build-zolana-tools: zolana::build-cli
-    cargo build --manifest-path zolana/Cargo.toml -p xtask --target-dir zolana/target
+    cargo build --locked --manifest-path zolana/Cargo.toml -p xtask --target-dir zolana/target
 
 # The zolana and ring clis, the prover server, xtask, Photon, the ring indexer and the ring rpc.
 build-localnet-tools: build-zolana-tools build-prover-server build-photon build-ring-tools
 
 build-localnet-archive dir="target/nextest-archives":
     mkdir -p {{dir}}
-    cargo nextest archive --locked -p custom-ring-test-validator --test ring --test shared_sources --test policy_rules --test policy_repin --archive-file {{dir}}/custom-ring-test-validator.tar.zst
+    cargo nextest archive --locked -p custom-ring-test-validator --features custom-ring-interface/insecure-test-setup --test ring --test shared_sources --test policy_rules --test policy_repin --archive-file {{dir}}/custom-ring-test-validator.tar.zst
 
 build-localnet-proofs-archive dir="target/nextest-archives":
     mkdir -p {{dir}}/proofs
-    cargo nextest archive --locked -p custom-ring-test-validator --features proofs --test ring --archive-file {{dir}}/proofs/custom-ring-test-validator.tar.zst
+    cargo nextest archive --locked -p custom-ring-test-validator --features proofs,custom-ring-interface/insecure-test-setup --test ring --archive-file {{dir}}/proofs/custom-ring-test-validator.tar.zst
 
 # === Tests ===
 
 # Everything that needs nothing running.
 test-hermetic: test-program-fast test-sdk-libs test-ring-indexer
 
-test-program-fast: build-programs
-    cargo nextest run --locked -p custom-ring-test-validator --lib --test rules --test storage_lifecycle
+test-program-fast: build-test-programs
+    cargo nextest run --locked -p custom-ring-test-validator --features custom-ring-interface/insecure-test-setup --lib --test rules --test storage_lifecycle
 
 test-sdk-libs:
-    cargo nextest run --locked {{prepend("-p ", sdk-lib-crates)}}
+    cargo nextest run --locked {{prepend("-p ", sdk-lib-crates)}} --features custom-ring-interface/insecure-test-setup
 
 test-ring-indexer:
-    cargo nextest run --locked -p ring-indexer
+    cargo nextest run --locked -p ring-indexer --features custom-ring-interface/insecure-test-setup
 
 # The Xark test program of a ring, its circuit, insecure test key and verifier module, then its hermetic tests.
 test-zk-ring-program: build-zk-ring-circuits
     git diff --exit-code -- program-tests/zk-ring-program/src/verifier
-    cargo nextest run -p zk-ring-program --features circuits
+    cargo nextest run --locked -p zk-ring-program --features circuits,custom-ring-interface/insecure-test-setup
 
 build-zk-ring-program:
     #!/usr/bin/env bash
@@ -161,7 +180,7 @@ test-postgres:
         createdb -h 127.0.0.1 -p "$port" -U postgres "$database"
     done
     export RING_INDEXER_TEST_POSTGRES_URL="postgres://postgres@127.0.0.1:$port/ring_indexer"
-    cargo test --locked -p ring-indexer --lib --features surfpool-fixture -- --ignored
+    cargo test --locked -p ring-indexer --lib --features surfpool-fixture,custom-ring-interface/insecure-test-setup -- --ignored
     RING_RPC_TEST_POSTGRES_URL="postgres://postgres@127.0.0.1:$port/ring_rpc" {{just_executable()}} test-ring-rpc-postgres
 
 # The Ring RPC store tests on the Postgres database RING_RPC_TEST_POSTGRES_URL names.
@@ -170,19 +189,19 @@ test-ring-rpc-postgres:
     set -euo pipefail
     : "${RING_RPC_TEST_POSTGRES_URL:?}"
     # One store, one test at a time.
-    cargo test --locked -p ring-service-core -p ring-writer -p ring-audit -p ring-cosigner -p ring-relay --lib -- --test-threads=1 --include-ignored postgres relay_reservations
-    cargo test --locked -p zolana-ring-rpc --test relay_service -- --test-threads=1
-    cargo test --locked -p zolana-ring-rpc --test audit_service -- --test-threads=1 --ignored
+    cargo test --locked -p ring-service-core -p ring-writer -p ring-audit -p ring-cosigner -p ring-relay --lib --features custom-ring-interface/insecure-test-setup -- --test-threads=1 --include-ignored postgres relay_reservations
+    cargo test --locked -p zolana-ring-rpc --test relay_service --features custom-ring-interface/insecure-test-setup -- --test-threads=1
+    cargo test --locked -p zolana-ring-rpc --test audit_service --features custom-ring-interface/insecure-test-setup -- --test-threads=1 --ignored
 
 # Custom-ring lifecycle on a local validator (program-tests/custom-ring/tests/ring.rs).
-test-custom-ring-validator filter="all()" *args: fetch-custom-ring-keys build-prover-server build-programs build-photon build-ring-tools zolana::build-cli ensure-smart-account ensure-surfpool
+test-custom-ring-validator filter="all()" *args: fetch-custom-ring-keys build-prover-server build-test-programs build-photon build-ring-tools zolana::build-cli ensure-smart-account ensure-surfpool
     #!/usr/bin/env bash
     set -euo pipefail
     program_ids=$(cd zolana && tools/ci/xtask.sh program-ids)
     eval "$program_ids"
     : "${SHIELDED_POOL_PROGRAM_ID:?xtask did not emit SHIELDED_POOL_PROGRAM_ID}"
     export SHIELDED_POOL_PROGRAM_ID
-    ZOLANA_SPP_KEYS_DIR="{{spp-keys-dir}}" bash tools/test-ring-controls.sh ring -E '{{filter}}' {{args}}
+    ZOLANA_SPP_KEYS_DIR="{{spp-keys-dir}}" bash tools/test-ring-controls.sh ring --features custom-ring-interface/insecure-test-setup -E '{{filter}}' {{args}}
 
 # A plain program's PDA spends a ring note through CPI.
 test-custom-ring-program-owner *args:
@@ -194,7 +213,7 @@ test-custom-ring-program-update *args: build-zk-ring-program build-zk-ring-circu
     set -euo pipefail
     # The archive with the proofs feature sits one level below the plain one.
     export ZOLANA_NEXTEST_ARCHIVE_DIR="${ZOLANA_NEXTEST_ARCHIVE_DIR:+$ZOLANA_NEXTEST_ARCHIVE_DIR/proofs}"
-    {{just_executable()}} test-custom-ring-validator 'test(ring_note_under_a_ring_rpc_approval) | test(updated_note_commitment)' --features proofs {{args}}
+    {{just_executable()}} test-custom-ring-validator 'test(program_update::)' --features proofs {{args}}
 
 test-custom-ring-sanity *args:
     @{{just_executable()}} test-custom-ring-validator 'test(sanity)' {{args}}
@@ -240,8 +259,8 @@ one-key-validation key="custom-ring-transfer-2-in24-w4-s4" test="one_key" spp_ke
         (cd prover && go run ./cmd/prover "setup-$key" --output "$keys/.setup/$file" --vk-out "$keys/$key.vk.bin")
         mv "$keys/.setup/$file" "$keys/$file"
     fi
-    cargo run -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$keys/$key.vk.bin" "$keys/$file" \
-        "$tree/program-libs/interface/src/verifying_keys/transfer" "$module"
+    cargo run --locked -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$keys/$key.vk.bin" "$keys/$file" \
+        "$tree/program-libs/interface/src/verifying_keys/transfer" "$module" --insecure-test-setup
     jq --arg name "$file" --arg sha256 "$(shasum -a 256 "$keys/$file" | awk '{ print $1 }')" \
         --argjson size "$(wc -c < "$keys/$file")" \
         '.keys[$name] = { sha256: $sha256, size: $size, source: "release" }' "$lock" > "$run/lock"
@@ -252,14 +271,14 @@ one-key-validation key="custom-ring-transfer-2-in24-w4-s4" test="one_key" spp_ke
         CUSTOM_RING_PROGRAM_SO="$tree/target/deploy/ring_heap_report.so" \
         {{just_executable()}} test-custom-ring-validator 'test({{test}})' --features proofs
 
-_custom-ring-suite test: fetch-custom-ring-keys build-prover-server build-programs build-photon build-ring-tools zolana::build-cli ensure-smart-account ensure-surfpool
+_custom-ring-suite test: fetch-custom-ring-keys build-prover-server build-test-programs build-photon build-ring-tools zolana::build-cli ensure-smart-account ensure-surfpool
     #!/usr/bin/env bash
     set -euo pipefail
     program_ids=$(cd zolana && tools/ci/xtask.sh program-ids)
     eval "$program_ids"
     : "${SHIELDED_POOL_PROGRAM_ID:?xtask did not emit SHIELDED_POOL_PROGRAM_ID}"
     export SHIELDED_POOL_PROGRAM_ID
-    ZOLANA_SPP_KEYS_DIR="{{spp-keys-dir}}" bash tools/test-ring-controls.sh {{test}}
+    ZOLANA_SPP_KEYS_DIR="{{spp-keys-dir}}" bash tools/test-ring-controls.sh {{test}} --features custom-ring-interface/insecure-test-setup
 
 # === Pinned localnet binaries ===
 
@@ -377,21 +396,28 @@ custom-ring-key-pins:
     for name in "{{spp-ring-keys}}".split():
         print(name, spp[name]["sha256"])
 
-# The committed verifying keys must be the export of the pinned proving keys.
-check-custom-ring-keys: fetch-custom-ring-keys build-prover-server
+# Committed ceremony verifying keys must match the pinned proving keys.
+check-custom-ring-keys: (_check-custom-ring-keys "")
+
+# Committed test verifying keys must match the pinned proving keys.
+check-custom-ring-test-keys: (_check-custom-ring-keys "--insecure-test-setup")
+
+_check-custom-ring-keys flag="": fetch-custom-ring-keys build-prover-server
     #!/usr/bin/env bash
     set -euo pipefail
     export_dir="$(mktemp -d)"
     trap 'rm -rf "$export_dir"' EXIT
+    flags=()
+    if [[ -n "{{flag}}" ]]; then flags+=("{{flag}}"); fi
     for key in {{custom-ring-keys}}; do
         module="${key#custom_ring_}"
         module="${module%.key}_verifying_key.rs"
-        target/prover-server export-vk --keys-file "{{spp-keys-dir}}/$key" --output "$export_dir/$key.vkbin" >/dev/null
-        cargo run -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$export_dir/$key.vkbin" "{{spp-keys-dir}}/$key" "$export_dir" "$module" >/dev/null
-        rustfmt --config-path rustfmt.toml "$export_dir/$module"
         relative="$(python3 -c 'import sys; from tools.ring_key_layout import verifier_relative_path; print(verifier_relative_path(sys.argv[1]))' "$module")"
         cp "program-libs/interface/src/verifying_keys/$relative" "$export_dir/committed-$module"
         rustfmt --config-path rustfmt.toml "$export_dir/committed-$module"
+        target/prover-server export-vk --keys-file "{{spp-keys-dir}}/$key" --output "$export_dir/$key.vkbin" >/dev/null
+        cargo run --locked -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$export_dir/$key.vkbin" "{{spp-keys-dir}}/$key" "$export_dir" "$module" ${flags[@]+"${flags[@]}"} >/dev/null
+        rustfmt --config-path rustfmt.toml "$export_dir/$module"
         diff -u "$export_dir/committed-$module" "$export_dir/$module"
     done
 
@@ -399,10 +425,10 @@ check-custom-ring-keys: fetch-custom-ring-keys build-prover-server
 
 # Create a ring directory from an operator manifest.
 ring-new *args:
-    cargo run -q -p custom-ring-cli -- new {{args}}
+    cargo run --locked -q -p custom-ring-cli --features custom-ring-interface/insecure-test-setup -- new {{args}}
 
 # Local validator and services for a ring, ring creation is permissionless.
-ring-localnet: check-custom-ring-keys build-programs zolana::build-cli ensure-surfpool build-photon build-ring-tools
+ring-localnet: check-custom-ring-test-keys build-test-programs zolana::build-cli ensure-surfpool build-photon build-ring-tools
     #!/usr/bin/env bash
     set -euo pipefail
     eval "$(cd zolana && tools/ci/xtask.sh program-ids)"
@@ -446,7 +472,7 @@ ring-localnet: check-custom-ring-keys build-programs zolana::build-cli ensure-su
     echo "run 'just ring-localnet-kms' in a second terminal"
     echo "use 'just ring-localnet-custody single-ring' for a writable ring or 'just ring-localnet-custody derived' for 'just ring-rpc-derived'"
 
-# Ring localnet, a test mint and a ring RPC for the demo, then `demo.env` by tools/demo-env.md.
+# Starts a ring localnet, a test mint, and a Ring RPC, then writes target/ring-localnet/demo.env.
 demo-localnet:
     tools/demo-localnet.sh
 
@@ -461,7 +487,7 @@ ring-localnet-stop:
     {{stop-localnet-backends}}
 
 # Photon, the ring indexer and the prover against a cluster from its current slot, RING_INDEXER_START_SLOT moves the ring indexer start.
-ring-devnet-services rpc_url: check-custom-ring-keys build-prover-server build-photon build-ring-tools
+ring-devnet-services rpc_url: check-custom-ring-test-keys build-prover-server build-photon build-ring-tools
     #!/usr/bin/env bash
     set -euo pipefail
     workdir="target/ring-devnet"
@@ -556,7 +582,7 @@ ring-rpc-derived dir="target/ring-localnet/custody": build-ring-tools
 
 # Release the ring and storage programs, ring keys, ring-rpc and zolana-ring, `--upload --prerelease` publishes.
 release tag *args: build-programs check-custom-ring-keys
-    cargo run -p ring-xtask -- create-release --tag {{tag}} {{args}}
+    cargo run --locked -p ring-xtask -- create-release --tag {{tag}} {{args}}
 
 # Pack both TS SDKs into dest and print the SHA-256 and length of each tarball.
 pack-ts dest="target/pack":
@@ -589,7 +615,7 @@ test-ts:
 # Ring TypeScript SDK flows against a fresh validator, Photon, ring indexer, ring prover and ring RPC.
 test-ts-e2e *args: (_test-ts-live "test:ts:e2e" args)
 
-_test-ts-live test-script *args: build-ring-program _spp-programs build-photon build-ring-tools build-prover-server zolana::build-cli ensure-surfpool fetch-custom-ring-keys
+_test-ts-live test-script *args: build-test-ring-program _spp-programs build-photon build-ring-tools build-prover-server zolana::build-cli ensure-surfpool fetch-custom-ring-keys
     #!/usr/bin/env bash
     set -euo pipefail
     # A command substitution that exits nonzero is no `set -e` trigger, so the
@@ -801,7 +827,10 @@ fmt-check:
     cargo fmt --all -- --check
 
 clippy:
-    cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::match_bool
+    cargo clippy --locked --workspace --all-targets --features custom-ring-interface/insecure-test-setup -- -D warnings -D clippy::match_bool
 
-check-all:
-    cargo check --locked --workspace --all-targets
+check-deps:
+    cargo run --locked --quiet -p ring-xtask --features custom-ring-interface/insecure-test-setup -- check-deps
+
+check-all: check-deps
+    cargo check --locked --workspace --all-targets --features custom-ring-interface/insecure-test-setup

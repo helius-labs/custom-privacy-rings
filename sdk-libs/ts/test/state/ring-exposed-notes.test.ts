@@ -41,7 +41,7 @@ async function holding(keyed: bigint, zero: bigint) {
   );
   await alice.pay(indexer, [{ to: bob.address, amount: keyed }]);
   if (zero > 0n) await alice.pay(indexer, [{ to: zeroKeyed(bob), amount: zero }]);
-  await wallet.absorb(await bob.sync(indexer, wallet.history()));
+  await wallet.applyScan(await bob.sync(indexer, wallet.history()));
   return { wallet, bob };
 }
 
@@ -117,9 +117,8 @@ describe("list_salt.json", () => {
     const salt = listSaltOf(holder.viewingKey(), program);
     expect(bytesToHex(salt)).toBe(vector["list_salt"]);
     expect(bytesToHex(listTagOf(salt))).toBe(vector["list_tag"]);
-    const addressed = await RingAddress.enrolled(holder, program, salt);
+    const addressed = await RingAddress.enrolled(holder, program);
     expect(addressed.recipient.toBytes()).toEqual(holder.shieldedAddress().toBytes());
-    expect(addressed.listSalt).toEqual(salt);
     const other = getBase58Decoder().decode(new Uint8Array(32).fill(5)) as Address;
     expect(listSaltOf(holder.viewingKey(), other)).not.toEqual(salt);
     await expect(LocalRingKeys.fromKeypair(holder).listSalt(program)).resolves.toEqual(salt);

@@ -70,7 +70,7 @@ func TestCatalogRequestsProveWithTheInstalledKeys(t *testing.T) {
 			}
 			assignment := decodePayload(t, key.Circuit, payload)
 			vectors[string(key.Circuit)] = struct {
-				Statement Field         `json:"statement"`
+				Statement wireField     `json:"statement"`
 				Proof     *common.Proof `json:"proof"`
 			}{fb(fieldOf(reflect.ValueOf(assignment).Elem().FieldByName("PublicInputHash"))), proof}
 			if err := verifyProof(ps, proof, assignment); err != nil {

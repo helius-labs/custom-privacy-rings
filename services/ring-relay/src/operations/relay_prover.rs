@@ -11,8 +11,8 @@ use zolana_ring_client::{
     compute_unit_limit,
     rpc::{RelayMergeInputs, RelayProofInputs, RelayRail},
     written_tree_fees, AllowedNullifiers, CustomRing, DelegateMove, DelegatePayment,
-    DelegateSource, DelegateWithdrawal, RelayedTransferInput, RingClient, RingIndexerBackend,
-    RingTransfer,
+    DelegateSource, DelegateWithdrawal, ListSaltResolver, RelayedTransferInput, RingClient,
+    RingIndexerBackend, RingTransfer,
 };
 
 use crate::{
@@ -28,17 +28,16 @@ pub struct RelayProofRequest<'a> {
     pub payload: &'a RelayPayload,
     /// Verified over `SppProofInputs::message_hash`, the anonymous and confidential proofs take it.
     pub owner_signature: Option<[u8; 64]>,
-    /// Every owner reads the private lists under it.
-    pub(crate) ring_salt: Option<[u8; 32]>,
+    pub(crate) salt_resolver: Option<Arc<dyn ListSaltResolver>>,
 }
 
-/// The source's notes open under the escrowed key, the source signs nothing.
+/// Source UTXOs decrypt under the enrolled key while the source signs nothing.
 #[must_use]
-pub struct DelegateSeal<'a> {
+pub struct EncryptedDelegate<'a> {
     pub(crate) ring: Address,
     pub(crate) delegate: Address,
-    pub(crate) sources: &'a [SealedSource],
-    /// Admitted from `sources`, the relay holds the sealed inputs to it before proving.
+    pub(crate) sources: &'a [EncryptedSource],
+    /// Nullifiers permitted from `sources` before proving.
     pub(crate) allowed: &'a AllowedNullifiers,
     pub(crate) tx_viewing_key: ViewingKey,
     pub(crate) payments: Vec<DelegatePayment>,
@@ -47,11 +46,10 @@ pub struct DelegateSeal<'a> {
     pub(crate) assets: &'a AssetRegistry,
 }
 
-/// One member the service holds the key and opened notes of.
-pub(crate) struct SealedSource {
+pub(crate) struct EncryptedSource {
     pub address: ShieldedAddress,
     pub nullifier_key: NullifierKey,
-    pub notes: Vec<WalletUtxo>,
+    pub utxos: Vec<WalletUtxo>,
 }
 
 /// Read from the relay, never from the request.
@@ -76,10 +74,9 @@ pub struct ProvenRelay {
 pub trait RelayProver: Send + Sync {
     async fn prove(&self, request: RelayProofRequest<'_>) -> Result<ProvenRelay, RingRelayError>;
 
-    /// Selects the notes and seals the delegate's move, `prove` proves it.
-    async fn seal_delegate(
+    async fn encrypt_delegate(
         &self,
-        seal: DelegateSeal<'_>,
+        delegate: EncryptedDelegate<'_>,
         parties: RelayParties,
     ) -> Result<RelayProofInputs, RingRelayError>;
 }
@@ -89,7 +86,7 @@ pub mod fixture {
     use async_trait::async_trait;
     use zolana_ring_client::rpc::RelayProofInputs;
 
-    use super::{DelegateSeal, ProvenRelay, RelayParties, RelayProofRequest, RelayProver};
+    use super::{EncryptedDelegate, ProvenRelay, RelayParties, RelayProofRequest, RelayProver};
     use crate::error::RingRelayError;
 
     pub struct UnusedProver;
@@ -103,9 +100,9 @@ pub mod fixture {
             unreachable!("unused prover")
         }
 
-        async fn seal_delegate(
+        async fn encrypt_delegate(
             &self,
-            _seal: DelegateSeal<'_>,
+            _delegate: EncryptedDelegate<'_>,
             _parties: RelayParties,
         ) -> Result<RelayProofInputs, RingRelayError> {
             unreachable!("unused prover")
@@ -113,7 +110,7 @@ pub mod fixture {
     }
 }
 
-pub struct SdkRelayProver<R, I> {
+pub(crate) struct SdkRelayProver<R, I> {
     client: Arc<RingClient<R, I>>,
 }
 
@@ -134,20 +131,25 @@ impl<R: AsyncRpc + 'static, I: RingIndexerBackend + 'static> RelayProver for Sdk
         }
     }
 
-    async fn seal_delegate(
+    async fn encrypt_delegate(
         &self,
-        seal: DelegateSeal<'_>,
+        delegate: EncryptedDelegate<'_>,
         parties: RelayParties,
     ) -> Result<RelayProofInputs, RingRelayError> {
-        for withdrawal in &seal.withdrawals {
+        for withdrawal in &delegate.withdrawals {
             if let Some(program) = withdrawal.token_program {
-                let token_program = [
+                let is_token_program = [
                     spr_interface::SPL_TOKEN_PROGRAM_ID,
                     spr_interface::SPL_TOKEN_2022_PROGRAM_ID,
                 ]
                 .contains(program.as_array());
-                let mint = self.client.zolana().get_account(withdrawal.asset).await?;
-                if !token_program || mint.is_none_or(|mint| mint.owner != program) {
+                if !is_token_program {
+                    return Err(
+                        crate::authority_transfer::AuthorityTransferError::WithdrawalMint.into(),
+                    );
+                }
+                let mint = self.client.spr().get_account(withdrawal.asset).await?;
+                if mint.is_none_or(|mint| mint.owner != program) {
                     return Err(
                         crate::authority_transfer::AuthorityTransferError::WithdrawalMint.into(),
                     );
@@ -155,29 +157,29 @@ impl<R: AsyncRpc + 'static, I: RingIndexerBackend + 'static> RelayProver for Sdk
             }
         }
         let transfer = DelegateMove {
-            ring: CustomRing::new(seal.ring),
-            delegate: seal.delegate,
+            ring: CustomRing::new(delegate.ring),
+            delegate: delegate.delegate,
             payer: parties.fee_payer,
-            sources: seal
+            sources: delegate
                 .sources
                 .iter()
                 .map(|source| DelegateSource {
                     address: source.address,
                     nullifier_key: &source.nullifier_key,
-                    utxos: &source.notes,
+                    utxos: &source.utxos,
                 })
                 .collect(),
-            payments: seal.payments,
-            exits: seal.exits,
-            withdrawals: seal.withdrawals,
-            assets: seal.assets,
-            tx_viewing_key: seal.tx_viewing_key,
+            payments: delegate.payments,
+            exits: delegate.exits,
+            withdrawals: delegate.withdrawals,
+            assets: delegate.assets,
+            tx_viewing_key: delegate.tx_viewing_key,
         }
         .select(&self.client)
         .await
         .map_err(RelayError::proof)?;
         transfer
-            .relay_proof_inputs(self.client.zolana())
+            .relay_proof_inputs(self.client.spr())
             .await
             .map_err(RelayError::proof)
     }
@@ -200,8 +202,8 @@ impl<R: AsyncRpc + 'static, I: RingIndexerBackend + 'static> SdkRelayProver<R, I
         for co_signer in &request.parties.co_signers {
             transfer = transfer.with_co_signer(*co_signer);
         }
-        if let Some(ring_salt) = request.ring_salt {
-            transfer = transfer.with_ring_salt(ring_salt);
+        if let Some(resolver) = &request.salt_resolver {
+            transfer = transfer.with_list_salt_resolver(Arc::clone(resolver));
         }
         let proven = transfer
             .prove(&self.client)
@@ -213,7 +215,7 @@ impl<R: AsyncRpc + 'static, I: RingIndexerBackend + 'static> SdkRelayProver<R, I
             }
             _ => (InstructionTag::Transfer, None),
         };
-        let tree_fees = written_tree_fees(self.client.zolana(), proven.written_trees())
+        let tree_fees = written_tree_fees(self.client.spr(), proven.written_trees())
             .await
             .map_err(RelayError::proof)?;
         Ok(ProvenRelay {
@@ -253,7 +255,7 @@ impl<R: AsyncRpc + 'static, I: RingIndexerBackend + 'static> SdkRelayProver<R, I
         })
         .await
         .map_err(|error| RelayError::proof(*error))?;
-        let tree_fees = written_tree_fees(self.client.zolana(), proven.written_trees())
+        let tree_fees = written_tree_fees(self.client.spr(), proven.written_trees())
             .await
             .map_err(RelayError::proof)?;
         Ok(ProvenRelay {

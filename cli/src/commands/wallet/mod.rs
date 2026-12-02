@@ -12,6 +12,7 @@ use solana_address::Address;
 use spr_client::{BlockingIndexer, BlockingRpc, IndexerRpcConfig};
 use spr_keypair::X25519Pubkey;
 use spr_transaction::SpendableDecryptionResult;
+use zeroize::Zeroizing;
 use zolana_ring_client::{
     AnonymousError, AnonymousWallet, AuditError, FinalizedTransactionOrigin, RecoveryStatus,
     RingEventLocation, RingOrigin, RingWalletNotes, RingWalletSources, RingWalletSync,
@@ -19,27 +20,30 @@ use zolana_ring_client::{
 };
 use zolana_ring_keys::RotatingRingKeys;
 use zolana_ring_transaction::RingAssets;
-use zolana_secret_file::{create_new, Visibility};
+use zolana_secret_file::{
+    open_private_lock, read_private, replace, Access, SecretFileError, Visibility,
+};
 
-use crate::{file, Context, Zolana};
+use crate::{Context, Zolana};
 
 /// Under the `keys/` that `new` writes into `.gitignore`.
-pub const ANONYMOUS_RING_DIR: &str = "keys/anonymous-ring";
+pub(crate) const ANONYMOUS_RING_DIR: &str = "keys/anonymous-ring";
+const MAX_WALLET_STORE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// One wallet's notes, spends and scan progress in one document, shared by every ring it holds notes in.
-pub struct AnonymousWalletStore {
+pub(crate) struct AnonymousWalletStore {
     path: PathBuf,
     viewing_pubkey: X25519Pubkey,
 }
 
 #[must_use]
-pub struct StoreLocation<'a> {
+pub(crate) struct StoreLocation<'a> {
     pub dir: &'a Path,
     pub viewing_pubkey: X25519Pubkey,
 }
 
 #[must_use]
-pub struct WalletScan<'a> {
+pub(crate) struct WalletScan<'a> {
     pub keys: &'a RotatingRingKeys,
     pub assets: &'a RingAssets,
 }
@@ -52,7 +56,7 @@ struct ScanAt<'a> {
     watch: Option<Address>,
 }
 
-/// Held while a store's file changes, any part file found under it is a crashed run's.
+/// Held while a store file changes.
 #[must_use]
 struct StoreLock {
     _file: fs::File,
@@ -64,7 +68,7 @@ struct PinnedOrigin<'a, O: ?Sized> {
 }
 
 impl StoreLocation<'_> {
-    pub fn open(self) -> AnonymousWalletStore {
+    pub(crate) fn open(self) -> AnonymousWalletStore {
         let viewing_pubkey = self.viewing_pubkey;
         AnonymousWalletStore {
             path: self
@@ -77,10 +81,12 @@ impl StoreLocation<'_> {
 
 impl AnonymousWalletStore {
     /// A wallet that never stored one starts at its current key.
-    pub fn load(&self) -> Result<AnonymousWallet> {
-        let text = match fs::read_to_string(&self.path) {
+    pub(crate) fn load(&self) -> Result<AnonymousWallet> {
+        let text = match read_private(&self.path, Access::OwnerOnly, MAX_WALLET_STORE_BYTES) {
             Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(SecretFileError::Read { source, .. })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
                 return Ok(AnonymousWallet::new(ViewingHistory::new(
                     self.viewing_pubkey,
                     unix_now()?,
@@ -101,19 +107,23 @@ impl AnonymousWalletStore {
     }
 
     /// Applies `change` under the store's lock, its one replace stores everything it changed.
-    pub fn update<T>(&self, change: impl FnOnce(&mut AnonymousWallet) -> Result<T>) -> Result<T> {
+    pub(crate) fn update<T>(
+        &self,
+        change: impl FnOnce(&mut AnonymousWallet) -> Result<T>,
+    ) -> Result<T> {
         let lock = self.lock()?;
         let stored = self.load()?;
         let mut wallet = stored.clone();
         let outcome = change(&mut wallet)?;
         if wallet != stored || !self.path.exists() {
-            lock.replace(&self.path, wallet.to_json())?;
+            let json = Zeroizing::new(wallet.to_json()?);
+            lock.replace(&self.path, json.as_bytes())?;
         }
         Ok(outcome)
     }
 
     /// The wallet's sender tag for one transfer, the same write moves the stored counter past it.
-    pub fn select(&self, keys: &RotatingRingKeys) -> Result<TransferTags> {
+    pub(crate) fn select(&self, keys: &RotatingRingKeys) -> Result<TransferTags> {
         self.update(|wallet| {
             // A history in recovery takes no counter, refused ahead of the transfer.
             ensure!(
@@ -127,15 +137,8 @@ impl AnonymousWalletStore {
 
     fn lock(&self) -> Result<StoreLock> {
         let path = self.path.with_extension("lock");
-        if let Some(dir) = path.parent() {
-            file::create_dir_all(dir)?;
-        }
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("cannot open {}", path.display()))?;
+        let lock =
+            open_private_lock(&path).with_context(|| format!("cannot open {}", path.display()))?;
         lock.lock()
             .with_context(|| format!("cannot lock {}", path.display()))?;
         Ok(StoreLock { _file: lock })
@@ -143,16 +146,16 @@ impl AnonymousWalletStore {
 }
 
 impl WalletScan<'_> {
-    pub fn fetch(self, ctx: &Context) -> Result<SpendableDecryptionResult> {
-        Ok(self.fetch_notes(ctx)?.spendable)
+    pub(crate) fn fetch(self, ctx: &Context) -> Result<SpendableDecryptionResult> {
+        Ok(self.fetch_utxos(ctx)?.spendable)
     }
 
-    pub fn fetch_notes(self, ctx: &Context) -> Result<RingWalletNotes> {
+    pub(crate) fn fetch_utxos(self, ctx: &Context) -> Result<RingWalletNotes> {
         self.scan(ctx, None)
     }
 
-    /// Also opens every body of the ring's history under each held key, it finds a note no listed tag names.
-    pub fn recover_notes(self, ctx: &Context) -> Result<RingWalletNotes> {
+    /// Decrypts every body of the ring history under each held key.
+    pub(crate) fn recover_utxos(self, ctx: &Context) -> Result<RingWalletNotes> {
         self.scan(ctx, Some(ctx.ring.program_id()))
     }
 
@@ -205,7 +208,7 @@ impl ScanAt<'_> {
             zolana.block_on(async { Ok(scanned.sync(wallet).await?) })
         })?;
         match synced {
-            RingWalletSynced::Notes(notes) => Ok(notes),
+            RingWalletSynced::Notes(utxos) => Ok(utxos),
             RingWalletSynced::Paused => Err(AnonymousError::SyncIncomplete.into()),
         }
     }
@@ -224,20 +227,16 @@ impl<O: FinalizedTransactionOrigin + ?Sized> FinalizedTransactionOrigin for Pinn
 impl StoreLock {
     /// Owner-only, a crash leaves the previous contents whole.
     fn replace(&self, path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
-        let part = path.with_added_extension("part");
-        let _ = fs::remove_file(&part);
-        create_new(&part, contents.as_ref(), Visibility::Secret)
-            .with_context(|| format!("cannot write {}", part.display()))?;
-        fs::rename(&part, path)
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&part);
-            })
+        replace(path, contents.as_ref(), Visibility::Secret)
             .with_context(|| format!("cannot write {}", path.display()))
     }
 }
 
 impl Context {
-    pub fn anonymous_wallet_store(&self, viewing_pubkey: X25519Pubkey) -> AnonymousWalletStore {
+    pub(crate) fn anonymous_wallet_store(
+        &self,
+        viewing_pubkey: X25519Pubkey,
+    ) -> AnonymousWalletStore {
         StoreLocation {
             dir: &self.path(Path::new(ANONYMOUS_RING_DIR)),
             viewing_pubkey,
@@ -328,11 +327,15 @@ mod tests {
     fn a_foreign_or_malformed_store_is_refused() {
         let member = Member::new(1, "foreign");
         let path = member.state_file();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
         let other = ViewingHistory::new(keypair(2).viewing_pubkey(), 1);
-        fs::write(&path, AnonymousWallet::new(other).to_json()).unwrap();
+        replace(
+            &path,
+            AnonymousWallet::new(other).to_json().unwrap().as_bytes(),
+            Visibility::Secret,
+        )
+        .unwrap();
         assert!(member.store.load().is_err(), "another viewing key");
-        fs::write(&path, r#"{"ring":"x"}"#).unwrap();
+        replace(&path, br#"{"ring":"x"}"#, Visibility::Secret).unwrap();
         let refused = member.store.load().unwrap_err();
         assert!(matches!(
             refused.downcast_ref::<AnonymousError>(),
@@ -389,13 +392,75 @@ mod tests {
         fs::write(&part, b"torn").unwrap();
         lock.replace(&path, b"whole").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"whole");
-        assert!(!part.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
+            let file_mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(file_mode & 0o777, 0o600);
+            let dir_mode = fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
+            let lock_mode = fs::metadata(path.with_extension("lock"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(lock_mode & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_shared_mode_wallet_stores_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let member = Member::new(1, "hostile-store");
+        let path = member.state_file();
+        let wallet = AnonymousWallet::new(ViewingHistory::new(member.keys.viewing_pubkey(), 1));
+        let json = wallet.to_json().unwrap();
+        replace(&path, json.as_bytes(), Visibility::Secret).unwrap();
+        assert!(member.store.load().is_ok());
+
+        for bad_mode in [0o644, 0o640, 0o604] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let refused = member.store.load().unwrap_err();
+            assert!(
+                matches!(
+                    refused.downcast_ref::<SecretFileError>(),
+                    Some(SecretFileError::Shared { .. })
+                ),
+                "mode {bad_mode:o}: {refused:#}"
+            );
+        }
+
+        let target = path.parent().unwrap().join("real-wallet.json");
+        replace(&target, json.as_bytes(), Visibility::Secret).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let symlink_err = member.store.load().unwrap_err();
+        assert!(
+            matches!(
+                symlink_err.downcast_ref::<SecretFileError>(),
+                Some(SecretFileError::Read { .. })
+            ),
+            "symlink: {symlink_err:#}"
+        );
+
+        fs::remove_file(&target).unwrap();
+        assert!(member.store.load().is_err(), "dangling symlink");
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let dir_err = member.store.load().unwrap_err();
+        assert!(matches!(
+            dir_err.downcast_ref::<SecretFileError>(),
+            Some(SecretFileError::NotRegular { .. })
+        ));
+
+        let lock_path = path.with_extension("lock");
+        std::os::unix::fs::symlink(&path, &lock_path).unwrap();
+        assert!(member.store.lock().is_err(), "symlink lock");
     }
 }
 

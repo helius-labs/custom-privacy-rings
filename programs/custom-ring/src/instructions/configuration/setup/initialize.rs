@@ -39,7 +39,7 @@ use crate::{
 
 /// Only the active loader-v3 upgrade authority initializes the ring, it holds no role it does not name.
 #[inline(never)]
-pub fn process_initialize_ix(
+pub(crate) fn process_initialize_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

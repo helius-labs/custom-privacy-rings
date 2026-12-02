@@ -9,8 +9,8 @@ use spr_interface::{
     pda, ZERO_NULLIFIER_PUBKEY,
 };
 use spr_keypair::{
-    constants::BLINDING_LEN, KeypairError, NullifierKey, ShieldedAddress, ViewingKey,
-    X25519Keypair, X25519Pubkey, SHIELDED_ADDRESS_LEN,
+    constants::BLINDING_LEN, KeypairError, NullifierKey, ShieldedAddress, ViewingKey, X25519Pubkey,
+    SHIELDED_ADDRESS_LEN,
 };
 use spr_transaction::{
     instructions::transact::{CacheAccounts, ExternalData, SettlementTransfer, SppProofInputs},
@@ -19,7 +19,7 @@ use spr_transaction::{
 };
 use thiserror::Error;
 use wincode::{containers, len::FixIntLen, SchemaRead, SchemaWrite};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zolana_ring_transaction::AnonymousPlan;
 
 use super::{RelayLeg, RelayOperation, TokenAccountSetup};
@@ -115,6 +115,8 @@ pub enum RelayProofInputsError {
 
 #[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 pub enum TokenAccountSetupError {
+    #[error("invalid associated token account {address}")]
+    InvalidAccount { address: Address },
     #[error("token account setup {index} names no withdrawal into its associated account")]
     NoWithdrawal { index: usize },
     #[error("token account setup {index} repeats an earlier account")]
@@ -133,7 +135,7 @@ impl RelayRail {
 }
 
 /// The key signing for a deposit leg, a withdrawal names none.
-pub fn deposit_funder(
+pub(crate) fn deposit_funder(
     transfer: &InterfaceTransfer,
     accounts: &TransactInterfaceTransferAccounts,
 ) -> Option<Address> {
@@ -151,6 +153,8 @@ impl Drop for RelayProofInputs {
         self.clear_secrets();
     }
 }
+
+impl ZeroizeOnDrop for RelayProofInputs {}
 
 impl RelayProofInputs {
     fn clear_secrets(&mut self) {
@@ -179,7 +183,7 @@ impl RelayProofInputs {
     }
 
     /// In leg order, the lines a depositor reads beside the request digest.
-    pub fn relay_legs(&self) -> Vec<RelayLeg> {
+    pub(crate) fn relay_legs(&self) -> Vec<RelayLeg> {
         self.external_data
             .interface_transfers
             .iter()
@@ -262,6 +266,8 @@ impl Drop for RelayMergeInputs {
     }
 }
 
+impl ZeroizeOnDrop for RelayMergeInputs {}
+
 impl RelayMergeInputs {
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, RelayProofInputsError> {
         check_merge_nullifier_key(&self.sender, &self.nullifier_key)?;
@@ -288,12 +294,10 @@ impl RelayMergeInputs {
         let sender = ShieldedAddress::from_bytes(&wire.sender)?;
         let nullifier_key = NullifierKey::from_secret(wire.nullifier_secret);
         check_merge_nullifier_key(&sender, &nullifier_key)?;
-        let inputs = wire
-            .inputs
-            .iter()
-            .map(|spend| {
-                let input = spend.input(&sender, &nullifier_key, &[])?;
-                Ok(WalletUtxo {
+        let mut inputs = Vec::with_capacity(wire.inputs.len());
+        for spend in &wire.inputs {
+            match spend.input(&sender, &nullifier_key, &[]) {
+                Ok(input) => inputs.push(WalletUtxo {
                     utxo: input.utxo,
                     nullifier_pubkey: input.nullifier_pubkey,
                     utxo_hash: input.utxo_hash,
@@ -307,9 +311,15 @@ impl RelayMergeInputs {
                     slot: 0,
                     tx_signature: Default::default(),
                     slot_index: 0,
-                })
-            })
-            .collect::<Result<_, RelayProofInputsError>>()?;
+                }),
+                Err(error) => {
+                    for input in &mut inputs {
+                        input.utxo.blinding.zeroize();
+                    }
+                    return Err(error);
+                }
+            }
+        }
         Ok(Self {
             ring_program_id: wire.ring_program_id,
             sender,
@@ -336,6 +346,8 @@ impl Drop for MergeWire {
         }
     }
 }
+
+impl ZeroizeOnDrop for MergeWire {}
 
 #[derive(SchemaWrite, SchemaRead)]
 struct ProofInputsWire {
@@ -365,11 +377,21 @@ struct CoOwnerWire {
     nullifier_secret: [u8; BLINDING_LEN],
 }
 
+impl Drop for CoOwnerWire {
+    fn drop(&mut self) {
+        self.nullifier_secret.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CoOwnerWire {}
+
 impl Drop for ProofInputsWire {
     fn drop(&mut self) {
         self.clear_secrets();
     }
 }
+
+impl ZeroizeOnDrop for ProofInputsWire {}
 
 #[derive(SchemaWrite, SchemaRead)]
 #[wincode(tag_encoding = "u8")]
@@ -403,6 +425,16 @@ enum InputWire {
     Compact { tree_id: u16 },
 }
 
+impl Drop for InputWire {
+    fn drop(&mut self) {
+        if let Self::Dummy { blinding, .. } = self {
+            blinding.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for InputWire {}
+
 #[derive(SchemaWrite, SchemaRead)]
 struct SpendWire {
     asset: Address,
@@ -419,6 +451,14 @@ struct SpendWire {
     co_owner: Option<Address>,
 }
 
+impl Drop for SpendWire {
+    fn drop(&mut self) {
+        self.blinding.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SpendWire {}
+
 #[derive(SchemaWrite, SchemaRead)]
 struct OutputWire {
     asset: Address,
@@ -433,6 +473,14 @@ struct OutputWire {
     data: Data,
     compact: bool,
 }
+
+impl Drop for OutputWire {
+    fn drop(&mut self) {
+        self.blinding.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OutputWire {}
 
 #[derive(SchemaWrite, SchemaRead)]
 struct ExternalDataWire {
@@ -590,26 +638,16 @@ impl ProofInputsWire {
                 nullifier_key: NullifierKey::from_secret(co_owner.nullifier_secret),
             })
             .collect();
-        Ok(RelayProofInputs {
+        let mut decoded = RelayProofInputs {
             rail: self.rail.rail()?,
             ring_program_id: self.ring_program_id,
-            inputs: self
-                .inputs
-                .iter()
-                .map(|input| input.input(&sender, &nullifier_key, &co_owners))
-                .collect::<Result<_, _>>()?,
+            inputs: Vec::with_capacity(self.inputs.len()),
             co_owners,
             approval_blinder: self.approval_blinder,
-            outputs: self
-                .outputs
-                .iter()
-                .map(OutputWire::output)
-                .collect::<Result<_, _>>()?,
+            outputs: Vec::with_capacity(self.outputs.len()),
             sender,
             nullifier_key,
-            tx_viewing_key: ViewingKey::from_secret_key(X25519Keypair::from_bytes(
-                &self.tx_viewing_secret,
-            )),
+            tx_viewing_key: ViewingKey::from_canonical_bytes(&self.tx_viewing_secret)?,
             external_data: ExternalData {
                 instruction_discriminator: external.instruction_discriminator,
                 expiry_unix_ts: external.expiry_unix_ts,
@@ -627,7 +665,18 @@ impl ProofInputsWire {
             output_tree_id: self.output_tree_id,
             list_salts: self.list_salts.clone(),
             wide_owners: self.wide_owners,
-        })
+        };
+        for input in &self.inputs {
+            decoded.inputs.push(input.input(
+                &decoded.sender,
+                &decoded.nullifier_key,
+                &decoded.co_owners,
+            )?);
+        }
+        for output in &self.outputs {
+            decoded.outputs.push(output.output()?);
+        }
+        Ok(decoded)
     }
 }
 
@@ -697,7 +746,10 @@ impl PlanWire {
         Ok(AnonymousPlan::from_recipients(
             self.recipients
                 .iter()
-                .map(|recipient| X25519Pubkey::from_bytes(*recipient))
+                .map(|recipient| {
+                    X25519Pubkey::from_bytes(*recipient)
+                        .and_then(zolana_ring_keys::checked_viewing_key)
+                })
                 .collect::<Result<Vec<_>, KeypairError>>()?,
         ))
     }
@@ -1084,6 +1136,16 @@ mod tests {
             .list_salts
             .iter()
             .all(|salt| salt.list_salt == [0; 32]));
+
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<CoOwnerWire>();
+        assert_zeroize_on_drop::<SpendWire>();
+        assert_zeroize_on_drop::<InputWire>();
+        assert_zeroize_on_drop::<OutputWire>();
+        assert_zeroize_on_drop::<RelayProofInputs>();
+        assert_zeroize_on_drop::<RelayMergeInputs>();
+        assert_zeroize_on_drop::<MergeWire>();
+        assert_zeroize_on_drop::<ProofInputsWire>();
     }
 
     #[test]
@@ -1096,7 +1158,7 @@ mod tests {
             serde_json::from_value(vector["proofInputs"].clone()).unwrap();
         let mut decoded = RelayMergeInputs::decode(&encoded.0).unwrap();
         decoded.sender.nullifier_pubkey = ZERO_NULLIFIER_PUBKEY;
-        decoded.nullifier_key = NullifierKey::from_secret([0; BLINDING_LEN]);
+        decoded.nullifier_key = zolana_ring_keys::zero_nullifier_key();
         assert!(matches!(
             decoded.encode(),
             Err(RelayProofInputsError::NullifierKey)

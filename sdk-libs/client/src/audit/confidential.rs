@@ -1,30 +1,29 @@
 //! Ring notes of both rails opened into a wallet by exact tag, the pinned zolana scan skips them.
 //!
-//! Only [`AnonymousWallet::absorb`] stores a sync's [`ScanCommit`], a crash before the absorb repeats the read.
+//! Only [`AnonymousWallet::apply_scan`] stores a sync's [`ScanCommit`], a crash before the commit repeats the read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use solana_address::Address;
-use solana_signature::Signature;
-use spr_client::{AsyncRpc, IndexerRpcConfig, OutputSlot};
-use spr_hasher::primitives::is_canonical_bn254_scalar_be;
+use spr_client::{AsyncRpc, IndexerRpcConfig};
 use spr_keypair::{viewing_key::ViewTag, X25519Pubkey};
 use spr_transaction::{
-    verify_owned, DecryptionResult, OwnedUtxos, ShieldedKeys, ShieldedTransaction, WalletUtxo,
+    DecryptionResult, OwnedUtxos, ShieldedKeys, ShieldedTransaction, WalletUtxo,
 };
-use zolana_ring_keys::{
-    bootstrap_slot_tag, ring_body_output, RingKeys, ViewTagRequest, ViewTagStream,
-};
-use zolana_ring_transaction::{open_reply, RingAssets};
+use zolana_ring_keys::{bootstrap_slot_tag, RingKeys, ViewTagRequest, ViewTagStream};
+use zolana_ring_transaction::RingAssets;
 
 use crate::{
-    anonymous::{AnonymousSync, AuditorRecovery, SenderClaim},
+    anonymous::{AnonymousSync, AuditorRecovery},
     anonymous_wallet::{AnonymousWallet, PendingClaim, PendingNote, ScanCommit},
     delivered::RingNoteCodec,
     exactly_one_each,
     exposed_notes::{verify_ring_owned, RingOwnedUtxos},
     history::HistoryPosition,
-    merge_audit::RingMergeBody,
+    scan::wallet_scan::{
+        decrypt_slot_sender_claim, event_identity, held_history_entries,
+        verify_finalized_wallet_event, RingMerges,
+    },
     tags::IndexerReads,
     viewing_history::ViewingHistory,
     AnonymousError, FinalizedTransactionOrigin, RingWalletSources,
@@ -63,15 +62,15 @@ pub struct RingConfidentialScan<'a, K: ?Sized> {
 }
 
 #[derive(Clone, Copy)]
-struct Listed {
+struct ListedTag {
     entry: usize,
     stream: ViewTagStream,
     index: u64,
 }
 
 #[derive(Default)]
-struct Listing {
-    tags: HashMap<(X25519Pubkey, ViewTag), Listed>,
+struct TagListing {
+    tags: HashMap<(X25519Pubkey, ViewTag), ListedTag>,
     opened: HashSet<(X25519Pubkey, ViewTag)>,
     bounds: HashMap<(usize, ViewTagStream), u64>,
 }
@@ -83,20 +82,66 @@ struct TagRead {
 }
 
 /// Every commitment rebuilt under the owner.
-struct OpenedRows {
+struct DecryptedRows {
     notes: RingConfidentialNotes,
     /// Rebuilt under a mint `assets` does not name, nullifiers assigned.
     pending: Vec<WalletUtxo>,
 }
 
 #[derive(Default)]
-struct Found {
+struct ScanAccumulation {
     notes: Vec<WalletUtxo>,
+    seen_notes: HashSet<[u8; 32]>,
     pending: Vec<WalletUtxo>,
+    seen_pending: HashSet<[u8; 32]>,
     /// Every nullifier a read row published, the commit keeps the wallet's own.
     published: HashSet<(Option<Address>, [u8; 32])>,
     unknown_mints: BTreeSet<Address>,
     unresolved: BTreeSet<[u8; 32]>,
+}
+
+impl ScanAccumulation {
+    fn from_initial(
+        wallet: &AnonymousWallet,
+        decrypted: DecryptedRows,
+        rows: &[ShieldedTransaction],
+    ) -> Self {
+        let mut state = Self {
+            seen_notes: wallet.notes().iter().map(|note| note.utxo_hash).collect(),
+            unknown_mints: decrypted.notes.owned.unknown_mints,
+            published: rows
+                .iter()
+                .flat_map(|tx| tx.nullifiers.iter().map(|key| (tx.ring_program_id, *key)))
+                .collect(),
+            ..Self::default()
+        };
+        state.extend_notes(
+            decrypted
+                .notes
+                .owned
+                .utxos
+                .into_iter()
+                .chain(decrypted.notes.exposed_if_spent),
+        );
+        state.extend_pending(decrypted.pending);
+        state
+    }
+
+    fn extend_notes(&mut self, utxos: impl IntoIterator<Item = WalletUtxo>) {
+        for utxo in utxos {
+            if self.seen_notes.insert(utxo.utxo_hash) {
+                self.notes.push(utxo);
+            }
+        }
+    }
+
+    fn extend_pending(&mut self, utxos: impl IntoIterator<Item = WalletUtxo>) {
+        for utxo in utxos {
+            if self.seen_pending.insert(utxo.utxo_hash) {
+                self.pending.push(utxo);
+            }
+        }
+    }
 }
 
 impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
@@ -122,7 +167,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         let mut wallet = AnonymousWallet::new(self.unread_history()?);
         let scan = self.sync(sources, &wallet, transactions).await?;
         let unknown_mints = scan.decrypted().unknown_mints.clone();
-        wallet.absorb(scan)?;
+        wallet.apply_scan(scan)?;
         let RingOwnedUtxos {
             mut owned,
             exposed_if_spent,
@@ -182,60 +227,42 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             .await?;
         // 2. Every event read so far opens here, later rounds follow only spends.
         let rows = tagged.rows;
-        let opened = self.open_rows(&rows)?;
-        let mut found = Found {
-            notes: opened
-                .notes
-                .owned
-                .utxos
-                .into_iter()
-                .chain(opened.notes.exposed_if_spent)
-                .collect(),
-            unknown_mints: opened.notes.owned.unknown_mints,
-            pending: opened.pending,
-            published: rows
-                .iter()
-                .flat_map(|tx| tx.nullifiers.iter().map(|key| (tx.ring_program_id, *key)))
-                .collect(),
-            ..Found::default()
-        };
+        let decrypted = self.open_rows(&rows)?;
+        let mut accumulated = ScanAccumulation::from_initial(wallet, decrypted, &rows);
         // 3. A spend without change publishes no tag of the wallet, only a nullifier read finds it.
-        self.read_spends(&mut reads, sources.origin, wallet, &mut found)
+        self.read_spends(&mut reads, sources.origin, wallet, &mut accumulated)
             .await?;
         // 4. The commit keeps the wallet's own spent nullifiers, a foreign input of a read row stays out.
         let spent_nullifiers: HashSet<_> = wallet
-            .notes()
-            .iter()
-            .chain(wallet.pending_notes().iter().map(PendingNote::opening))
-            .chain(&found.notes)
-            .chain(&found.pending)
+            .all_notes()
+            .chain(&accumulated.notes)
+            .chain(&accumulated.pending)
             .filter(|note| {
-                found
+                accumulated
                     .published
                     .contains(&(note.utxo.ring_program_id, note.nullifier))
             })
             .map(|note| note.nullifier)
             .collect();
-        let retried = wallet
-            .merge_retries()
-            .iter()
-            .filter(|key| spent_nullifiers.contains(*key))
-            .copied()
-            .collect();
+        let retried = wallet.retried_merges(&spent_nullifiers);
         Ok(ScanCommit {
             recovery: crate::anonymous::RecoveryUpdate::Keep,
             starting_history: wallet.history().clone(),
             history,
             decrypted: DecryptionResult {
-                utxos: found.notes,
+                utxos: accumulated.notes,
                 spent_nullifiers,
-                unknown_mints: found.unknown_mints,
+                unknown_mints: accumulated.unknown_mints,
                 ..DecryptionResult::default()
             },
-            pending: found.pending.into_iter().map(PendingNote::new).collect(),
+            pending: accumulated
+                .pending
+                .into_iter()
+                .map(PendingNote::new)
+                .collect(),
             claims: tagged.claims,
             retried,
-            unresolved: found.unresolved,
+            unresolved: accumulated.unresolved,
         })
     }
 
@@ -247,16 +274,9 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         history: &mut ViewingHistory,
         transactions: &[ShieldedTransaction],
     ) -> Result<TagRead, AnonymousError> {
-        let held = self.keys.viewing_public_keys();
-        // A held key with no entry would read nothing and report nothing missed.
-        if held.iter().any(|key| history.entry(key).is_none()) {
-            return Err(AnonymousError::HeldKeyNotInHistory);
-        }
-        let entries: Vec<usize> = (0..history.entries().len())
-            .filter(|index| held.contains(&history.entries()[*index].viewing_pubkey()))
-            .collect();
+        let entries = held_history_entries(self.keys, history)?;
         let mut supplied = Some(transactions);
-        let mut listing = Listing::default();
+        let mut listing = TagListing::default();
         let mut read = TagRead::default();
         let mut seen = HashSet::new();
         let mut covered: Option<u64> = None;
@@ -309,7 +329,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         &self,
         history: &mut ViewingHistory,
         entries: &[usize],
-        listing: &mut Listing,
+        listing: &mut TagListing,
     ) -> Result<BTreeMap<Option<u64>, Vec<ViewTag>>, AnonymousError> {
         let first = listing.bounds.is_empty();
         let mut groups: BTreeMap<Option<u64>, Vec<ViewTag>> = BTreeMap::new();
@@ -358,7 +378,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
                 } else {
                     listing.tags.insert(
                         key,
-                        Listed {
+                        ListedTag {
                             entry,
                             stream,
                             index,
@@ -377,7 +397,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         row: &mut ShieldedTransaction,
         origin: &O,
         history: &mut ViewingHistory,
-        listing: &mut Listing,
+        listing: &mut TagListing,
         read: &mut TagRead,
     ) -> Result<bool, AnonymousError> {
         let Some(ring) = row.ring_program_id else {
@@ -392,9 +412,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         if openings.is_empty() {
             return Ok(false);
         }
-        if crate::origin::verify_finalized_event(origin, row)
-            .await
-            .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))?
+        if verify_finalized_wallet_event(origin, row).await?
             != Some(crate::ConfirmedEventKind::Transfer)
         {
             return Ok(false);
@@ -412,15 +430,8 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             } else {
                 listing.opened.insert(key);
             }
-            let Some(sealed) = reply_of(slot) else {
-                continue;
-            };
-            if let Some(claim) = open_reply(sealed, &opened.secret)? {
-                read.claims.push(PendingClaim::of(&SenderClaim {
-                    utxo_hash: slot.output_context.hash,
-                    viewing_pubkey: opened.viewing_pubkey,
-                    claim,
-                }));
+            if let Some(claim) = decrypt_slot_sender_claim(slot, &opened)? {
+                read.claims.push(PendingClaim::from(&claim));
             }
         }
         Ok(true)
@@ -432,21 +443,19 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         reads: &mut IndexerReads<'_, I>,
         origin: &O,
         wallet: &AnonymousWallet,
-        found: &mut Found,
+        accumulated: &mut ScanAccumulation,
     ) -> Result<(), AnonymousError> {
         // 1. A stored retry is spent, its merge output opens only on a read of that spend.
         let mut queried: HashSet<[u8; 32]> = HashSet::new();
         loop {
             let unread: BTreeMap<_, _> = wallet
-                .notes()
-                .iter()
-                .chain(wallet.pending_notes().iter().map(PendingNote::opening))
-                .chain(&found.notes)
-                .chain(&found.pending)
+                .all_notes()
+                .chain(&accumulated.notes)
+                .chain(&accumulated.pending)
                 .filter(|note| {
                     wallet.merge_retries().contains(&note.nullifier)
                         || (!wallet.is_spent(&note.nullifier)
-                            && !found
+                            && !accumulated
                                 .published
                                 .contains(&(note.utxo.ring_program_id, note.nullifier)))
                 })
@@ -467,13 +476,10 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
                 {
                     continue;
                 }
-                let Some(kind) = crate::origin::verify_finalized_event(origin, &mut row)
-                    .await
-                    .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))?
-                else {
+                let Some(kind) = verify_finalized_wallet_event(origin, &mut row).await? else {
                     continue;
                 };
-                found
+                accumulated
                     .published
                     .extend(row.nullifiers.iter().map(|key| (row.ring_program_id, *key)));
                 match kind {
@@ -482,30 +488,18 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
                 }
             }
             let returned = self.open_rows(&transfers)?;
-            found
+            accumulated
                 .unknown_mints
                 .extend(returned.notes.owned.unknown_mints);
-            for utxo in returned
-                .notes
-                .owned
-                .utxos
-                .into_iter()
-                .chain(returned.notes.exposed_if_spent)
-            {
-                let mut held = wallet.notes().iter().chain(&found.notes);
-                if !held.any(|note| note.utxo_hash == utxo.utxo_hash) {
-                    found.notes.push(utxo);
-                }
-            }
-            for utxo in returned.pending {
-                if !found
-                    .pending
-                    .iter()
-                    .any(|note| note.utxo_hash == utxo.utxo_hash)
-                {
-                    found.pending.push(utxo);
-                }
-            }
+            accumulated.extend_notes(
+                returned
+                    .notes
+                    .owned
+                    .utxos
+                    .into_iter()
+                    .chain(returned.notes.exposed_if_spent),
+            );
+            accumulated.extend_pending(returned.pending);
             // 3. Each merge opens alone, an unregistered mint keeps only its own spends for the next sync.
             for merge in RingMerges::among(merges).0 {
                 let spent: Vec<[u8; 32]> = merge
@@ -516,17 +510,12 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
                     .collect();
                 let opened = RingMerges(vec![merge]).open(self.keys, self.assets)?;
                 if !opened.unknown_mints.is_empty() {
-                    found.unresolved.extend(spent);
-                    found
+                    accumulated.unresolved.extend(spent);
+                    accumulated
                         .unknown_mints
                         .extend(opened.unknown_mints.iter().copied());
                 }
-                for utxo in verify_owned(self.keys, &opened)?.utxos {
-                    let mut held = wallet.notes().iter().chain(&found.notes);
-                    if !held.any(|note| note.utxo_hash == utxo.utxo_hash) {
-                        found.notes.push(utxo);
-                    }
-                }
+                accumulated.extend_notes(opened.utxos);
             }
         }
     }
@@ -542,7 +531,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
     fn open_rows(
         &self,
         transactions: &[ShieldedTransaction],
-    ) -> Result<OpenedRows, AnonymousError> {
+    ) -> Result<DecryptedRows, AnonymousError> {
         let mut decrypted = DecryptionResult {
             spent_nullifiers: transactions
                 .iter()
@@ -580,7 +569,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             exposed_if_spent,
             ..
         } = verify_ring_owned(self.keys, &decrypted)?;
-        Ok(OpenedRows {
+        Ok(DecryptedRows {
             notes: RingConfidentialNotes {
                 owned,
                 exposed_if_spent,
@@ -620,50 +609,6 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
     }
 }
 
-/// One transaction can emit several relevant events, only its signature and event index name one.
-fn event_identity(tx: &ShieldedTransaction) -> (Signature, Option<u16>) {
-    (tx.tx_signature, tx.event_index)
-}
-
-fn reply_of(slot: &OutputSlot) -> Option<&[u8]> {
-    ring_body_output(&slot.payload)
-        .map(|(_, reply)| reply)
-        .filter(|reply| !reply.is_empty())
-}
-
-/// Refuses a first nullifier or ring data hash off the field, a Poseidon error past here fails the read.
-pub(crate) fn is_ring_merge(tx: &ShieldedTransaction) -> bool {
-    tx.ring_program_id.is_some()
-        && tx.may_be_merge()
-        && tx
-            .nullifiers
-            .first()
-            .is_none_or(is_canonical_bn254_scalar_be)
-        && tx
-            .output_slots
-            .iter()
-            .filter_map(RingMergeBody::of)
-            .all(|body| is_canonical_bn254_scalar_be(&body.ring_data_hash))
-}
-
-pub(crate) struct RingMerges(pub Vec<ShieldedTransaction>);
-
-impl RingMerges {
-    pub(crate) fn among(spends: Vec<ShieldedTransaction>) -> Self {
-        Self(spends.into_iter().filter(is_ring_merge).collect())
-    }
-
-    pub(crate) fn open<K: ShieldedKeys + ?Sized>(
-        &self,
-        keys: &K,
-        assets: &RingAssets,
-    ) -> Result<DecryptionResult, AnonymousError> {
-        let mut opened = DecryptionResult::default();
-        opened.extend(keys, &self.0, assets.registry())?;
-        Ok(opened)
-    }
-}
-
 #[cfg(test)]
 #[path = "../../tests/common/wallet_origin.rs"]
 mod wallet_origin;
@@ -672,6 +617,7 @@ mod wallet_origin;
 mod tests {
     use async_trait::async_trait;
     use custom_ring_interface::{RecordForm, RecordKind};
+    use solana_signature::Signature;
     use spr_client::{
         rpc::{Context, GetShieldedTransactionsByNullifiersResponse, HistoryFilters, Page},
         ClientError, GetShieldedTransactionsByTagsResponse, OutputContext, OutputSlot,
@@ -690,7 +636,7 @@ mod tests {
     use zolana_ring_keys::DeliveredSlot;
     use zolana_ring_keys::OutputRecord;
     use zolana_ring_keys::{RingDeliveryRequest, RingKeyError, ViewTagRequest};
-    use zolana_ring_transaction::RecipientBody;
+    use zolana_ring_transaction::RecipientOutput;
 
     use std::sync::Mutex;
 
@@ -735,7 +681,7 @@ mod tests {
     }
 
     impl Rows {
-        fn of(rows: Vec<ShieldedTransaction>) -> Self {
+        fn new(rows: Vec<ShieldedTransaction>) -> Self {
             Self {
                 rows,
                 ..Self::default()
@@ -924,7 +870,7 @@ mod tests {
         fn ring_delivery_secrets(
             &self,
             requests: &[RingDeliveryRequest],
-        ) -> Result<Vec<[u8; 32]>, RingKeyError> {
+        ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, RingKeyError> {
             self.0.ring_delivery_secrets(requests)
         }
 
@@ -1077,7 +1023,7 @@ mod tests {
             }
             .hash(&address.nullifier_pubkey, &[0; 32], &[0; 32], TREE)
             .unwrap();
-            let body = RecipientBody {
+            let body = RecipientOutput {
                 record: &OutputRecord {
                     kind: RecordKind::Ring,
                     amount: AMOUNT,
@@ -1093,7 +1039,7 @@ mod tests {
                 form: RecordForm::default(),
                 payload: None,
             }
-            .seal(&secret)
+            .encrypt(&secret)
             .unwrap();
             ShieldedTransaction {
                 slot: self.slot,
@@ -1155,7 +1101,7 @@ mod tests {
         };
         let commit = scan.sync(&sources, ledger, &[]).await.unwrap();
         let unknown = commit.decrypted().unknown_mints.clone();
-        ledger.absorb(commit).unwrap();
+        ledger.apply_scan(commit).unwrap();
         unknown
     }
 
@@ -1172,10 +1118,10 @@ mod tests {
         }
         .row(&owner);
         let mut stored = ledger(&owner);
-        let received = Rows::of(vec![first.clone()]);
+        let received = Rows::new(vec![first.clone()]);
         absorb_sync(&scan, &received, &mut stored).await;
         let spend = spend_row(stored.notes()[0].nullifier, 7);
-        let indexer = Rows::of(vec![first.clone(), next.clone(), spend.clone()]);
+        let indexer = Rows::new(vec![first.clone(), next.clone(), spend.clone()]);
         let mut origin = WalletChain::new(vec![first, next.clone(), spend]);
         origin.finalized = 5;
         let sources = RingWalletSources {
@@ -1186,7 +1132,7 @@ mod tests {
             .sync(&sources, &stored, core::slice::from_ref(&next))
             .await
             .unwrap();
-        stored.absorb(update).unwrap();
+        stored.apply_scan(update).unwrap();
         assert_eq!(stored.notes().len(), 1);
         assert!(!stored.is_spent(&stored.notes()[0].nullifier));
         assert_eq!(stored.history().current().tag_position(), Some(5));
@@ -1202,7 +1148,7 @@ mod tests {
             )
             .await
             .unwrap();
-        stored.absorb(update).unwrap();
+        stored.apply_scan(update).unwrap();
         assert_eq!(stored.notes().len(), 2);
         assert!(stored.is_spent(&stored.notes()[0].nullifier));
         assert_eq!(stored.history().current().tag_position(), Some(7));
@@ -1221,7 +1167,7 @@ mod tests {
         .sealed(&owner, [0; 16]);
         let mut origin = WalletChain::new(vec![payment.clone()]);
         origin.finalized = payment.slot;
-        let indexer = Rows::of(vec![ShieldedTransaction {
+        let indexer = Rows::new(vec![ShieldedTransaction {
             salt: None,
             ..payment
         }]);
@@ -1245,7 +1191,7 @@ mod tests {
         let scan = RingConfidentialScan::new(&owner, &assets);
         let payment = payment_event(&owner, 0);
         let mut stored = ledger(&owner);
-        let indexer = Rows::of(vec![payment.clone()]);
+        let indexer = Rows::new(vec![payment.clone()]);
         absorb_sync(&scan, &indexer, &mut stored).await;
         let nullifier = stored.notes()[0].nullifier;
         let (_, mut merge) = ProvenMerge {
@@ -1269,7 +1215,7 @@ mod tests {
         let mut wrong_ring = spend_row(nullifier, 7);
         wrong_ring.ring_program_id = None;
         for row in [spend_row(nullifier, 7), wrong_ring, wrong_body, foreign] {
-            let indexer = Rows::of(vec![row]);
+            let indexer = Rows::new(vec![row]);
             let read = scan
                 .sync(
                     &RingWalletSources {
@@ -1299,7 +1245,7 @@ mod tests {
         second.output_slots[0].view_tag = [0x0a; 32];
         let origin = WalletChain::new(vec![first.clone(), second.clone()]);
         first.output_slots[0].view_tag = bootstrap_slot_tag(owner.viewing_pubkey().u());
-        let indexer = Rows::of(vec![first, second]);
+        let indexer = Rows::new(vec![first, second]);
         let update = scan
             .sync(
                 &RingWalletSources {
@@ -1321,14 +1267,14 @@ mod tests {
         let scan = RingConfidentialScan::new(&owner, &assets);
         let mut stored = ledger(&owner);
         let payment = payment_event(&owner, 0);
-        absorb_sync(&scan, &Rows::of(vec![payment.clone()]), &mut stored).await;
+        absorb_sync(&scan, &Rows::new(vec![payment.clone()]), &mut stored).await;
         let nullifier = stored.notes()[0].nullifier;
         let spend = spend_row(nullifier, 7);
         let mut sibling = spend.clone();
         sibling.event_index = Some(1);
         sibling.nullifiers = vec![[0x0a; 32]];
         sibling.ring_program_id = None;
-        let indexer = Rows::of(vec![spend.clone(), sibling.clone()]);
+        let indexer = Rows::new(vec![spend.clone(), sibling.clone()]);
         let origin = WalletChain::new(vec![payment, spend]);
         let update = scan
             .sync(
@@ -1345,7 +1291,7 @@ mod tests {
 
         let extra = Rows {
             ignore_selector: true,
-            ..Rows::of(vec![sibling])
+            ..Rows::new(vec![sibling])
         };
         assert!(IndexerReads::configured(&extra, None)
             .spends(&[nullifier])
@@ -1359,7 +1305,7 @@ mod tests {
         let assets = assets();
         let scan = RingConfidentialScan::new(&owner, &assets);
         let first = payment_event(&owner, 0);
-        let mut indexer = Rows::of(vec![first.clone()]);
+        let mut indexer = Rows::new(vec![first.clone()]);
         let mut stored = ledger(&owner);
         absorb_sync(&scan, &indexer, &mut stored).await;
         let held = stored.notes()[0].clone();
@@ -1373,7 +1319,7 @@ mod tests {
             }
         );
 
-        let mut restarted = AnonymousWallet::from_json(&stored.to_json()).unwrap();
+        let mut restarted = AnonymousWallet::from_json(&stored.to_json().unwrap()).unwrap();
         absorb_sync(&scan, &indexer, &mut restarted).await;
         assert_eq!(indexer.take_served(), Served::default());
         assert_eq!(restarted, stored);
@@ -1426,7 +1372,7 @@ mod tests {
         }
         .row(&owner);
         let hash = row.output_slots[0].output_context.hash;
-        let indexer = Rows::of(vec![row]);
+        let indexer = Rows::new(vec![row]);
         let (unregistered, registered) = (assets(), RingAssets::new([LATE]).unwrap());
         let mut stored = ledger(&owner);
         let unknown = absorb_sync(
@@ -1462,7 +1408,7 @@ mod tests {
     async fn a_merge_under_an_unregistered_mint_reads_its_spend_again_until_the_mint_registers() {
         let owner = wallet(7);
         let (unregistered, registered) = (assets(), RingAssets::new([LATE]).unwrap());
-        let mut indexer = Rows::of(vec![Payment {
+        let mut indexer = Rows::new(vec![Payment {
             slot: 3,
             event_index: 0,
             mint: LATE,
@@ -1495,7 +1441,7 @@ mod tests {
             assert_eq!(hashes(stored.notes()), [held.utxo_hash]);
         }
 
-        let lagging = Rows::of(vec![indexer.rows[0].clone()]);
+        let lagging = Rows::new(vec![indexer.rows[0].clone()]);
         absorb_sync(&late_scan, &lagging, &mut stored).await;
         assert_eq!(lagging.take_served(), Served::default());
         assert!(stored.merge_retries().contains(&held.nullifier));
@@ -1520,7 +1466,7 @@ mod tests {
         let owner = wallet(7);
         let assets = assets();
         let scan = RingConfidentialScan::new(&owner, &assets);
-        let indexer = Rows::of(vec![payment_event(&owner, 0)]);
+        let indexer = Rows::new(vec![payment_event(&owner, 0)]);
         let mut stored = ledger(&owner);
         let (first, stale) = (
             scan.sync(
@@ -1544,10 +1490,10 @@ mod tests {
             .await
             .unwrap(),
         );
-        stored.absorb(first).unwrap();
+        stored.apply_scan(first).unwrap();
         let committed = stored.clone();
         assert!(matches!(
-            stored.absorb(stale),
+            stored.apply_scan(stale),
             Err(AnonymousError::ScanHistoryChanged)
         ));
         assert_eq!(stored, committed);
@@ -1595,7 +1541,7 @@ mod tests {
             ..genuine.clone()
         };
         for row in [relabelled.clone(), wrong_index] {
-            let indexer = Rows::of(vec![row]);
+            let indexer = Rows::new(vec![row]);
             let sources = RingWalletSources {
                 indexer: &indexer,
                 origin: &origin,
@@ -1603,7 +1549,7 @@ mod tests {
             let update = scan.sync(&sources, &stored, &[]).await.unwrap();
             assert!(update.decrypted().utxos.is_empty());
         }
-        let indexer = Rows::of(vec![wrong_signature]);
+        let indexer = Rows::new(vec![wrong_signature]);
         let failed = scan
             .sync(
                 &RingWalletSources {
@@ -1619,7 +1565,7 @@ mod tests {
         );
         assert_eq!(stored.history().current().tag_position(), None);
 
-        let indexer = Rows::of(vec![genuine]);
+        let indexer = Rows::new(vec![genuine]);
         let sources = RingWalletSources {
             indexer: &indexer,
             origin: &origin,
@@ -1643,7 +1589,7 @@ mod tests {
             origin: &WalletChain::new(vec![]),
         };
         let commit = scan.sync(&sources, &stored, &[]).await.unwrap();
-        stored.absorb(commit).unwrap();
+        stored.apply_scan(commit).unwrap();
         let entry = stored.history().current();
         assert_eq!(entry.tx_count(), 0);
         assert_eq!(entry.request_count(), 0);
@@ -1702,7 +1648,7 @@ mod tests {
             published: [0; 32],
         }
         .row(&holder.0, input);
-        let indexer = Rows::of(vec![payment.clone(), merge]);
+        let indexer = Rows::new(vec![payment.clone(), merge]);
         let assets = assets();
         let scan = RingConfidentialScan::new(&holder, &assets);
         let refused = |error: AnonymousError| {
@@ -1763,7 +1709,7 @@ mod tests {
         let notes = RingConfidentialScan::new(&owner, &assets)
             .fetch(
                 &RingWalletSources {
-                    indexer: &Rows::of(vec![first.clone(), second.clone()]),
+                    indexer: &Rows::new(vec![first.clone(), second.clone()]),
                     origin: &WalletChain::new(vec![first.clone(), second]),
                 },
                 core::slice::from_ref(&first),
@@ -1779,7 +1725,7 @@ mod tests {
         let assets = assets();
         let first = payment_event(&owner, 0);
         let second = payment_event(&owner, 1);
-        let indexer = Rows::of(vec![first.clone(), second.clone()]);
+        let indexer = Rows::new(vec![first.clone(), second.clone()]);
         let origin = WalletChain::new(indexer.rows.clone());
         let sources = RingWalletSources {
             indexer: &indexer,
@@ -1803,7 +1749,7 @@ mod tests {
         let mut decoy = payment_event(&wallet(8), 1);
         decoy.ring_program_id = None;
         decoy.output_slots[0].view_tag = bootstrap_slot_tag(owner.viewing_pubkey().u());
-        let indexer = Rows::of(vec![sibling, decoy]);
+        let indexer = Rows::new(vec![sibling, decoy]);
         let update = scan
             .sync(
                 &RingWalletSources {
@@ -1828,7 +1774,7 @@ mod tests {
             mint: Mint::SOL,
         }
         .row(&owner);
-        let indexer = Rows::of(vec![payment.clone()]);
+        let indexer = Rows::new(vec![payment.clone()]);
         let mut origin = WalletChain::new(vec![payment]);
         origin.finalized = 6;
         let read = RingConfidentialScan::new(&owner, &assets)
@@ -1857,7 +1803,7 @@ mod tests {
         let assets = assets();
         let scan = RingConfidentialScan::new(&owner, &assets);
         let first = payment_event(&owner, 0);
-        let indexer = Rows::of(vec![first.clone()]);
+        let indexer = Rows::new(vec![first.clone()]);
         let mut stored = ledger(&owner);
         absorb_sync(&scan, &indexer, &mut stored).await;
         assert_eq!(stored.history().current().tag_position(), Some(3));
@@ -1876,7 +1822,7 @@ mod tests {
             .await
             .unwrap();
         let before = stored.clone();
-        stored.absorb(update).unwrap();
+        stored.apply_scan(update).unwrap();
         assert_eq!(stored, before);
         assert_eq!(indexer.take_served(), Served::default());
     }

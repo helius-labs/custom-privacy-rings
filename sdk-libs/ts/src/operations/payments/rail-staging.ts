@@ -3,7 +3,7 @@ import { getBase64Decoder } from "@solana/kit";
 
 import { equalBytes, ownerSignerAddresses, addressBytes } from "@heliuslabs/spr/internal";
 import type { PreparedOwnerSignature, WalletKeys } from "@heliuslabs/spr/client";
-import { InstructionTag } from "@heliuslabs/spr/interface";
+import { InstructionTag, type Shape } from "@heliuslabs/spr/interface";
 import type {
   Address,
   Bytes16,
@@ -15,8 +15,19 @@ import { associatedTokenAddress, signerAddress } from "@heliuslabs/spr/internal"
 import type { NullifierKey, ShieldedAddress, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { ExpectedSealed, TokenAccountCreate } from "../../rpc/relay-message.js";
 import { randomBlinding, ShieldedPublicKey, ViewingKey } from "@heliuslabs/spr/keypair";
-import type { AssetRegistry, ProofInputUtxo, WalletUtxo } from "@heliuslabs/spr/transaction";
-import { SppProofInputs, type PreparedTransfer } from "@heliuslabs/spr/transaction";
+import type {
+  AssetRegistry,
+  ProofInputUtxo,
+  ProofOutputUtxo,
+  WalletUtxo,
+} from "@heliuslabs/spr/transaction";
+import {
+  canonicalShape,
+  ConfidentialTransfer,
+  SOL_MINT,
+  type SppProofInputs,
+  type PreparedTransfer,
+} from "@heliuslabs/spr/transaction";
 import {
   encodeRelayProofInputs,
   relayLegs,
@@ -27,7 +38,7 @@ import type {
   RelayQuote,
   TokenAccountSetup,
 } from "../../protocol/ring-rpc/ring-rpc-types.js";
-import { UnsignedRelay } from "../../rpc/relay.js";
+import { createUnsignedRelay, type UnsignedRelay } from "../../rpc/relay.js";
 
 import {
   anonymousExitTokenOwner,
@@ -63,31 +74,60 @@ import {
 } from "../workflow/pipeline.js";
 import {
   checkProgramCommitment,
-  ProgramPlan,
+  createProgramPlan,
   type ProgramCommitment,
+  type ProgramPlan,
 } from "../workflow/program-commitment.js";
-import type { SealRow } from "../workflow/transfer-plan.js";
+import type { CircuitWidth } from "../workflow/transfer-plan.js";
 import { isSmallOrder } from "../../crypto/keys/x25519.js";
 import type { TransferTags } from "../../state/viewing-history.js";
-import { RingOutputRail, type RingDelivery } from "./output-rail.js";
+import { RingOutputRail, type ReadCache, type RingDelivery } from "./output-rail.js";
 import { AnonymousPlan } from "../../protocol/transaction/anonymous-plan.js";
-import { current, type TransferLine } from "./transfer-line.js";
 import type {
   AnonymousTransferClient,
   CustomRingTransferInput,
   DepositRelayFrame,
   DepositRelayInput,
   PublicOwnerTransferClient,
-  ReadCache,
   RingRelayInput,
   RingTransferApproval,
 } from "./transfer-rails.js";
-import { checkCoOwnerKeys, checkZeroKeyInputs, ringSpendAuthority } from "./ring-spend.js";
+import {
+  checkCoOwnerKeys,
+  checkZeroKeyInputs,
+  ringSpendAuthority,
+  ringSpendTransfer,
+} from "./ring-spend.js";
 import { type CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import { defined } from "../../protocol/defined.js";
 const base64 = getBase64Decoder();
 
-export type Owned = TransferLine<CustomRingTransferInput>;
+export type TransferStep =
+  | Readonly<{
+      kind: "send";
+      recipient: ShieldedAddress;
+      asset: Address;
+      amount: bigint;
+      afterBaseOutputs?: number;
+    }>
+  | Readonly<{ kind: "payment"; payment: AnonymousPayment; afterBaseOutputs?: number }>;
+
+export function baseOutputCount(transfer: ConfidentialTransfer): number | undefined {
+  try {
+    const prepared = transfer.prepare();
+    return prepared.outputs.length - prepared.senderOutputCount;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface TransferSteps {
+  readonly outputTreeId?: number;
+  readonly shape?: Shape;
+  readonly outputs: readonly TransferStep[];
+}
+
+export type Owned = CustomRingTransferInput & Readonly<{ steps: TransferSteps }>;
 
 async function preparedOwnerSignature(
   signer: AnonymousSpendSigner,
@@ -187,7 +227,7 @@ export type AnonymousRail = Readonly<{
   exposure: OwnerExposure;
 }>;
 
-export type PublicOwnersRail = Readonly<{
+type PublicOwnersRail = Readonly<{
   kind: "publicOwners";
   wallet: Address;
   /** Set when the rail it came from signs inside the proof, staging refuses it. */
@@ -233,7 +273,7 @@ export async function stageTransfer(
   checkRingMode(rail, { anonymous, salt, ringProgramId });
   const inProofOwner =
     rail.kind === "confidential" ? inProofOwnerKey(rail.inProofOwner, sender) : undefined;
-  const prepared = current(owner).transfer.prepare();
+  const prepared = prepareOwnerTransfer(owner, withdrawal);
   checkWithdrawalAccounts(prepared, withdrawal);
   checkDepositAccounts(prepared, owner.deposits);
   const hidden =
@@ -249,9 +289,17 @@ export async function stageTransfer(
     });
   const payments = rail.kind === "confidential" ? [] : rail.payments;
   const tags = rail.kind === "confidential" ? undefined : rail.tags;
-  if (anonymous && payments.some((payment) => isSmallOrder(payment.to.recipient.viewingPublicKey)))
+  if (
+    isSmallOrder(sender.viewingPublicKey) ||
+    payments.some((payment) => isSmallOrder(payment.to.recipient.viewingPublicKey)) ||
+    prepared.outputs.some(
+      (output) =>
+        !output.isDummy() &&
+        output.ownerAddress !== undefined &&
+        isSmallOrder(output.ownerAddress.viewingPublicKey),
+    )
+  )
     throw new RingError("RING_RECIPIENT_KEY_NOT_CONTRIBUTORY");
-  const spent = prepared.inputs.find((input) => input.utxo.amount > 0n)?.utxo.asset;
   return sealOutputs(
     {
       key: await transactionKey(keys, sender, prepared, context),
@@ -266,14 +314,9 @@ export async function stageTransfer(
       assets: owner.assets,
       auditor: config.auditorPublicKey,
       instructionDiscriminator: InstructionTag.ringTransact,
-      zeroChangeAsset:
-        rail.kind === "publicOwners" && (planSalt ?? program) !== undefined ? spent : undefined,
+      readCache: rail.kind === "anonymous" ? rail.readCache : undefined,
     },
-    (outputs, encrypted) => {
-      const proofInputs =
-        rail.kind === "anonymous" && rail.readCache !== undefined
-          ? withReadCacheSlots(encrypted, rail.readCache)
-          : encrypted;
+    (outputs, proofInputs) => {
       checkSealedInputs(rail, { proofInputs, sender, inProofOwner, hidden });
       const signing = inProofOwner ?? hidden?.owner;
       // An in-proof owner may sit beside signing co-owners, the run names them alone.
@@ -447,7 +490,7 @@ type OutputSeal = Readonly<{
   assets: AssetRegistry;
   auditor: X25519PublicKey;
   instructionDiscriminator: number;
-  zeroChangeAsset: Address | undefined;
+  readCache?: ReadCache | undefined;
 }>;
 
 /** A secret a staged transfer holds is destroyed on every exit, `key` here once sealing or `checked` throws. */
@@ -456,6 +499,7 @@ export function sealOutputs<Checked>(
   checked: (rail: RingOutputRail, proofInputs: SppProofInputs) => Checked,
 ): Checked {
   const { key, prepared } = seal;
+  let proofInputs: SppProofInputs | undefined;
   try {
     const rail = new RingOutputRail(
       key,
@@ -464,18 +508,17 @@ export function sealOutputs<Checked>(
       seal.payments,
       seal.salt,
     );
-    return checked(
-      rail,
-      rail.encrypt({
-        prepared,
-        sender: seal.sender,
-        assets: seal.assets,
-        auditor: seal.auditor,
-        instructionDiscriminator: seal.instructionDiscriminator,
-        ...defined({ zeroChangeAsset: seal.zeroChangeAsset }),
-      }),
-    );
+    proofInputs = rail.encrypt({
+      prepared,
+      sender: seal.sender,
+      assets: seal.assets,
+      auditor: seal.auditor,
+      instructionDiscriminator: seal.instructionDiscriminator,
+      ...defined({ readCache: seal.readCache }),
+    });
+    return checked(rail, proofInputs);
   } catch (cause) {
+    proofInputs?.blindingSeed.fill(0);
     key.destroy();
     throw cause;
   }
@@ -483,19 +526,21 @@ export function sealOutputs<Checked>(
 
 /** A secret a staged transfer holds is destroyed on every exit, success or throw. */
 export async function proveSealed(
-  rail: RingOutputRail,
+  sealed: Pick<StagedTransfer, "rail" | "proofInputs">,
   staged: () => StagedTransferInput,
   context: RequestContext | undefined,
 ): Promise<ProvenRingTransfer> {
   try {
     return await proveStagedTransfer(staged(), context);
   } finally {
-    rail.txViewingKey.destroy();
+    sealed.proofInputs.blindingSeed.fill(0);
+    sealed.rail.txViewingKey.destroy();
   }
 }
 
 type RailProver = (stage: StagedRail) => RailSpend["prove"];
 
+/** @internal */
 export async function proveRail(
   input: Readonly<{
     transfer: RailTransfer;
@@ -509,7 +554,7 @@ export async function proveRail(
   const { owner } = input.transfer;
   const stage = await stageTransfer(input.transfer, client, context);
   return proveSealed(
-    stage.staged.rail,
+    stage.staged,
     () => ({
       client,
       ringProgramId: owner.ringProgramId,
@@ -522,7 +567,6 @@ export async function proveRail(
       ...suppliedCoSigners(owner.coSigners),
       listSalts: owner.listSalts ?? [],
       ...suppliedVoucher(owner),
-      ...ringSalted(owner.ringSalt),
       ...approvedStage(approval, stage.prepared),
     }),
     context,
@@ -593,7 +637,7 @@ type RelayDelivery<Relayed> = Readonly<{
 type RelayFrame<Relayed> = Readonly<{
   quote: RelayQuote;
   nullifierKey: NullifierKey;
-  sealRow?: SealRow;
+  sealRow?: CircuitWidth;
   /** Refusals over the seal, ahead of its wire inputs. */
   deliver(sealed: SealedTransfer, stage: StagedRail): Promise<RelayDelivery<Relayed>>;
   kind: "spend" | "deposit";
@@ -659,14 +703,16 @@ async function relayRail<Relayed>(
       return await delivery.finish(payload);
     } finally {
       payload?.fill(0);
+      sealed.proofInputs.blindingSeed.fill(0);
       sealed.sealed.ephemeralSecret.fill(0);
     }
   } finally {
+    staged.proofInputs.blindingSeed.fill(0);
     staged.rail.txViewingKey.destroy();
   }
 }
 
-/** Rust `prepare_relay`, the owner signs inside the proof Ring RPC builds. */
+/** @internal Rust `prepare_relay`, the owner signs inside the proof Ring RPC builds. */
 export async function relaySpend(
   input: Readonly<{
     transfer: RailTransfer<ConfidentialRail | AnonymousRail>;
@@ -710,7 +756,7 @@ export async function relaySpend(
           };
           const finish = async (payload: Uint8Array): Promise<UnsignedRelay> => {
             const coSigners = owner.coSigners ?? [];
-            return new UnsignedRelay({
+            return createUnsignedRelay({
               signer,
               messageHash: proofInputs.messageHash(),
               request: {
@@ -848,7 +894,12 @@ export function programPlan(
   stage: Readonly<{ staged: Omit<StagedTransfer, "spend"> }>,
 ): ProgramPlan {
   stage.staged.rail.txViewingKey.destroy();
-  return new ProgramPlan(stage.staged.proofInputs);
+  try {
+    return createProgramPlan(stage.staged.proofInputs);
+  } catch (cause) {
+    stage.staged.proofInputs.blindingSeed.fill(0);
+    throw cause;
+  }
 }
 
 /** The staged hashes equal the committed ones before any proof, the co-signers then approve the program's call. */
@@ -859,28 +910,6 @@ function committedStage(
   if (program === undefined) return {};
   checkProgramCommitment(program, proofInputs);
   return { coSignerForm: "approval" };
-}
-
-/** After sealing, a slot's cache source changes no blinding and no output. */
-function withReadCacheSlots(proofInputs: SppProofInputs, readCache: ReadCache): SppProofInputs {
-  const inputUtxos = proofInputs.inputUtxos.slice();
-  for (const note of readCache.notes) {
-    const at = inputUtxos.findIndex((spent) => equalBytes(spent.nullifier(), note.nullifier));
-    const spent = inputUtxos[at];
-    if (spent === undefined)
-      throw new RingError("RING_TRANSACT_DATA_INVALID", {
-        details: { reason: "CachedInputUnknown" },
-      });
-    inputUtxos[at] = spent.withCacheSlot(note.slot);
-  }
-  return new SppProofInputs({
-    payer: proofInputs.payer,
-    inputUtxos,
-    outputs: proofInputs.outputs,
-    externalData: proofInputs.externalData,
-    blindingSeed: proofInputs.blindingSeed,
-    outputTreeId: proofInputs.outputTreeId,
-  }).withReadCache(readCache.cache);
 }
 
 /** Rust `RelayProofInputs::token_account_setup`, each account the withdrawal pays. */
@@ -905,7 +934,7 @@ async function tokenAccountCreates(
   );
 }
 
-/** The approval a pipeline runs, bound to the prepared transfer the rail proves. */
+/** @internal The approval a pipeline runs, bound to the prepared transfer the rail proves. */
 export function approvedStage(
   approval: RingTransferApproval | undefined,
   prepared: PreparedTransfer,
@@ -1001,6 +1030,107 @@ function leafIndexOf(input: ProofInputUtxo, notes: readonly WalletUtxo[]): bigin
   return note.outputContext.leafIndex;
 }
 
-function ringSalted(ringSalt: Bytes32 | undefined): Readonly<{ ringSalt?: Bytes32 }> {
-  return ringSalt === undefined ? {} : { ringSalt };
+function ringProgramIdOf(prepared: PreparedTransfer): Address | undefined {
+  return "ringProgramId" in prepared && typeof prepared.ringProgramId === "string"
+    ? (prepared.ringProgramId as Address)
+    : undefined;
+}
+
+function prepareOwnerTransfer(
+  owner: Owned,
+  withdrawal: TransactWithdrawal | undefined,
+): PreparedTransfer {
+  const { transfer, ringProgramId, steps } = owner;
+  const base = transfer.prepare();
+  const baseRing = ringProgramIdOf(base);
+  if (
+    baseRing === ringProgramId &&
+    steps.outputs.length === 0 &&
+    steps.outputTreeId === undefined &&
+    steps.shape === undefined
+  )
+    return base;
+  const baseOutputs = base.outputs.slice(base.senderOutputCount);
+  if (baseRing === undefined && baseOutputs.some((output) => output.ringProgramId === undefined))
+    throw new RingError("RING_PROGRAM_MISMATCH", { details: { ringProgramId } });
+  const outputTreeId = steps.outputTreeId ?? base.outputTreeId;
+  const isDeposit = base.inputs[0]?.isDummy() === true;
+  const clone = isDeposit
+    ? ConfidentialTransfer.newDeposit(base.owner, outputTreeId, base.payer)
+    : ringSpendTransfer({
+        owner: base.owner,
+        inputs: base.inputs,
+        feePayer: base.payer,
+        compact: base.compactPadding === true,
+      }).withOutputTreeId(outputTreeId);
+  clone.withRingProgramId(ringProgramId);
+  for (const leg of base.interfaceTransfers) {
+    const asset = leg.kind === "sol" ? SOL_MINT : leg.mint;
+    if (leg.isDeposit) {
+      clone.deposit(
+        asset,
+        leg.amount,
+        leg.kind === "sol"
+          ? { kind: "sol", funder: leg.userSolAccount }
+          : {
+              kind: "spl",
+              sourceTokenAccount: leg.tokenAccount,
+              splInterfaceBump: leg.splInterfaceBump,
+            },
+      );
+    } else if (leg.kind === "sol") {
+      clone.withdraw(asset, leg.amount, { kind: "sol", recipient: leg.userSolAccount });
+    } else {
+      if (withdrawal?.kind !== "spl") throw new RingError("RING_SETTLEMENT_ACCOUNTS_INVALID");
+      clone.withdraw(asset, leg.amount, {
+        kind: "spl",
+        recipientTokenAccount: leg.tokenAccount,
+        splTokenInterface: withdrawal.splTokenInterface,
+        splInterfaceBump: leg.splInterfaceBump,
+      });
+    }
+  }
+  const appendBase = (existing: ProofOutputUtxo): void => {
+    const recipient = existing.ownerAddress;
+    if (recipient === undefined) return;
+    if (existing.ringProgramId === undefined)
+      clone.sendDefaultRing(recipient, existing.asset, existing.amount);
+    else if (baseRing !== undefined && existing.ringProgramId === baseRing)
+      clone.send(recipient, existing.asset, existing.amount);
+    else clone.sendToRing(recipient, existing.asset, existing.amount, existing.ringProgramId);
+  };
+  let baseIndex = 0;
+  for (const added of steps.outputs) {
+    const before = added.afterBaseOutputs ?? baseOutputs.length;
+    while (baseIndex < before && baseIndex < baseOutputs.length) {
+      const existing = baseOutputs[baseIndex];
+      baseIndex += 1;
+      if (existing !== undefined) appendBase(existing);
+    }
+    if (added.kind === "send") clone.send(added.recipient, added.asset, added.amount);
+    else
+      clone.sendToRing(
+        added.payment.to.recipient,
+        added.payment.asset,
+        added.payment.amount,
+        added.payment.to.ringProgramId,
+      );
+  }
+  while (baseIndex < baseOutputs.length) {
+    const existing = baseOutputs[baseIndex];
+    baseIndex += 1;
+    if (existing !== undefined) appendBase(existing);
+  }
+  if (steps.shape !== undefined) {
+    clone.withShape(steps.shape);
+    return clone.prepare();
+  }
+  const prepared = clone.prepare();
+  const canonical = canonicalShape(base.inputs.length, base.outputs.length);
+  const baseForced =
+    base.shape.inputs !== canonical.inputs || base.shape.outputs !== canonical.outputs;
+  if (!baseForced || (steps.outputs.length > 0 && prepared.outputs.length > base.shape.outputs))
+    return prepared;
+  clone.withShape(base.shape);
+  return clone.prepare();
 }

@@ -8,7 +8,6 @@ import {
 import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 
 import { RingError } from "../error.js";
-import { QUAD_ARITY, type QuadPath } from "../membership/member-registry.js";
 import {
   TRACKING_CAPACITY,
   TRACKING_QUAD_HEIGHT,
@@ -18,17 +17,20 @@ import {
   type TrackingRecord,
 } from "../membership/tracking.js";
 import {
+  decodeBoolean,
+  decodeOpeningsResponse,
+  decodeQuadPath,
+  decodeRecordPoolResponse,
+  encodeOpeningsRequest,
   getStorageRecordPoolMethod,
-  MAX_RING_MEMBER_BATCH,
-  registryRoot,
 } from "./indexer-codec.js";
 import type { StorageRecordPool } from "./indexer-types.js";
 import { schemaWire } from "../wire-primitives.js";
 import { defined } from "../defined.js";
 
-const { array, context, object, wireInteger } = indexerCodec;
+const { object } = indexerCodec;
 const { u64, hash: field } = schemaWire;
-const { checkedAddress, checkedBase64, hash, schemaFailure } = indexerScalars;
+const { checkedAddress, checkedBase64, schemaFailure } = indexerScalars;
 
 export interface TrackingOpeningsRequest {
   readonly registry: Address;
@@ -36,7 +38,7 @@ export interface TrackingOpeningsRequest {
   readonly expectedRoot: Bytes32;
 }
 
-/** The inserting entry's seal beside the leaf's current `viewingU`, unauthenticated until `sealViewingKey`. */
+/** Unauthenticated until `verifyViewingKeyHash` matches the leaf. */
 export interface TrackingSeal {
   readonly owner: Address;
   readonly viewingU: Bytes32;
@@ -56,8 +58,8 @@ export interface TrackingOpenings {
   readonly openings: readonly ServedTrackingOpening[];
 }
 
-/** The seal's viewing key, refused unless its hash is the verified leaf's `viewingHash`. */
-export function sealViewingKey(seal: TrackingSeal, record: TrackingRecord): Bytes32 {
+/** Refused unless the viewing key and counter match the verified leaf. */
+export function verifyViewingKeyHash(seal: TrackingSeal, record: TrackingRecord): Bytes32 {
   if (!equalBytes(viewingKeyHash(seal.viewingU, seal.seq), record.viewingHash))
     throw new RingError("RING_VIEWING_KEY_MISMATCH");
   return seal.viewingU;
@@ -68,28 +70,14 @@ export const getTrackingOpeningsMethod: MethodDescriptor<
   TrackingOpenings
 > = {
   name: "getTrackingOpenings",
-  encodeRequest: (request) => {
-    if (request.members.length < 1 || request.members.length > MAX_RING_MEMBER_BATCH)
-      schemaFailure(
-        "INDEXER_SCHEMA_INVALID_TYPE",
-        "$.members",
-        `1 to ${String(MAX_RING_MEMBER_BATCH)} members`,
-        request.members,
-      );
-    return {
-      registry: checkedAddress(request.registry, "registry"),
-      members: request.members.map((member) => hash(member)),
-      expectedRoot: hash(request.expectedRoot),
-    };
-  },
+  encodeRequest: encodeOpeningsRequest,
   decodeResponse: (value) => {
-    const row = object(value, "$", ["context", "root", "openings"]);
-    const root = registryRoot(row["root"], "root", TRACKING_CAPACITY);
+    const { context, root, openings } = decodeOpeningsResponse(value, TRACKING_CAPACITY, opening);
     return Object.freeze({
-      slot: context(row["context"], "context").slot,
+      slot: context.slot,
       root: root.root,
       revision: root.revision,
-      openings: Object.freeze(array(row["openings"], "openings", opening)),
+      openings,
     });
   },
 };
@@ -106,39 +94,32 @@ export const getTrackingRecordPoolMethod: MethodDescriptor<
 > = {
   name: "getTrackingRecordPool",
   encodeRequest: getStorageRecordPoolMethod.encodeRequest,
-  decodeResponse: (value) => {
-    const row = object(value, "$", ["context", "root", "records", "canopy", "subjects"]);
-    return Object.freeze({
-      context: context(row["context"], "context"),
-      root: registryRoot(row["root"], "root", TRACKING_CAPACITY),
-      records: Object.freeze(
-        array(row["records"], "records", (entry, path) => {
-          const served = object(entry, path, ["record", "path"]);
-          const { record, seal } = servedRecord(served["record"], `${path}.record`);
-          return Object.freeze({
-            record,
-            path: poolPath(served["path"], `${path}.path`),
-            ...(seal === undefined ? {} : { seq: seal.seq }),
-          });
-        }),
-      ),
-      canopy: Object.freeze(array(row["canopy"], "canopy", field)),
-      subjects: Object.freeze(
-        array(row["subjects"], "subjects", (entry, path) =>
-          Number(wireInteger(entry, path, 0n, 0xffff_ffffn)),
-        ),
-      ),
-    });
-  },
+  decodeResponse: (value) =>
+    decodeRecordPoolResponse(value, {
+      capacity: TRACKING_CAPACITY,
+      height: TRACKING_QUAD_HEIGHT,
+      decodeEntry: (entry, path, levels) => {
+        const served = object(entry, path, ["record", "path"]);
+        const { record, seal } = servedRecord(served["record"], `${path}.record`);
+        return Object.freeze({
+          record,
+          path: decodeQuadPath(served["path"], `${path}.path`, TRACKING_CAPACITY, levels),
+          ...(seal === undefined ? {} : { seq: seal.seq }),
+        });
+      },
+    }),
 };
 
 function opening(value: unknown, path: string): ServedTrackingOpening {
   const row = object(value, path, ["present", "record", "path"]);
-  const present = row["present"];
-  if (typeof present !== "boolean")
-    return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", `${path}.present`, "a boolean", present);
+  const present = decodeBoolean(row["present"], `${path}.present`);
   const { record, seal } = servedRecord(row["record"], `${path}.record`);
-  const proofPath = quadPath(row["path"], `${path}.path`);
+  const proofPath = decodeQuadPath(
+    row["path"],
+    `${path}.path`,
+    TRACKING_CAPACITY,
+    TRACKING_QUAD_HEIGHT,
+  );
   return Object.freeze(
     present
       ? { kind: "present", record, path: proofPath, ...defined({ seal }) }
@@ -181,33 +162,6 @@ function sealOf(value: unknown, path: string): TrackingSeal {
     seq: u64(row["seq"], `${path}.seq`),
     ephPk: bytes(row["ephPk"], `${path}.ephPk`),
     ciphertext: bytes(row["ciphertext"], `${path}.ciphertext`),
-  });
-}
-
-function quadPath(value: unknown, path: string): QuadPath {
-  const read = poolPath(value, path);
-  if (read.siblings.length !== TRACKING_QUAD_HEIGHT)
-    return schemaFailure(
-      "INDEXER_SCHEMA_INVALID_TYPE",
-      `${path}.siblings`,
-      `${String(TRACKING_QUAD_HEIGHT)} levels`,
-      read.siblings,
-    );
-  return read;
-}
-
-/** A pool path stops at the canopy, `verifyTrackingPool` checks its height. */
-function poolPath(value: unknown, path: string): QuadPath {
-  const row = object(value, path, ["index", "siblings"]);
-  const siblings = array(row["siblings"], `${path}.siblings`, (level, levelPath) => {
-    const hashes = array(level, levelPath, field);
-    if (hashes.length !== QUAD_ARITY - 1)
-      return schemaFailure("INDEXER_SCHEMA_INVALID_TYPE", levelPath, "3 siblings", level);
-    return Object.freeze(hashes);
-  });
-  return Object.freeze({
-    index: Number(wireInteger(row["index"], `${path}.index`, 0n, TRACKING_CAPACITY - 1n)),
-    siblings: Object.freeze(siblings),
   });
 }
 

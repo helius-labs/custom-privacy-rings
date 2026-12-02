@@ -2,6 +2,8 @@
 
 use custom_ring_interface::{domain, key_catalog::RecordPools};
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 use zolana_ring_member_registry::{RecordPool, TrackingRecord};
 use zolana_ring_policy::{Member, RecordLists, SourceMap};
 
@@ -39,7 +41,7 @@ const fn right_align_one() -> [u8; 32] {
 }
 
 impl PoolSubjects {
-    pub fn opened(&self) -> &[[u8; 32]] {
+    pub(super) fn opened(&self) -> &[[u8; 32]] {
         if self.members.is_empty() {
             &NO_SUBJECT
         } else {
@@ -47,19 +49,19 @@ impl PoolSubjects {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.members.len()
     }
 
     /// Index 0 outside the pool, read only for an opened member.
-    pub fn position(&self, member: &[u8; 32]) -> u32 {
+    pub(super) fn position(&self, member: &[u8; 32]) -> u32 {
         self.members
             .iter()
             .position(|known| known == member)
             .unwrap_or(0) as u32
     }
 
-    pub fn index(&mut self, member: Option<[u8; 32]>) -> u32 {
+    pub(super) fn index(&mut self, member: Option<[u8; 32]>) -> u32 {
         let Some(member) = member else {
             return 0;
         };
@@ -83,7 +85,7 @@ pub(crate) struct SourceGates {
 }
 
 impl SourceGates {
-    pub fn of(sources: &SourceMap) -> Self {
+    pub(super) fn from_sources(sources: &SourceMap) -> Self {
         let foreign = sources
             .slots()
             .iter()
@@ -96,7 +98,7 @@ impl SourceGates {
         }
     }
 
-    pub const fn any_salted(self) -> bool {
+    pub(super) const fn any_salted(self) -> bool {
         self.salted != 0
     }
 
@@ -126,33 +128,30 @@ impl SourceGates {
 #[derive(Default)]
 pub(crate) struct KnownSalts {
     owners: Vec<SubjectListSalt>,
-    ring: Option<[u8; 32]>,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct SaltedKey {
-    pub list_salt: [u8; 32],
+    pub list_salt: Zeroizing<[u8; 32]>,
     pub key: [u8; 32],
 }
 
 impl KnownSalts {
-    pub fn new(owners: Vec<SubjectListSalt>, ring: Option<[u8; 32]>) -> Self {
-        Self { owners, ring }
+    pub(crate) fn new(owners: Vec<SubjectListSalt>) -> Self {
+        Self { owners }
     }
 
-    /// `None` under a zero tag, the circuit holds the salt of any other tag to it.
-    pub fn ring_salt(&self, ring_list_tag: &[u8; 32]) -> Result<Option<[u8; 32]>, RingError> {
-        if *ring_list_tag == [0; 32] {
-            return Ok(None);
-        }
-        self.ring
-            .filter(|salt| domain::list_tag(salt).is_ok_and(|tag| tag == *ring_list_tag))
-            .map(Some)
-            .ok_or(RingError::RingSaltUnknown)
+    pub(crate) fn has_salt(&self, member: &[u8; 32]) -> bool {
+        self.owners
+            .iter()
+            .any(|salt| salt.member == *member && bool::from(!salt.list_salt.ct_eq(&[0; 32])))
+    }
+
+    pub(crate) fn push(&mut self, salt: SubjectListSalt) {
+        self.owners.push(salt);
     }
 
     /// `None` only with no tracking row.
-    pub fn salted_key(
+    pub(crate) fn salted_key(
         &self,
         member: &[u8; 32],
         row: Option<&TrackingRecord>,
@@ -163,34 +162,26 @@ impl KnownSalts {
         let mut known = self
             .owners
             .iter()
-            .filter(|salt| salt.member == *member && salt.list_salt != [0; 32])
+            .filter(|salt| salt.member == *member && bool::from(!salt.list_salt.ct_eq(&[0; 32])))
             .peekable();
-        let Some(first) = known.peek().map(|salt| salt.list_salt) else {
+        let Some(first) = known.peek().map(|salt| &salt.list_salt) else {
             return Err(RingError::ListSaltUnknown { member: *member });
         };
         // An address and an explicit salt that differ for one member are refused, neither wins.
         let list_salt = known
-            .all(|salt| salt.list_salt == first)
+            .all(|salt| bool::from(salt.list_salt.ct_eq(first)))
             .then_some(first)
             .filter(|salt| domain::list_tag(salt).is_ok_and(|tag| tag == row.list_tag))
             .ok_or(RingError::ListSaltMismatch { member: *member })?;
-        SaltedKey::of(member, list_salt).map(Some)
+        SaltedKey::from_member_salt(member, list_salt).map(Some)
     }
 }
 
 impl SaltedKey {
-    fn of(member: &[u8; 32], list_salt: [u8; 32]) -> Result<Self, RingError> {
-        let key = Member::salted(&Member::from_bytes(*member)?, &list_salt)?;
+    fn from_member_salt(member: &[u8; 32], list_salt: &[u8; 32]) -> Result<Self, RingError> {
+        let key = Member::salted(&Member::from_bytes(*member)?, list_salt)?;
         Ok(Self {
-            list_salt,
-            key: *key.as_bytes(),
-        })
-    }
-
-    pub fn ring(member: &[u8; 32], ring_salt: [u8; 32]) -> Result<Self, RingError> {
-        let key = Member::ring_salted(&Member::from_bytes(*member)?, &ring_salt)?;
-        Ok(Self {
-            list_salt: ring_salt,
+            list_salt: Zeroizing::new(*list_salt),
             key: *key.as_bytes(),
         })
     }
@@ -202,8 +193,6 @@ pub(crate) struct OwnerQuery {
     pub tracking: u32,
     /// `None` with no tracking row.
     pub salted: Option<SaltedKey>,
-    /// `None` on a ring with no ring salt.
-    pub ring: Option<SaltedKey>,
 }
 
 #[derive(Default)]
@@ -217,20 +206,18 @@ pub(crate) struct RecordPlan {
 }
 
 impl RecordPlan {
-    pub fn new(gates: SourceGates) -> Self {
+    pub(super) fn new(gates: SourceGates) -> Self {
         Self {
             gates,
             ..Self::default()
         }
     }
 
-    /// Public lists sit under `Member::public`, salted lists under the owner's and the ring's key.
-    pub fn owner(&mut self, query: OwnerQuery) -> Result<OwnerEntry, RingError> {
+    pub(super) fn owner(&mut self, query: OwnerQuery) -> Result<OwnerEntry, RingError> {
         let OwnerQuery {
             member,
             tracking,
             salted,
-            ring,
         } = query;
         let gates = self.gates;
         let public = *Member::public(&Member::from_bytes(member)?)?.as_bytes();
@@ -241,29 +228,22 @@ impl RecordPlan {
             own: self.own.index(Some(public)),
             curator: [self.curator.index(gates.public_foreign().then_some(public))],
         };
-        let (salted_key, ring_key) = (salted.map(|key| key.key), ring.map(|key| key.key));
-        self.salted_keys.extend(
-            [salted_key, ring_key]
-                .into_iter()
-                .flatten()
-                .map(|key| (member, key)),
-        );
+        let salted_key = salted.as_ref().map(|key| key.key);
+        if let Some(key) = salted_key {
+            self.salted_keys.push((member, key));
+        }
         Ok(OwnerEntry {
             entry,
             tracking,
-            list_salt: salted.map_or([0; 32], |salted| salted.list_salt),
+            list_salt: salted.map(|entry| entry.list_salt).unwrap_or_default(),
             own_salted: self.own.index(salted_key.filter(|_| gates.salted_own())),
             curator_salted: [self
                 .curator
                 .index(salted_key.filter(|_| gates.salted_curated()))],
-            own_ring: self.own.index(ring_key.filter(|_| gates.salted_own())),
-            curator_ring: [self
-                .curator
-                .index(ring_key.filter(|_| gates.salted_curated()))],
         })
     }
 
-    pub fn asset(&mut self, asset: [u8; 32]) -> PoolEntry {
+    pub(super) fn asset(&mut self, asset: [u8; 32]) -> PoolEntry {
         PoolEntry {
             own: self.own.index(Some(asset)),
             curator: [self
@@ -273,11 +253,11 @@ impl RecordPlan {
     }
 
     /// Public assets resolve in the own pool alone.
-    pub fn public_asset(&mut self, asset: [u8; 32]) -> u32 {
+    pub(super) fn public_asset(&mut self, asset: [u8; 32]) -> u32 {
         self.own.index(Some(asset))
     }
 
-    pub fn pools(&self, tracking: &PoolSubjects) -> RecordPools {
+    pub(super) fn pools(&self, tracking: &PoolSubjects) -> RecordPools {
         RecordPools {
             own: self.own.len(),
             curator: self.curator.len(),
@@ -286,7 +266,7 @@ impl RecordPlan {
     }
 
     /// Mirror `sourceView.lists` over the records under the owner's salt and the ring salt.
-    pub fn lists(
+    pub(super) fn lists(
         &self,
         member: &[u8; 32],
         own: impl Fn(&[u8; 32]) -> u64,

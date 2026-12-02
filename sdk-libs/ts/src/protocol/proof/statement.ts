@@ -1,4 +1,5 @@
 import {
+  U64_MAX,
   hashBytes,
   hashChain4,
   checkedBytes,
@@ -21,6 +22,7 @@ import {
 } from "../codec/ring-disclosure-layout.js";
 
 import { RingDomain, domainField } from "../../crypto/derivation/ring-domain.js";
+import { defined } from "../defined.js";
 import { RingError } from "../error.js";
 import {
   ANONYMOUS_PARTIES,
@@ -70,7 +72,7 @@ export type TransferFamily =
       delegate: boolean;
     }>;
 
-export interface SignerBinding {
+export interface SignerCommitment {
   readonly count: number;
   readonly chain: Bytes32;
 }
@@ -87,6 +89,8 @@ export interface TransferRoots {
 export interface TransferStatement {
   readonly head: AuditHead;
   readonly family: TransferFamily;
+  /** Set when the ring account names a ring delegate. */
+  readonly hasDelegate: boolean;
   readonly approvalMask: number;
   /** Zero unless the frame discloses totals to a co-signer. */
   readonly approvalTotals: Bytes32;
@@ -102,7 +106,7 @@ export interface TransferStatement {
   /** The asset of the mint whose permanent delegate signs, absent on every other frame. */
   readonly delegateAsset?: Bytes32;
   /** Default on the in-proof and authority rails and on an empty run. */
-  readonly signers: SignerBinding;
+  readonly signers: SignerCommitment;
   readonly roots: TransferRoots;
   /** SPP's public asset fields, zero past the used slots. */
   readonly publicAssets: readonly Bytes32[];
@@ -145,7 +149,7 @@ export interface PrivateWrites {
   readonly trackingRoot: Bytes32;
 }
 
-/** An application of named enrollments, Rust `ApplyEnrollmentsStatement`. */
+/** @internal An application of named enrollments, Rust `ApplyEnrollmentsStatement`. */
 export interface ApplyEnrollmentsStatement {
   readonly oldRoot: Bytes32;
   readonly newRoot: Bytes32;
@@ -202,6 +206,7 @@ export function transferStatementElements(statement: TransferStatement): readonl
   const elements: Bytes32[] = [
     ...auditHeadElements(statement.head),
     ...railBits,
+    bit(statement.hasDelegate),
     rightAlign(Uint8Array.of(statement.approvalMask)),
     statement.approvalTotals,
     bit(statement.noSpend),
@@ -238,12 +243,16 @@ export interface TransferBinding {
   /** `hash_bytes` of the ring program id. */
   readonly ringId: Bytes32;
   readonly auditorPubkey: Bytes33;
+  /** Set when the ring account names a ring delegate. */
+  readonly hasDelegate: boolean;
   /** The in-proof owner's identity, zero otherwise. */
   readonly sender: Bytes32;
+  /** Asset field of the signing permanent delegate mint. */
+  readonly delegateAsset?: Bytes32;
   /** Zero off the anonymous frame. */
   readonly partyIdentities: readonly Bytes32[];
   /** Default on the in-proof and authority rails. */
-  readonly signers: SignerBinding;
+  readonly signers: SignerCommitment;
   readonly roots: TransferRoots;
   readonly publicAssets: readonly Bytes32[];
   readonly publicAmounts: readonly Bytes32[];
@@ -282,6 +291,7 @@ export function ringTransferStatement(
       layout: RingTransactData.auditLayout(data),
     }),
     family,
+    hasDelegate: binding.hasDelegate,
     approvalMask: data.approval,
     approvalTotals: data.extensions.approvalTotals ?? ZERO_FIELD,
     noSpend: data.noSpend,
@@ -291,6 +301,7 @@ export function ringTransferStatement(
     capacity: stream.capacity,
     inputCount: data.nullifiers.length,
     privateTxHash: data.privateTxHash,
+    ...defined({ delegateAsset: binding.delegateAsset }),
     signers: binding.signers,
     roots: binding.roots,
     publicAssets: binding.publicAssets,
@@ -301,7 +312,7 @@ export function ringTransferStatement(
 }
 
 /** SPP's owner signer run by owner identity deduplicated by first occurrence, wider than `slots` refused, Rust `SignerSet::new`. */
-export function signerBinding(identities: readonly Bytes32[], slots: number): SignerBinding {
+export function signerCommitment(identities: readonly Bytes32[], slots: number): SignerCommitment {
   const unique = identities.filter(
     (identity, index) =>
       identities.findIndex((seen) => bytesKey(seen) === bytesKey(identity)) === index,
@@ -338,13 +349,14 @@ export function applyRecordsStatementHash(statement: ApplyRecordsStatement): Byt
   return chain(applyRecordsStatementElements(statement));
 }
 
-/** `[CRTA, old_root, new_root, old_next, new_next, chain_start, chain_end, count]`. */
+/** @internal `[CRTA, old_root, new_root, old_next, new_next, chain_start, chain_end, count]`. */
 export function applyEnrollmentsStatementElements(
   statement: ApplyEnrollmentsStatement,
 ): readonly Bytes32[] {
   return applyStatementHead(RingDomain.applyEnrollments, statement, TRACKING_CAPACITY);
 }
 
+/** @internal */
 export function applyEnrollmentsStatementHash(statement: ApplyEnrollmentsStatement): Bytes32 {
   return chain(applyEnrollmentsStatementElements(statement));
 }
@@ -386,7 +398,6 @@ export function registerKeyStatementHash(statement: RegisterKeyStatement): Bytes
 
 const ZERO_FIELD = new Uint8Array(32) as Bytes32;
 const U16_MAX = 0xffffn;
-const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 /** `[CRTX, n0, ring_id, txpk0, txpk1, aud0, aud1, envelope_digest, salt, layout]`. */
 function auditHeadElements(head: AuditHead): readonly Bytes32[] {

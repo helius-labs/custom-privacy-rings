@@ -309,6 +309,7 @@ impl Case {
             sender: lists_of(&bytes(&self.sender)),
             ring_inputs: &ring_inputs,
             outputs: &outputs,
+            has_delegate: true,
         };
         Outcome::of(table.admit(&sources, &transfer))
     }

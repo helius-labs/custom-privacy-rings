@@ -59,7 +59,7 @@ func HashPrefix4(api frontend.API, values, oneHot []frontend.Variable) frontend.
 	// 1. The last flag the circuit can set bounds the groups it hashes.
 	last := -1
 	for k, selected := range oneHot {
-		if !IsConstantZero(api, selected) {
+		if !isConstantZero(api, selected) {
 			last = k
 		}
 	}
@@ -71,7 +71,7 @@ func HashPrefix4(api frontend.API, values, oneHot []frontend.Variable) frontend.
 		for stop := start + 1; stop <= end; stop++ {
 			// A full group is the head of every later prefix.
 			nextHead := stop == end && stop <= last
-			if IsConstantZero(api, oneHot[stop-1]) && !nextHead {
+			if isConstantZero(api, oneHot[stop-1]) && !nextHead {
 				continue
 			}
 			group := []frontend.Variable{head, 0, 0, 0}
@@ -86,8 +86,8 @@ func HashPrefix4(api frontend.API, values, oneHot []frontend.Variable) frontend.
 	return selected
 }
 
-// IsConstantZero reads the compiled wire, it shapes the circuit and no witness moves its answer.
-func IsConstantZero(api frontend.API, v frontend.Variable) bool {
+// isConstantZero reads the compiled wire, it shapes the circuit and no witness moves its answer.
+func isConstantZero(api frontend.API, v frontend.Variable) bool {
 	value, ok := api.Compiler().ConstantValue(v)
 	return ok && value.Sign() == 0
 }

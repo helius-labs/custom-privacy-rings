@@ -9,11 +9,13 @@ import {
 } from "@solana/kit";
 import type { Instruction } from "@heliuslabs/spr/interface";
 import { getCreateAssociatedTokenAccountInstructionAsync } from "@heliuslabs/spr/instructions";
-import { encodeBase58, equalBytes } from "@heliuslabs/spr/internal";
+import { SYSTEM_PROGRAM, encodeBase58, equalBytes } from "@heliuslabs/spr/internal";
 import {
-  openOutputSlot,
+  canonicalViewingKey,
+  decryptOutputSlot,
+  encryptOutputSlot,
+  encryptRingDisclosure,
   openSealedDisclosure,
-  sealOutputSlot,
   type RingDisclosure,
 } from "../../../src/crypto/audit/ring-disclosure.js";
 import { txKeySlotSecret } from "../../../src/crypto/derivation/ring-stream.js";
@@ -27,6 +29,7 @@ import { CONFIDENTIAL_DATA_FREE_BODY_LEN } from "../../../src/protocol/transacti
 import {
   PAYLOAD_LENGTH_LEN,
   RECIPIENT_KEY_LEN,
+  publishedRecordLen,
 } from "../../../src/protocol/codec/ring-disclosure-layout.js";
 import {
   RingTransactData,
@@ -72,10 +75,10 @@ import {
   expectedPublicOwner,
   mismatch,
   openingHash,
-  ZERO_ADDRESS,
   type ExpectedRelayMessage,
   type PublicLeg,
 } from "../../../src/rpc/relay-message.js";
+import { sourceSpendsInternal } from "../../../src/rpc/relay-message/expected.js";
 import { decodeRingPolicy } from "../../../src/protocol/codec/ring-codecs.js";
 import { ringPolicyData } from "../../helpers/ring-accounts.js";
 import { knownVerdict, vectorRingPolicy } from "../../helpers/relay-vectors.js";
@@ -87,8 +90,9 @@ import {
 } from "../../../src/protocol/pda/index.js";
 import {
   PendingRelaySignature,
+  createPendingRelaySignature,
+  createUnsignedRelay,
   PreparedAuthorityTransfer,
-  UnsignedRelay,
   type RingRelayClient,
 } from "../../../src/rpc/relay.js";
 import type {
@@ -224,7 +228,16 @@ function pinnedAllowed({ request, cases }: Vector<DelegateRequest>): AllowedNull
         [...published].filter((nullifier) => honest.has(encodeBase58(nullifier))).length !== spent
       )
         throw mismatch("SpendsUnrequestedNote");
-      return { debit: () => undefined, checkChange: () => undefined };
+      return sourceSpendsInternal.create(
+        new (class extends Map<string, bigint> {
+          override get(): bigint {
+            return 1n << 64n;
+          }
+          override set(): this {
+            return this;
+          }
+        })(),
+      );
     },
   } as unknown as AllowedNullifiers;
 }
@@ -291,12 +304,6 @@ function recording(address: Address): TransactionPartialSigner & { signed: Uint8
   return fake as unknown as TransactionPartialSigner & { signed: Uint8Array[] };
 }
 
-function overwrite(bytes: Uint8Array): void {
-  bytes.forEach((byte, index) => {
-    bytes[index] = byte ^ 0xff;
-  });
-}
-
 function relay(): RingRelayClient & { submitRelay: ReturnType<typeof vi.fn> } {
   return {
     getRelayQuote: vi.fn(),
@@ -346,6 +353,31 @@ describe("relay message check", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("PreparedAuthorityTransfer.destroy wipes txViewingKey and refuses later relayId or send", async () => {
+    const terms = delegateTerms(delegates.request, delegates);
+    const request = {
+      ...terms.request,
+      txViewingKey: Uint8Array.from(terms.request.txViewingKey) as Bytes32,
+    };
+    const prepared = new PreparedAuthorityTransfer({
+      ...terms,
+      request,
+      allowed: pinnedAllowed(delegates),
+    });
+    expect(request.txViewingKey.some((byte) => byte !== 0)).toBe(true);
+    prepared.destroy();
+    expect(request.txViewingKey.every((byte) => byte === 0)).toBe(true);
+    expect(() => prepared.relayId()).toThrow(
+      expect.objectContaining({ code: "RING_DELEGATE_INVALID", details: { reason: "destroyed" } }),
+    );
+    await expect(
+      prepared.send({
+        prepareAuthorityTransfer: vi.fn(),
+        submitRelay: vi.fn(),
+      }),
+    ).rejects.toMatchObject({ code: "RING_DELEGATE_INVALID", details: { reason: "destroyed" } });
+  });
+
   it.each(owners.cases)("reaches the Rust verdict on owner message $name", async (entry) => {
     const expected = await expectedPublicOwner({
       terms: decodeRelayTransferTerms(JSON.stringify(entry.terms)),
@@ -373,7 +405,7 @@ describe("relay message check", () => {
     const expected = await delegate(delegates.request);
     const delegateSigner = signer(delegates.request.prepare.delegate);
     const ringRpc = relay();
-    const pending = new PendingRelaySignature(
+    const pending = createPendingRelaySignature(
       RELAY_ID,
       message(delegates.cases, "swappedRecipient"),
       expected,
@@ -441,10 +473,13 @@ describe("relay message check", () => {
           firstNullifier: RingTransactData.firstNullifier(frame),
         });
         const form = RingTransactData.recordForm(frame);
-        const { record } = openOutputSlot(secret, output.record, form);
+        const { record } = decryptOutputSlot(secret, output.record, form);
         if (!equalBytes(record.ownerKey, paid)) return output;
         const changed = change(record);
-        const resealed = { ...output, record: sealOutputSlot(secret, { record: changed, form }) };
+        const resealed = {
+          ...output,
+          record: encryptOutputSlot(secret, { record: changed, form }),
+        };
         // An exit publishes its full record under its owner's tag and a scheme 3 body.
         return changed.kind === RecordKind.exit
           ? {
@@ -477,6 +512,95 @@ describe("relay message check", () => {
         expect(
           verdict(expected, Buffer.from(message(delegates.cases, "honest")).toString("base64")),
         ).toBe("TransactionKey");
+      }
+    });
+
+    it("refuses a clamped twin scalar sealed inside the audit envelope", async () => {
+      const curveOrder = 2n ** 252n + 27742317777372353535851937790883648493n;
+      const toLe32 = (value: bigint): Bytes32 => {
+        const out = new Uint8Array(32);
+        let remaining = value;
+        for (let i = 0; i < 32; i += 1) {
+          out[i] = Number(remaining & 0xffn);
+          remaining >>= 8n;
+        }
+        return out as Bytes32;
+      };
+      const scalar = (1n << 254n) + 8n;
+      const expectedSecret = toLe32(scalar);
+      const twinSecret = toLe32(8n * curveOrder - scalar);
+      expect(equalBytes(expectedSecret, twinSecret)).toBe(false);
+      const expectedKey = canonicalViewingKey(expectedSecret.slice() as Bytes32);
+      const twinKey = canonicalViewingKey(twinSecret.slice() as Bytes32);
+      const oldKey = ViewingKey.fromBytes(txViewingSecretOf(delegates.request));
+      try {
+        expect(equalBytes(expectedKey.publicKey().u(), twinKey.publicKey().u())).toBe(true);
+        const frame = honestFrame();
+        const opened = openedStream(delegates.request, frame);
+        const form = RingTransactData.recordForm(frame);
+        const firstNullifier = RingTransactData.firstNullifier(frame);
+        const outputs = frame.outputs.map((output, slot) => {
+          const recipientViewingKey = x25519FromU(opened.recipientKeys[slot] as Bytes32);
+          const oldSlot = txKeySlotSecret({
+            txViewingKey: oldKey,
+            recipientViewingKey,
+            salt: frame.salt,
+            outputIndex: slot,
+            firstNullifier,
+          });
+          const newSlot = txKeySlotSecret({
+            txViewingKey: expectedKey,
+            recipientViewingKey,
+            salt: frame.salt,
+            outputIndex: slot,
+            firstNullifier,
+          });
+          const { record } = decryptOutputSlot(oldSlot, output.record, form);
+          return { ...output, record: encryptOutputSlot(newSlot, { record, form }) };
+        });
+        const expected = await delegate({
+          ...delegates.request,
+          prepare: {
+            ...delegates.request.prepare,
+            txViewingKey: Buffer.from(expectedSecret).toString("base64"),
+          },
+        });
+        const checkWith = (envelopeSecret: Bytes32): string => {
+          const sealed = encryptRingDisclosure({
+            layout: RingTransactData.streamLayout(frame),
+            auditorPublicKey: auditorOf(delegates.request),
+            salt: frame.salt,
+            disclosure: {
+              ...opened,
+              envelope: { ...opened.envelope, txViewingSecret: envelopeSecret },
+            },
+          });
+          const base = honestInstruction();
+          const { messageBytes } = compileUnsignedTransaction({
+            feePayer: delegates.request.feePayer,
+            lifetime: SIZE_PROBE_LIFETIME,
+            instructions: [
+              {
+                ...base,
+                data: ringInstructionData({
+                  ...frame,
+                  txViewingU: expectedKey.publicKey().u(),
+                  envelope: sealed.envelope,
+                  recipientKeys: Uint8Array.from(sealed.recipientKeys.flatMap((key) => [...key])),
+                  outputs,
+                }),
+              },
+            ],
+            computeUnitLimit: ringComputeUnitLimit(RingInstructionTag.authorityTransfer),
+          });
+          return verdict(expected, Buffer.from(new Uint8Array(messageBytes)).toString("base64"));
+        };
+        expect(checkWith(expectedSecret)).toBe("Accepted");
+        expect(checkWith(twinSecret)).toBe("TransactionKey");
+      } finally {
+        expectedKey.destroy();
+        twinKey.destroy();
+        oldKey.destroy();
       }
     });
 
@@ -779,8 +903,8 @@ describe("relay message check", () => {
     it("refuses a dummy opening that carries a value", async () => {
       const dummy = {
         ...first,
-        owner: ZERO_ADDRESS,
-        mint: ZERO_ADDRESS,
+        owner: SYSTEM_PROGRAM,
+        mint: SYSTEM_PROGRAM,
         nullifierPk: new Uint8Array(32) as Bytes32,
         dataHash: new Uint8Array(32) as Bytes32,
         ringDataHash: new Uint8Array(32) as Bytes32,
@@ -793,6 +917,91 @@ describe("relay message check", () => {
       expect(
         await verdictWith({ ...terms, slots: [valued, ...terms.slots.slice(1)] }, [dummy]),
       ).toBe("Recipients");
+    });
+
+    it("derives ring versus exit from SlotOpening tag and refuses in-ring-to-exit confusion", async () => {
+      const frame = RingTransactData.parse(
+        Uint8Array.from(instruction().data ?? []).subarray(1),
+        "anonymous",
+      );
+      const { tag: _omitted, ...untaggedFirst } = first;
+      const exitRecordLen = publishedRecordLen(RingTransactData.recordForm(frame), RecordKind.exit);
+      const exitFrame = {
+        ...frame,
+        outputs: frame.outputs.map((output, slot) =>
+          slot === 0
+            ? {
+                ...output,
+                hash: openingHash(untaggedFirst, undefined),
+                record: new Uint8Array(exitRecordLen),
+                body: {
+                  kind: "exit" as const,
+                  payload: new Uint8Array(CONFIDENTIAL_DATA_FREE_BODY_LEN),
+                },
+              }
+            : output,
+        ),
+      };
+      const config = vectorRingPolicy(owners);
+      const exitExternalDataHash = RingTransactData.externalDataHash(
+        exitFrame,
+        { auditorPubkey: config.auditorPublicKey.toBytes() },
+        [],
+      );
+      const { messageBytes: exitBytes } = compileUnsignedTransaction({
+        feePayer: terms.feePayer,
+        lifetime: SIZE_PROBE_LIFETIME,
+        instructions: [{ ...instruction(), data: ringInstructionData(exitFrame) }],
+        computeUnitLimit: ringComputeUnitLimit(RingInstructionTag.transfer),
+      });
+      const exitBase64 = Buffer.from(new Uint8Array(exitBytes)).toString("base64");
+      const knownNotes = entry.knownNullifiers.map((nullifier) => ({
+        nullifier: new Uint8Array(base58.encode(nullifier)) as Bytes32,
+      }));
+
+      const taggedExpected = await expectedPublicOwner({
+        terms: { ...terms, externalDataHash: exitExternalDataHash },
+        config,
+        knownNotes,
+      });
+      expect(verdict(taggedExpected, exitBase64, terms.signer)).toBe("Recipients");
+
+      const untaggedExpected = await expectedPublicOwner({
+        terms: {
+          ...terms,
+          slots: [untaggedFirst, ...terms.slots.slice(1)],
+          externalDataHash: exitExternalDataHash,
+        },
+        config,
+        knownNotes,
+      });
+      expect(verdict(untaggedExpected, exitBase64, terms.signer)).toBe("Accepted");
+
+      expect(
+        await verdictWith({ ...opened, slots: [untaggedFirst, ...opened.slots.slice(1)] }, [
+          dataOpening,
+        ]),
+      ).toBe("Recipients");
+
+      const dummyExit = {
+        ...untaggedFirst,
+        owner: SYSTEM_PROGRAM,
+        mint: SYSTEM_PROGRAM,
+        nullifierPk: new Uint8Array(32) as Bytes32,
+        dataHash: new Uint8Array(32) as Bytes32,
+        ringDataHash: new Uint8Array(32) as Bytes32,
+        amount: 0n,
+      };
+      const dummyExitExpected = await expectedPublicOwner({
+        terms: {
+          ...terms,
+          slots: [dummyExit, ...terms.slots.slice(1)],
+          externalDataHash: exitExternalDataHash,
+        },
+        config,
+        knownNotes,
+      });
+      expect(verdict(dummyExitExpected, exitBase64, terms.signer)).toBe("Recipients");
     });
     it("refuses a public owner placed in an SPL deposit authority slot or a leg its terms do not name", async () => {
       const baseIx = instruction();
@@ -1012,10 +1221,17 @@ describe("relay message check", () => {
     });
 
     it("refuses non-64-byte signatures from relay owner and transaction signers", async () => {
-      const badOwnerSigner = { sign: async () => new Uint8Array(63) };
-      const unsigned = new UnsignedRelay({
-        signer: badOwnerSigner,
-        messageHash: new Uint8Array(32),
+      const hash = Buffer.alloc(32, 7);
+      const digests: Uint8Array[] = [];
+      const unsigned = createUnsignedRelay({
+        signer: {
+          sign: async (message) => {
+            digests.push(new Uint8Array(message));
+            message.fill(0);
+            return new Uint8Array(63);
+          },
+        },
+        messageHash: hash,
         request: {
           ring: terms.ring,
           quote: { feePayer: terms.feePayer, validUntilSlot: 1n },
@@ -1023,7 +1239,10 @@ describe("relay message check", () => {
         },
         expected: { kind: "sealed", terms: [], chargedOutflows: [] },
       });
-      await expect(unsigned.sign()).rejects.toMatchObject({ code: "RING_RELAY_OWNER_SIGNATURE" });
+      hash.fill(0);
+      for (let attempt = 0; attempt < 2; attempt++)
+        await expect(unsigned.sign()).rejects.toMatchObject({ code: "RING_RELAY_OWNER_SIGNATURE" });
+      expect(digests).toEqual([new Uint8Array(32).fill(7), new Uint8Array(32).fill(7)]);
 
       const expected = await delegate(delegates.request);
       const verified = checkRelayMessage(expected, message(delegates.cases, "honest"), DELEGATE);
@@ -1419,17 +1638,17 @@ describe("relay message check", () => {
   });
 
   it("signs the checked inline bytes after the caller overwrites its array", async () => {
-    for (const [expected, cases, address] of [
-      [await delegate(delegates.request), delegates.cases, DELEGATE],
-    ] as const) {
-      const caller = message(cases, "honest");
-      const checked = caller.slice();
-      const verified = checkRelayMessage(expected, caller, address);
-      overwrite(caller);
-      const recorder = recording(address);
-      await verified.sign(recorder);
-      expect(recorder.signed).toEqual([checked]);
-    }
+    const expected = await delegate(delegates.request);
+    const original = message(delegates.cases, "honest");
+    const caller = Buffer.from(original);
+    const verified = checkRelayMessage(expected, caller, DELEGATE);
+    const pending = createPendingRelaySignature(RELAY_ID, caller, expected);
+    caller.fill(0);
+    pending.message().fill(0);
+    const recorder = recording(DELEGATE);
+    await verified.sign(recorder);
+    await pending.sign(relay(), recorder);
+    expect(recorder.signed).toEqual([original, original]);
   });
 
   it("signs the honest messages the relay builds", async () => {
@@ -1437,7 +1656,7 @@ describe("relay message check", () => {
       [await delegate(delegates.request), delegates.cases, delegates.request.prepare.delegate],
     ] as const) {
       const ringRpc = relay();
-      await new PendingRelaySignature(RELAY_ID, message(cases, "honest"), expected).sign(
+      await createPendingRelaySignature(RELAY_ID, message(cases, "honest"), expected).sign(
         ringRpc,
         signer(address),
       );

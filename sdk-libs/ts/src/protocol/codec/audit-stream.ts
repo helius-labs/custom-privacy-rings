@@ -6,7 +6,6 @@
 import {
   addressBytes,
   bytesToBigInt,
-  checkedBytes,
   concatBytes,
   encodeBase58,
   equalBytes,
@@ -16,7 +15,7 @@ import {
 } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 
-import { checkedCounter } from "../../crypto/error.js";
+import { borrowedBytes, checkedCounter } from "../../crypto/error.js";
 import {
   DEFAULT_NOTE_BITS_LEN,
   ENTRY_RECORD_LEN,
@@ -178,17 +177,22 @@ export function namedNullifierPk(key: RecordKey): Bytes32 | undefined {
 export function encodeOutputRecord(record: OutputRecord, form: RecordForm): Uint8Array {
   const out = new Uint8Array(TRANSFER_RECORD_LEN);
   if (record.kind === RecordKind.dummy) return out;
-  out.set(encodeRecordHead(record));
-  const dataHash = checkedBytes<Bytes32>(record.dataHash, FIELD_LEN, "data hash");
-  const ringDataHash = checkedBytes<Bytes32>(record.ringDataHash, FIELD_LEN, "ring data hash");
-  // A clear data bit leaves the first hash cell to the ring data hash.
-  const [first, second] =
-    record.kind === RecordKind.exit
-      ? [sealedKeyBytes(record.key), dataHash]
-      : [form.data ? dataHash : ringDataHash, ringDataHash];
-  out.set(first, RING_RECORD_LEN);
-  out.set(second, EXIT_RECORD_LEN);
-  return out;
+  try {
+    writeRecordHead(out, record);
+    const dataHash = borrowedBytes(record.dataHash, FIELD_LEN, "data hash");
+    const ringDataHash = borrowedBytes(record.ringDataHash, FIELD_LEN, "ring data hash");
+    // A clear data bit leaves the first hash cell to the ring data hash.
+    const [first, second] =
+      record.kind === RecordKind.exit
+        ? [sealedKeyBytes(record.key), dataHash]
+        : [form.data ? dataHash : ringDataHash, ringDataHash];
+    out.set(first, RING_RECORD_LEN);
+    out.set(second, EXIT_RECORD_LEN);
+    return out;
+  } catch (error) {
+    out.fill(0);
+    throw error;
+  }
 }
 
 /** The bytes a slot publishes before encryption, Rust `OutputRecord::published`. */
@@ -212,20 +216,26 @@ export function decodeOutputRecord(published: Uint8Array, form: RecordForm): Out
   const carried = exit ? field(true) : undefined;
   const dataHash = field(form.data);
   const ringDataHash = field(form.ringData && !exit);
-  const record = withKey(head, carried);
-  if (record.kind === RecordKind.dummy && !(isZero(dataHash) && isZero(ringDataHash)))
+  if (head.record.kind === RecordKind.dummy && !(isZero(dataHash) && isZero(ringDataHash)))
     throw refused();
-  return Object.freeze({ ...record, dataHash, ringDataHash });
+  return Object.freeze({ ...withKey(head, carried), dataHash, ringDataHash });
 }
 
 export function encodeMergeRecord(merge: MergeRecord): Uint8Array {
   const { record } = merge;
   const live = record.kind !== RecordKind.dummy;
-  return concatBytes(
-    live ? encodeRecordHead(record) : new Uint8Array(RING_RECORD_LEN),
-    live ? sealedKeyBytes(record.key) : ZERO,
-    checkedBytes<Bytes32>(merge.seed, FIELD_LEN, "seed"),
-  );
+  const out = new Uint8Array(MERGE_RECORD_LEN);
+  try {
+    if (live) {
+      writeRecordHead(out, record);
+      out.set(sealedKeyBytes(record.key), RING_RECORD_LEN);
+    }
+    out.set(borrowedBytes(merge.seed, FIELD_LEN, "seed"), EXIT_RECORD_LEN);
+    return out;
+  } catch (error) {
+    out.fill(0);
+    throw error;
+  }
 }
 
 /** Rust `MergeRecord::decode`, the full form with its key, the merge reader refuses a kind other than a ring note. */
@@ -235,7 +245,10 @@ export function decodeMergeRecord(plaintext: Uint8Array): MergeRecord {
     recordHead(plaintext),
     plaintext.slice(RING_RECORD_LEN, EXIT_RECORD_LEN) as Bytes32,
   );
-  return Object.freeze({ record, seed: plaintext.slice(EXIT_RECORD_LEN) as Bytes32 });
+  return Object.freeze({
+    record,
+    seed: Uint8Array.from(plaintext.subarray(EXIT_RECORD_LEN)) as Bytes32,
+  });
 }
 
 /** `u16be(len) ‖ data ‖ zero padding`, `paddedLength` counts the prefix, Rust `RecipientPayload::encode_padded`. */
@@ -267,16 +280,30 @@ export const EMPTY_PAYLOAD: RecipientPayload = Object.freeze({ data: new Uint8Ar
 export function encodeAuditEnvelope(envelope: AuditEnvelope): Uint8Array {
   const { evidence, realInputs } = envelope;
   if (!Number.isInteger(realInputs) || realInputs < 0 || realInputs > 0xff) throw refused();
-  const head = concatBytes(
-    checkedBytes<Bytes32>(envelope.txViewingSecret, ENVELOPE_KEY_LEN, "tx viewing secret"),
-    Uint8Array.of(realInputs),
-  );
-  if (evidence.kind === "none") return head;
-  return concatBytes(
-    head,
-    u64be(checkedCounter(evidence.defaultNoteBits, "default note bits")),
-    ...evidence.inputs.map(encodeEntryRecord),
-  );
+  const secret = borrowedBytes(envelope.txViewingSecret, ENVELOPE_KEY_LEN, "tx viewing secret");
+  const totalLen =
+    evidence.kind === "none"
+      ? ENVELOPE_HEAD_LEN
+      : ENVELOPE_HEAD_LEN + DEFAULT_NOTE_BITS_LEN + evidence.inputs.length * ENTRY_RECORD_LEN;
+  const out = new Uint8Array(totalLen);
+  try {
+    out.set(secret, 0);
+    out[ENVELOPE_KEY_LEN] = realInputs;
+    if (evidence.kind === "none") return out;
+    out.set(
+      u64be(checkedCounter(evidence.defaultNoteBits, "default note bits")),
+      ENVELOPE_HEAD_LEN,
+    );
+    let offset = ENVELOPE_HEAD_LEN + DEFAULT_NOTE_BITS_LEN;
+    for (const input of evidence.inputs) {
+      out.set(encodeEntryRecord(input), offset);
+      offset += ENTRY_RECORD_LEN;
+    }
+    return out;
+  } catch (error) {
+    out.fill(0);
+    throw error;
+  }
 }
 
 /** Refuses any length other than `layout`'s, `R` past `n`, a default bit at or past `R` and a nonzero record off a default bit. */
@@ -286,34 +313,25 @@ export function decodeAuditEnvelope(
 ): AuditEnvelope {
   checkedStreamLayout(layout);
   if (plaintext.length !== envelopeRegion(layout).length) throw refused();
-  const txViewingSecret = plaintext.slice(0, ENVELOPE_KEY_LEN) as Bytes32;
   const realInputs = plaintext[ENVELOPE_KEY_LEN] ?? 0;
-  // 1. `R` counts notes among the published inputs, every note takes one nullifier.
   if (realInputs > layout.inputs) throw refused();
-  const head = { txViewingSecret, realInputs };
-  if (!layout.key.entry) return Object.freeze({ ...head, evidence: NO_EVIDENCE });
-  // 2. Records sit by note order, a bit or a record past `R` would name a note the proof never opened.
-  const entriesAt = ENVELOPE_HEAD_LEN + DEFAULT_NOTE_BITS_LEN;
-  const defaultNoteBits = bytesToBigInt(plaintext.subarray(ENVELOPE_HEAD_LEN, entriesAt));
-  if (defaultNoteBits >> BigInt(realInputs) !== 0n) throw refused();
-  const records = Array.from({ length: layout.inputs }, (_, note) =>
-    decodeEntryRecord(
-      plaintext.subarray(
-        entriesAt + note * ENTRY_RECORD_LEN,
-        entriesAt + (note + 1) * ENTRY_RECORD_LEN,
-      ),
-    ),
-  );
-  if (
-    records.some(
-      (record, note) =>
-        ((defaultNoteBits >> BigInt(note)) & 1n) === 0n && !isEmptyEntryRecord(record),
-    )
-  )
-    throw refused();
+  let evidence: AuditEvidence = NO_EVIDENCE;
+  if (layout.key.entry) {
+    const entriesAt = ENVELOPE_HEAD_LEN + DEFAULT_NOTE_BITS_LEN;
+    const defaultNoteBits = bytesToBigInt(plaintext.subarray(ENVELOPE_HEAD_LEN, entriesAt));
+    if (defaultNoteBits >> BigInt(realInputs) !== 0n) throw refused();
+    const inputs = Array.from({ length: layout.inputs }, (_, note) => {
+      const at = entriesAt + note * ENTRY_RECORD_LEN;
+      const bytes = plaintext.subarray(at, at + ENTRY_RECORD_LEN);
+      if (((defaultNoteBits >> BigInt(note)) & 1n) === 0n && !isZero(bytes)) throw refused();
+      return decodeEntryRecord(bytes);
+    });
+    evidence = Object.freeze({ kind: "entry", defaultNoteBits, inputs: Object.freeze(inputs) });
+  }
   return Object.freeze({
-    ...head,
-    evidence: Object.freeze({ kind: "entry", defaultNoteBits, inputs: Object.freeze(records) }),
+    txViewingSecret: Uint8Array.from(plaintext.subarray(0, ENVELOPE_KEY_LEN)) as Bytes32,
+    realInputs,
+    evidence,
   });
 }
 
@@ -324,11 +342,11 @@ export function isEmptyEntryRecord(record: EntryRecord): boolean {
 
 function encodeEntryRecord(record: EntryRecord): Uint8Array {
   return concatBytes(
-    checkedBytes<Bytes32>(record.ownerKey, FIELD_LEN, "owner key"),
-    checkedBytes<Bytes32>(record.nullifierPk, FIELD_LEN, "nullifier pk"),
+    borrowedBytes(record.ownerKey, FIELD_LEN, "owner key"),
+    borrowedBytes(record.nullifierPk, FIELD_LEN, "nullifier pk"),
     u64be(checkedCounter(record.amount, "amount")),
     addressBytes(record.mint, "mint"),
-    checkedBytes<Bytes32>(record.inputCommitment, FIELD_LEN, "input commitment"),
+    borrowedBytes(record.inputCommitment, FIELD_LEN, "input commitment"),
   );
 }
 
@@ -363,7 +381,7 @@ function recordHead(bytes: Uint8Array): RecordHead {
       amount: bytesToBigInt(bytes.subarray(1, 9)),
       ownerKey: bytes.slice(9, 41) as Bytes32,
       mint: encodeBase58(bytes.subarray(41, 73)),
-      blinding: bytes.slice(73, RING_RECORD_LEN) as Bytes32,
+      blinding: bytes.subarray(73, RING_RECORD_LEN) as Bytes32,
       key: UNPUBLISHED_RECORD_KEY,
     }),
     zeroKey: (byte & RECORD_ZERO_KEY_BIT) !== 0,
@@ -379,9 +397,9 @@ function withKey(head: RecordHead, carried: Bytes32 | undefined): MergeOutputRec
       record.amount === 0n &&
       [record.ownerKey, addressBytes(record.mint), record.blinding, carried ?? ZERO].every(isZero);
     if (!empty) throw refused();
-    return record;
   }
-  return Object.freeze({ ...record, key: readKey(zeroKey, carried) });
+  const key = record.kind === RecordKind.dummy ? UNPUBLISHED_RECORD_KEY : readKey(zeroKey, carried);
+  return Object.freeze({ ...record, key, blinding: Uint8Array.from(record.blinding) as Bytes32 });
 }
 
 /** Refuses a carried key the bit disagrees with. */
@@ -391,16 +409,14 @@ function readKey(zeroKey: boolean, carried: Bytes32 | undefined): RecordKey {
   return zeroKey ? ZERO_RECORD_KEY : Object.freeze({ kind: "carried", nullifierPk: carried });
 }
 
-function encodeRecordHead(record: MergeOutputRecord): Uint8Array {
-  const out = new Uint8Array(RING_RECORD_LEN);
+function writeRecordHead(out: Uint8Array, record: MergeOutputRecord): void {
   out[0] =
     record.kind |
     (equalBytes(sealedKeyBytes(record.key), ZERO_NULLIFIER_PK) ? RECORD_ZERO_KEY_BIT : 0);
   out.set(u64be(checkedCounter(record.amount, "amount")), 1);
-  out.set(checkedBytes<Bytes32>(record.ownerKey, FIELD_LEN, "owner key"), 9);
+  out.set(borrowedBytes(record.ownerKey, FIELD_LEN, "owner key"), 9);
   out.set(addressBytes(record.mint, "mint"), 41);
-  out.set(checkedBytes<Bytes32>(record.blinding, FIELD_LEN, "blinding"), 73);
-  return out;
+  out.set(borrowedBytes(record.blinding, FIELD_LEN, "blinding"), 73);
 }
 
 function sealedKeyBytes(key: RecordKey): Bytes32 {
@@ -410,7 +426,7 @@ function sealedKeyBytes(key: RecordKey): Bytes32 {
     case "unpublished":
       return ZERO;
     case "carried":
-      return checkedBytes<Bytes32>(key.nullifierPk, FIELD_LEN, "nullifier pk");
+      return borrowedBytes(key.nullifierPk, FIELD_LEN, "nullifier pk");
   }
 }
 

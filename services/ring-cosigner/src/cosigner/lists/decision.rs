@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
 use solana_address::Address;
-pub use zolana_ring_client::rpc::{CoSignList as List, CoSignSubjectKind as SubjectKind};
+pub(crate) use zolana_ring_client::rpc::{CoSignList as List, CoSignSubjectKind as SubjectKind};
 use zolana_ring_policy::Member;
 
-use crate::{cosign::CoSignRefusal, cosigner::rule::Verdict};
+use crate::{cosign::CoSignRefusal, cosigner::rule::ApprovalDecision};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Subject {
+pub(crate) struct Subject {
     pub(crate) kind: SubjectKind,
     pub(crate) id: [u8; 32],
 }
@@ -23,14 +23,13 @@ pub(crate) struct ListEntry {
 pub(crate) struct Parties {
     pub(crate) senders: Vec<Member>,
     pub(crate) recipients: Vec<Member>,
-    /// Every account of a public withdrawal leg.
     pub(crate) destinations: Vec<Address>,
     pub(crate) assets: Vec<Address>,
 }
 
 /// The entries of one ring that name a subject of the operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Lists {
+pub(crate) struct Lists {
     pub(crate) entries: HashSet<ListEntry>,
     /// The kinds that hold an allow entry for any subject.
     pub(crate) allowing: HashSet<SubjectKind>,
@@ -80,28 +79,28 @@ impl Parties {
 }
 
 impl ListDecision<'_> {
-    pub(crate) fn evaluate(self) -> Verdict {
+    pub(crate) fn evaluate(self) -> ApprovalDecision {
         let listed = |list, subject| self.lists.entries.contains(&ListEntry { list, subject });
         let parties = self.parties;
         if parties
             .outgoing()
             .any(|subject| listed(List::Freeze, subject))
         {
-            return Verdict::Refused(CoSignRefusal::Frozen);
+            return ApprovalDecision::Refused(CoSignRefusal::Frozen);
         }
         if parties
             .subjects()
             .any(|subject| listed(List::Block, subject))
         {
-            return Verdict::Refused(CoSignRefusal::Blocked);
+            return ApprovalDecision::Refused(CoSignRefusal::Blocked);
         }
         let unlisted = |subject: Subject| {
             self.lists.allowing.contains(&subject.kind) && !listed(List::Allow, subject)
         };
         if parties.subjects().any(unlisted) {
-            Verdict::Refused(CoSignRefusal::NotAllowed)
+            ApprovalDecision::Refused(CoSignRefusal::NotAllowed)
         } else {
-            Verdict::Admitted
+            ApprovalDecision::Allowed
         }
     }
 }
@@ -126,7 +125,7 @@ mod tests {
         }
     }
 
-    fn verdict(entries: &[(List, Subject)]) -> Verdict {
+    fn decision(entries: &[(List, Subject)]) -> ApprovalDecision {
         let lists = Lists {
             entries: entries
                 .iter()
@@ -150,17 +149,20 @@ mod tests {
 
     #[test]
     fn empty_lists_admit() {
-        assert_eq!(verdict(&[]), Verdict::Admitted);
+        assert_eq!(decision(&[]), ApprovalDecision::Allowed);
     }
 
     #[test]
     fn a_freeze_stops_the_sender_and_the_asset_and_spares_the_recipient() {
-        let frozen = Verdict::Refused(CoSignRefusal::Frozen);
-        assert_eq!(verdict(&[(List::Freeze, Subject::owner(owner(1)))]), frozen);
-        assert_eq!(verdict(&[(List::Freeze, Subject::asset(MINT))]), frozen);
+        let frozen = ApprovalDecision::Refused(CoSignRefusal::Frozen);
         assert_eq!(
-            verdict(&[(List::Freeze, Subject::owner(owner(2)))]),
-            Verdict::Admitted
+            decision(&[(List::Freeze, Subject::owner(owner(1)))]),
+            frozen
+        );
+        assert_eq!(decision(&[(List::Freeze, Subject::asset(MINT))]), frozen);
+        assert_eq!(
+            decision(&[(List::Freeze, Subject::owner(owner(2)))]),
+            ApprovalDecision::Allowed
         );
     }
 
@@ -173,8 +175,8 @@ mod tests {
             Subject::destination(ACCOUNT),
         ] {
             assert_eq!(
-                verdict(&[(List::Block, subject)]),
-                Verdict::Refused(CoSignRefusal::Blocked)
+                decision(&[(List::Block, subject)]),
+                ApprovalDecision::Refused(CoSignRefusal::Blocked)
             );
         }
     }
@@ -184,13 +186,13 @@ mod tests {
         let sender = (List::Allow, Subject::owner(owner(1)));
         let recipient = (List::Allow, Subject::owner(owner(2)));
         assert_eq!(
-            verdict(&[sender]),
-            Verdict::Refused(CoSignRefusal::NotAllowed)
+            decision(&[sender]),
+            ApprovalDecision::Refused(CoSignRefusal::NotAllowed)
         );
-        assert_eq!(verdict(&[sender, recipient]), Verdict::Admitted);
+        assert_eq!(decision(&[sender, recipient]), ApprovalDecision::Allowed);
         assert_eq!(
-            verdict(&[sender, recipient, (List::Block, Subject::asset(MINT))]),
-            Verdict::Refused(CoSignRefusal::Blocked)
+            decision(&[sender, recipient, (List::Block, Subject::asset(MINT))]),
+            ApprovalDecision::Refused(CoSignRefusal::Blocked)
         );
     }
 }

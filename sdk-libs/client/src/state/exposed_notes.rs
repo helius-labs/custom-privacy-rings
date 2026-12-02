@@ -39,7 +39,7 @@ zolana_ring_keys::redacted_debug!(RingOwnedUtxos {
     hidden: [owned, exposed_if_spent, spent_exposed],
 });
 
-pub fn is_zero_key(note: &WalletUtxo) -> bool {
+pub(crate) fn is_zero_key(note: &WalletUtxo) -> bool {
     note.nullifier_pubkey == ZERO_NULLIFIER_PUBKEY
 }
 

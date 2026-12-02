@@ -27,7 +27,6 @@ export {
   expectedPublicOwner,
   expectedFunder,
   expectedCoSigner,
-  ZERO_ADDRESS,
   mismatch,
 } from "./relay-message/expected.js";
 export * from "./relay-message/terms-codec.js";

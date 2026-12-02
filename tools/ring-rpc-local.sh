@@ -20,11 +20,11 @@ USAGE
 }
 
 free_port() {
-    local port="$1" only="${2:-}" pid
+    local port="$1" only="$2" pid
     held() { lsof -t -i "tcp:$port" -s tcp:listen 2>/dev/null; }
     for pid in $(held); do
-        if [[ -n "$only" ]] && ! ps -o command= -p "$pid" | grep -q "$only"; then
-            echo "port $port is held by another process, move it with ZOLANA_LOCALNET_KMS_PORT" >&2
+        if ! ps -o command= -p "$pid" 2>/dev/null | grep -q "$only"; then
+            echo "port $port is held by another process (pid $pid)" >&2
             exit 1
         fi
         kill "$pid" 2>/dev/null || true
@@ -92,7 +92,7 @@ serve() {
     # A zero budget refuses every enrollment write, the caller names the rings.
     ! jq -e '.enrollment_applier != null' "$manifest" >/dev/null ||
         args+=(--enrollment-budget-lamports 1000000000)
-    free_port "$port"
+    free_port "$port" 'ring-rpc'
     nohup "$RING_RPC_BIN" serve "${args[@]}" "$@" > "$log" 2>&1 &
     printf 'waiting for ring rpc %s ' "$url"
     for _ in $(seq 1 60); do

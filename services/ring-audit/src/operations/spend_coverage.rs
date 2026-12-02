@@ -293,7 +293,7 @@ impl ProjectionReads<'_> {
             let rows = self.ring_query(&sql, values).all(&snapshot).await?;
             details.unresolved(
                 rows.iter()
-                    .map(|row| read_spend_row(row, self.seal))
+                    .map(|row| read_spend_row(row, self.cipher))
                     .collect::<Result<Vec<_>, _>>()?,
             );
         }

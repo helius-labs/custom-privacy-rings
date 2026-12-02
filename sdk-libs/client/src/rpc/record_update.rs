@@ -9,12 +9,10 @@ use spr_hasher::{
     primitives::{hash_bytes, right_align},
     Hasher, Poseidon,
 };
-use spr_indexer_api::{Hash, RpcMethod, SerializablePubkey, SerializableSignature};
+use spr_indexer_api::{Hash, SerializablePubkey, SerializableSignature};
 use thiserror::Error;
 use zolana_ring_indexer::rpc::RingListWriteView;
 use zolana_ring_policy::{registry_field, ring_id_field, ListId, ListSet, Member, MemberError};
-
-use super::{GET_RECORD_UPDATE_STATUS, SUBMIT_RECORD_UPDATE};
 
 const RECORD_UPDATE_DOMAIN: &str = "zolana/ring-rpc-record-update";
 
@@ -72,9 +70,6 @@ pub struct SubmitRecordUpdateRequest {
     pub signer: SerializablePubkey,
     /// Raw Ed25519 over [`RecordUpdateStatement::message`].
     pub signature: SerializableSignature,
-    /// Unsigned, each owner must key a written entry under the ring salt.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unregistered_owners: Vec<SerializablePubkey>,
 }
 
 /// The statement hash, a resubmitted update keeps its id.
@@ -139,25 +134,6 @@ pub enum RecordUpdateError {
     Signing(#[source] SignerError),
     #[error("record update signature is invalid")]
     Signature,
-}
-
-pub mod method {
-    use super::*;
-
-    pub struct SubmitRecordUpdate;
-    pub struct GetRecordUpdateStatus;
-
-    impl RpcMethod for SubmitRecordUpdate {
-        const NAME: &'static str = SUBMIT_RECORD_UPDATE;
-        type Request = SubmitRecordUpdateRequest;
-        type Response = SubmitRecordUpdateResponse;
-    }
-
-    impl RpcMethod for GetRecordUpdateStatus {
-        const NAME: &'static str = GET_RECORD_UPDATE_STATUS;
-        type Request = GetRecordUpdateStatusRequest;
-        type Response = RecordUpdateStatus;
-    }
 }
 
 impl RecordUpdateEntry {
@@ -228,18 +204,11 @@ impl RecordUpdate {
             update: self,
             signer: signer.pubkey().into(),
             signature: signature.into(),
-            unregistered_owners: Vec::new(),
         })
     }
 }
 
 impl SubmitRecordUpdateRequest {
-    #[must_use]
-    pub fn with_unregistered_owners(mut self, owners: &[Address]) -> Self {
-        self.unregistered_owners = owners.iter().copied().map(Into::into).collect();
-        self
-    }
-
     pub fn statement(&self) -> Result<RecordUpdateStatement, RecordUpdateError> {
         self.update.statement(self.registry.0)
     }

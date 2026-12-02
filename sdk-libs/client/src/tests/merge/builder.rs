@@ -144,7 +144,7 @@ async fn a_merge_takes_every_input_one_transaction_carries() {
             &one_more
                 .preview_instruction(&input, payer, &config)
                 .unwrap(),
-            crate::submission::send_budget(custom_ring_interface::InstructionTag::Merge, None),
+            crate::submission::send_budget(custom_ring_interface::InstructionTag::Merge),
         ),
         Err(RingError::TransactionTooLarge { .. })
     ));
@@ -169,7 +169,7 @@ fn a_zero_key_merge_is_refused_before_any_derivation() {
             viewing_pubkey: viewing.pubkey(),
         },
         vec![viewing],
-        spr_keypair::NullifierKey::from_secret([0; 31]),
+        zolana_ring_keys::zero_nullifier_key(),
     )
     .unwrap();
     assert!(matches!(
@@ -202,7 +202,7 @@ fn a_zero_key_merge_relay_is_refused_before_encoding() {
         },
         sender,
         owner: &owner,
-        nullifier_key: spr_keypair::NullifierKey::from_secret([0; 31]),
+        nullifier_key: zolana_ring_keys::zero_nullifier_key(),
         inputs: utxos,
     }
     .prepare(RelayQuote {

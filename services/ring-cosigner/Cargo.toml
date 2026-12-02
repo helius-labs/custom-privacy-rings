@@ -17,7 +17,7 @@ custom-ring-interface = { workspace = true }
 jsonrpsee = { workspace = true }
 log = { workspace = true }
 ring-audit = { workspace = true }
-ring-service-core = { workspace = true }
+ring-service-core = { workspace = true, features = ["rpc-service"] }
 ring-writer = { workspace = true }
 sea-orm = { workspace = true }
 sha2 = { workspace = true }
@@ -54,3 +54,4 @@ spr-indexer-api = { workspace = true }
 spr-keypair = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 zolana-operator-custody = { workspace = true, features = ["test-fixtures"] }
+zolana-ring-keys = { workspace = true }

@@ -18,7 +18,7 @@ use crate::{
 const EXPLORER: &str = "https://explorer.solana.com/address";
 
 /// What ring.toml records, then what the chain holds, an unreachable chain ends the listing.
-pub fn run(ctx: &Context) -> Result<()> {
+pub(crate) fn run(ctx: &Context) -> Result<()> {
     let config = &ctx.config;
     line("ring", &config.name);
     line("target", config.target);
@@ -58,7 +58,7 @@ pub fn run(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-pub fn announce(config: &RingConfig) {
+pub(crate) fn announce(config: &RingConfig) {
     println!();
     ui::heading(
         icon::RING,
@@ -67,7 +67,7 @@ pub fn announce(config: &RingConfig) {
     line("explorer", explorer_link(config));
 }
 
-pub fn print_roles(roles: &RingRoles) {
+pub(crate) fn print_roles(roles: &RingRoles) {
     for name in RoleName::ALL {
         line(name.as_str(), roles.key(name.role()));
     }
@@ -135,7 +135,7 @@ fn print_chain(ctx: &Context) -> Result<()> {
         None => line("delegate", "none"),
     }
     print_roots(ctx, config.account())?;
-    let pinned = Pinned::of(Box::new(*config.account()))?;
+    let pinned = Pinned::from_account(Box::new(*config.account()))?;
     if !config.has_policy {
         line("policy", "none (audit-only ring)");
     } else if let Some(pinned) = pinned {

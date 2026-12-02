@@ -1,15 +1,19 @@
 /** Rust `zolana_ring_transaction::MergeSeed`, the owner's nullifier secret as a merge record carries it. */
 import type { Bytes32 } from "@heliuslabs/spr";
 import {
-  checkedBytes,
   DOMAIN_MERGE_DUMMY_NULLIFIER,
   DOMAIN_MERGE_OUTPUT_BLINDING_V1,
   fieldU32,
   poseidon,
 } from "@heliuslabs/spr/internal";
 
+import { borrowedBytes } from "../error.js";
+
 export function seededMergeOutputBlinding(seed: Bytes32, firstNullifier: Bytes32): Bytes32 {
-  return seededHash(DOMAIN_MERGE_OUTPUT_BLINDING_V1, seed, firstNullifier);
+  return poseidon([
+    fieldU32(DOMAIN_MERGE_OUTPUT_BLINDING_V1),
+    ...mergeInputs(seed, firstNullifier),
+  ]) as Bytes32;
 }
 
 export function seededMergeDummyNullifier(
@@ -21,16 +25,14 @@ export function seededMergeDummyNullifier(
     throw new RangeError("merge dummy slot index must fit in u8");
   return poseidon([
     fieldU32(DOMAIN_MERGE_DUMMY_NULLIFIER),
-    checkedBytes<Bytes32>(seed, 32, "merge seed"),
-    checkedBytes<Bytes32>(firstNullifier, 32, "first nullifier"),
+    ...mergeInputs(seed, firstNullifier),
     fieldU32(slotIndex),
   ]) as Bytes32;
 }
 
-function seededHash(domain: number, seed: Bytes32, firstNullifier: Bytes32): Bytes32 {
-  return poseidon([
-    fieldU32(domain),
-    checkedBytes<Bytes32>(seed, 32, "merge seed"),
-    checkedBytes<Bytes32>(firstNullifier, 32, "first nullifier"),
-  ]) as Bytes32;
+function mergeInputs(seed: Bytes32, firstNullifier: Bytes32): readonly Bytes32[] {
+  return [
+    borrowedBytes(seed, 32, "merge seed"),
+    borrowedBytes(firstNullifier, 32, "first nullifier"),
+  ];
 }

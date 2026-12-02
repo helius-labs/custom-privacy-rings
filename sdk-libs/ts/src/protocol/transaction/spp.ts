@@ -7,6 +7,7 @@ import {
   signedField,
   SOL_INTERFACE,
   SPP_SUPPORTED_SHAPES,
+  U64_MAX,
   type SettlementTransfer,
 } from "@heliuslabs/spr/internal";
 import { ClientError } from "@heliuslabs/spr/client";
@@ -17,8 +18,6 @@ export const N_PUBLIC_SLOTS = 3;
 
 /** Rust `MAX_SPP_CPI_ACCOUNTS`, the ring program's ceiling for the SPP call. */
 export const MAX_SPP_CPI_ACCOUNTS = 128;
-
-const U64_MAX = (1n << 64n) - 1n;
 
 /** The square shapes SPP keys the ring authority rail for, cost ordered. */
 export const RING_AUTHORITY_SHAPES: readonly Shape[] = Object.freeze(

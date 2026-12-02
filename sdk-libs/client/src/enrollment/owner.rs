@@ -6,27 +6,28 @@
 //! writer batches signed writes into one `EnrollBatch`, storage verifies every owner signature and
 //! proof, and a write grants nothing until that batch lands under a root.
 
-use async_trait::async_trait;
 use custom_ring_interface::{
     domain,
     key_catalog::RingCircuit,
-    storage_instruction::{EnrollIxData, EnrollmentChange, EnrollmentWrite},
-    CustomRingProof, RegisterKeyStatement,
+    storage_instruction::{tag as storage_tag, EnrollIxData, SubmitEnrollmentIntentRequest},
+    CustomRingProof, EnrollmentIntent, RegisterKeyStatement,
 };
 use solana_address::Address;
-use solana_signer::Signer;
-use spr_api::SprApi;
-use spr_client::{AsyncRpc, ClientError};
+use solana_instruction::{AccountMeta, Instruction};
+use solana_sdk_ids::system_program;
+use spr_client::AsyncRpc;
 use spr_hasher::primitives::{right_align, solana_owner_identity};
 use spr_keypair::{NullifierKey, X25519Pubkey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     client::{RingClient, RingIndexerBackend},
     prover::{to_instruction_proof, RingRequest},
     request::KeyRegister,
-    rpc::{SignedEnrollment, SubmitEnrollment, SubmitEnrollmentRequest},
-    AsyncRingIndexer, CustomRing, NullifierKeyEnvelope, RegisteredKeys, RingError,
+    rpc::SubmitEnrollmentRequest,
+    storage::storage_ix,
+    AsyncRingIndexer, CustomRing, EnrollmentIntentHost, NullifierKeyEnvelope, RegisteredKeys,
+    RingError,
 };
 
 #[cfg(test)]
@@ -43,6 +44,14 @@ pub struct Enroll<'a> {
     /// `ListSaltHolder::list_salt` of the ring.
     pub list_salt: [u8; 32],
 }
+
+impl Drop for Enroll<'_> {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Enroll<'_> {}
 
 /// One owner's write for one tracking registry, signed only when it goes to the writer.
 #[must_use]
@@ -69,11 +78,12 @@ pub enum OwnedChange {
     },
 }
 
-/// The ring's enrollment writer, the one way an enrollment reaches the chain.
-#[async_trait]
-pub trait EnrollmentService: Send + Sync {
-    /// Refuses before sending a request whose signature does not verify.
-    async fn submit_enrollment(&self, request: SubmitEnrollmentRequest) -> Result<(), RingError>;
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CancelEnrollmentIntent {
+    pub owner: Address,
+    pub payer: Address,
+    pub tracking_registry: Address,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +106,7 @@ impl Enroll<'_> {
         &self,
         client: &RingClient<R, I>,
     ) -> Result<OwnerEnrollment, RingError> {
-        let config = self.ring.require_config(client.zolana()).await?;
+        let config = self.ring.require_config(client.spr()).await?;
         let tracking_registry = config.account().tracking;
         let enrollment = |change| OwnerEnrollment {
             ring: self.ring,
@@ -109,7 +119,7 @@ impl Enroll<'_> {
             tracking_registry,
             owner: self.owner,
         }
-        .read(client.zolana())
+        .read(client.spr())
         .await?;
         let viewing_u = self.viewing_pubkey.u();
         if let Some(enrolled) = enrolled {
@@ -143,7 +153,7 @@ impl Enroll<'_> {
             ring_id,
             member,
             nullifier_secret: Zeroizing::new(right_align(&key.secret())),
-            list_salt: self.list_salt,
+            list_salt: Zeroizing::new(self.list_salt),
             eph_sk: envelope.ephemeral_sk.clone(),
             auditor_pk,
         };
@@ -174,45 +184,63 @@ impl EnrolledLeaf {
 }
 
 impl OwnerEnrollment {
-    /// The bytes storage parses and the entry it hashes.
-    pub fn write(&self) -> EnrollmentWrite<'_> {
-        let change = match &self.change {
-            OwnedChange::Enroll { ix, proof } => EnrollmentChange::Enroll { ix, proof },
+    pub fn intent_pda(&self) -> Address {
+        EnrollmentIntent::find_address(&self.tracking_registry, &self.owner).0
+    }
+
+    pub fn request(&self) -> SubmitEnrollmentIntentRequest<'_> {
+        match &self.change {
+            OwnedChange::Enroll { ix, proof } => {
+                SubmitEnrollmentIntentRequest::Enroll { ix, proof }
+            }
             OwnedChange::Rotate {
                 viewing_u,
                 prior_viewing_u,
                 prior_seq,
-            } => EnrollmentChange::Rotate {
+            } => SubmitEnrollmentIntentRequest::Rotate {
                 viewing_u,
                 prior_viewing_u,
                 prior_seq,
             },
-        };
-        EnrollmentWrite {
-            owner: &self.owner,
-            change,
         }
     }
 
-    pub fn sign(&self, owner: &dyn Signer) -> Result<SubmitEnrollmentRequest, RingError> {
-        if owner.try_pubkey()? != self.owner {
-            return Err(RingError::EnrollmentSigner { owner: self.owner });
-        }
-        Ok(SignedEnrollment {
-            ring: self.ring.program_id(),
-            registry: self.tracking_registry,
-            write: &self.write(),
-        }
-        .sign(owner)?)
+    pub fn submit_intent_instruction(&self, payer: Address) -> Instruction {
+        storage_ix(
+            vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new_readonly(self.owner, true),
+                AccountMeta::new_readonly(self.tracking_registry, false),
+                AccountMeta::new(self.intent_pda(), false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            self.request().encode_instruction(),
+        )
     }
 
-    /// The write reaches the chain once the writer's next batch lands.
-    pub async fn submit(
-        &self,
-        owner: &dyn Signer,
-        writer: &(impl EnrollmentService + ?Sized),
-    ) -> Result<(), RingError> {
-        writer.submit_enrollment(self.sign(owner)?).await
+    pub fn notify_request(&self) -> SubmitEnrollmentRequest {
+        SubmitEnrollmentRequest {
+            ring: self.ring.program_id().into(),
+            owner: self.owner.into(),
+        }
+    }
+}
+
+impl CancelEnrollmentIntent {
+    pub fn intent_pda(&self) -> Address {
+        EnrollmentIntent::find_address(&self.tracking_registry, &self.owner).0
+    }
+
+    pub fn instruction(self) -> Instruction {
+        storage_ix(
+            vec![
+                AccountMeta::new_readonly(self.owner, true),
+                AccountMeta::new(self.payer, false),
+                AccountMeta::new_readonly(self.tracking_registry, false),
+                AccountMeta::new(self.intent_pda(), false),
+            ],
+            vec![storage_tag::CANCEL_ENROLLMENT_INTENT],
+        )
     }
 }
 
@@ -240,15 +268,5 @@ impl EnrollmentRead {
             },
             seq: leaf.seq,
         }))
-    }
-}
-
-#[async_trait]
-impl EnrollmentService for SprApi {
-    async fn submit_enrollment(&self, request: SubmitEnrollmentRequest) -> Result<(), RingError> {
-        self.call::<SubmitEnrollment>(request)
-            .await
-            .map_err(|error| ClientError::Rpc(error.to_string()))?;
-        Ok(())
     }
 }

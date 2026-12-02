@@ -37,6 +37,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -51,6 +52,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2102,7 +2104,6 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "bytemuck",
- "five8",
  "groth16-solana",
  "hex",
  "pinocchio 0.11.2",
@@ -5363,6 +5364,7 @@ dependencies = [
  "zolana-operator-custody",
  "zolana-ring-client",
  "zolana-ring-indexer",
+ "zolana-ring-keys",
  "zolana-ring-member-registry",
  "zolana-ring-policy",
  "zolana-ring-transaction",
@@ -5407,6 +5409,7 @@ dependencies = [
  "zolana-operator-custody",
  "zolana-ring-client",
  "zolana-ring-indexer",
+ "zolana-ring-keys",
  "zolana-ring-policy",
  "zolana-ring-transaction",
 ]
@@ -5573,7 +5576,6 @@ dependencies = [
  "bytemuck",
  "clap",
  "custom-ring-interface",
- "hex",
  "jsonrpsee",
  "log",
  "rand 0.8.8",
@@ -5614,6 +5616,7 @@ dependencies = [
  "solana-address 2.7.0",
  "solana-instruction 3.5.1",
  "solana-message",
+ "solana-sdk-ids",
  "spr-client",
  "spr-interface",
  "spr-program",
@@ -9227,7 +9230,6 @@ dependencies = [
  "custom-ring-interface",
  "pinocchio 0.11.2",
  "pinocchio-system",
- "solana-sdk-ids",
  "solana-security-txt",
 ]
 
@@ -10779,6 +10781,7 @@ dependencies = [
  "solana-instruction 3.5.1",
  "solana-instruction-error",
  "solana-keypair",
+ "solana-loader-v3-interface 8.1.1",
  "solana-message",
  "solana-program-error",
  "solana-rpc-client",
@@ -10850,6 +10853,7 @@ dependencies = [
  "spr-interface",
  "spr-keypair",
  "spr-transaction",
+ "subtle",
  "thiserror 2.0.20",
  "zeroize",
 ]
@@ -10881,7 +10885,6 @@ dependencies = [
  "solana-address 2.7.0",
  "spr-hasher",
  "thiserror 2.0.20",
- "wincode",
 ]
 
 [[package]]
@@ -10920,6 +10923,7 @@ dependencies = [
  "solana-signature",
  "solana-signer",
  "solana-transaction",
+ "spl-token-2022-interface 2.1.0",
  "spr-client",
  "spr-event",
  "spr-hasher",
@@ -10961,6 +10965,7 @@ dependencies = [
  "spr-interface",
  "spr-keypair",
  "spr-transaction",
+ "subtle",
  "thiserror 2.0.20",
  "wincode",
  "zeroize",

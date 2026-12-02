@@ -25,9 +25,11 @@ use zolana_ring_indexer::{
         GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse, RingMemberOpening,
         RingMemberRecordView, RingRecordPathView, StorageRootView,
     },
-    tree::{MemberRecord, OpeningCheck, QuadPath, RecordOpening, RecordTree},
+    tree::{MemberRecord, OpeningCheck, RecordOpening, RecordTree},
 };
-use zolana_ring_member_registry::{ApplyProofInputs, MemberRegistryTree, RecordWriteProofInput};
+use zolana_ring_member_registry::{
+    ApplyProofInputs, MemberRegistryTree, QuadPath, RecordWriteProofInput,
+};
 use zolana_ring_policy::{ListId, ListSet, Member};
 
 use crate::{
@@ -47,6 +49,8 @@ struct Chain {
     blocks: BTreeMap<u64, Value>,
     accounts: HashMap<String, Value>,
     failed_block: Option<u64>,
+    finalized_slot: Option<u64>,
+    skipped_code: Option<i32>,
     /// Account reads answer from a bank that many slots behind the newest block.
     accounts_lag: u64,
     /// Every `getBlock` and `getMultipleAccounts` answered.
@@ -68,8 +72,18 @@ async fn rpc(chain: Arc<Mutex<Chain>>) -> (Arc<SolanaRpc>, ServerHandle) {
     let address = server.local_addr().unwrap();
     let mut module = jsonrpsee::RpcModule::new(chain);
     module
-        .register_method("getSlot", |_, chain, _| {
-            *chain.lock().unwrap().blocks.last_key_value().unwrap().0
+        .register_method("getSlot", |params, chain, _| {
+            let chain = chain.lock().unwrap();
+            let finalized = params
+                .parse::<(Value,)>()
+                .ok()
+                .is_some_and(|(options,)| options["commitment"] == "finalized");
+            if finalized {
+                if let Some(slot) = chain.finalized_slot {
+                    return slot;
+                }
+            }
+            *chain.blocks.last_key_value().unwrap().0
         })
         .unwrap();
     module
@@ -98,11 +112,12 @@ async fn rpc(chain: Arc<Mutex<Chain>>) -> (Arc<SolanaRpc>, ServerHandle) {
                     None::<()>,
                 ));
             }
+            let skipped = chain.skipped_code.unwrap_or(-32007);
             chain
                 .blocks
                 .get(&slot)
                 .cloned()
-                .ok_or_else(|| ErrorObjectOwned::owned(-32007, "skipped", None::<()>))
+                .ok_or_else(|| ErrorObjectOwned::owned(skipped, "skipped", None::<()>))
         })
         .unwrap();
     module
@@ -584,4 +599,75 @@ async fn a_ready_index_stays_ready_behind_the_tip_until_a_rewind() {
     let mut cursor = stored().await;
     indexer.rewind_tip(&mut cursor).await.unwrap();
     assert!(!stored().await.is_ready());
+}
+
+#[tokio::test]
+async fn synchronize_refuses_to_rewind_finalized_history_on_pruned_or_skipped_slots() {
+    let mut source = PolicySource::new(Address::default());
+    let accounts = [PolicySource::CREATOR, source.source];
+    let (root, update) = source.update(0, READER_MASK, 0, &accounts);
+    let initialized = std::mem::take(&mut source.initialized);
+    let blocks = BTreeMap::from([
+        (1, block(1, initialized)),
+        (2, block(2, vec![update])),
+        (3, block(3, vec![])),
+    ]);
+    let chain = Arc::new(Mutex::new(Chain {
+        blocks,
+        finalized_slot: Some(2),
+        ..Default::default()
+    }));
+    let (rpc, handle) = rpc(chain.clone()).await;
+    let indexer = replay_indexer(Arc::new(database().await), rpc);
+    while indexer.synchronize().await.unwrap() == Progress::Behind {}
+    assert_eq!(
+        projected(&indexer, source.source)
+            .await
+            .account
+            .newest()
+            .hash,
+        root
+    );
+
+    for code in [-32007, -32009] {
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.blocks.remove(&3);
+            chain.blocks.remove(&2);
+            chain.skipped_code = Some(code);
+        }
+        let error = indexer
+            .synchronize()
+            .await
+            .expect_err("cannot rewind finalized slot");
+        assert!(error.to_string().contains("finalized slot"), "{error:#}");
+
+        let cursor = crate::storage::cursor(indexer.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.tip.as_ref().map(|tip| tip.slot), Some(2));
+        assert_eq!(
+            projected(&indexer, source.source)
+                .await
+                .account
+                .newest()
+                .hash,
+            root
+        );
+    }
+
+    chain.lock().unwrap().finalized_slot = Some(10);
+    assert!(indexer.synchronize().await.is_err());
+    assert_eq!(
+        projected(&indexer, source.source)
+            .await
+            .account
+            .newest()
+            .hash,
+        root
+    );
+
+    handle.stop().unwrap();
+    handle.stopped().await;
 }

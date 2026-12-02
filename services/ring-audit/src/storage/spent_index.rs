@@ -17,7 +17,7 @@ use zolana_ring_client::{history::HistoryPosition, KnownUtxo, UtxoOwner};
 
 use crate::{
     frame_repairs::RepairAttempt,
-    owner_notes::{IndexTags, OwnerNoteWrites},
+    owner_notes::{IndexTags, OwnerUtxoWrites},
     projection_lease::ProjectionLease,
     row_cipher::RowCipher,
     spend_machine::{SpendRow, SpendState},
@@ -26,12 +26,12 @@ use crate::{
 };
 use ring_service_core::{clock::Clock, sql};
 
-const NOTE_SEAL_INFO: &[u8] = b"zolana/ring-rpc-note-seal";
-const NOTE_BODY_LEN: usize =
+const PROJECTION_CIPHER_INFO: &[u8] = b"zolana/ring-rpc-note-seal";
+const UTXO_BODY_LEN: usize =
     32 + 1 + 32 + 32 + 1 + 32 + 8 + 32 + 1 + 32 + 32 + 2 + 1 + 8 + 64 + 2 + 4 + 8 + 1 + 32;
 
-/// Keys the note rows of one ring, a stolen database opens no note.
-pub(crate) struct NoteSeal {
+/// A stolen database decrypts no row.
+pub(crate) struct ProjectionCipher {
     cipher: RowCipher,
     ring: Address,
     pub(crate) tags: IndexTags,
@@ -81,12 +81,12 @@ pub(crate) async fn first_unread(
     .transpose()
 }
 
-impl NoteSeal {
+impl ProjectionCipher {
     pub(crate) fn derive(auditor: &X25519Keypair, ring: Address) -> Result<Self, DbErr> {
         let mut key = zeroize::Zeroizing::new([0u8; 32]);
         hkdf::Hkdf::<Sha256>::new(None, auditor.secret_bytes().as_slice())
-            .expand(NOTE_SEAL_INFO, key.as_mut_slice())
-            .map_err(|_| DbErr::Custom("note seal key is unusable".into()))?;
+            .expand(PROJECTION_CIPHER_INFO, key.as_mut_slice())
+            .map_err(|_| DbErr::Custom("projection cipher key is unusable".into()))?;
         Ok(Self {
             cipher: RowCipher::new(&key),
             ring,
@@ -94,27 +94,34 @@ impl NoteSeal {
         })
     }
 
-    pub(crate) fn seal(&self, row_key: &[u8; 32], body: &[u8]) -> Result<Vec<u8>, DbErr> {
+    pub(crate) fn encrypt(&self, row_key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, DbErr> {
         self.cipher
-            .seal(&self.aad(row_key), body)
-            .map_err(|_| DbErr::Custom("note row failed to seal".into()))
+            .encrypt(&self.aad(row_key), plaintext)
+            .map_err(|_| DbErr::Custom("utxo row failed to encrypt".into()))
     }
 
-    pub(crate) fn open(&self, row_key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>, DbErr> {
+    pub(crate) fn decrypt(&self, row_key: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>, DbErr> {
         self.cipher
-            .open(&self.aad(row_key), sealed)
-            .map_err(|_| DbErr::Custom("note row does not open under the auditor key".into()))
+            .decrypt(&self.aad(row_key), ciphertext)
+            .map_err(|_| DbErr::Custom("utxo row does not decrypt under the auditor key".into()))
     }
 
-    /// The ring and the row key bind the body, a row moved to another key fails to open.
+    /// A row moved to another ring or key fails to decrypt.
     fn aad(&self, row_key: &[u8; 32]) -> Vec<u8> {
         [self.ring.as_ref(), row_key.as_slice()].concat()
     }
 }
 
-/// The one layout of a sealed note.
-pub(crate) fn note_body(note: &StoredUtxo) -> Vec<u8> {
-    let utxo = &note.utxo;
+fn take_chunk<const N: usize>(rest: &mut &[u8], error: &'static str) -> Result<[u8; N], DbErr> {
+    let (head, tail) = rest
+        .split_first_chunk::<N>()
+        .ok_or_else(|| DbErr::Custom(error.into()))?;
+    *rest = tail;
+    Ok(*head)
+}
+
+pub(crate) fn utxo_body(stored: &StoredUtxo) -> Vec<u8> {
+    let utxo = &stored.utxo;
     // The data fields hold the record's proven hashes under either owner kind.
     let (owner_kind, nullifier_pk) = match utxo.owner {
         UtxoOwner::Keyed { nullifier_pk } => (0, nullifier_pk),
@@ -122,7 +129,7 @@ pub(crate) fn note_body(note: &StoredUtxo) -> Vec<u8> {
     };
     let data = utxo.data_hash.zip(utxo.ring_data_hash);
     let mint = utxo.mint.map_or([0; 32], |mint| mint.to_bytes());
-    let nullifier = note.nullifier.unwrap_or_default();
+    let nullifier = stored.nullifier.unwrap_or_default();
     let (data_hash, ring_data_hash) = data.unwrap_or_default();
     [
         utxo.owner_key.as_slice(),
@@ -137,61 +144,51 @@ pub(crate) fn note_body(note: &StoredUtxo) -> Vec<u8> {
         &data_hash,
         &ring_data_hash,
         &utxo.tree_id.to_be_bytes(),
-        &[u8::from(note.ring_note)],
-        &note.created_in.slot.to_be_bytes(),
-        note.created_in.tx_signature.as_ref(),
-        &note.created_in.event_index.to_be_bytes(),
-        &note.slot_index.to_be_bytes(),
-        &note.leaf_index.to_be_bytes(),
-        &[u8::from(note.nullifier.is_some())],
+        &[u8::from(stored.ring_utxo)],
+        &stored.created_in.slot.to_be_bytes(),
+        stored.created_in.tx_signature.as_ref(),
+        &stored.created_in.event_index.to_be_bytes(),
+        &stored.slot_index.to_be_bytes(),
+        &stored.leaf_index.to_be_bytes(),
+        &[u8::from(stored.nullifier.is_some())],
         &nullifier,
     ]
     .concat()
 }
 
-pub(crate) fn note_from_body(body: &[u8]) -> Result<StoredUtxo, DbErr> {
-    let malformed = || DbErr::Custom("note body has another layout".into());
-    if body.len() != NOTE_BODY_LEN {
-        return Err(malformed());
+pub(crate) fn utxo_from_body(body: &[u8]) -> Result<StoredUtxo, DbErr> {
+    const MALFORMED: &str = "utxo body has another layout";
+    if body.len() != UTXO_BODY_LEN {
+        return Err(DbErr::Custom(MALFORMED.into()));
     }
     let mut rest = body;
-    let mut take = |len: usize| {
-        let (taken, tail) = rest.split_at(len);
-        rest = tail;
-        taken
-    };
-    fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
-        let mut out = [0; N];
-        out.copy_from_slice(bytes);
-        out
-    }
-    let owner_key = array(take(32));
-    let owner_kind = take(1)[0];
-    let owner_field: [u8; 32] = array(take(32));
-    let asset = array(take(32));
-    let has_mint = take(1)[0] == 1;
-    let mint_bytes: [u8; 32] = array(take(32));
-    let amount = u64::from_be_bytes(array(take(8)));
-    let blinding = array(take(32));
-    let has_data = take(1)[0] == 1;
-    let data_hash: [u8; 32] = array(take(32));
-    let ring_data_hash: [u8; 32] = array(take(32));
+    let owner_key = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let owner_kind = take_chunk::<1>(&mut rest, MALFORMED)?[0];
+    let owner_field = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let asset = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let has_mint = take_chunk::<1>(&mut rest, MALFORMED)?[0] == 1;
+    let mint_bytes = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let amount = u64::from_be_bytes(take_chunk::<8>(&mut rest, MALFORMED)?);
+    let blinding = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let has_data = take_chunk::<1>(&mut rest, MALFORMED)?[0] == 1;
+    let data_hash = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let ring_data_hash = take_chunk::<32>(&mut rest, MALFORMED)?;
     let owner = match owner_kind {
         0 => UtxoOwner::Keyed {
             nullifier_pk: owner_field,
         },
         1 if owner_field == [0; 32] => UtxoOwner::Unresolved,
-        _ => return Err(malformed()),
+        _ => return Err(DbErr::Custom(MALFORMED.into())),
     };
-    let tree_id = u16::from_be_bytes(array(take(2)));
-    let ring_note = take(1)[0] == 1;
-    let slot = u64::from_be_bytes(array(take(8)));
-    let tx_signature = Signature::from(array::<64>(take(64)));
-    let event_index = u16::from_be_bytes(array(take(2)));
-    let slot_index = u32::from_be_bytes(array(take(4)));
-    let leaf_index = u64::from_be_bytes(array(take(8)));
-    let has_nullifier = take(1)[0] == 1;
-    let nullifier: [u8; 32] = array(take(32));
+    let tree_id = u16::from_be_bytes(take_chunk::<2>(&mut rest, MALFORMED)?);
+    let ring_utxo = take_chunk::<1>(&mut rest, MALFORMED)?[0] == 1;
+    let slot = u64::from_be_bytes(take_chunk::<8>(&mut rest, MALFORMED)?);
+    let tx_signature = Signature::from(take_chunk::<64>(&mut rest, MALFORMED)?);
+    let event_index = u16::from_be_bytes(take_chunk::<2>(&mut rest, MALFORMED)?);
+    let slot_index = u32::from_be_bytes(take_chunk::<4>(&mut rest, MALFORMED)?);
+    let leaf_index = u64::from_be_bytes(take_chunk::<8>(&mut rest, MALFORMED)?);
+    let has_nullifier = take_chunk::<1>(&mut rest, MALFORMED)?[0] == 1;
+    let nullifier = take_chunk::<32>(&mut rest, MALFORMED)?;
     Ok(StoredUtxo {
         utxo: KnownUtxo {
             owner_key,
@@ -211,7 +208,7 @@ pub(crate) fn note_from_body(body: &[u8]) -> Result<StoredUtxo, DbErr> {
         },
         slot_index,
         leaf_index,
-        ring_note,
+        ring_utxo,
         nullifier: has_nullifier.then_some(nullifier),
     })
 }
@@ -225,11 +222,11 @@ pub(crate) fn state_name(state: SpendState) -> &'static str {
     }
 }
 
-fn state_of(name: &str, link: Option<[u8; 32]>) -> Result<SpendState, DbErr> {
+fn parse_spend_state(name: &str, link: Option<[u8; 32]>) -> Result<SpendState, DbErr> {
     match (name, link) {
         ("observed", None) => Ok(SpendState::Observed),
         ("padding", None) => Ok(SpendState::Padding),
-        ("resolved", Some(note)) => Ok(SpendState::Resolved { note }),
+        ("resolved", Some(utxo)) => Ok(SpendState::Resolved { utxo }),
         ("unclassified", None) => Ok(SpendState::Unclassified),
         _ => Err(DbErr::Custom(format!("unknown spend state {name}"))),
     }
@@ -237,7 +234,7 @@ fn state_of(name: &str, link: Option<[u8; 32]>) -> Result<SpendState, DbErr> {
 
 fn state_link(state: SpendState) -> Option<[u8; 32]> {
     match state {
-        SpendState::Resolved { note } => Some(note),
+        SpendState::Resolved { utxo } => Some(utxo),
         SpendState::Unclassified | SpendState::Observed | SpendState::Padding => None,
     }
 }
@@ -308,24 +305,27 @@ fn enrollment_body(held: &HeldEnrollment) -> Vec<u8> {
 }
 
 fn enrollment_from_body(body: &[u8]) -> Result<HeldEnrollment, DbErr> {
-    let malformed = || DbErr::Custom("enrollment body has another layout".into());
-    let (owner_key, rest) = body.split_first_chunk::<32>().ok_or_else(malformed)?;
-    let (owner_hash, rest) = rest.split_first_chunk::<32>().ok_or_else(malformed)?;
-    let (member, rest) = rest.split_first_chunk::<32>().ok_or_else(malformed)?;
-    let (nullifier_pk, rest) = rest.split_first_chunk::<32>().ok_or_else(malformed)?;
-    let (list_tag, rest) = rest.split_first_chunk::<32>().ok_or_else(malformed)?;
-    let (eph_u, rest) = rest.split_first_chunk::<32>().ok_or_else(malformed)?;
-    let (list_key, rest) = rest.split_first_chunk::<32>().ok_or_else(malformed)?;
-    let ciphertext: [u8; REGISTER_KEY_CIPHERTEXT_LEN] = rest.try_into().map_err(|_| malformed())?;
+    const MALFORMED: &str = "enrollment body has another layout";
+    let mut rest = body;
+    let owner_key = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let owner_hash = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let member = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let nullifier_pk = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let list_tag = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let eph_u = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let list_key = take_chunk::<32>(&mut rest, MALFORMED)?;
+    let ciphertext: [u8; REGISTER_KEY_CIPHERTEXT_LEN] = rest
+        .try_into()
+        .map_err(|_| DbErr::Custom(MALFORMED.into()))?;
     Ok(HeldEnrollment {
-        owner_key: *owner_key,
-        owner_hash: *owner_hash,
-        member: *member,
-        nullifier_pk: *nullifier_pk,
-        list_tag: *list_tag,
-        eph_u: *eph_u,
+        owner_key,
+        owner_hash,
+        member,
+        nullifier_pk,
+        list_tag,
+        eph_u,
         ciphertext,
-        list_key: *list_key,
+        list_key,
     })
 }
 
@@ -333,7 +333,7 @@ fn enrollment_from_body(body: &[u8]) -> Result<HeldEnrollment, DbErr> {
 pub(crate) struct ProjectionWriter<'a> {
     pub db: &'a DatabaseConnection,
     pub ring: Address,
-    pub seal: &'a NoteSeal,
+    pub cipher: &'a ProjectionCipher,
     pub lease: ProjectionLease,
     pub clock: Clock,
 }
@@ -364,13 +364,13 @@ impl ProjectionWriter<'_> {
     }
 
     pub(crate) async fn commit_page(&self, delta: &PageDelta) -> Result<CommittedPage, DbErr> {
-        let Self { ring, seal, .. } = self;
+        let Self { ring, cipher, .. } = self;
         let (transaction, revision) = self.begin().await?;
-        for (commitment, note) in delta.notes() {
-            let sealed = seal.seal(commitment, &note_body(note))?;
-            let nullifier_tag = note
+        for (commitment, utxo) in delta.utxos() {
+            let ciphertext = cipher.encrypt(commitment, &utxo_body(utxo))?;
+            let nullifier_tag = utxo
                 .nullifier
-                .map(|nullifier| seal.tags.nullifier_tag(&nullifier))
+                .map(|nullifier| cipher.tags.nullifier_tag(&nullifier))
                 .transpose()?;
             sql::Query::new(
                 "INSERT INTO finalized_notes(ring,commitment,sealed,nullifier_tag,revision) \
@@ -380,7 +380,7 @@ impl ProjectionWriter<'_> {
                 vec![
                     self.ring_value(),
                     sql::bytes(commitment),
-                    sealed.into(),
+                    ciphertext.into(),
                     Value::Bytes(nullifier_tag.map(|tag| Box::new(tag.to_vec()))),
                     revision.into(),
                 ],
@@ -390,7 +390,7 @@ impl ProjectionWriter<'_> {
         }
         for row in delta.rows() {
             let link = state_link(row.state)
-                .map(|note| seal.seal(&row.nullifier, &note))
+                .map(|utxo| cipher.encrypt(&row.nullifier, &utxo))
                 .transpose()?;
             let mut values = vec![self.ring_value(), sql::bytes(&row.nullifier)];
             values.extend([
@@ -448,9 +448,9 @@ impl ProjectionWriter<'_> {
             .execute(&transaction)
             .await?;
         }
-        OwnerNoteWrites {
+        OwnerUtxoWrites {
             ring: *ring,
-            seal,
+            cipher,
             delta,
         }
         .write(&transaction)
@@ -484,22 +484,22 @@ impl ProjectionWriter<'_> {
     /// A page's enrollments and the tracking cursor past it commit together.
     pub(crate) async fn commit_enrollments(
         &self,
-        held: &[HeldEnrollment],
+        enrollments: &[HeldEnrollment],
         cursor: TrackingCursor,
     ) -> Result<(), DbErr> {
         let (transaction, revision) = self.begin().await?;
-        for enrollment in held {
+        for enrollment in enrollments {
             let member = enrollment.member();
-            let sealed = self.seal.seal(&member, &enrollment_body(enrollment))?;
+            let ciphertext = self.cipher.encrypt(&member, &enrollment_body(enrollment))?;
             let inserted = sql::Query::new(
                 "INSERT INTO held_enrollments(ring,member,sealed,owner_hash_tag,list_key_tag, \
                  revision) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(ring,member) DO NOTHING",
                 vec![
                     self.ring_value(),
                     sql::bytes(&member),
-                    sealed.into(),
-                    sql::bytes(&self.seal.tags.owner_hash_tag(&enrollment.owner_hash)?),
-                    sql::bytes(&self.seal.tags.list_key_tag(&enrollment.list_key)?),
+                    ciphertext.into(),
+                    sql::bytes(&self.cipher.tags.owner_hash_tag(&enrollment.owner_hash)?),
+                    sql::bytes(&self.cipher.tags.list_key_tag(&enrollment.list_key)?),
                     revision.into(),
                 ],
             )
@@ -542,7 +542,7 @@ impl ProjectionWriter<'_> {
                 .transpose()
                 .map_err(|_| DbErr::Custom("resume tag has another length".into()))?;
             Ok(LateOwner {
-                owner: read_enrollment(row, self.seal)?.owner_key,
+                owner: read_enrollment(row, self.cipher)?.owner_key,
                 resume,
             })
         })
@@ -622,40 +622,46 @@ impl LoadSpends<'_> {
     }
 }
 
-pub(crate) const NOTE_COLUMNS: &str = "commitment,sealed";
+pub(crate) const UTXO_COLUMNS: &str = "commitment,sealed";
 pub(crate) const ENROLLMENT_COLUMNS: &str = "member,sealed";
 
 /// One enrollment row selected with `ENROLLMENT_COLUMNS`, its body bound to its member.
-pub(crate) fn read_enrollment(row: &QueryResult, seal: &NoteSeal) -> Result<HeldEnrollment, DbErr> {
+pub(crate) fn read_enrollment(
+    row: &QueryResult,
+    cipher: &ProjectionCipher,
+) -> Result<HeldEnrollment, DbErr> {
     let member: [u8; 32] = sql::read_bytes(row, "member")?;
-    let body = seal.open(&member, &row.try_get::<Vec<u8>>("", "sealed")?)?;
-    let held = enrollment_from_body(&body)?;
-    if held.member() != member {
+    let body = cipher.decrypt(&member, &row.try_get::<Vec<u8>>("", "sealed")?)?;
+    let enrollment = enrollment_from_body(&body)?;
+    if enrollment.member() != member {
         return Err(DbErr::Custom("enrollment row names another member".into()));
     }
-    Ok(held)
+    Ok(enrollment)
 }
 pub(crate) const ROW_COLUMNS: &str =
     "nullifier,slot,tx_signature,event_index,position,state,sealed_note";
 
-/// One note row selected with `NOTE_COLUMNS`.
-pub(crate) fn read_note(
+/// One UTXO row selected with `UTXO_COLUMNS`.
+pub(crate) fn read_utxo(
     row: &QueryResult,
-    seal: &NoteSeal,
+    cipher: &ProjectionCipher,
 ) -> Result<([u8; 32], StoredUtxo), DbErr> {
     let commitment: [u8; 32] = sql::read_bytes(row, "commitment")?;
-    let body = seal.open(&commitment, &row.try_get::<Vec<u8>>("", "sealed")?)?;
-    Ok((commitment, note_from_body(&body)?))
+    let body = cipher.decrypt(&commitment, &row.try_get::<Vec<u8>>("", "sealed")?)?;
+    Ok((commitment, utxo_from_body(&body)?))
 }
 
-/// One spend row selected with `ROW_COLUMNS`, its resolved note link opened under the seal.
-pub(crate) fn read_spend_row(row: &QueryResult, seal: &NoteSeal) -> Result<SpendRow, DbErr> {
+/// One spend row selected with `ROW_COLUMNS`, its resolved UTXO link decrypted under the cipher.
+pub(crate) fn read_spend_row(
+    row: &QueryResult,
+    cipher: &ProjectionCipher,
+) -> Result<SpendRow, DbErr> {
     let nullifier: [u8; 32] = sql::read_bytes(row, "nullifier")?;
     let link = row
         .try_get::<Option<Vec<u8>>>("", "sealed_note")?
-        .map(|sealed| {
-            let opened = seal.open(&nullifier, &sealed)?;
-            <[u8; 32]>::try_from(opened)
+        .map(|ciphertext| {
+            let decrypted = cipher.decrypt(&nullifier, &ciphertext)?;
+            <[u8; 32]>::try_from(decrypted)
                 .map_err(|_| DbErr::Custom("spend link has another length".into()))
         })
         .transpose()?;
@@ -664,7 +670,7 @@ pub(crate) fn read_spend_row(row: &QueryResult, seal: &NoteSeal) -> Result<Spend
         frame: read_frame(row)?,
         position: u16::try_from(row.try_get::<i32>("", "position")?)
             .map_err(|_| DbErr::Custom("spend position out of range".into()))?,
-        state: state_of(&row.try_get::<String>("", "state")?, link)?,
+        state: parse_spend_state(&row.try_get::<String>("", "state")?, link)?,
     })
 }
 

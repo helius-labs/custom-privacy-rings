@@ -6,6 +6,9 @@
 #[cfg(test)]
 extern crate self as zolana_ring_client;
 
+#[path = "codec/secret_json.rs"]
+mod secret_json;
+
 #[cfg(feature = "operations")]
 #[path = "state/ring_accounts.rs"]
 mod account;
@@ -74,8 +77,6 @@ mod merge_data;
 mod merge_ledger;
 #[path = "codec/origin/mod.rs"]
 mod origin;
-#[path = "codec/owner_signature.rs"]
-mod owner_signature;
 #[cfg(feature = "operations")]
 #[path = "transfer/pipeline/mod.rs"]
 mod pipeline;
@@ -93,7 +94,7 @@ mod publish_viewing_rotation;
 #[path = "security/reader.rs"]
 mod reader;
 #[path = "records/openings.rs"]
-pub mod records;
+mod records;
 #[path = "audit/recover.rs"]
 mod recover;
 #[cfg(feature = "operations")]
@@ -109,7 +110,7 @@ mod relay_message;
 #[path = "proof/request.rs"]
 mod request;
 #[path = "records/resolver.rs"]
-pub mod resolver;
+mod resolver;
 #[cfg(feature = "operations")]
 mod ring_error;
 #[path = "codec/ring_keys.rs"]
@@ -145,13 +146,11 @@ mod transfer_accounts;
 #[path = "state/pool_trees.rs"]
 mod trees;
 mod types;
-#[cfg(feature = "operations")]
-#[path = "enrollment/vault.rs"]
-mod vault_enrollment;
 #[path = "state/viewing_history.rs"]
 mod viewing_history;
 #[path = "enrollment/viewing_rotation.rs"]
 mod viewing_rotation;
+#[cfg(feature = "operations")]
 #[path = "codec/vouch.rs"]
 mod vouch;
 #[cfg(feature = "operations")]
@@ -162,8 +161,7 @@ mod wallet_sync;
 
 pub use crate::anonymous::{
     AnonymousRingUtxo, AnonymousScan, AnonymousStream, AnonymousSync, AuditorRecovery,
-    RecoveryStatus, RingSenderAudit, SenderAuditFrame, SenderAuditFrames, SenderClaim, SentCheck,
-    SentPayment,
+    RecoveryStatus, SenderAuditFrame, SenderAuditFrames, SenderClaim, SentCheck, SentPayment,
 };
 pub use crate::anonymous_wallet::{
     AnonymousWallet, LedgerScan, PendingClaim, PendingNote, ScanCommit,
@@ -172,33 +170,29 @@ pub use crate::compute_units::{compute_unit_limit, PROOF_UNITS};
 pub use crate::delivered::RingNoteCodec;
 pub use crate::frame::{FrameEncode, Settlement, SppExpansion, MAX_CPI_DATA_LEN};
 pub use crate::key_catalog::{
-    proving_key_hashes, FittedSpend, KeyWidths, RingKey, RowAuthorization, TransferAddresses,
-    TransferKeyRow, RING_KEYS,
+    proving_key_hashes, FittedSpend, KeyWidths, RingKey, TransferKeyRow, RING_KEYS,
 };
 pub use crate::merge_data::{CustomRingMergeIxData, SealedMergeRecord};
 #[cfg(feature = "solana-rpc")]
 pub use crate::origin::{ConfirmedRingOrigins, FinalizedRpcOrigin, ORIGIN_TRANSACTION_CONFIG};
-pub use crate::owner_signature::{OwnerSignature, SignatureInstruction};
-pub use crate::storage_accounts::{OwnerGrantHost, StorageRegistryAddress, TrackingRegistryHost};
-pub use crate::storage_data::{
-    AuthorityWriteEntry, EnrollmentRequestEncode, ListWriteData, StorageEventDecode,
-    StorageUpdateCodec,
+pub use crate::storage_accounts::{
+    EnrollmentIntentHost, OwnerGrantHost, StorageRegistryAddress, TrackingRegistryHost,
 };
+pub use crate::storage_data::{AuthorityWriteEntry, ListWriteData, StorageUpdateCodec};
 pub use crate::transfer_accounts::{
     located_layout, AnonymousExitDestination, AnonymousExitRefusal, ApprovalEncode, CoSignerPairs,
-    KnownPrefix, ListRegistry, PolicySources, WithdrawalLeg, SYSTEM_PROGRAM_ID,
+    KnownPrefix, ListRegistry, PolicySources, WithdrawalLeg, WithdrawalTokenAccount,
 };
 pub use crate::viewing_history::{
     AdvancedTag, HistoryUpdate, TransferTags, ViewingHistory, ViewingKeyEntry, TAG_WINDOW,
 };
-pub use crate::vouch::VouchMessage;
 pub use crate::{
     confidential::{RingConfidentialNotes, RingConfidentialScan, RingFullScan},
     decrypt::{FramedRow, TransactionAudit},
-    disclosure::{AuditEnvelope, AuditStreamSeal, OpenedAudit, SealedAuditStream},
+    disclosure::{AuditStreamEncryptor, EncryptedAuditStream},
     encryption::{
-        auditor_view_tag, MergeRecordSeal, NullifierKeyEnvelope, SealedMergeOpening,
-        SealedNullifierKey,
+        auditor_view_tag, EncryptedMergeOpening, EncryptedNullifierKey, MergeRecordEncryptor,
+        NullifierKeyEnvelope,
     },
     error::{AnonymousError, AuditError, AuditFailureKind, RowDisposition},
     exposed_notes::{
@@ -208,19 +202,18 @@ pub use crate::{
     merge_audit::{confirmed_merge, MergeAudit, MergeAuditPage},
     merge_ledger::{AuditedMergeOutput, ConfirmedMerge, MergeLedger, MergeRecordOutput},
     origin::{
-        ring_event_origin_in, ConfirmedEvent, ConfirmedEventKind, ConfirmedMergeDisclosure,
+        cpi_parent, ConfirmedEvent, ConfirmedEventKind, ConfirmedMergeDisclosure,
         FinalizedTransactionOrigin, RingEventLocation, RingOrigin, RingWithdrawal,
         TransactionOrigin,
     },
     reader::{Ed25519ReaderKey, P256ReaderKey, ReaderKey, ReaderKeyError},
     records::{
-        member_record, owner_record_key, path_of, storage_apply_proof_inputs, MemberOpeningRead,
-        StorageTip,
+        owner_record_key, path_of, storage_apply_proof_inputs, MemberOpeningRead, StorageTip,
     },
     recover::{
         MemberRecovery, RecoveredNotes, RecoveryProgress, RecoveryStep, RingRecovery, SourceMember,
     },
-    resolver::{RegisteredKeys, ResolveError, TrackingLeaf, TrackingLeafCheck},
+    resolver::{tracking_record, RegisteredKeys, ResolveError, TrackingLeaf, TrackingLeafCheck},
     scan::{RingScan, ScanPage, SkippedRow},
     types::{
         AuditedEntryInput, AuditedOutput, AuditedTransaction, AuditedUtxo, CreatedUtxo, KnownUtxo,
@@ -232,18 +225,14 @@ pub use viewing_rotation::ViewingRotation;
 pub use wallet_sync::{
     RingWalletNotes, RingWalletScanned, RingWalletSources, RingWalletSync, RingWalletSynced,
 };
-pub use zolana_ring_indexer::rpc::RingRpcError;
+pub use zolana_ring_indexer::rpc::RingIndexerError as RingIndexerRpcError;
 
 #[cfg(feature = "operations")]
-pub use custom_ring_interface::{
-    tag, CoSignScope, CustomRingProof, InstructionTag, RingKind, RingMode,
-};
+pub use custom_ring_interface::{CoSignScope, InstructionTag, RingKind, RingMode};
 #[cfg(feature = "operations")]
 pub use spr_program::instruction::{DepositAsset, DepositSplAccounts};
 
 pub(crate) use crate::exposed_notes::is_zero_key;
-#[cfg(feature = "operations")]
-pub use crate::prover::secret_json_body;
 #[cfg(feature = "operations")]
 pub(crate) use crate::resolver::{RecipientResolver, ResolvedRecipient};
 #[cfg(feature = "operations")]
@@ -257,20 +246,20 @@ pub use crate::{
         MergeGroup, SetupEffect, SpentInput, TransactionFit,
     },
     admin::{
-        ClearCoSigner, InitialPolicy, Initialize, PolicyTable, PolicyUpdate, SetCoSigner,
-        SetDelegate, SourceOwner, UpdateAuthority, UpdatePolicy,
+        ClearCoSigner, InitialPolicy, Initialize, PolicyTable, PolicyUpdate, RevokeDelegate,
+        SetCoSigner, SetDelegate, SourceOwner, UpdateAuthority, UpdatePolicy,
     },
-    client::{RingClient, RingIndexerBackend},
+    client::{RingClient, RingIndexerBackend, RingProver},
     delegate_source::{
         AllowedNullifiers, DelegateSourceError, ResolvedSource, SourceEnrollment, SourceSpends,
         TrackingEnrollment,
     },
     deposit::{
-        DepositOutput, DepositRecipient, PreparedRingDeposit, RingDeposit, RingDepositBatch,
-        RingDepositBatchReceipt, RingDepositReceipt,
+        fetch_spl_asset_registrations_async, DepositOutput, DepositRecipient, PreparedRingDeposit,
+        RingDeposit, RingDepositBatch, RingDepositBatchReceipt, RingDepositReceipt,
     },
     enrollment::{
-        Enroll, EnrolledLeaf, EnrollmentRead, EnrollmentService, OwnedChange, OwnerEnrollment,
+        CancelEnrollmentIntent, Enroll, EnrolledLeaf, EnrollmentRead, OwnedChange, OwnerEnrollment,
     },
     merge::{
         CustomRingMerge, CustomRingMergeInstruction, FittedMerge, MergeProofInput, MergeRelay,
@@ -279,14 +268,14 @@ pub use crate::{
     },
     pipeline::{
         entry_shape_keyed, shape_keyed, sole_mint, transfer_key, Anonymous, AnonymousMove,
-        AnonymousPayment, AnonymousTransfer, ApplicationData, CachedNote, CoOwner,
+        AnonymousPayment, AnonymousTransfer, ApplicationData, AuditRow, CachedUtxo, CoOwner,
         CustomRingTransfer, CustomRingTransferInput, DelegateCandidates, DelegateFunding,
         DelegateMint, DelegateMintAccount, DelegateMove, DelegateOutput, DelegatePayment,
         DelegateSource, DelegateTransfer, DelegateTransferInput, DelegateWithdrawal, Delegated,
-        EntrySpend, NoteData, Owner, OwnerExposure, ProgramCommitment, ProgramPlan,
-        ProvenRingTransfer, PublicOwnerTransfer, PublicOwners, Rail, RailKind, ReadCache, Relayed,
-        RelayedTransferInput, RingPayment, RingSender, RingTransfer, SealRow, TransferKey,
-        UnsignedRelay, VouchSigner,
+        EntrySpend, ListSaltResolver, Owner, OwnerExposure, ProgramCommitment, ProgramPlan,
+        ProvenRingTransfer, PublicOwnerTransfer, PublicOwners, Rail, ReadCache, Relayed,
+        RelayedTransferInput, RingPayment, RingSender, RingTransfer, TransferKey, UnsignedRelay,
+        UtxoData, VouchSigner,
     },
     publish_viewing_rotation::RotateViewingKey,
     registry_records::{
@@ -308,8 +297,9 @@ pub use crate::{
     select::{select_merge_where, select_spend_where},
     signature_history::SignatureHistory,
     storage::{
-        EnrollBatch, InitializeStorage, PrivateStorageWrite, ProvenEnrollBatch, ProvenPrivateWrite,
-        RecordsCreation, SaltedOwnerWrite, StorageApplyProof, UpdateStorage,
+        EnrollBatch, InitializeStorage, PendingEnrollmentIntent, PrivateStorageWrite,
+        ProvenEnrollBatch, ProvenPrivateWrite, RecordsCreation, SaltedOwnerWrite,
+        StorageApplyProof, UpdateStorage,
     },
     submission::{
         live_registry, LocalSigners, RingOperation, RingSubmission, SettledSubmission,
@@ -319,10 +309,10 @@ pub use crate::{
     wallet_payment::{AnonymousRingTransfers, OwnerRingTransfers, RingProving},
 };
 #[cfg(feature = "operations")]
-pub use vault_enrollment::{EnrollVault, VaultEnrollmentMessage};
+pub use prover::secret_json_body;
 
 /// The answer to a one-item request, a holder that answers more or less is refused.
-pub fn exactly_one<T>(answers: Vec<T>) -> Result<T, spr_transaction::TransactionError> {
+pub(crate) fn exactly_one<T>(answers: Vec<T>) -> Result<T, spr_transaction::TransactionError> {
     let got = answers.len();
     <[T; 1]>::try_from(answers)
         .map(|[answer]| answer)

@@ -4,14 +4,17 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 
-import type { RuleTable } from "../../src/ring/advanced.js";
+import {
+  RingInstructionTag,
+  ringComputeUnitLimit,
+  type RuleTable,
+} from "../../src/ring/advanced.js";
 import {
   AnonymousSync,
   createRingTransferSubmission,
   prepareRingTransferRelay,
   messageSignerSpendSigner,
   PreparedRingDeposit,
-  RING_DEPOSIT_COMPUTE_UNIT_LIMIT,
 } from "../../src/ring/index.js";
 import type { Actor } from "./live-helpers.js";
 import {
@@ -94,7 +97,7 @@ async function syncRing(ring: AnonymousRing, actor: Member): Promise<void> {
     })
     .withHeldNotes(actor.wallet.utxos())
     .fetch(ring.client, actor.document.history());
-  await actor.document.absorb(scan);
+  await actor.document.applyScan(scan);
 }
 
 /** A member whose own deposit funds its hidden identity on the ring. */
@@ -114,7 +117,12 @@ async function depositor(ring: AnonymousRing): Promise<Member> {
     amount: DEPOSIT,
   });
   const { instruction } = await prepared.prove(ring.client);
-  await sendInstruction(ring.client, instruction, ring.funder, RING_DEPOSIT_COMPUTE_UNIT_LIMIT);
+  await sendInstruction(
+    ring.client,
+    instruction,
+    ring.funder,
+    ringComputeUnitLimit(RingInstructionTag.transfer),
+  );
   await syncRing(ring, sender);
   expect(ringHoldings(sender, ring.ringProgramId)).toBe(DEPOSIT);
   await enroll({ ring, owner: sender });
@@ -197,7 +205,6 @@ describe("anonymous ring", () => {
       const to = new RingAddress({
         recipient: recipient.keypair.shieldedAddress(),
         ringProgramId: ring.ringProgramId,
-        listSalt: new Uint8Array(32).fill(1) as Bytes32,
       });
       const spent = sender.wallet
         .utxos()

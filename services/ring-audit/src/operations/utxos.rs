@@ -7,7 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{PoisonError, RwLock},
+    sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::Duration,
 };
 
@@ -27,20 +27,19 @@ use zolana_ring_client::{
     AuditedMergeOutput, ConfirmedMerge, KnownUtxo, UtxoOwner,
 };
 use zolana_ring_policy::Member;
-use zolana_ring_transaction::RingAssets;
 
-use ring_service_core::{bounded_map::BoundedMap, database::Store};
+use ring_service_core::{bounded_map::BoundedMap, database::Store, ServiceError};
 
 use crate::{
-    error::{RingAuditError, ServiceError},
-    frame_repairs::RepairBook,
+    error::RingAuditError,
+    frame_repairs::RepairQueueStore,
     merge_selection::{MergeTarget, MergeTotals},
-    owner_notes::{OwnerNotesPage, OWNER_ROW_BATCH},
+    owner_notes::{OwnerUtxoPage, OWNER_ROW_BATCH},
     projection_lease::ProjectionLease,
     projection_reads::{EnrollmentKey, ProjectionReads},
     spend_coverage::CoverageCursor,
-    spend_machine::{NoteRead, SpendRow, SpendState},
-    spent_index::{read_snapshot, Checkpoint, CommittedPage, LoadedSpends, NoteSeal},
+    spend_machine::{SpendRow, SpendState, UtxoStatusInput},
+    spent_index::{read_snapshot, Checkpoint, CommittedPage, LoadedSpends, ProjectionCipher},
     tracking::{EnrollmentAdmission, HeldEnrollment, HeldEnrollments, TrackingCursor},
     wallet_snapshots::{
         SnapshotPage, WalletSnapshotLimits, WalletSnapshotRelease, WalletSnapshots,
@@ -70,14 +69,12 @@ pub(crate) const MAX_CACHED_ENTRIES: usize = 65_536;
 
 /// The guards are never held across an await, a commit writes the mirror after its transaction.
 pub struct AuditStore {
-    /// A note whose record publishes no key rebuilds under this ring's program id.
+    /// A UTXO whose record publishes no key rebuilds under the ring's program id.
     pub(crate) ring: Address,
-    book: RwLock<SpendBook>,
+    spends: RwLock<SpentNullifierStore>,
     enrollments: RwLock<HeldEnrollments>,
-    /// The registry last named on the notes, a different one names them again.
-    assets: RwLock<Option<RingAssets>>,
     /// Owners whose key arrived, each with the key its derivation resumes after, kept until a
-    /// committed page derived their last note.
+    /// committed page derived their last UTXO.
     late_owners: RwLock<BTreeMap<[u8; 32], Option<[u8; 32]>>>,
     /// One backfill and key refresh at a time.
     pub(crate) backfill: AsyncMutex<Backfill>,
@@ -89,10 +86,10 @@ pub(crate) enum Backing {
     Database {
         store: Store,
         ring: Address,
-        seal: Box<NoteSeal>,
+        cipher: Box<ProjectionCipher>,
         capacity: usize,
     },
-    /// The ring's seal failed to derive, every read beyond the mirror refuses.
+    /// The ring's cipher failed to derive, every read beyond the mirror refuses.
     Unavailable,
 }
 
@@ -102,14 +99,14 @@ pub(crate) struct Backfill {
     pub history: Option<HistoryPosition>,
     /// The tracking leaf the next scan reads first, durable on the lease holder.
     pub tracking_cursor: TrackingCursor,
-    pub repairs: RepairBook,
+    pub repairs: RepairQueueStore,
     /// The lease the last claim returned, `None` while another replica writes the ring.
     pub writer: Option<ProjectionLease>,
 }
 
-struct SpendBook {
-    notes: BoundedMap<[u8; 32], StoredUtxo>,
-    /// The note index, a late secret fills it for that owner's notes.
+struct SpentNullifierStore {
+    utxos: BoundedMap<[u8; 32], StoredUtxo>,
+    /// The UTXO index, a late secret fills it for that owner's UTXOs.
     by_nullifier: BoundedMap<[u8; 32], [u8; 32]>,
     rows: BoundedMap<[u8; 32], SpendRow>,
     first_unread: Option<CreatedIn>,
@@ -122,7 +119,7 @@ struct SpendBook {
 /// What one page changes, the mirror takes it after its database transaction commits.
 #[derive(Default)]
 pub struct PageDelta {
-    notes: BTreeMap<[u8; 32], StoredUtxo>,
+    utxos: BTreeMap<[u8; 32], StoredUtxo>,
     by_nullifier: HashMap<[u8; 32], [u8; 32]>,
     rows: BTreeMap<[u8; 32], SpendRow>,
     unread: BTreeSet<CreatedIn>,
@@ -138,19 +135,19 @@ pub struct PageDelta {
     first_unread: Option<Option<CreatedIn>>,
 }
 
-/// One note's whole index row as a page leaves it, keyed by its owner's member tag.
+/// One UTXO's whole index row as a page leaves it, keyed by its owner's member tag.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OwnerChange {
     pub member: [u8; 32],
-    pub note: IndexedNote,
+    pub utxo: IndexedUtxo,
 }
 
 /// `key` orders a wallet page and names its cursor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct IndexedNote {
+pub(crate) struct IndexedUtxo {
     pub key: [u8; 32],
     pub commitment: [u8; 32],
-    pub note: StoredUtxo,
+    pub utxo: StoredUtxo,
     pub spent_at: Option<u64>,
 }
 
@@ -165,7 +162,7 @@ pub(crate) struct OwnerRange {
 /// `more` when a row past the range exists.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OwnerPage {
-    pub notes: Vec<IndexedNote>,
+    pub utxos: Vec<IndexedUtxo>,
     pub more: bool,
 }
 
@@ -254,9 +251,9 @@ impl WalletStatusQuery {
     }
 }
 
-/// One owner's notes under one key, for every mint in `mints`.
+/// One owner's UTXOs under one key, for every mint in `mints`.
 #[must_use]
-pub struct SpendableNotes<'a> {
+pub struct SpendableUtxos<'a> {
     pub ring: Address,
     pub owner_key: [u8; 32],
     pub nullifier_key: &'a NullifierKey,
@@ -266,7 +263,7 @@ pub struct SpendableNotes<'a> {
 }
 
 struct SpendableScan<'a> {
-    query: SpendableNotes<'a>,
+    query: SpendableUtxos<'a>,
     nullifier_pubkey: [u8; 32],
     mints: HashMap<Address, Mint>,
     range: Option<OwnerRange>,
@@ -278,16 +275,16 @@ pub struct StoredUtxo {
     pub(crate) created_in: CreatedIn,
     pub(crate) slot_index: u32,
     pub(crate) leaf_index: u64,
-    /// False on an exit, its note leaves the ring.
-    pub(crate) ring_note: bool,
+    /// False on an exit, its UTXO leaves the ring.
+    pub(crate) ring_utxo: bool,
     /// `None` until the owner's secret names it.
     pub(crate) nullifier: Option<[u8; 32]>,
 }
 
-impl SpendBook {
+impl SpentNullifierStore {
     fn bounded(capacity: usize) -> Self {
         Self {
-            notes: BoundedMap::bounded(capacity),
+            utxos: BoundedMap::bounded(capacity),
             by_nullifier: BoundedMap::bounded(capacity),
             rows: BoundedMap::bounded(capacity),
             first_unread: None,
@@ -297,8 +294,8 @@ impl SpendBook {
         }
     }
 
-    fn absorb(&mut self, delta: PageDelta) {
-        self.notes.extend(delta.notes);
+    fn apply_delta(&mut self, delta: PageDelta) {
+        self.utxos.extend(delta.utxos);
         self.by_nullifier.extend(delta.by_nullifier);
         self.rows.extend(delta.rows);
         if let Some(first_unread) = delta.first_unread {
@@ -327,13 +324,13 @@ pub(crate) fn history_through(first_unread_slot: Option<u64>, context_slot: u64)
     })
 }
 
-impl IndexedNote {
-    /// Reads one note's own spend and no other row.
+impl IndexedUtxo {
+    /// Reads one UTXO's own spend and no other row.
     fn status(&self, through: u64) -> WalletNoteStatus {
-        let utxo = &self.note.utxo;
-        NoteRead {
-            nullifier_known: self.note.nullifier.is_some(),
-            opened: utxo.owner.nullifier_pk().is_some(),
+        let utxo = &self.utxo.utxo;
+        UtxoStatusInput {
+            nullifier_known: self.utxo.nullifier.is_some(),
+            rebuilt: utxo.owner.nullifier_pk().is_some(),
             spent_at: self.spent_at,
             zero_key_wallet: utxo.owner.nullifier_pk() == Some(ZERO_NULLIFIER_PUBKEY)
                 && Address::new_from_array(utxo.owner_key).is_on_curve(),
@@ -342,26 +339,26 @@ impl IndexedNote {
         .status()
     }
 
-    /// `None` for a spent note or one past the history slot, a spent input and its change never both
+    /// `None` for a spent UTXO or one past the history slot, a spent input and its change never both
     /// count.
     fn listed_status(&self, through: u64) -> Option<WalletNoteStatus> {
-        if self.note.created_in.slot > through {
+        if self.utxo.created_in.slot > through {
             return None;
         }
         Some(self.status(through)).filter(|status| *status != WalletNoteStatus::Spent)
     }
 }
 
-/// `Unspent` notes summed by asset.
+/// `Unspent` UTXOs summed by asset.
 #[derive(Default)]
 pub(crate) struct Balances(BTreeMap<[u8; 32], WalletBalance>);
 
 impl Balances {
-    pub(crate) fn add(&mut self, indexed: &IndexedNote, through: u64) {
+    pub(crate) fn add(&mut self, indexed: &IndexedUtxo, through: u64) {
         if indexed.listed_status(through) != Some(WalletNoteStatus::Unspent) {
             return;
         }
-        let utxo = &indexed.note.utxo;
+        let utxo = &indexed.utxo.utxo;
         let balance = self.0.entry(utxo.asset).or_insert_with(|| WalletBalance {
             asset: Hash(utxo.asset),
             mint: utxo.mint.map(Into::into),
@@ -380,7 +377,7 @@ impl Balances {
 impl SnapshotPage {
     fn response(self, query: WalletStatusQuery) -> GetWalletStatusResponse {
         let Self { page, metadata, id } = self;
-        let last = page.notes.last().map(|indexed| indexed.key);
+        let last = page.utxos.last().map(|indexed| indexed.key);
         GetWalletStatusResponse {
             history_through: metadata.through,
             enrollment: metadata.enrollment,
@@ -390,11 +387,11 @@ impl SnapshotPage {
                 Vec::new()
             },
             notes: page
-                .notes
+                .utxos
                 .iter()
                 .filter_map(|indexed| {
                     let status = indexed.listed_status(metadata.through)?;
-                    Some(indexed.note.wallet_note(&indexed.commitment, status))
+                    Some(indexed.utxo.wallet_utxo_view(&indexed.commitment, status))
                 })
                 .collect(),
             cursor: last.filter(|_| page.more).zip(id).map(|(after, snapshot)| {
@@ -416,8 +413,8 @@ impl PageDelta {
         &self.late_owners
     }
 
-    pub(crate) fn notes(&self) -> impl Iterator<Item = (&[u8; 32], &StoredUtxo)> {
-        self.notes.iter()
+    pub(crate) fn utxos(&self) -> impl Iterator<Item = (&[u8; 32], &StoredUtxo)> {
+        self.utxos.iter()
     }
 
     pub(crate) fn rows(&self) -> impl Iterator<Item = &SpendRow> {
@@ -457,6 +454,14 @@ impl PageDelta {
     }
 }
 
+pub(crate) fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl AuditStore {
     pub(crate) fn new(ring: Address, backing: Backing) -> Self {
         let capacity = match &backing {
@@ -465,9 +470,8 @@ impl AuditStore {
         };
         Self {
             ring,
-            book: RwLock::new(SpendBook::bounded(capacity)),
+            spends: RwLock::new(SpentNullifierStore::bounded(capacity)),
             enrollments: RwLock::new(HeldEnrollments::bounded(capacity)),
-            assets: RwLock::default(),
             late_owners: RwLock::default(),
             backfill: AsyncMutex::default(),
             backing,
@@ -475,18 +479,21 @@ impl AuditStore {
         }
     }
 
-    fn read_book(&self) -> std::sync::RwLockReadGuard<'_, SpendBook> {
-        self.book.read().unwrap_or_else(PoisonError::into_inner)
+    fn read_spends(&self) -> RwLockReadGuard<'_, SpentNullifierStore> {
+        read_lock(&self.spends)
     }
 
     fn reads(&self) -> Result<ProjectionReads<'_>, RingAuditError> {
         match &self.backing {
             Backing::Database {
-                store, ring, seal, ..
+                store,
+                ring,
+                cipher,
+                ..
             } => Ok(ProjectionReads {
                 db: store.connection(),
                 ring: *ring,
-                seal,
+                cipher,
             }),
             Backing::Unavailable => Err(RingAuditError::Service(ServiceError::StateUnavailable)),
         }
@@ -497,17 +504,14 @@ impl AuditStore {
             checkpoint,
             first_unread,
         } = loaded;
-        let mut book = self.book.write().unwrap_or_else(PoisonError::into_inner);
-        if book.revision != Some(revision) {
-            book.notes.clear();
-            book.by_nullifier.clear();
-            book.rows.clear();
-            self.enrollments
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+        let mut spends = write_lock(&self.spends);
+        if spends.revision != Some(revision) {
+            spends.utxos.clear();
+            spends.by_nullifier.clear();
+            spends.rows.clear();
+            write_lock(&self.enrollments).clear();
         }
-        book.absorb(PageDelta {
+        spends.apply_delta(PageDelta {
             checkpoint: Some(checkpoint),
             revision: Some(revision),
             first_unread: Some(first_unread),
@@ -517,10 +521,7 @@ impl AuditStore {
 
     /// Runs after the page's transaction commits, a crash before it replays the page.
     pub fn commit(&self, delta: PageDelta) {
-        let mut late = self
-            .late_owners
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut late = write_lock(&self.late_owners);
         for (owner, progress) in &delta.late_owners {
             match progress {
                 LateProgress::Done => late.remove(owner),
@@ -528,39 +529,37 @@ impl AuditStore {
             };
         }
         drop(late);
-        self.book
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .absorb(delta);
+        write_lock(&self.spends).apply_delta(delta);
     }
 
     /// The cache answers first, storage answers each key the cache may have evicted.
-    pub(crate) async fn notes(
+    pub(crate) async fn utxos(
         &self,
         commitments: &[[u8; 32]],
     ) -> Result<HashMap<[u8; 32], StoredUtxo>, RingAuditError> {
         let (mut found, unknown) =
-            self.cached(commitments, |book, key| book.notes.get(key).copied());
+            self.cached(commitments, |spends, key| spends.utxos.get(key).copied());
         if !unknown.is_empty() {
-            found.extend(self.reads()?.notes(&unknown).await?);
+            found.extend(self.reads()?.utxos(&unknown).await?);
         }
         Ok(found)
     }
 
-    pub async fn notes_of_nullifiers(
+    pub async fn utxos_by_nullifiers(
         &self,
         nullifiers: &[[u8; 32]],
     ) -> Result<HashMap<[u8; 32], ([u8; 32], StoredUtxo)>, RingAuditError> {
-        let (commitments, unknown) =
-            self.cached(nullifiers, |book, key| book.by_nullifier.get(key).copied());
+        let (commitments, unknown) = self.cached(nullifiers, |spends, key| {
+            spends.by_nullifier.get(key).copied()
+        });
         let (mut found, evicted) = {
-            let book = self.read_book();
+            let spends = self.read_spends();
             let mut found = HashMap::new();
             let mut evicted = Vec::new();
             for (nullifier, commitment) in commitments {
-                match book.notes.get(&commitment) {
-                    Some(note) => {
-                        found.insert(nullifier, (commitment, *note));
+                match spends.utxos.get(&commitment) {
+                    Some(utxo) => {
+                        found.insert(nullifier, (commitment, *utxo));
                     }
                     None => evicted.push(nullifier),
                 }
@@ -569,9 +568,9 @@ impl AuditStore {
         };
         let unknown: Vec<[u8; 32]> = unknown.into_iter().chain(evicted).collect();
         if !unknown.is_empty() {
-            for (commitment, note) in self.reads()?.notes_by_nullifier(&unknown).await? {
-                if let Some(nullifier) = note.nullifier {
-                    found.insert(nullifier, (commitment, note));
+            for (commitment, utxo) in self.reads()?.utxos_by_nullifier(&unknown).await? {
+                if let Some(nullifier) = utxo.nullifier {
+                    found.insert(nullifier, (commitment, utxo));
                 }
             }
         }
@@ -580,18 +579,26 @@ impl AuditStore {
 
     /// The coverage is read first, a spend the rows miss lies past it.
     pub async fn spend_read(&self, nullifiers: &[[u8; 32]]) -> Result<SpendRead, RingAuditError> {
-        let history_through = self.read_book().history_through();
+        let history_through = self.read_spends().history_through();
         Ok(SpendRead {
             spent: !self.spend_rows(nullifiers).await?.is_empty(),
             history_through,
         })
     }
 
-    pub async fn spend_rows(
+    pub async fn spent_nullifiers(
+        &self,
+        nullifiers: &[[u8; 32]],
+    ) -> Result<HashSet<[u8; 32]>, RingAuditError> {
+        Ok(self.spend_rows(nullifiers).await?.into_keys().collect())
+    }
+
+    pub(crate) async fn spend_rows(
         &self,
         nullifiers: &[[u8; 32]],
     ) -> Result<HashMap<[u8; 32], SpendRow>, RingAuditError> {
-        let (mut found, unknown) = self.cached(nullifiers, |book, key| book.rows.get(key).copied());
+        let (mut found, unknown) =
+            self.cached(nullifiers, |spends, key| spends.rows.get(key).copied());
         if !unknown.is_empty() {
             found.extend(
                 self.reads()?
@@ -607,24 +614,24 @@ impl AuditStore {
     fn cached<V>(
         &self,
         keys: &[[u8; 32]],
-        lookup: impl Fn(&SpendBook, &[u8; 32]) -> Option<V>,
+        lookup: impl Fn(&SpentNullifierStore, &[u8; 32]) -> Option<V>,
     ) -> (HashMap<[u8; 32], V>, Vec<[u8; 32]>) {
-        let book = self.read_book();
-        split_cached(keys, |key| lookup(&book, key))
+        let spends = self.read_spends();
+        split_cached(keys, |key| lookup(&spends, key))
     }
 
     #[cfg(test)]
     pub(crate) fn row_state(&self, nullifier: &[u8; 32]) -> Option<SpendState> {
-        self.read_book().rows.get(nullifier).map(|row| row.state)
+        self.read_spends().rows.get(nullifier).map(|row| row.state)
     }
 
-    /// One bounded range of the owner's live notes and unsettled spends, never another owner's
+    /// One bounded range of the owner's live UTXOs and unsettled spends, never another owner's
     /// row or a settled spend.
     pub(crate) async fn owner_page(&self, range: OwnerRange) -> Result<OwnerPage, RingAuditError> {
         let reads = self.reads()?;
-        Ok(OwnerNotesPage {
+        Ok(OwnerUtxoPage {
             ring: reads.ring,
-            seal: reads.seal,
+            cipher: reads.cipher,
             range,
         }
         .read(reads.db)
@@ -647,7 +654,7 @@ impl AuditStore {
                 return Err(RingAuditError::InvalidCursor);
             }
             return Ok(GetWalletStatusResponse {
-                history_through: self.read_book().history_through(),
+                history_through: self.read_spends().history_through(),
                 enrollment: query.enrollment,
                 balances: Vec::new(),
                 notes: Vec::new(),
@@ -679,7 +686,7 @@ impl AuditStore {
         }
         Ok(WalletSnapshots {
             db: reads.db,
-            seal: reads.seal,
+            cipher: reads.cipher,
             limits: self.snapshot_limits,
         })
     }
@@ -693,7 +700,7 @@ impl AuditStore {
 
     pub(crate) async fn due_repairs(
         &self,
-        repairs: &mut RepairBook,
+        repairs: &mut RepairQueueStore,
         now: u64,
     ) -> Result<Vec<CreatedIn>, RingAuditError> {
         let due = self.reads()?.due_repairs(now).await?;
@@ -702,12 +709,12 @@ impl AuditStore {
         Ok(frames)
     }
 
-    pub async fn visit_spendable_notes(
+    pub async fn visit_spendable_utxos(
         &self,
-        notes: SpendableNotes<'_>,
+        utxos: SpendableUtxos<'_>,
         mut visit: impl FnMut(WalletUtxo),
     ) -> Result<(), RingAuditError> {
-        let scan = SpendableScan::new(notes)?;
+        let scan = SpendableScan::new(utxos)?;
         let reads = self.reads()?;
         let snapshot = read_snapshot(reads.db).await?;
         scan.visit(&reads.at(&snapshot), &mut visit).await?;
@@ -717,18 +724,18 @@ impl AuditStore {
 
     pub async fn merge_plans(
         &self,
-        notes: SpendableNotes<'_>,
+        utxos: SpendableUtxos<'_>,
         targets: &HashMap<Address, MergeTarget>,
     ) -> Result<HashMap<Address, Vec<WalletUtxo>>, RingAuditError> {
-        let scan = SpendableScan::new(notes)?;
+        let scan = SpendableScan::new(utxos)?;
         let mut totals = MergeTotals::new(targets);
         let reads = self.reads()?;
         let snapshot = read_snapshot(reads.db).await?;
         let reads = reads.at(&snapshot);
-        scan.visit(&reads, |note| totals.record(note)).await?;
+        scan.visit(&reads, |utxo| totals.record(utxo)).await?;
         let mut selected = totals.select();
         if !selected.is_empty() {
-            scan.visit(&reads, |note| selected.record(note)).await?;
+            scan.visit(&reads, |utxo| selected.record(utxo)).await?;
         }
         snapshot.commit().await?;
         Ok(selected.finish())
@@ -753,7 +760,7 @@ impl AuditStore {
                     .enrollments(key, &unknown)
                     .await?
                     .into_iter()
-                    .map(|held| (key.of(&held), held)),
+                    .map(|enrollment| (key.extract(&enrollment), enrollment)),
             );
         }
         Ok(found)
@@ -773,23 +780,17 @@ impl AuditStore {
         found: Vec<HeldEnrollment>,
     ) -> Result<EnrollmentAdmission, RingAuditError> {
         let members: Vec<[u8; 32]> = found.iter().map(HeldEnrollment::member).collect();
-        let held = self.enrollments(EnrollmentKey::Member, &members).await?;
-        Ok(HeldEnrollments::admission(found, &held)?)
+        let existing = self.enrollments(EnrollmentKey::Member, &members).await?;
+        Ok(HeldEnrollments::admission(found, &existing)?)
     }
 
-    /// Runs after the page commits, `pending_derivations` queues each new owner's notes.
+    /// Runs after the page commits, `pending_derivations` queues each new owner's UTXOs.
     pub fn admit_enrollments(&self, admission: EnrollmentAdmission) {
-        self.enrollments
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(admission.rows().iter().copied());
+        write_lock(&self.enrollments).insert(admission.rows().iter().copied());
     }
 
     pub(crate) fn replace_late_owners(&self, owners: Vec<LateOwner>) {
-        *self
-            .late_owners
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = owners
+        *write_lock(&self.late_owners) = owners
             .into_iter()
             .take(MAX_LATE_OWNERS)
             .map(|LateOwner { owner, resume }| (owner, resume))
@@ -799,38 +800,33 @@ impl AuditStore {
     /// An owner already queued keeps the key its derivation reached.
     #[cfg(test)]
     pub(crate) fn queue_late_owners(&self, owners: impl IntoIterator<Item = impl Into<LateOwner>>) {
-        let mut late = self
-            .late_owners
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut late = write_lock(&self.late_owners);
         for LateOwner { owner, resume } in owners.into_iter().map(Into::into) {
             late.entry(owner).or_insert(resume);
         }
     }
 
-    /// The held enrollment's key, `None` on a cache miss, the replay then resolves the note.
+    /// The held enrollment's key, `None` on a cache miss, the replay then resolves the UTXO.
     pub(crate) fn registered_key(&self, owner_key: &[u8; 32]) -> Option<[u8; 32]> {
         let member = Member::owner_tag(owner_key).ok()?;
         self.read_enrollments()
             .by_member(member.as_bytes())
-            .map(|held| held.nullifier_pk)
+            .map(|enrollment| enrollment.nullifier_pk)
     }
 
-    fn read_enrollments(&self) -> std::sync::RwLockReadGuard<'_, HeldEnrollments> {
-        self.enrollments
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn read_enrollments(&self) -> RwLockReadGuard<'_, HeldEnrollments> {
+        read_lock(&self.enrollments)
     }
 
     pub(crate) fn context(&self) -> Context {
-        self.read_book().context
+        self.read_spends().context
     }
 
     pub(crate) async fn view(
         &self,
         utxo_hash: &Hash,
     ) -> Result<Option<AuditedUtxoView>, RingAuditError> {
-        let Some(stored) = self.notes(&[utxo_hash.0]).await?.remove(&utxo_hash.0) else {
+        let Some(stored) = self.utxos(&[utxo_hash.0]).await?.remove(&utxo_hash.0) else {
             return Ok(None);
         };
         Ok(Some(AuditedUtxoView {
@@ -849,11 +845,11 @@ impl AuditStore {
         merge: &ConfirmedMerge,
     ) -> Result<Option<AuditedMergeOutput>, RingAuditError> {
         let commitment = merge.output_commitment();
-        let opened = self.notes(&[commitment]).await?.contains_key(&commitment);
-        Ok(opened.then(|| merge.output().ok()).flatten())
+        let present = self.utxos(&[commitment]).await?.contains_key(&commitment);
+        Ok(present.then(|| merge.output().ok()).flatten())
     }
 
-    /// The nullifiers among `nullifiers` whose resolved note `wallet` owns.
+    /// The nullifiers among `nullifiers` whose resolved UTXO `wallet` owns.
     pub async fn input_parties<'i>(
         &self,
         wallet: &Address,
@@ -868,19 +864,19 @@ impl AuditStore {
             .await?
             .into_values()
             .filter_map(|row| match row.state {
-                SpendState::Resolved { note } => Some((row.nullifier, note)),
+                SpendState::Resolved { utxo } => Some((row.nullifier, utxo)),
                 _ => None,
             })
             .collect();
-        let commitments: Vec<[u8; 32]> = resolved.iter().map(|(_, note)| *note).collect();
-        let notes = self.notes(&commitments).await?;
+        let commitments: Vec<[u8; 32]> = resolved.iter().map(|(_, utxo)| *utxo).collect();
+        let utxos = self.utxos(&commitments).await?;
         Ok(InputParties {
             own: resolved
                 .into_iter()
-                .filter(|(_, note)| {
-                    notes
-                        .get(note)
-                        .is_some_and(|note| note.utxo.owner_key == wallet.to_bytes())
+                .filter(|(_, utxo)| {
+                    utxos
+                        .get(utxo)
+                        .is_some_and(|stored| stored.utxo.owner_key == wallet.to_bytes())
                 })
                 .map(|(nullifier, _)| nullifier)
                 .collect(),
@@ -905,7 +901,7 @@ impl InputParties {
 }
 
 impl StoredUtxo {
-    fn wallet_note(&self, commitment: &[u8; 32], status: WalletNoteStatus) -> WalletNote {
+    fn wallet_utxo_view(&self, commitment: &[u8; 32], status: WalletNoteStatus) -> WalletNote {
         let utxo = &self.utxo;
         WalletNote {
             utxo_hash: Hash(*commitment),
@@ -928,7 +924,7 @@ impl StoredUtxo {
 }
 
 impl<'a> SpendableScan<'a> {
-    fn new(query: SpendableNotes<'a>) -> Result<Self, RingAuditError> {
+    fn new(query: SpendableUtxos<'a>) -> Result<Self, RingAuditError> {
         let nullifier_pubkey = query.nullifier_key.pubkey()?;
         let mints = query.mints.iter().map(|mint| (mint.asset, *mint)).collect();
         let range = Member::owner_tag(&query.owner_key)
@@ -946,8 +942,8 @@ impl<'a> SpendableScan<'a> {
         })
     }
 
-    fn candidate(&self, indexed: &IndexedNote) -> Option<WalletUtxo> {
-        let stored = &indexed.note;
+    fn candidate(&self, indexed: &IndexedUtxo) -> Option<WalletUtxo> {
+        let stored = &indexed.utxo;
         let utxo = &stored.utxo;
         let nullifier = stored.nullifier?;
         let mint = self.mints.get(&utxo.mint?)?;
@@ -996,29 +992,29 @@ impl<'a> SpendableScan<'a> {
             return Ok(());
         };
         loop {
-            let page = OwnerNotesPage {
+            let page = OwnerUtxoPage {
                 ring: reads.ring,
-                seal: reads.seal,
+                cipher: reads.cipher,
                 range,
             }
             .read(reads.db)
             .await?;
-            let last = page.notes.last().map(|note| note.key);
+            let last = page.utxos.last().map(|utxo| utxo.key);
             let candidates: Vec<_> = page
-                .notes
+                .utxos
                 .iter()
                 .filter_map(|indexed| self.candidate(indexed))
                 .collect();
-            let nullifiers: Vec<_> = candidates.iter().map(|note| note.nullifier).collect();
+            let nullifiers: Vec<_> = candidates.iter().map(|utxo| utxo.nullifier).collect();
             let spent: HashSet<_> = reads
                 .rows(&nullifiers)
                 .await?
                 .into_iter()
                 .map(|row| row.nullifier)
                 .collect();
-            for note in candidates {
-                if !spent.contains(&note.nullifier) {
-                    visit(note);
+            for utxo in candidates {
+                if !spent.contains(&utxo.nullifier) {
+                    visit(utxo);
                 }
             }
             if !page.more {
@@ -1051,11 +1047,11 @@ fn split_cached<V>(
     (found, unknown)
 }
 
-/// Decoded state in a fixed order, sealed rows differ in their nonces alone.
+/// Decoded state in a fixed order, encrypted rows differ in their nonces alone.
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StoreDump {
-    pub notes: BTreeMap<[u8; 32], StoredUtxo>,
+    pub utxos: BTreeMap<[u8; 32], StoredUtxo>,
     pub rows: BTreeMap<[u8; 32], SpendRow>,
     pub first_unread: Option<CreatedIn>,
     pub context: Context,
@@ -1064,16 +1060,16 @@ pub(crate) struct StoreDump {
 
 #[cfg(any(test, feature = "test-fixtures"))]
 impl AuditStore {
-    /// Notes whose held enrollment opens to `key`, their nullifiers derive as the page opens them.
+    /// UTXOs whose enrollment decrypts to `key`, their nullifiers derive as the page records them.
     pub async fn record(
         &self,
         created_in: CreatedIn,
         utxos: impl IntoIterator<Item = zolana_ring_client::CreatedUtxo>,
         key: &NullifierKey,
     ) {
-        let opener = |_: &HeldEnrollment| Some(key.clone());
-        let mut work = PageWork::new(self, &opener);
-        work.open(created_in, utxos);
+        let decryptor = |_: &HeldEnrollment| Some(key.clone());
+        let mut work = PageWork::new(self, &decryptor);
+        work.record_utxos(created_in, utxos);
         let delta = work.finish().await.expect("fixture page");
         self.commit_fixture(delta).await;
     }
@@ -1084,7 +1080,7 @@ impl AuditStore {
             Backing::Database {
                 store: Store::in_memory().await.expect("internal store"),
                 ring,
-                seal: Box::new(NoteSeal::derive(auditor, ring).expect("seal")),
+                cipher: Box::new(ProjectionCipher::derive(auditor, ring).expect("cipher")),
                 capacity: MAX_CACHED_ENTRIES,
             },
         )
@@ -1092,7 +1088,10 @@ impl AuditStore {
 
     pub(crate) async fn fixture_writer(&self) -> crate::spent_index::ProjectionWriter<'_> {
         let Backing::Database {
-            store, ring, seal, ..
+            store,
+            ring,
+            cipher,
+            ..
         } = &self.backing
         else {
             panic!("a fixture store holds a database");
@@ -1111,7 +1110,7 @@ impl AuditStore {
         crate::spent_index::ProjectionWriter {
             db: store.connection(),
             ring: *ring,
-            seal,
+            cipher,
             lease,
             clock,
         }
@@ -1131,8 +1130,8 @@ impl AuditStore {
     /// Published rows with no frame the test reads.
     pub async fn spend(&self, nullifiers: impl IntoIterator<Item = [u8; 32]>) {
         use crate::spend_machine::{InputRead, Observation};
-        let opener = |_: &HeldEnrollment| None;
-        let mut work = PageWork::new(self, &opener);
+        let decryptor = |_: &HeldEnrollment| None;
+        let mut work = PageWork::new(self, &decryptor);
         for nullifier in nullifiers {
             work.observe(Observation {
                 nullifier,
@@ -1159,24 +1158,28 @@ impl AuditStore {
         self.read_enrollments().len()
     }
 
-    /// Entries the cache holds of notes, the note index and spend rows.
+    /// Entries the cache holds of UTXOs, the UTXO index and spend rows.
     pub(crate) fn cached_entries(&self) -> [usize; 3] {
-        let book = self.read_book();
+        let spends = self.read_spends();
         [
-            book.notes.iter().count(),
-            book.by_nullifier.iter().count(),
-            book.rows.iter().count(),
+            spends.utxos.iter().count(),
+            spends.by_nullifier.iter().count(),
+            spends.rows.iter().count(),
         ]
     }
 
     pub(crate) fn dump(&self) -> StoreDump {
-        let book = self.read_book();
+        let spends = self.read_spends();
         StoreDump {
-            notes: book.notes.iter().map(|(key, note)| (*key, *note)).collect(),
-            rows: book.rows.iter().map(|(key, row)| (*key, *row)).collect(),
-            first_unread: book.first_unread,
-            context: book.context,
-            position_slot: book.position_slot,
+            utxos: spends
+                .utxos
+                .iter()
+                .map(|(key, utxo)| (*key, *utxo))
+                .collect(),
+            rows: spends.rows.iter().map(|(key, row)| (*key, *row)).collect(),
+            first_unread: spends.first_unread,
+            context: spends.context,
+            position_slot: spends.position_slot,
         }
     }
 }

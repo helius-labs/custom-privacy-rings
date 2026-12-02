@@ -1,6 +1,6 @@
 # Configuration Invariants
 
-Covers `Initialize` (tag 53), `UpdatePolicy` (tag 54), `UpdateAuthority` (tag 6), `SetPaused` (tag 11) and `SetDelegate` (tag 64).
+Covers `Initialize` (tag 53), `UpdatePolicy` (tag 54), `UpdateAuthority` (tag 6), `SetPaused` (tag 11), `SetDelegate` (tag 64) and `RevokeDelegate` (tag 67).
 
 The role check every role-gated instruction shares (`RoleHolder`), the policy table and source rules `Initialize` and `UpdatePolicy` share (`TableBinding`, `set_policy`, `ProposedSources`), the salted source pairing, the role key rules (`RingRoles::check`) and the exact wincode parse live in `cross-cutting.md`.
 
@@ -188,22 +188,22 @@ The role check every role-gated instruction shares (`RoleHolder`), the policy ta
 
 ### Instruction Data Validation
 
-- [ ] **INV-UPDATE-POLICY-02: the write names one of four variants**
-  - Not covered. No test sends a variant byte above 3.
+- [ ] **INV-UPDATE-POLICY-02: the write names one of three variants**
+  - Not covered. No test sends a variant byte above 2.
   - Kind: precondition
-  - Statement: every `UpdatePolicy` whose variant byte is not 0 to 3, or whose data has a trailing byte, returns Err.
-  - Location: `program-libs/interface/src/instructions/instruction.rs:166-180` (`enum UpdatePolicyIxData`), `programs/custom-ring/src/instructions/configuration/policy/update_policy.rs:40` (`fn process_update_policy_ix`)
+  - Statement: every `UpdatePolicy` whose variant byte is not 0 to 2, or whose data has a trailing byte, returns Err.
+  - Location: `program-libs/interface/src/instructions/instruction.rs:167-178` (`enum UpdatePolicyIxData`), `programs/custom-ring/src/instructions/configuration/policy/update_policy.rs:40` (`fn process_update_policy_ix`)
   - Error: `CustomRingError::InvalidInstructionData = 8100`
   - Severity: Medium
   - Suggested test: negative, harness: LiteSVM
 
 ### Write Rules
 
-- [x] **INV-UPDATE-POLICY-03: an audit-only ring takes no table and no ring salt**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `policy_writes_need_a_policy_ring_and_a_foreign_curator` (LiteSVM), `program-tests/custom-ring/tests/rules/salted_source_rules.rs` `the_policy_authority_commits_a_ring_salt_and_an_audit_only_ring_none` (LiteSVM)
+- [x] **INV-UPDATE-POLICY-03: an audit-only ring takes no policy table**
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `policy_writes_need_a_policy_ring_and_a_foreign_curator` (LiteSVM)
   - Kind: precondition
-  - Statement: every `Rules` or `RingListTag` write on a ring whose `policy_hash` is zero returns Err and leaves the ring account unchanged.
-  - Location: `programs/custom-ring/src/instructions/configuration/policy/update_policy.rs:80, 145` (`fn replace_rules`, `fn commit_ring_salt`), `program-libs/interface/src/accounts/state.rs:252-255` (`fn policy_hash`)
+  - Statement: every `Rules` write on a ring whose `policy_hash` is zero returns Err and leaves the ring account unchanged.
+  - Location: `programs/custom-ring/src/instructions/configuration/policy/update_policy.rs:79` (`fn replace_rules`), `program-libs/interface/src/accounts/state.rs:250-253` (`fn policy_hash`)
   - Error: `CustomRingError::PolicyNotSet = 8217`
   - Severity: High
   - Suggested test: negative, harness: LiteSVM
@@ -244,22 +244,17 @@ The role check every role-gated instruction shares (`RoleHolder`), the policy ta
   - Severity: High (a ring with records would drop its thresholds)
   - Suggested test: negative, harness: LiteSVM
 
-- [x] **INV-UPDATE-POLICY-08: a ring salt off the field is refused**
-  - Covered by: `program-tests/custom-ring/tests/rules/salted_source_rules.rs` `the_policy_authority_commits_a_ring_salt_and_an_audit_only_ring_none` (LiteSVM)
-  - Kind: precondition
-  - Statement: every `RingListTag` write whose tag is not a BN254 field value returns Err and leaves the ring account unchanged.
-  - Location: `program-libs/interface/src/accounts/state.rs:280-295` (`fn set_ring_list_tag`), `program-libs/policy/src/rule_table/mod.rs:685-697` (`fn EncodedRuleTable::hash`)
-  - Error: `CustomRingError::HashingFailed = 8102`
-  - Severity: Medium
-  - Suggested test: negative, harness: LiteSVM
+- [-] **INV-UPDATE-POLICY-08: retired**
+  - Retired. The policy ring salt tag variant was removed from `UpdatePolicy`.
+  - Kind: retired
 
 ### Success Postconditions
 
 - [ ] **INV-UPDATE-POLICY-09: every write counts one generation at its slot**
-  - Partial coverage: `program-tests/custom-ring/tests/rules/operator_rules.rs` `policy_writes_need_a_policy_ring_and_a_foreign_curator` (+2) and `program-tests/custom-ring/tests/rules/storage_root_rules.rs` `update_policy_rebinds_the_records_to_a_registry_of_any_authority` (+1) (LiteSVM) assert the count. No test asserts `generation_slot` or the count after a `RingListTag` write.
+  - Partial coverage: `program-tests/custom-ring/tests/rules/operator_rules.rs` `policy_writes_need_a_policy_ring_and_a_foreign_curator` (+2) and `program-tests/custom-ring/tests/rules/storage_root_rules.rs` `update_policy_rebinds_the_records_to_a_registry_of_any_authority` (+1) (LiteSVM) assert the count. No test asserts `generation_slot`.
   - Kind: postcondition
   - Statement: after every successful `UpdatePolicy`, `generation` is exactly its value before plus 1 and `generation_slot` is exactly the clock slot.
-  - Location: `program-libs/interface/src/accounts/state.rs:303-311` (`fn count_generation`), called from `set_policy` (263-277) and `rebind_records` (297-301)
+  - Location: `program-libs/interface/src/accounts/state.rs:283-291` (`fn count_generation`), called from `set_policy` (261-275) and `rebind_records` (277-281)
   - Severity: Medium
   - Suggested test: positive per variant, harness: LiteSVM
 
@@ -267,16 +262,16 @@ The role check every role-gated instruction shares (`RoleHolder`), the policy ta
   - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `a_table_write_decodes_and_counts_its_generation_on_the_policy` (LiteSVM)
   - Kind: precondition
   - Statement: every `UpdatePolicy` on a ring whose `generation` is `u32::MAX` returns Err.
-  - Location: `program-libs/interface/src/accounts/state.rs:304-307` (`fn count_generation`)
+  - Location: `program-libs/interface/src/accounts/state.rs:284-287` (`fn count_generation`)
   - Error: `CustomRingError::PolicyGenerationOverflow = 8141`
   - Severity: Medium
   - Suggested test: negative, harness: LiteSVM
 
 - [x] **INV-UPDATE-POLICY-11: a table write repins the policy hash and a records write keeps it**
-  - Covered by: `program-tests/custom-ring/tests/rules/storage_root_rules.rs` `update_policy_rebinds_the_records_to_a_registry_of_any_authority` (records new, hash kept) (LiteSVM), `program-tests/custom-ring/tests/rules/salted_source_rules.rs` `the_policy_authority_commits_a_ring_salt_and_an_audit_only_ring_none` (hash moves with the tag, returns with the zero tag) (LiteSVM)
+  - Covered by: `program-tests/custom-ring/tests/rules/storage_root_rules.rs` `update_policy_rebinds_the_records_to_a_registry_of_any_authority` (records new, hash kept) (LiteSVM), `program-tests/custom-ring/tests/rules/operator_rules.rs` `policy_writes_need_a_policy_ring_and_a_foreign_curator` (rules rewrite keeps the pinned hash) (LiteSVM), `sdk-libs/client/tests/accounts.rs` `a_policy_write_validates_and_repins_the_table` (hash equals the table hash) (library)
   - Kind: postcondition
-  - Statement: after a successful `Rules`, `Source` or `RingListTag` write, `policy_hash` is exactly the table hash of the stored rules, sources and ring list tag. After a successful `Records` write, `policy_hash`, `rules` and `sources` are unchanged and `records` is exactly the first trailing account.
-  - Location: `program-libs/interface/src/accounts/state.rs:263-301` (`fn set_policy`, `fn set_ring_list_tag`, `fn rebind_records`)
+  - Statement: after a successful `Rules` or `Source` write, `policy_hash` is exactly the table hash of the stored rules and sources. After a successful `Records` write, `policy_hash`, `rules` and `sources` are unchanged and `records` is exactly the first trailing account.
+  - Location: `program-libs/interface/src/accounts/state.rs:261-281` (`fn set_policy`, `fn rebind_records`)
   - Severity: High
   - Suggested test: positive per variant, harness: LiteSVM
 
@@ -311,7 +306,7 @@ The role check every role-gated instruction shares (`RoleHolder`), the policy ta
   - Partial coverage: `program-tests/custom-ring/tests/rules/operator_rules.rs` `update_policy_binds_records_late_on_an_audit_only_ring` (LiteSVM) asserts the audit-only ring keeps a zero policy hash. No test compares `roles`, `delegate`, `mode`, `auditor_pubkey`, `tracking` and `co_signers` across a policy write.
   - Kind: frame
   - Statement: after every successful `UpdatePolicy`, `roles`, `delegate`, `mode`, `auditor_pubkey`, `tracking`, `created_slot` and `co_signers` are unchanged, and an audit-only ring keeps a zero `policy_hash`.
-  - Location: `program-libs/interface/src/accounts/state.rs:263-301` (`fn set_policy`, `fn set_ring_list_tag`, `fn rebind_records`)
+  - Location: `program-libs/interface/src/accounts/state.rs:261-281` (`fn set_policy`, `fn rebind_records`)
   - Severity: High
   - Suggested test: positive with a field compare, harness: LiteSVM
 
@@ -465,8 +460,8 @@ The role check every role-gated instruction shares (`RoleHolder`), the policy ta
 
 ### State Rules
 
-- [x] **INV-SET-DELEGATE-03: the delegate is set once**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `the_delegate_is_permanent_and_any_ring_takes_one` (LiteSVM)
+- [x] **INV-SET-DELEGATE-03: the delegate is set only while none is active**
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `any_ring_takes_one_delegate_while_active` (LiteSVM)
   - Kind: precondition
   - Statement: every `SetDelegate` on a ring whose `delegate` is nonzero returns Err.
   - Location: `programs/custom-ring/src/instructions/configuration/access/set_delegate.rs:39-41` (`fn process_set_delegate_ix`)
@@ -475,7 +470,7 @@ The role check every role-gated instruction shares (`RoleHolder`), the policy ta
   - Suggested test: negative, harness: LiteSVM
 
 - [x] **INV-SET-DELEGATE-04: the delegate holds no role**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `the_delegate_is_permanent_and_any_ring_takes_one` (the pauser as delegate) (LiteSVM)
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `any_ring_takes_one_delegate_while_active` (the pauser as delegate) (LiteSVM)
   - Kind: precondition
   - Statement: every `SetDelegate` whose delegate equals one of the five role keys returns Err.
   - Location: `programs/custom-ring/src/instructions/configuration/access/set_delegate.rs:43` (`fn process_set_delegate_ix`), `program-libs/interface/src/accounts/state.rs:541-560` (`fn RingRoles::check`)
@@ -483,18 +478,18 @@ The role check every role-gated instruction shares (`RoleHolder`), the policy ta
   - Severity: High
   - Suggested test: negative per role, harness: LiteSVM
 
-- [x] **INV-SET-DELEGATE-05: the delegate is permanent**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `the_delegate_is_permanent_and_any_ring_takes_one` (LiteSVM)
+- [x] **INV-SET-DELEGATE-05: only RevokeDelegate clears an active delegate**
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `any_ring_takes_one_delegate_while_active`, `admin_revokes_delegate_and_non_admin_or_disabled_is_refused` (LiteSVM)
   - Kind: state
-  - Statement: once `delegate` is nonzero, no ring instruction changes it.
-  - Location: `programs/custom-ring/src/instructions/configuration/access/set_delegate.rs:39-44` (`fn process_set_delegate_ix`, the one writer of `delegate`)
+  - Statement: once `delegate` is nonzero, only an admin-signed `RevokeDelegate` clears it to `Address::default()`, and `RevokeDelegate` fails with `DelegateDisabled` when `delegate` is zero.
+  - Location: `programs/custom-ring/src/instructions/configuration/access/set_delegate.rs:39-69` (`fn process_set_delegate_ix`, `fn process_revoke_delegate_ix`)
+  - Error: `CustomRingError::DelegateAlreadySet = 8153` / `CustomRingError::DelegateDisabled = 8150` / `CustomRingError::UnauthorizedAuthority = 8107`
   - Severity: Critical
-  - Suggested test: property over every instruction after an appointment, harness: LiteSVM
 
 ### Success and Frame
 
 - [x] **INV-SET-DELEGATE-06: the delegate is the signer and the mode stays**
-  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `the_delegate_is_permanent_and_any_ring_takes_one` (every ring kind) (LiteSVM)
+  - Covered by: `program-tests/custom-ring/tests/rules/operator_rules.rs` `any_ring_takes_one_delegate_while_active` (every ring kind) (LiteSVM)
   - Kind: postcondition
   - Statement: after a successful `SetDelegate`, `delegate` is exactly the third account's address and `mode` is unchanged.
   - Location: `programs/custom-ring/src/instructions/configuration/access/set_delegate.rs:44` (`fn process_set_delegate_ix`)

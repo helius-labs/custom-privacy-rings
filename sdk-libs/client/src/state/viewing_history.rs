@@ -14,7 +14,7 @@ pub const TAG_WINDOW: u64 = 64;
 
 /// `scanned` never passes `next`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StreamCounter {
+pub(crate) struct StreamCounter {
     /// The index the next request or send takes.
     next: u64,
     /// Past the highest index a sync found.
@@ -108,7 +108,7 @@ impl TransferTags {
 }
 
 impl ViewingKeyEntry {
-    pub fn new(viewing_pubkey: X25519Pubkey, created_at: i64) -> Self {
+    fn new(viewing_pubkey: X25519Pubkey, created_at: i64) -> Self {
         Self {
             viewing_pubkey,
             created_at,
@@ -525,7 +525,11 @@ fn pubkey(name: &str, text: &str) -> Result<X25519Pubkey, AnonymousError> {
     hex::decode(text)
         .ok()
         .and_then(|bytes| <[u8; X25519_PUBKEY_LEN]>::try_from(bytes).ok())
-        .and_then(|bytes| X25519Pubkey::from_bytes(bytes).ok())
+        .and_then(|bytes| {
+            X25519Pubkey::from_bytes(bytes)
+                .and_then(zolana_ring_keys::checked_viewing_key)
+                .ok()
+        })
         .ok_or_else(|| {
             invalid(&format!(
                 "{name} holds a key that is not a tagged X25519 key"

@@ -3,7 +3,7 @@
 //! An SPP proof binds SPP's own public values. A ring proof has one public input, the fold of a
 //! statement the verifier rebuilds, so a prover picks no element the program derives. A statement
 //! element enforces nothing alone, it fixes a value and a constraint or a program check gives it
-//! meaning. `docs/design/proof-composition.md` names the enforcer of each.
+//! meaning. `docs/spec.md` names the enforcer of each element.
 //!
 //! Each order here is the circuit's, a change on one side alone fails every proof. The Go twins are
 //! `TransferCircuit.statement` in `prover/circuits/transfer/transfer.go`, `Envelope.Head` in
@@ -95,6 +95,7 @@ impl AuditHead<'_> {
 pub struct TransferStatement<'a> {
     pub head: AuditHead<'a>,
     pub family: TransferFamily<'a>,
+    pub has_delegate: bool,
     pub approval_mask: ApprovalMask,
     /// Zero unless the frame discloses totals to a co-signer.
     pub approval_totals: &'a [u8; 32],
@@ -130,7 +131,7 @@ pub struct TransferRoots {
 }
 
 /// Everything but the party cells, the public slots and the close.
-const TRANSFER_FIXED_ELEMENTS: usize = AUDIT_HEAD_ELEMENTS + 3 + 3 + 2 + 2 + 2 + 2 + 4 + 1;
+const TRANSFER_FIXED_ELEMENTS: usize = AUDIT_HEAD_ELEMENTS + 4 + 3 + 2 + 2 + 2 + 2 + 4 + 1;
 
 impl TransferStatement<'_> {
     pub const fn element_count(&self) -> usize {
@@ -144,6 +145,7 @@ impl TransferStatement<'_> {
         elements.extend(self.head.elements_under(domain::TRANSFER_STATEMENT)?);
         // 2. One key serves every rail. The circuit holds at most one bit set, and only the program's `delegate` bit parts the signer and delegate rails.
         elements.extend(self.family.rail_bits().map(bit));
+        elements.push(bit(self.has_delegate));
         elements.extend([
             // 3. The proof holds these three to what it opened, the program acts on the mask and on the spend bit.
             right_align(&[self.approval_mask.bits()]),

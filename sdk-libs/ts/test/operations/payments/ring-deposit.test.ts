@@ -7,9 +7,27 @@ import {
 } from "@solana/kit";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { initializePoseidon } from "@heliuslabs/spr";
+import { initializePoseidon, SHIELDED_POOL_PROGRAM_ID } from "@heliuslabs/spr";
 import { LocalKeys } from "@heliuslabs/spr/client";
-import type { Bytes32, Bytes64 } from "@heliuslabs/spr/interface";
+import {
+  SPL_TOKEN_PROGRAM_ID,
+  StateDiscriminator,
+  type Bytes32,
+  type Bytes64,
+} from "@heliuslabs/spr/interface";
+import {
+  addressBytes,
+  associatedTokenAddress,
+  splAssetRegistryAddress,
+} from "@heliuslabs/spr/internal";
+import {
+  buildRuleTable,
+  ListId,
+  memberOfAsset,
+  memberOfIdentity,
+  publicMember,
+  recordBit,
+} from "../../../src/protocol/membership/policy.js";
 import { ShieldedKeypair, SigningKey } from "@heliuslabs/spr/keypair";
 import { AssetRegistry, SOL_MINT } from "@heliuslabs/spr/transaction";
 
@@ -26,6 +44,7 @@ import {
 } from "../../../src/protocol/ring-rpc/relay-proof-inputs.js";
 import { PendingRelaySignature } from "../../../src/rpc/relay.js";
 import { relayRequestAttestation } from "../../../src/rpc/ring-rpc.js";
+import { ringAuthAddress } from "../../../src/protocol/pda/index.js";
 import { RingInstructionTag } from "../../../src/protocol/transaction/instruction-tag.js";
 import { AnonymousSync } from "../../../src/state/anonymous-sync.js";
 import { ViewingHistory } from "../../../src/state/viewing-history.js";
@@ -93,6 +112,52 @@ describe("ring deposit", () => {
     });
   });
 
+  it("keeps proof inputs live until both provers settle on failure", async () => {
+    const fixture = await ringFixture();
+    const recipient = ShieldedKeypair.generate();
+    fixture.enroll(recipient.shieldedAddress());
+    const client = depositClient(fixture);
+    const deposit = await PreparedRingDeposit.prepare({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      feePayer: fixture.authority,
+      recipient: { kind: "confidential", address: recipient.shieldedAddress() },
+      amount: 3n,
+    });
+    const started = Promise.withResolvers<Uint8Array>();
+    const release = Promise.withResolvers<void>();
+    let seed: Uint8Array | undefined;
+    const proof = deposit.prove({
+      ...client,
+      proveRingTransact: async (inputs) => {
+        seed = inputs.blindingSeed;
+        throw new Error("SPP refused");
+      },
+      proveRing: async (request) => {
+        if (request.kind !== "transfer") throw new Error("expected a transfer");
+        started.resolve(request.txViewingSk);
+        await release.promise;
+        return new Uint8Array(192);
+      },
+    });
+    const key = await Promise.race([
+      started.promise,
+      proof.then(() => {
+        throw new Error("proof already returned");
+      }),
+    ]);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(key.some(Boolean)).toBe(true);
+      expect(seed?.some(Boolean)).toBe(true);
+    } finally {
+      release.resolve();
+      await expect(proof).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT" });
+    }
+    expect(key.some(Boolean)).toBe(false);
+    expect(seed?.some(Boolean)).toBe(false);
+  });
+
   it.each(["prove", "cancel", "failed proof"])(
     "releases the deposit sender after %s",
     async (path) => {
@@ -158,11 +223,11 @@ describe("ring deposit", () => {
     const to = new RingAddress({
       recipient: recipient.shieldedAddress(),
       ringProgramId: fixture.ringProgramId,
-      listSalt: SALT,
     });
     const request = new RingPaymentRequest({
       address: to,
       tag: new Uint8Array(32).fill(0x5a) as Bytes32,
+      listSalt: SALT,
     });
     const tags = await freshWalletTags(ShieldedKeypair.generate());
     const client = depositClient(fixture);
@@ -200,8 +265,7 @@ describe("ring deposit", () => {
       });
       await prepared.prove(client);
       const published = indexedFrame(fixture).outputSlots.map((slot) => slot.viewTag);
-      // The fresh sender holds another key than the tags derive from, its change takes random bytes.
-      expect(published[1]).toEqual(slotTag(request.tag as Bytes32));
+      expect(published[0]).toEqual(slotTag(request.tag as Bytes32));
       expect(published).not.toContainEqual(tags.sender);
     }
 
@@ -244,7 +308,6 @@ describe("ring deposit", () => {
     const foreign = new RingAddress({
       recipient: owner.shieldedAddress(),
       ringProgramId: randomAddress(),
-      listSalt: SALT,
     });
     await expect(
       attempt(anonymous, { kind: "anonymousPayment", to: foreign }),
@@ -366,5 +429,204 @@ describe("ring deposit", () => {
     for (const { value } of copies.mock.results) {
       expect(() => (value as LocalKeys).viewingPublicKeys()).toThrow();
     }
+  });
+
+  it("proves a multi-recipient confidential deposit funded by one public leg", async () => {
+    const fixture = await ringFixture();
+    const [alice, bob] = [ShieldedKeypair.generate(), ShieldedKeypair.generate()];
+    fixture.enroll(alice.shieldedAddress());
+    fixture.enroll(bob.shieldedAddress());
+    const funder = randomAddress();
+    const client = depositClient(fixture);
+    const prepared = await PreparedRingDeposit.prepare({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      feePayer: fixture.authority,
+      depositor: funder,
+      recipients: [
+        { recipient: { kind: "confidential", address: alice.shieldedAddress() }, amount: 10n },
+        { recipient: { kind: "confidential", address: bob.shieldedAddress() }, amount: 15n },
+      ],
+    });
+    const proven = await prepared.prove(client);
+
+    const [call] = fixture.sppCalls;
+    expect(call?.proofInputs.externalData.interfaceTransfers).toEqual([
+      { kind: "sol", isDeposit: true, amount: 25n, userSolAccount: funder },
+    ]);
+    expect(proven.utxos.map((utxo) => utxo.amount)).toEqual([10n, 15n]);
+    expect(proven.utxos[0]?.owner.equals(alice.signingPublicKey())).toBe(true);
+    expect(proven.utxos[1]?.owner.equals(bob.signingPublicKey())).toBe(true);
+    expect(proven.utxo).toBe(proven.utxos[0]);
+
+    await expect(
+      PreparedRingDeposit.prepare({
+        client,
+        ringProgramId: fixture.ringProgramId,
+        feePayer: fixture.authority,
+        recipients: [],
+      }),
+    ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT" });
+    await expect(
+      PreparedRingDeposit.prepare({
+        client,
+        ringProgramId: fixture.ringProgramId,
+        feePayer: fixture.authority,
+        recipient: { kind: "confidential", address: alice.shieldedAddress() },
+        amount: 10n,
+        recipients: [
+          { recipient: { kind: "confidential", address: bob.shieldedAddress() }, amount: 10n },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT" });
+  });
+
+  it("proves a multi-recipient anonymous deposit under each request tag", async () => {
+    const fixture = await ringFixture({ mode: "anonymous" });
+    const [alice, bob] = [ShieldedKeypair.generate(), ShieldedKeypair.generate()];
+    fixture.enroll(alice.shieldedAddress());
+    fixture.enroll(bob.shieldedAddress());
+    const reqA = new RingPaymentRequest({
+      address: new RingAddress({
+        recipient: alice.shieldedAddress(),
+        ringProgramId: fixture.ringProgramId,
+      }),
+      tag: new Uint8Array(32).fill(0x5a) as Bytes32,
+      listSalt: SALT,
+    });
+    const reqB = new RingPaymentRequest({
+      address: new RingAddress({
+        recipient: bob.shieldedAddress(),
+        ringProgramId: fixture.ringProgramId,
+      }),
+      tag: new Uint8Array(32).fill(0x6b) as Bytes32,
+      listSalt: SALT,
+    });
+    const client = depositClient(fixture);
+    const prepared = await PreparedRingDeposit.prepare({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      feePayer: fixture.authority,
+      recipients: [
+        { recipient: { kind: "anonymousPayment", to: reqA }, amount: 12n },
+        { recipient: { kind: "anonymousPayment", to: reqB }, amount: 28n },
+      ],
+    });
+    const proven = await prepared.prove(client);
+
+    expect(proven.utxos.map((utxo) => utxo.amount)).toEqual([12n, 28n]);
+    expect(proven.utxos[0]?.owner.equals(alice.signingPublicKey())).toBe(true);
+    expect(proven.utxos[1]?.owner.equals(bob.signingPublicKey())).toBe(true);
+    const tags = indexedFrame(fixture).outputSlots.map((slot) => slot.viewTag);
+    expect(tags).toContainEqual(slotTag(reqA.tag as Bytes32));
+    expect(tags).toContainEqual(slotTag(reqB.tag as Bytes32));
+  });
+
+  it("proves a 1-recipient anonymous SPL deposit under non-SOL asset and output-owner allowlists", async () => {
+    const splMint = randomAddress();
+    const recipient = ShieldedKeypair.generate();
+    const funder = randomAddress();
+    const table = buildRuleTable({
+      rules: [
+        {
+          subject: "asset",
+          source: { kind: "lists", present: [ListId.allow], absent: [] },
+          guard: { kind: "always" },
+        },
+        {
+          subject: "outputOwner",
+          source: { kind: "lists", present: [ListId.allow], absent: [] },
+          guard: { kind: "always" },
+        },
+      ],
+    });
+    const fixture = await ringFixture({
+      mode: "anonymous",
+      table,
+      records: [
+        { member: memberOfAsset(splMint), lists: recordBit(ListId.allow) },
+        {
+          member: publicMember(
+            memberOfIdentity(recipient.shieldedAddress().signingPublicKey.ownerProofInputHash()),
+          ),
+          lists: recordBit(ListId.allow),
+        },
+      ],
+    });
+    fixture.enroll(recipient.shieldedAddress());
+    const registryData = new Uint8Array(48);
+    registryData[0] = StateDiscriminator.splAssetRegistry;
+    registryData.set(addressBytes(splMint), 8);
+    new DataView(registryData.buffer).setBigUint64(40, 2n, true);
+    fixture.accounts.set(await splAssetRegistryAddress(splMint), {
+      owner: SHIELDED_POOL_PROGRAM_ID,
+      data: registryData,
+      lamports: 1n,
+    });
+    const request = new RingPaymentRequest({
+      address: new RingAddress({
+        recipient: recipient.shieldedAddress(),
+        ringProgramId: fixture.ringProgramId,
+      }),
+      tag: new Uint8Array(32).fill(0x5c) as Bytes32,
+      listSalt: SALT,
+    });
+    const splTokenAccount = await associatedTokenAddress(funder, splMint, SPL_TOKEN_PROGRAM_ID);
+    const client = depositClient(fixture);
+    const prepared = await PreparedRingDeposit.prepare({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      feePayer: fixture.authority,
+      depositor: funder,
+      asset: splMint,
+      splTokenAccount,
+      splTokenProgram: SPL_TOKEN_PROGRAM_ID,
+      recipient: { kind: "anonymousPayment", to: request },
+      amount: 40n,
+    });
+    const proven = await prepared.prove(client);
+
+    expect(proven.utxos.map((utxo) => [utxo.asset, utxo.amount])).toEqual([[splMint, 40n]]);
+    const liveOutputs = fixture.sppCalls
+      .at(-1)!
+      .proofInputs.outputs.filter((output) => !output.isDummy());
+    expect(liveOutputs).toHaveLength(1);
+    expect(liveOutputs[0]?.asset).toBe(splMint);
+    expect(liveOutputs[0]?.amount).toBe(40n);
+  });
+
+  it("refuses paused, unactivated, and unregistered rings ahead of proving", async () => {
+    const owner = ShieldedKeypair.generate();
+    for (const [registration, causeCode] of [
+      [{ activated: true, paused: true }, "RING_PAUSED"],
+      [{ activated: false, paused: false }, "RING_NOT_ACTIVATED"],
+    ] as const) {
+      const fixture = await ringFixture({ registration });
+      fixture.enroll(owner.shieldedAddress());
+      await expect(
+        PreparedRingDeposit.prepare({
+          client: depositClient(fixture),
+          ringProgramId: fixture.ringProgramId,
+          feePayer: fixture.authority,
+          recipient: { kind: "confidential", address: owner.shieldedAddress() },
+          amount: 10n,
+        }),
+      ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT", causeCode });
+      expect(fixture.sppCalls).toHaveLength(0);
+    }
+
+    const unregistered = await ringFixture();
+    unregistered.enroll(owner.shieldedAddress());
+    unregistered.accounts.delete(await ringAuthAddress(unregistered.ringProgramId));
+    await expect(
+      PreparedRingDeposit.prepare({
+        client: depositClient(unregistered),
+        ringProgramId: unregistered.ringProgramId,
+        feePayer: unregistered.authority,
+        recipient: { kind: "confidential", address: owner.shieldedAddress() },
+        amount: 10n,
+      }),
+    ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT", causeCode: "RING_NOT_REGISTERED" });
+    expect(unregistered.sppCalls).toHaveLength(0);
   });
 });

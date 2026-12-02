@@ -2,7 +2,8 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "declaration": true,
-    "stripInternal": false,
+    "stripInternal": true,
+    "types": [],
     "rootDir": "src",
     "outDir": "dist",
     "paths": {}

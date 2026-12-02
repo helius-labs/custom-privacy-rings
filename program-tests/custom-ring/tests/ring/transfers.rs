@@ -63,7 +63,7 @@ fn auditor_sees_every_ring_transfer() -> Result<()> {
     enroll_actors(&env, ring)?;
 
     let (config_address, config_bump) =
-        Address::find_program_address(&[RING_POLICY_PDA_SEED], &ring_program);
+        Address::find_program_address(&[RingPolicy::SEED], &ring_program);
     assert_eq!(config_address, ring.policy_pda(), "sdk ring PDA helper");
     let config: RingPolicy = fetch_state(rpc, &config_address)?;
     let role_keys = RingRoleKeys::of(&env.payer);

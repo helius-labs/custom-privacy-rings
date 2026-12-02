@@ -114,9 +114,9 @@ export interface MergeSeal {
   readonly firstNullifier: Bytes32;
 }
 
-/** The nullifier secret is the seed, so its holder seals and proves. */
-export interface RingMergeSealer {
-  sealRingMerge(
+/** The nullifier secret is the seed, so its holder encrypts and proves. */
+export interface RingMergeEncryptor {
+  encryptRingMerge(
     request: RingMergeDisclosureRequest,
     context?: RequestContext,
   ): Promise<SealedMergeRecord>;
@@ -138,46 +138,58 @@ export function completeRingMerge(
     },
     seed,
   };
-  const { sealed, ephemeralSecret } = sealMergeRecord({
-    merge,
-    recipient: x25519FromU(request.recipientKey),
-    auditorPublicKey: x25519FromU(request.auditorPk),
-    firstNullifier: request.firstNullifier,
-  });
-  const { mint: _mint, outputEncryption, ...fields } = request;
-  return Object.freeze({
-    request: Object.freeze({
-      ...fields,
-      publicInputHash: mergePublicInputHash({
-        outputUtxoHash: request.outputUtxoHash,
-        firstNullifier: request.firstNullifier,
-        ringId: request.ringProgramId,
-        auditorPubkey: taggedX25519(request.auditorPk),
-        ephemeralPublicKey: sealed.ephemeralPublicKey,
-        envelope: sealed.envelope,
-        record: sealed.record,
-        payer: request.payer,
-        trackingRoot: request.trackingRoot,
-        outputEncryption,
+  let ephemeralSecret: Bytes32 | undefined;
+  try {
+    const encrypted = encryptMergeRecord({
+      merge,
+      recipient: x25519FromU(request.recipientKey),
+      auditorPublicKey: x25519FromU(request.auditorPk),
+      firstNullifier: request.firstNullifier,
+    });
+    const { sealed } = encrypted;
+    ephemeralSecret = encrypted.ephemeralSecret;
+    const { mint: _mint, outputEncryption, ...fields } = request;
+    return Object.freeze({
+      request: Object.freeze({
+        ...fields,
+        publicInputHash: mergePublicInputHash({
+          outputUtxoHash: request.outputUtxoHash,
+          firstNullifier: request.firstNullifier,
+          ringId: request.ringProgramId,
+          auditorPubkey: taggedX25519(request.auditorPk),
+          ephemeralPublicKey: sealed.ephemeralPublicKey,
+          envelope: sealed.envelope,
+          record: sealed.record,
+          payer: request.payer,
+          trackingRoot: request.trackingRoot,
+          outputEncryption,
+        }),
+        ephSk: ephemeralSecret,
+        seed,
+        outputCiphertextSalt: rightAlign(outputEncryption.salt) as Bytes32,
       }),
-      ephSk: ephemeralSecret,
-      seed,
-      outputCiphertextSalt: rightAlign(outputEncryption.salt) as Bytes32,
-    }),
-    sealed,
-  });
+      sealed,
+    });
+  } catch (error) {
+    ephemeralSecret?.fill(0);
+    throw error;
+  } finally {
+    merge.record.blinding.fill(0);
+  }
 }
 
-/** Seals under the held key and proves, the secret stays in the holder's process. */
+/** Encrypts under the held key and proves, the secret stays in the holder's process. */
 export function nullifierKeyMergeSealer(
   input: Readonly<{ nullifierKey: NullifierKey; prover: RingProver }>,
-): RingMergeSealer {
+): RingMergeEncryptor {
   return Object.freeze({
-    sealRingMerge: async (request: RingMergeDisclosureRequest, context?: RequestContext) => {
-      const secret = input.nullifierKey.secretBytes();
-      const seed = rightAlign(secret) as Bytes32;
-      secret.fill(0);
+    encryptRingMerge: async (request: RingMergeDisclosureRequest, context?: RequestContext) => {
+      let secret: Uint8Array | undefined;
+      let seed: Bytes32 | undefined;
       try {
+        secret = input.nullifierKey.secretBytes();
+        seed = rightAlign(secret) as Bytes32;
+        secret.fill(0);
         const complete = completeRingMerge({ request, seed });
         try {
           const proof = await input.prover.proveRing(complete.request, context);
@@ -186,44 +198,51 @@ export function nullifierKeyMergeSealer(
           complete.request.ephSk.fill(0);
         }
       } finally {
-        seed.fill(0);
+        secret?.fill(0);
+        seed?.fill(0);
       }
     },
   });
 }
 
 /** Fresh ephemeral per call, one key and nonce serves one plaintext. */
-export function sealMergeRecord(
+export function encryptMergeRecord(
   input: MergeSeal,
 ): Readonly<{ sealed: Omit<SealedMergeRecord, "proof">; ephemeralSecret: Bytes32 }> {
   const ephemeral = X25519Keypair.generate();
   try {
-    return sealMergeRecordWith({ ...input, ephemeral });
+    return encryptMergeRecordWith({ ...input, ephemeral });
   } finally {
     ephemeral.destroy();
   }
 }
 
-/** @internal The vector seals under a chosen ephemeral. */
-export function sealMergeRecordWith(
+/** @internal The vector encrypts under a chosen ephemeral. */
+export function encryptMergeRecordWith(
   input: MergeSeal & Readonly<{ ephemeral: X25519Keypair }>,
 ): Readonly<{ sealed: Omit<SealedMergeRecord, "proof">; ephemeralSecret: Bytes32 }> {
   const { auditorPublicKey, ephemeral, recipient } = input;
-  const ephemeralPublicKey = ephemeral.publicKey();
-  const ephemeralSecret = ephemeral.secretBytes();
-  const envelopePlaintext = new Uint8Array(MERGE_ENVELOPE_LEN);
-  envelopePlaintext.set(ephemeralSecret, 0);
-  envelopePlaintext.set(recipient.u(), ENVELOPE_KEY_LEN);
-  const recordPlaintext = encodeMergeRecord(input.merge);
-  const shared = envelopeSecret(ephemeral, auditorPublicKey, ephemeralPublicKey, auditorPublicKey);
-  const recordSecret = mergeRecordSecret({
-    agreement: ephemeral.ecdh(recipient),
-    ephemeralPublicKey,
-    recipient,
-    firstNullifier: input.firstNullifier,
-  });
+  let ephemeralSecret: Bytes32 | undefined;
+  let envelopePlaintext: Uint8Array | undefined;
+  let recordPlaintext: Uint8Array | undefined;
+  let shared: Bytes32 | undefined;
+  let recordSecret: Bytes32 | undefined;
+  let returned = false;
   try {
-    return Object.freeze({
+    const ephemeralPublicKey = ephemeral.publicKey();
+    ephemeralSecret = ephemeral.secretBytes();
+    envelopePlaintext = new Uint8Array(MERGE_ENVELOPE_LEN);
+    envelopePlaintext.set(ephemeralSecret, 0);
+    envelopePlaintext.set(recipient.u(), ENVELOPE_KEY_LEN);
+    recordPlaintext = encodeMergeRecord(input.merge);
+    shared = envelopeSecret(ephemeral, auditorPublicKey, ephemeralPublicKey, auditorPublicKey);
+    recordSecret = mergeRecordSecret({
+      agreement: ephemeral.ecdh(recipient),
+      ephemeralPublicKey,
+      recipient,
+      firstNullifier: input.firstNullifier,
+    });
+    const result = Object.freeze({
       sealed: Object.freeze({
         ephemeralPublicKey: ephemeralPublicKey.toBytes(),
         envelope: symmetricAuditApply(shared, RECORD_STREAM, envelopePlaintext),
@@ -231,32 +250,34 @@ export function sealMergeRecordWith(
       }),
       ephemeralSecret,
     });
+    returned = true;
+    return result;
   } finally {
-    shared.fill(0);
-    recordSecret.fill(0);
-    envelopePlaintext.fill(0);
-    recordPlaintext.fill(0);
+    if (!returned) ephemeralSecret?.fill(0);
+    shared?.fill(0);
+    recordSecret?.fill(0);
+    envelopePlaintext?.fill(0);
+    recordPlaintext?.fill(0);
   }
 }
 
 /** The auditor's side, `eph_sk ‖ V` from the envelope, then the record under the merge's slot secret. */
-export function openMergeRecord(
+export function decryptMergeRecord(
   auditor: X25519Keypair,
   sealed: Pick<SealedMergeRecord, "ephemeralPublicKey" | "envelope" | "record">,
   firstNullifier: Bytes32,
 ): MergeRecord {
   if (sealed.envelope.length !== MERGE_ENVELOPE_LEN) throw invalid("merge.envelope");
   const ephemeralPublicKey = X25519PublicKey.fromBytes(sealed.ephemeralPublicKey);
-  const shared = envelopeSecret(
-    auditor,
-    ephemeralPublicKey,
-    ephemeralPublicKey,
-    auditor.publicKey(),
-  );
-  const envelope = symmetricAuditApply(shared, RECORD_STREAM, sealed.envelope);
+  let shared: Bytes32 | undefined;
+  let envelope: Uint8Array | undefined;
+  let ephemeralSecret: Bytes32 | undefined;
   let ephemeral: X25519Keypair | undefined;
   try {
-    ephemeral = X25519Keypair.fromBytes(envelope.slice(0, ENVELOPE_KEY_LEN) as Bytes32);
+    shared = envelopeSecret(auditor, ephemeralPublicKey, ephemeralPublicKey, auditor.publicKey());
+    envelope = symmetricAuditApply(shared, RECORD_STREAM, sealed.envelope);
+    ephemeralSecret = envelope.slice(0, ENVELOPE_KEY_LEN) as Bytes32;
+    ephemeral = X25519Keypair.fromBytes(ephemeralSecret);
     // An envelope sealing another ephemeral would open a record the statement never bound.
     if (!ephemeral.publicKey().equals(ephemeralPublicKey)) throw invalid("merge.envelope");
     const recipient = x25519FromU(envelope.slice(ENVELOPE_KEY_LEN) as Bytes32);
@@ -267,8 +288,9 @@ export function openMergeRecord(
       firstNullifier,
     });
   } finally {
-    shared.fill(0);
-    envelope.fill(0);
+    shared?.fill(0);
+    envelope?.fill(0);
+    ephemeralSecret?.fill(0);
     ephemeral?.destroy();
   }
 }
@@ -300,14 +322,17 @@ function openUnder(
   record: Uint8Array,
   secretInput: Parameters<typeof mergeRecordSecret>[0],
 ): MergeRecord {
-  if (record.length !== MERGE_RECORD_LEN) throw invalid("merge.record");
-  const secret = mergeRecordSecret(secretInput);
-  const plaintext = symmetricAuditApply(secret, OUTPUT_STREAM, record);
+  let secret: Bytes32 | undefined;
+  let plaintext: Uint8Array | undefined;
   try {
+    if (record.length !== MERGE_RECORD_LEN) throw invalid("merge.record");
+    secret = mergeRecordSecret(secretInput);
+    plaintext = symmetricAuditApply(secret, OUTPUT_STREAM, record);
     return decodeMergeRecord(plaintext);
   } finally {
-    secret.fill(0);
-    plaintext.fill(0);
+    secretInput.agreement.fill(0);
+    secret?.fill(0);
+    plaintext?.fill(0);
   }
 }
 
@@ -317,6 +342,14 @@ const OUTPUT_STREAM = { label: MERGE_OUTPUT_ENC_INFO, counter: STREAM_FIRST_COUN
 /** `[CRMG, output, n0, ring_id, aud0, aud1, eph0, eph1, hash_bytes(envelope_ct), hash_bytes(record_ct), payer, tracking_root, salt, ct0, ct1, ct2]`. */
 export function mergePublicInputElements(input: MergePublicInput): readonly Bytes32[] {
   const { salt, ciphertext } = input.outputEncryption;
+  if (!Array.isArray(ciphertext) || ciphertext.length !== 3)
+    throw new RingError("RING_INVALID_LENGTH", {
+      details: {
+        name: "output ciphertext",
+        expected: 3,
+        actual: Array.isArray(ciphertext) ? ciphertext.length : -1,
+      },
+    });
   return [
     domainField(RingDomain.mergeStatement),
     checkedBytes<Bytes32>(input.outputUtxoHash, 32, "output utxo hash"),

@@ -40,16 +40,16 @@ function row(outputs: number, inputs: number, entry: boolean): TransferShape {
 }
 
 describe("the entry keys", () => {
-  it("serves five inputs at an eight output entry and eight on the wide entry key", () => {
-    const five = ringTransferCircuit(fittedSpend(loaded(row(8, 5, true))));
-    expect(five).toMatchObject({
+  it("serves four inputs at an eight output entry and eight on the wide entry key", () => {
+    const four = ringTransferCircuit(fittedSpend(loaded(row(8, 4, true))));
+    expect(four).toMatchObject({
       outputs: 8,
-      class: 5,
+      class: 4,
       withdrawals: 4,
       owners: 4,
       entry: true,
     });
-    expect(transferPoolCapacity(five!)).toEqual({ own: 64, curator: 64, tracking: 16 });
+    expect(transferPoolCapacity(four!)).toEqual({ own: 47, curator: 47, tracking: 16 });
     const wide = ringTransferCircuit(fittedSpend(loaded(row(8, 8, true))));
     expect(wide).toMatchObject({
       outputs: 8,
@@ -59,9 +59,8 @@ describe("the entry keys", () => {
       entry: true,
       wide: true,
     });
-    expect(transferPoolCapacity(wide!)).toEqual({ own: 121, curator: 121, tracking: 41 });
-    // No single-asset payout key, a general key covers the payout.
-    expect(transferKeys()).toHaveLength(10);
+    expect(transferPoolCapacity(wide!)).toEqual({ own: 94, curator: 94, tracking: 41 });
+    expect(transferKeys()).toHaveLength(8);
   });
 
   it("refuses an entry past the wide entry key", () => {
@@ -70,23 +69,33 @@ describe("the entry keys", () => {
   });
 });
 
-describe("the 16-output key", () => {
-  it("serves SPP 1x16, 2x16 and 4x16 at two owners and no wider input", () => {
-    const sixteen = loaded(row(16, 4, false));
-    for (const inputs of [1, 2, 4]) {
-      const circuit = ringTransferCircuit(fittedSpend({ ...sixteen, inputs }));
-      expect(circuit).toMatchObject({
-        outputs: 16,
-        class: 4,
-        withdrawals: 4,
-        owners: 2,
-        entry: false,
-        wide: false,
-      });
-      expect(transferCircuitType(circuit!)).toBe("custom-ring-transfer-16-in4-w4-s2");
-      expect(transferPoolCapacity(circuit!).tracking).toBe(21);
-    }
-    expect(ringTransferCircuit(fittedSpend({ ...sixteen, inputs: 5 }))).toBeUndefined();
+describe("the wide and 32-input keys", () => {
+  it("serves 2x32 consolidation and 8x16/wide 8x24 transfers and refuses 16 outputs", () => {
+    const consolidation = loaded(row(2, 32, false));
+    const circuit32 = ringTransferCircuit(fittedSpend(consolidation));
+    expect(circuit32).toMatchObject({
+      outputs: 2,
+      class: 32,
+      withdrawals: 4,
+      owners: 9,
+      entry: false,
+      wide: false,
+    });
+    expect(transferCircuitType(circuit32!)).toBe("custom-ring-transfer-2-in32-w4-s9");
+    expect(transferPoolCapacity(circuit32!)).toEqual({ own: 61, curator: 61, tracking: 15 });
+    expect(ringTransferCircuit(fittedSpend({ ...consolidation, inputs: 33 }))).toBeUndefined();
+
+    const eight = loaded(row(8, 16, false));
+    const circuit8 = ringTransferCircuit(fittedSpend(eight));
+    expect(transferCircuitType(circuit8!)).toBe("custom-ring-transfer-8-in16-w4-s4");
+    expect(transferPoolCapacity(circuit8!)).toEqual({ own: 45, curator: 45, tracking: 16 });
+
+    const wide = loaded(row(8, 24, false));
+    const wideCircuit = ringTransferCircuit(fittedSpend(wide));
+    expect(transferCircuitType(wideCircuit!)).toBe("custom-ring-transfer-wide-8-in24-w32-s13");
+    expect(transferPoolCapacity(wideCircuit!)).toEqual({ own: 99, curator: 99, tracking: 42 });
+
+    expect(ringTransferCircuit(fittedSpend({ ...eight, outputs: 16 }))).toBeUndefined();
   });
 });
 

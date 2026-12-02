@@ -5,7 +5,7 @@ use serde::Deserialize;
 use zolana_ring_keys::OutputRecord;
 use zolana_ring_keys::RecordKey;
 use zolana_ring_keys::SlotSecret;
-use zolana_ring_transaction::{open_recipient_body, PayloadRead, RecipientBody};
+use zolana_ring_transaction::{decrypt_recipient_output, AppDataRead, RecipientOutput};
 
 #[derive(Deserialize)]
 struct Vector {
@@ -37,18 +37,18 @@ fn the_sealer_and_the_reader_agree_with_the_proven_ciphertext() {
         ..OutputRecord::default()
     };
     let secret = SlotSecret::new(array(&vector.body_slot_secret)).unwrap();
-    let sealed = RecipientBody {
+    let encrypted = RecipientOutput {
         record: &record,
         form: RecordForm::default(),
         payload: None,
     }
-    .seal(&secret)
+    .encrypt(&secret)
     .unwrap();
-    assert_eq!(hex::encode(sealed), vector.body);
+    assert_eq!(hex::encode(encrypted), vector.body);
     let ciphertext: [u8; RING_RECORD_LEN] = array(&vector.body);
-    let opened = open_recipient_body(&ciphertext, &secret, RecordForm::default()).unwrap();
+    let decrypted = decrypt_recipient_output(&ciphertext, &secret, RecordForm::default()).unwrap();
     assert_eq!(
-        (opened.record, opened.payload),
-        (record, PayloadRead::Absent)
+        (decrypted.record, decrypted.payload),
+        (record, AppDataRead::Absent)
     );
 }

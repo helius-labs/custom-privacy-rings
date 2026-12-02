@@ -45,15 +45,6 @@ pub enum SecretFileError {
     Hex,
 }
 
-/// Neither new file remains when either cannot be written.
-#[must_use]
-pub struct KeyPairFiles<'a> {
-    pub secret_path: &'a Path,
-    pub secret: &'a [u8],
-    pub public_path: &'a Path,
-    pub public: &'a [u8],
-}
-
 impl Visibility {
     #[cfg(unix)]
     const fn mode(self) -> u32 {
@@ -61,15 +52,6 @@ impl Visibility {
             Self::Secret => 0o600,
             Self::Public => 0o644,
         }
-    }
-}
-
-impl KeyPairFiles<'_> {
-    pub fn create(self) -> Result<(), SecretFileError> {
-        create_new(self.secret_path, self.secret, Visibility::Secret)?;
-        create_new(self.public_path, self.public, Visibility::Public).inspect_err(|_| {
-            let _ = fs::remove_file(self.secret_path);
-        })
     }
 }
 
@@ -91,6 +73,45 @@ pub fn replace(path: &Path, bytes: &[u8], visibility: Visibility) -> Result<(), 
     publish(path, bytes, visibility, |tmp_path| {
         fs::rename(tmp_path, path)
     })
+}
+
+/// Opens an owner-only regular lock file without following symlinks.
+pub fn open_private_lock(path: &Path) -> Result<File, SecretFileError> {
+    #[cfg(not(unix))]
+    return Err(SecretFileError::AccessCheckUnavailable {
+        path: path.to_path_buf(),
+    });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let failed = |source| SecretFileError::Write {
+            path: path.to_path_buf(),
+            source,
+        };
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            create_dir_all_private(parent).map_err(failed)?;
+        }
+        let mut options = OpenOptions::new();
+        options
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+        let file = options.open(path).map_err(failed)?;
+        let metadata = file.metadata().map_err(failed)?;
+        if !metadata.is_file() {
+            return Err(SecretFileError::NotRegular {
+                path: path.to_path_buf(),
+            });
+        }
+        check_access(path, &metadata, Access::OwnerOnly)?;
+        Ok(file)
+    }
 }
 
 fn publish(

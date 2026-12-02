@@ -1,3 +1,4 @@
+use p256::elliptic_curve::subtle::ConstantTimeEq;
 use solana_address::Address;
 use spr_keypair::{KeypairError, X25519Keypair};
 use thiserror::Error;
@@ -8,7 +9,6 @@ use crate::error::ServiceError;
 
 const DERIVATION_INFO: &[u8] = b"zolana/ring-auditor";
 pub const GRANT_ROW_KEY_INFO: &[u8] = b"zolana/ring-rpc-grant-rows";
-const RING_SALT_INFO: &[u8] = b"zolana/ring-salt";
 /// Part of the pinned derivation info of every registered auditor key.
 const DERIVATION_SUFFIX: &[u8] = &[0];
 
@@ -27,17 +27,25 @@ pub struct RootSecret(Zeroizing<[u8; 32]>);
 #[error("root secret cannot be zero")]
 pub struct RootSecretError;
 
+#[derive(Debug, Error)]
+#[error("grant rows secret cannot be zero")]
+pub struct GrantRowsSecretError;
+
+fn is_zero_secret(bytes: &[u8; 32]) -> bool {
+    bool::from(bytes.ct_eq(&[0u8; 32]))
+}
+
 impl RootSecret {
-    pub fn unwrapped(secret: Zeroizing<[u8; 32]>) -> Self {
-        Self(secret)
+    pub fn unwrapped(secret: Zeroizing<[u8; 32]>) -> Result<Self, RootSecretError> {
+        if is_zero_secret(&secret) {
+            return Err(RootSecretError);
+        }
+        Ok(Self(secret))
     }
 
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, RootSecretError> {
-        if bytes == [0; 32] {
-            return Err(RootSecretError);
-        }
-        Ok(Self(Zeroizing::new(bytes)))
+        Self::unwrapped(Zeroizing::new(bytes))
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -46,13 +54,16 @@ impl RootSecret {
 }
 
 impl GrantRowsSecret {
-    pub fn unwrapped(secret: Zeroizing<[u8; 32]>) -> Self {
-        Self(secret)
+    pub fn unwrapped(secret: Zeroizing<[u8; 32]>) -> Result<Self, GrantRowsSecretError> {
+        if is_zero_secret(&secret) {
+            return Err(GrantRowsSecretError);
+        }
+        Ok(Self(secret))
     }
 
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self::unwrapped(Zeroizing::new(bytes)).expect("nonzero grant rows secret")
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -86,53 +97,9 @@ impl AuditorKeyDerivation<'_> {
     }
 }
 
-/// The cluster and ring bind each ring salt, the label keeps it apart from the auditor's X25519 role.
-#[must_use]
-pub struct RingSaltDerivation<'a> {
-    pub auditor: &'a X25519Keypair,
-    pub genesis_hash: &'a [u8; 32],
-    pub ring: Address,
-}
-
-impl RingSaltDerivation<'_> {
-    /// Canonical by its zero top byte, nonzero by its low bit.
-    pub fn derive(self) -> Result<Zeroizing<[u8; 32]>, ServiceError> {
-        let mut salt = Zeroizing::new([0u8; 32]);
-        hkdf::Hkdf::<sha2::Sha256>::new(None, self.auditor.secret_bytes().as_slice())
-            .expand_multi_info(
-                &[RING_SALT_INFO, self.genesis_hash, self.ring.as_ref()],
-                &mut salt[1..],
-            )
-            .map_err(|_| KeypairError::Hkdf)?;
-        salt[31] |= 1;
-        Ok(salt)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_ring_salt_is_a_nonzero_field_element_of_its_ring_and_cluster() {
-        let auditor = X25519Keypair::from_bytes(&[7; 32]);
-        let salt = |genesis_hash: [u8; 32], ring: u8| {
-            RingSaltDerivation {
-                auditor: &auditor,
-                genesis_hash: &genesis_hash,
-                ring: Address::new_from_array([ring; 32]),
-            }
-            .derive()
-            .expect("ring salt")
-        };
-        let derived = salt([9; 32], 5);
-
-        assert_eq!((derived[0], derived[31] & 1), (0, 1));
-        assert_eq!(derived, salt([9; 32], 5));
-        assert_ne!(derived, salt([9; 32], 6));
-        assert_ne!(derived, salt([8; 32], 5));
-        assert_ne!(*derived, *auditor.secret_bytes());
-    }
 
     /// The ring config pins its auditor key forever, so a new derivation domain orphans every ring.
     #[test]
@@ -150,5 +117,11 @@ mod tests {
             hex::encode(auditor.pubkey().as_bytes()),
             "04dce77eb5607cf1f4b729cdbaa87b6698b1a65d52f40bcf503d4c2f978c97143f"
         );
+    }
+
+    #[test]
+    fn unwrapped_refuses_all_zero_secrets() {
+        assert!(RootSecret::unwrapped(Zeroizing::new([0; 32])).is_err());
+        assert!(GrantRowsSecret::unwrapped(Zeroizing::new([0; 32])).is_err());
     }
 }

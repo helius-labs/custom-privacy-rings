@@ -1,12 +1,10 @@
 //! The writers and readers of storage instruction data a client builds and an indexer replays.
 
 use custom_ring_interface::{
-    instruction::list_and_mint_entry,
+    list_and_mint_entry,
     storage::StorageError,
     storage_instruction::{
-        event_kind, parse_writes, storage_write_count, tag, ApplyEnrollmentsRequest,
-        EnrollmentsAppliedEvent, ParsedStorageUpdate, RecordWriteClassification, StorageEvent,
-        StorageUpdateIxData,
+        storage_write_count, ParsedStorageUpdate, RecordWriteClassification, StorageUpdateIxData,
     },
     CustomRingError, RecordWrite, RecordWriteData, WriteRecordsIxData,
 };
@@ -58,42 +56,6 @@ impl<'a> StorageUpdateCodec<'a> for StorageUpdateIxData<'a> {
 
     fn entries(&self) -> impl Iterator<Item = Result<RecordWrite, CustomRingError>> + '_ {
         self.writes.iter().map(RecordWriteData::storage_entry)
-    }
-}
-
-pub trait EnrollmentRequestEncode {
-    fn encode(&self) -> Vec<u8>;
-}
-
-impl EnrollmentRequestEncode for ApplyEnrollmentsRequest<'_> {
-    fn encode(&self) -> Vec<u8> {
-        let mut data = bytemuck::bytes_of(self.ix).to_vec();
-        self.writes
-            .iter()
-            .for_each(|write| write.encode_into(&mut data));
-        data
-    }
-}
-
-pub trait StorageEventDecode<'a>: Sized {
-    /// `None` unless the tag, the kind, the header and exactly its `count` writes match.
-    fn decode(data: &'a [u8]) -> Option<Self>;
-}
-
-impl<'a> StorageEventDecode<'a> for StorageEvent<'a> {
-    fn decode(data: &'a [u8]) -> Option<Self> {
-        let ([tag::EMIT_EVENT, event_kind::ENROLLMENTS_APPLIED], body) =
-            data.split_first_chunk::<2>()?
-        else {
-            return None;
-        };
-        let (header, writes) =
-            body.split_at_checked(core::mem::size_of::<EnrollmentsAppliedEvent>())?;
-        let header: EnrollmentsAppliedEvent = bytemuck::try_pod_read_unaligned(header).ok()?;
-        Some(Self {
-            header,
-            writes: parse_writes(header.count, writes).ok()?,
-        })
     }
 }
 

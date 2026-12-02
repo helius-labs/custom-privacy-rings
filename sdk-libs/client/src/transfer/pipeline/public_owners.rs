@@ -5,14 +5,14 @@ use solana_address::Address;
 use spr_interface::shape::Shape;
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{viewing_key::Salt, PublicKey, ShieldedAddress};
-use spr_transaction::{utxo::SppProofInputUtxo, TransactionError};
+use spr_transaction::utxo::SppProofInputUtxo;
 use zolana_ring_transaction::RingDelivery;
 
 use super::{
-    anonymous::{check_payment_ring, AnonymousPayment, TaggedPayments},
+    anonymous::{AnonymousPayment, TaggedPayments},
     canonical_shape,
     owner::Owner,
-    sealed, OutputSeal, Rail, RailKind, RingTransfer, SealedOutputs, Spend, Staged,
+    sealed, EncryptedOutputs, OutputEncryptor, Rail, RailKind, RingTransfer, Spend, Staged,
 };
 use crate::{viewing_history::TransferTags, CustomRingConfig, RingError};
 
@@ -29,13 +29,13 @@ pub struct PublicOwners<'a> {
 
 pub type PublicOwnerTransfer<'a> = RingTransfer<PublicOwners<'a>>;
 
-impl sealed::Sealed for PublicOwners<'_> {}
-
-impl Rail for PublicOwners<'_> {
+impl sealed::Sealed for PublicOwners<'_> {
     fn kind(&self) -> RailKind<'_> {
         RailKind::PublicOwners(self)
     }
 }
+
+impl Rail for PublicOwners<'_> {}
 
 impl<'a> RingTransfer<Owner<'a>> {
     /// `wallet` signs in public and may spend its zero-key notes, nothing selects them for it.
@@ -44,23 +44,13 @@ impl<'a> RingTransfer<Owner<'a>> {
     /// carries `PublicKey::from_pda` holds its keys. The program requires the owner's signer flag on
     /// either key class, only hidden authorization needs an Ed25519 key.
     pub fn spend_public(self, wallet: Address) -> RingTransfer<PublicOwners<'a>> {
-        RingTransfer {
-            ring: self.ring,
-            co_signers: self.co_signers,
-            priority_fee: self.priority_fee,
-            rail: PublicOwners {
-                owner: self.rail,
-                wallet,
-                zero_key_change: false,
-                payments: Vec::new(),
-                tags: None,
-            },
-            list_salts: self.list_salts,
-            ring_salt: self.ring_salt,
-            approval: self.approval,
-            seal_row: self.seal_row,
-            program: self.program,
-        }
+        self.map_rail(|owner| PublicOwners {
+            owner,
+            wallet,
+            zero_key_change: false,
+            payments: Vec::new(),
+            tags: None,
+        })
     }
 }
 
@@ -74,8 +64,7 @@ impl RingTransfer<PublicOwners<'_>> {
 
     /// Every ring output owner other than the wallet is paid here, before the transaction is padded.
     pub fn with_payment(mut self, payment: AnonymousPayment) -> Result<Self, RingError> {
-        check_payment_ring(&payment, self.ring)?;
-        payment.add_to(&mut self.rail.owner.transaction)?;
+        payment.add_to_ring(self.ring, &mut self.rail.owner.transaction)?;
         self.rail.payments.push(payment);
         Ok(self)
     }
@@ -89,14 +78,7 @@ impl RingTransfer<PublicOwners<'_>> {
 
     /// Unset, staging pads to the smallest supported shape.
     pub fn with_shape(mut self, shape: Shape) -> Result<Self, RingError> {
-        if !shape.is_supported() {
-            return Err(TransactionError::UnsupportedShape {
-                n_in: shape.n_inputs(),
-                n_out: shape.n_outputs(),
-            }
-            .into());
-        }
-        self.rail.owner.shape = Some(shape);
+        self.rail.owner.set_supported_shape(shape)?;
         Ok(self)
     }
 }
@@ -111,8 +93,8 @@ impl PublicOwners<'_> {
         if config.mode != RingMode::Anonymous {
             return self.owner.stage_signers(sender, config, program_salt);
         }
-        let SealedOutputs { rail, proof_inputs } =
-            self.seal_anonymous(&sender, config, program_salt)?;
+        let EncryptedOutputs { rail, proof_inputs } =
+            self.encrypt_anonymous_outputs(&sender, config, program_salt)?;
         Ok(Staged {
             authority: self.owner.authority()?,
             owner_signers: proof_inputs.owner_signer_pubkeys()?,
@@ -126,15 +108,17 @@ impl PublicOwners<'_> {
         })
     }
 
-    pub(super) fn seal(
+    pub(super) fn encrypt_outputs(
         &self,
         config: &CustomRingConfig,
         program_salt: Option<Salt>,
-    ) -> Result<SealedOutputs, RingError> {
+    ) -> Result<EncryptedOutputs, RingError> {
         let sender = self.sender()?;
         match config.mode {
-            RingMode::Anonymous => self.seal_anonymous(&sender, config, program_salt),
-            _ => self.owner.seal_signers(&sender, config, program_salt),
+            RingMode::Anonymous => self.encrypt_anonymous_outputs(&sender, config, program_salt),
+            _ => self
+                .owner
+                .encrypt_signer_outputs(&sender, config, program_salt),
         }
     }
 
@@ -156,12 +140,12 @@ impl PublicOwners<'_> {
         Ok(sender)
     }
 
-    fn seal_anonymous(
+    fn encrypt_anonymous_outputs(
         &self,
         sender: &ShieldedAddress,
         config: &CustomRingConfig,
         program_salt: Option<Salt>,
-    ) -> Result<SealedOutputs, RingError> {
+    ) -> Result<EncryptedOutputs, RingError> {
         self.owner.check_settlement_accounts()?;
         let transaction = self.owner.transaction.clone();
         let plan = TaggedPayments {
@@ -171,20 +155,11 @@ impl PublicOwners<'_> {
             tags: self.tags.as_ref(),
         }
         .plan()?;
-        // A program circuit keeps its zero change in the asset it spent.
-        let spent = transaction
-            .inputs()
-            .iter()
-            .find(|input| input.utxo.amount > 0);
-        let plan = match program_salt.and(spent) {
-            Some(input) => plan.with_change_asset(input.utxo.asset),
-            None => plan,
-        };
         let shape = match self.owner.shape {
             Some(shape) => shape,
             None => canonical_shape(&transaction, sender)?,
         };
-        OutputSeal {
+        OutputEncryptor {
             keys: self.owner.sender,
             sender,
             auditor: config.auditor_pubkey,
@@ -192,7 +167,7 @@ impl PublicOwners<'_> {
             shape,
             program_salt,
         }
-        .seal(transaction)
+        .encrypt(transaction)
     }
 }
 

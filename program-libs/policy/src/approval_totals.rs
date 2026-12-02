@@ -7,7 +7,7 @@ use spr_hasher::{
 use crate::quantities::{asset_flows, ordered_owners, DebitTransfer, PublicGross};
 
 /// "CRAO".
-pub const APPROVAL_TOTALS_DOMAIN: u32 = 0x4352_414f;
+const APPROVAL_TOTALS_DOMAIN: u32 = 0x4352_414f;
 
 /// `peak` is one owner's largest charged outflow of the asset, the value `cosign_above` compares.
 #[must_use]

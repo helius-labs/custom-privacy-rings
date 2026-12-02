@@ -1,6 +1,7 @@
 import { getAddressDecoder, type Address } from "@solana/kit";
 
 import type { RpcAccount } from "@heliuslabs/spr/client";
+import { ringIdField } from "../../src/crypto/derivation/ring-stream.js";
 import { Writer, addressBytes } from "@heliuslabs/spr/internal";
 import { SHIELDED_POOL_PROGRAM_ID, StateDiscriminator } from "@heliuslabs/spr/interface";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
@@ -77,14 +78,15 @@ export function trackingRegistryAccount(
     root: Bytes32;
     revision: bigint;
     nextIndex: bigint;
-    auditorPubkey: Uint8Array;
+    ringProgramId: Address;
+    auditorPubkey?: Uint8Array;
   }>,
 ): RpcAccount {
   const writer = new Writer()
     .u8(3, "discriminator")
     .bytes(new Uint8Array(32), 32, "authority")
-    .bytes(new Uint8Array(32), 32, "ringId")
-    .bytes(input.auditorPubkey, 33, "auditorPubkey")
+    .bytes(ringIdField(input.ringProgramId), 32, "ringId")
+    .bytes(input.auditorPubkey ?? FIXTURE_AUDITOR, 33, "auditorPubkey")
     .u64(input.nextIndex, "nextIndex");
   for (let slot = 0; slot < TRACKING_ROOT_HISTORY; slot += 1)
     writer
@@ -150,7 +152,6 @@ export function ringPolicyData(
     sources?: readonly RingSourceSlot[];
     table?: RuleTable;
     generation?: number;
-    ringListTag?: Bytes32;
   }>,
 ): Uint8Array {
   const roles = { ...FIXTURE_ROLES, ...input.roles };
@@ -181,7 +182,6 @@ function writePolicyFields(
     sources?: readonly RingSourceSlot[];
     table?: RuleTable;
     generation?: number;
-    ringListTag?: Bytes32;
   }>,
 ): Writer {
   writer.bytes(input.policyHash ?? new Uint8Array(32));
@@ -189,10 +189,7 @@ function writePolicyFields(
   for (const source of sources)
     writer.u8(source.listId, "listId").bytes(addressBytes(source.registry));
   counted(writer, (input.table ?? { rules: [] }).rules.map(encodeRule), 16);
-  return writer
-    .u32(input.generation ?? 0, "generation")
-    .u64(0n, "generationSlot")
-    .bytes(input.ringListTag ?? new Uint8Array(32), 32, "ringListTag");
+  return writer.u32(input.generation ?? 0, "generation").u64(0n, "generationSlot");
 }
 
 function counted(writer: Writer, rows: readonly Uint8Array[], slots: number): void {

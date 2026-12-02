@@ -78,6 +78,8 @@ export function ringWalletKeys<K extends ShieldedKeys>(keys: K, ring: RingKeys):
   });
 }
 
+const LOCAL_RING_KEYS_TOKEN = Symbol("LocalRingKeys");
+
 export class LocalRingKeys implements RingKeys {
   readonly #keys: LocalShieldedKeys;
   readonly #tags: ViewingKeyHolder;
@@ -87,11 +89,14 @@ export class LocalRingKeys implements RingKeys {
   #destroyed = false;
 
   private constructor(
+    token: symbol,
     keys: LocalShieldedKeys,
     viewing: readonly ViewingKey[],
     listRoot: ViewingKey,
     nullifier: NullifierKey,
   ) {
+    if (token !== LOCAL_RING_KEYS_TOKEN)
+      throw new TypeError("LocalRingKeys constructor is internal");
     this.#keys = keys;
     this.#tags = new ViewingKeyHolder(viewing);
     this.#listRoot = listRoot;
@@ -100,12 +105,21 @@ export class LocalRingKeys implements RingKeys {
 
   /** Copies the keypair's roles, the keypair stays the caller's. */
   static fromKeypair(keypair: ShieldedKeypair): LocalRingKeys {
-    return new LocalRingKeys(
-      LocalShieldedKeys.fromKeypair(keypair),
-      [keypair.viewingKey()],
-      keypair.viewingKey(),
-      keypair.nullifierKey(),
-    );
+    const owned: { destroy(): void }[] = [];
+    const hold = <T extends { destroy(): void }>(value: T): T => {
+      owned.push(value);
+      return value;
+    };
+    try {
+      const keys = hold(LocalShieldedKeys.fromKeypair(keypair));
+      const viewing = [hold(keypair.viewingKey())];
+      const listRoot = hold(keypair.viewingKey());
+      const nullifier = hold(keypair.nullifierKey());
+      return new LocalRingKeys(LOCAL_RING_KEYS_TOKEN, keys, viewing, listRoot, nullifier);
+    } catch (error) {
+      for (const value of owned) value.destroy();
+      throw error;
+    }
   }
 
   /** `viewingKeys` lists the current key first, the caller's objects stay the caller's. */
@@ -118,12 +132,21 @@ export class LocalRingKeys implements RingKeys {
       nullifierKey: NullifierKey;
     }>,
   ): LocalRingKeys {
-    return new LocalRingKeys(
-      LocalShieldedKeys.fromKeys(input),
-      input.viewingKeys.map((key) => key.clone()),
-      input.listRoot.clone(),
-      input.nullifierKey.clone(),
-    );
+    const owned: { destroy(): void }[] = [];
+    const hold = <T extends { destroy(): void }>(value: T): T => {
+      owned.push(value);
+      return value;
+    };
+    try {
+      const keys = hold(LocalShieldedKeys.fromKeys(input));
+      const viewing = input.viewingKeys.map((key) => hold(key.clone()));
+      const listRoot = hold(input.listRoot.clone());
+      const nullifier = hold(input.nullifierKey.clone());
+      return new LocalRingKeys(LOCAL_RING_KEYS_TOKEN, keys, viewing, listRoot, nullifier);
+    } catch (error) {
+      for (const value of owned) value.destroy();
+      throw error;
+    }
   }
 
   /** `next` becomes current and every earlier key stays held, the receiver and `next` stay the caller's. */
@@ -196,12 +219,6 @@ export class LocalRingKeys implements RingKeys {
     });
   }
 
-  /** The CRDS secret under the recipient key, the agreement never leaves the holder. */
-  ringDeliverySecret(request: RingDeliveryRequest): Bytes32 {
-    this.#checkUsable();
-    return exactlySecret(this.#tags.deliverySecrets([request]));
-  }
-
   /** Zeroes each held key buffer, a copy the JS engine made stays out of its reach. */
   destroy(): void {
     this.#destroyed = true;
@@ -219,17 +236,13 @@ export class LocalRingKeys implements RingKeys {
 }
 
 /** The viewing keys alone, no spending key. */
-export class ViewingKeyHolder {
+class ViewingKeyHolder {
   /** Current first, retired after, each beside its public key. */
   readonly #viewing: readonly Readonly<{ key: ViewingKey; publicKey: X25519PublicKey }>[];
 
   /** The holder owns `viewing` and destroys it. */
   constructor(viewing: readonly ViewingKey[]) {
     this.#viewing = viewing.map((key) => ({ key, publicKey: key.publicKey() }));
-  }
-
-  viewingPublicKeys(): readonly X25519PublicKey[] {
-    return this.#viewing.map(({ publicKey }) => publicKey);
   }
 
   deliverySecrets(requests: readonly RingDeliveryRequest[]): readonly Bytes32[] {
@@ -309,10 +322,4 @@ class AgreementBatch {
     this.#agreements.set(key, agreement);
     return agreement;
   }
-}
-
-function exactlySecret(secrets: readonly Bytes32[]): Bytes32 {
-  const [secret] = secrets;
-  if (secret === undefined) throw new RingKeyError("KEYPAIR_UNKNOWN_VIEWING_KEY");
-  return secret;
 }

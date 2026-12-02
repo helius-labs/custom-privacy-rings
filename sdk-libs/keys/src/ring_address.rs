@@ -12,10 +12,12 @@ use spr_keypair::{
     viewing_key::ViewTag,
 };
 use spr_transaction::ShieldedKeys;
+use subtle::ConstantTimeEq;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::{ListSaltHolder, RingKeyError};
+use crate::RingKeyError;
 
-pub const RING_ADDRESS_CHECKSUM_DOMAIN: &[u8] = b"zolana/ring-addr";
+const RING_ADDRESS_CHECKSUM_DOMAIN: &[u8] = b"zolana/ring-addr";
 
 pub const RING_PAYMENT_SCHEME: &str = "zolana:";
 
@@ -23,10 +25,10 @@ const CHECKSUM_LEN: usize = 4;
 
 const LIST_SALT_LEN: usize = 32;
 
-/// `recipient ‖ ring_program_id ‖ list_salt`.
-const BODY_LEN: usize = SHIELDED_ADDRESS_LEN + 32 + LIST_SALT_LEN;
+/// `recipient ‖ ring_program_id`.
+const BODY_LEN: usize = SHIELDED_ADDRESS_LEN + 32;
 
-pub const RING_ADDRESS_PAYLOAD_LEN: usize = BODY_LEN + CHECKSUM_LEN;
+const RING_ADDRESS_PAYLOAD_LEN: usize = BODY_LEN + CHECKSUM_LEN;
 
 /// RFC 3986 unreserved characters stay literal, everything else is percent-encoded.
 const LABEL_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -39,57 +41,37 @@ const LABEL_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 pub struct RingAddress {
     pub recipient: ShieldedAddress,
     pub ring_program_id: Address,
-    /// A published address reveals its private list key and status to every reader.
-    pub list_salt: [u8; 32],
 }
 
 crate::redacted_debug!(RingAddress {
     shown: [ring_program_id],
-    hidden: [recipient, list_salt],
+    hidden: [recipient],
 });
 
 impl RingAddress {
     /// The holder's current viewing key, a rotated holder names its newest.
-    pub fn enrolled<H: ShieldedKeys + ListSaltHolder + ?Sized>(
+    pub fn enrolled<H: ShieldedKeys + ?Sized>(
         holder: &H,
         ring_program_id: Address,
     ) -> Result<Self, RingKeyError> {
-        let recipient = holder.address()?;
-        let list_salt = holder.list_salt(&ring_program_id)?;
-        Self::check_list_salt(&recipient, &list_salt)?;
         Ok(Self {
-            recipient,
+            recipient: holder.address()?,
             ring_program_id,
-            list_salt,
         })
     }
 
-    /// A zero nullifier key has salt zero and every other key a nonzero canonical one.
-    pub fn check_list_salt(
-        recipient: &ShieldedAddress,
-        list_salt: &[u8; 32],
-    ) -> Result<(), RingKeyError> {
-        let zero_key = recipient.nullifier_pubkey == ZERO_NULLIFIER_PUBKEY;
-        let zero_salt = *list_salt == [0; LIST_SALT_LEN];
-        (zero_key == zero_salt && is_canonical_bn254_scalar_be(list_salt))
-            .then_some(())
-            .ok_or(RingKeyError::InvalidRingAddressListSalt)
-    }
-
-    /// `recipient ‖ ring_program_id ‖ list_salt ‖ checksum`.
-    pub fn to_bytes(&self) -> [u8; RING_ADDRESS_PAYLOAD_LEN] {
+    /// `recipient ‖ ring_program_id ‖ checksum`.
+    fn to_bytes(&self) -> [u8; RING_ADDRESS_PAYLOAD_LEN] {
         let mut bytes = [0u8; RING_ADDRESS_PAYLOAD_LEN];
         let (body, tail) = bytes.split_at_mut(BODY_LEN);
-        let (recipient, rest) = body.split_at_mut(SHIELDED_ADDRESS_LEN);
-        let (program, salt) = rest.split_at_mut(32);
+        let (recipient, program) = body.split_at_mut(SHIELDED_ADDRESS_LEN);
         recipient.copy_from_slice(&self.recipient.to_bytes());
         program.copy_from_slice(self.ring_program_id.as_array());
-        salt.copy_from_slice(&self.list_salt);
         tail.copy_from_slice(&checksum(body));
         bytes
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RingKeyError> {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, RingKeyError> {
         let bytes: &[u8; RING_ADDRESS_PAYLOAD_LEN] = bytes
             .try_into()
             .map_err(|_| RingKeyError::InvalidRingAddressLength)?;
@@ -97,21 +79,17 @@ impl RingAddress {
         if *checksum_bytes != checksum(body) {
             return Err(RingKeyError::InvalidRingAddressChecksum);
         }
-        let (recipient, rest) = body
+        let (recipient, program) = body
             .split_first_chunk::<SHIELDED_ADDRESS_LEN>()
             .ok_or(RingKeyError::InvalidRingAddressLength)?;
-        let (program, salt) = rest
-            .split_first_chunk::<32>()
-            .ok_or(RingKeyError::InvalidRingAddressLength)?;
-        let list_salt: [u8; LIST_SALT_LEN] = salt
+        let program: &[u8; 32] = program
             .try_into()
             .map_err(|_| RingKeyError::InvalidRingAddressLength)?;
         let recipient = ShieldedAddress::from_bytes(recipient)?;
-        Self::check_list_salt(&recipient, &list_salt)?;
+        crate::checked_viewing_key(recipient.viewing_pubkey)?;
         Ok(Self {
             recipient,
             ring_program_id: Address::new_from_array(*program),
-            list_salt,
         })
     }
 
@@ -140,21 +118,39 @@ fn checksum(body: &[u8]) -> [u8; CHECKSUM_LEN] {
     core::array::from_fn(|i| digest[i])
 }
 
-/// `zolana:<address>?amount=&mint=&label=&tag=`, the query part is unauthenticated.
-#[derive(Clone, PartialEq, Eq)]
+/// `zolana:<address>?amount=&mint=&label=&tag=&list_salt=`, query parameters are unauthenticated.
+#[derive(Clone, Eq)]
 pub struct RingPaymentRequest {
-    pub address: RingAddress,
+    address: RingAddress,
     pub amount: Option<u64>,
     pub mint: Option<Address>,
     pub label: Option<String>,
     /// The recipient's request view tag, whoever reads it finds the payment.
     pub tag: Option<ViewTag>,
+    list_salt: Option<Zeroizing<[u8; 32]>>,
 }
 
 crate::redacted_debug!(RingPaymentRequest {
     shown: [address, amount, mint, label],
-    hidden: [tag],
+    hidden: [tag, list_salt],
 });
+
+impl PartialEq for RingPaymentRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.amount == other.amount
+            && self.mint == other.mint
+            && self.label == other.label
+            && self.tag == other.tag
+            && match (self.list_salt(), other.list_salt()) {
+                (Some(left), Some(right)) => left.ct_eq(right).into(),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl ZeroizeOnDrop for RingPaymentRequest {}
 
 impl RingPaymentRequest {
     pub fn new(address: RingAddress) -> Self {
@@ -164,7 +160,34 @@ impl RingPaymentRequest {
             mint: None,
             label: None,
             tag: None,
+            list_salt: None,
         }
+    }
+
+    pub const fn address(&self) -> &RingAddress {
+        &self.address
+    }
+
+    pub fn list_salt(&self) -> Option<&[u8; 32]> {
+        self.list_salt.as_deref()
+    }
+
+    pub fn with_list_salt(mut self, list_salt: [u8; 32]) -> Result<Self, RingKeyError> {
+        let salt = Zeroizing::new(list_salt);
+        Self::check_list_salt(&self.address.recipient, &salt)?;
+        self.list_salt = Some(salt);
+        Ok(self)
+    }
+
+    pub fn check_list_salt(
+        recipient: &ShieldedAddress,
+        list_salt: &[u8; 32],
+    ) -> Result<(), RingKeyError> {
+        (recipient.nullifier_pubkey != ZERO_NULLIFIER_PUBKEY
+            && bool::from(!list_salt.ct_eq(&[0; LIST_SALT_LEN]))
+            && is_canonical_bn254_scalar_be(list_salt))
+        .then_some(())
+        .ok_or(RingKeyError::InvalidRingAddressListSalt)
     }
 }
 
@@ -193,6 +216,10 @@ impl fmt::Display for RingPaymentRequest {
         if let Some(tag) = &self.tag {
             write("tag", format_args!("{}", bs58::encode(tag).into_string()))?;
         }
+        if let Some(list_salt) = self.list_salt() {
+            let encoded = Zeroizing::new(bs58::encode(list_salt).into_string());
+            write("list_salt", format_args!("{}", *encoded))?;
+        }
         Ok(())
     }
 }
@@ -211,6 +238,7 @@ impl FromStr for RingPaymentRequest {
         };
         let address = RingAddress::from_base58(address)?;
         let (mut amount, mut mint, mut label, mut tag) = (None, None, None, None);
+        let mut list_salt: Option<Zeroizing<[u8; LIST_SALT_LEN]>> = None;
         for part in query.into_iter().flat_map(|query| query.split('&')) {
             let (key, value) = part.split_once('=').unwrap_or((part, ""));
             match key {
@@ -218,8 +246,12 @@ impl FromStr for RingPaymentRequest {
                 "mint" => replace_once(&mut mint, parse_mint(value)?)?,
                 "label" => replace_once(&mut label, parse_label(value)?)?,
                 "tag" => replace_once(&mut tag, parse_tag(value)?)?,
+                "list_salt" => replace_once(&mut list_salt, parse_list_salt(value)?)?,
                 _ => return Err(RingKeyError::UnknownRingPaymentKey),
             }
+        }
+        if let Some(salt) = &list_salt {
+            Self::check_list_salt(&address.recipient, salt)?;
         }
         Ok(Self {
             address,
@@ -227,6 +259,7 @@ impl FromStr for RingPaymentRequest {
             mint,
             label,
             tag,
+            list_salt,
         })
     }
 }
@@ -258,6 +291,14 @@ fn parse_tag(value: &str) -> Result<ViewTag, RingKeyError> {
     match bs58::decode(value).onto(&mut tag) {
         Ok(32) => Ok(tag),
         _ => Err(RingKeyError::InvalidRingPaymentTag),
+    }
+}
+
+fn parse_list_salt(value: &str) -> Result<Zeroizing<[u8; LIST_SALT_LEN]>, RingKeyError> {
+    let mut salt = Zeroizing::new([0u8; LIST_SALT_LEN]);
+    match bs58::decode(value).onto(&mut *salt) {
+        Ok(LIST_SALT_LEN) => Ok(salt),
+        _ => Err(RingKeyError::InvalidRingAddressListSalt),
     }
 }
 
@@ -305,5 +346,11 @@ mod tests {
             );
         }
         assert_eq!(parse_amount("18446744073709551615").unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn payment_request_clears_its_list_salt_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<RingPaymentRequest>();
     }
 }

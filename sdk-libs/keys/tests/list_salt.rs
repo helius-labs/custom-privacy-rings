@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use spr_hasher::primitives::is_canonical_bn254_scalar_be;
 use spr_keypair::{NullifierKey, ShieldedKeypair, SigningKey, ViewingKey};
-use zolana_ring_keys::{ListSaltHolder, RingAddress, RingKeyError, RotatingRingKeys};
+use zolana_ring_keys::{
+    zero_nullifier_key, ListSaltHolder, RingAddress, RingKeyError, RingPaymentRequest,
+    RotatingRingKeys,
+};
 
 const VECTOR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -34,7 +37,7 @@ fn compute_vector() -> ListVector {
             .to_string(),
         signing_secret: hex::encode([7; 32]),
         ring_program_id: hex::encode(RING.as_array()),
-        list_salt: hex::encode(list_salt),
+        list_salt: hex::encode(list_salt.as_slice()),
         list_tag: hex::encode(domain::list_tag(&list_salt).unwrap()),
     }
 }
@@ -57,7 +60,7 @@ fn write_list_salt_vector() {
 fn a_salt_is_nonzero_and_canonical() {
     let salt = wallet(7).list_salt(&RING).unwrap();
     assert_eq!(salt[0], 0);
-    assert_ne!(salt, [0; 32]);
+    assert_ne!(*salt, [0; 32]);
     assert!(is_canonical_bn254_scalar_be(&salt));
 }
 
@@ -101,14 +104,19 @@ fn a_rotation_keeps_the_salt_a_final_tag_holds() {
 }
 
 #[test]
-fn an_enrolled_address_carries_the_wallet_salt_and_a_zero_secret_has_none() {
+fn an_enrolled_address_pairs_with_wallet_salt_only_for_a_keyed_owner() {
     let mut owner = wallet(7);
     let address = RingAddress::enrolled(&owner, RING).unwrap();
     assert_eq!(address.recipient, owner.shielded_address().unwrap());
-    assert_eq!(address.list_salt, owner.list_salt(&RING).unwrap());
-    owner.nullifier_key = NullifierKey::from_secret([0; 31]);
+    let salt = owner.list_salt(&RING).unwrap();
     assert_eq!(
-        RingAddress::enrolled(&owner, RING).err(),
-        Some(RingKeyError::InvalidRingAddressListSalt)
+        RingPaymentRequest::check_list_salt(&address.recipient, &salt),
+        Ok(())
+    );
+    owner.nullifier_key = zero_nullifier_key();
+    let zero_address = RingAddress::enrolled(&owner, RING).unwrap();
+    assert_eq!(
+        RingPaymentRequest::check_list_salt(&zero_address.recipient, &salt),
+        Err(RingKeyError::InvalidRingAddressListSalt)
     );
 }

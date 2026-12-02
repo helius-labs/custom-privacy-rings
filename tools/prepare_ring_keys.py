@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Prepare local proving keys without publishing a release.
 
-Existing catalog keys are downloaded and hash checked. New circuits use gnark's
-single-party production setup, matching the pinned protocol tooling. No setup
-randomness is persisted. Run the key-loaded checks before exporting/publishing.
+Downloaded keys must match the catalog. New circuits use a single-party test setup.
 """
 import argparse
 import concurrent.futures
@@ -12,8 +10,64 @@ import os
 import pathlib
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from ring_key_layout import LOCK, ROOT, catalog, digest, key_file
+
+MAX_KEY_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def check_https_url(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError("Key download URL must use https")
+
+
+class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        check_https_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def download_key(url, destination, expected_size):
+    check_https_url(url)
+    limit = MAX_KEY_BYTES
+    if expected_size is not None:
+        if (
+            isinstance(expected_size, bool)
+            or not isinstance(expected_size, int)
+            or expected_size <= 0
+            or expected_size > MAX_KEY_BYTES
+        ):
+            raise RuntimeError("Pinned key size out of bounds")
+        limit = expected_size
+    opener = urllib.request.build_opener(HttpsOnlyRedirectHandler)
+    try:
+        with opener.open(url, timeout=60) as source, destination.open("wb") as out:
+            header_len = source.headers.get("Content-Length")
+            if header_len is not None:
+                try:
+                    declared = int(header_len)
+                except ValueError as exc:
+                    raise RuntimeError("Invalid Content-Length header") from exc
+                if declared < 0 or declared > limit:
+                    raise RuntimeError("Downloaded key exceeds size bound")
+            total = 0
+            while True:
+                remaining = limit - total
+                chunk = source.read(min(1024 * 1024, remaining + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise RuntimeError("Downloaded key exceeds size bound")
+                out.write(chunk)
+        if expected_size is not None and total != expected_size:
+            raise RuntimeError("Downloaded key size mismatch")
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
 
 
 def main():
@@ -63,9 +117,7 @@ def main():
             temporary = staging / filename
             if pinned is not None:
                 url = lock["release"] + "/" + filename
-                with urllib.request.urlopen(url, timeout=60) as source, temporary.open("wb") as out:
-                    while chunk := source.read(1024 * 1024):
-                        out.write(chunk)
+                download_key(url, temporary, pinned.get("size"))
             else:
                 with (args.keys_dir / (filename + ".log")).open("w") as log:
                     subprocess.run(

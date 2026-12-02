@@ -175,7 +175,7 @@ impl PublicSlot {
     }
 }
 
-pub const fn leg_class(transfer: &InterfaceTransfer) -> CoSignScope {
+pub(crate) const fn leg_class(transfer: &InterfaceTransfer) -> CoSignScope {
     if transfer.is_deposit() {
         CoSignScope::DEPOSITS
     } else {

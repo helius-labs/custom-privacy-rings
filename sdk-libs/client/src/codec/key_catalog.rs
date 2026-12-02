@@ -6,26 +6,19 @@ use custom_ring_interface::{
     },
     PROVING_KEY_SHA256S,
 };
+#[cfg(any(test, feature = "operations"))]
 use spr_interface::shape::MAX_TRANSACTION_ADDRESSES;
 
 pub use crate::ring_keys::RING_KEYS;
 
 pub trait TransferKeyRow: Sized {
-    /// A stream sealed under one row opens under the other, only an entry key's class moves its first key counter.
-    #[must_use]
-    fn seals_like(self, other: Self) -> bool;
-
     /// The catalog row of `circuit`, `None` outside the transfer keys.
     #[must_use]
-    fn of(circuit: RingCircuit) -> Option<Self>;
+    fn from_circuit(circuit: RingCircuit) -> Option<Self>;
 }
 
 impl TransferKeyRow for TransferShape {
-    fn seals_like(self, other: Self) -> bool {
-        self.audit_key().first_key_counter() == other.audit_key().first_key_counter()
-    }
-
-    fn of(circuit: RingCircuit) -> Option<Self> {
+    fn from_circuit(circuit: RingCircuit) -> Option<Self> {
         TRANSFER_SHAPES
             .into_iter()
             .find(|shape| shape.circuit() == circuit)
@@ -33,13 +26,16 @@ impl TransferKeyRow for TransferShape {
 }
 
 /// Addresses SPP takes beside its nullifier PDAs, zolana/docs/spec.md.
+#[cfg(any(test, feature = "operations"))]
 const SPP_ADDRESSES: usize = 4;
 /// Ring program, ring, ring config, own, curator, tracking.
+#[cfg(any(test, feature = "operations"))]
 const RING_ADDRESSES: usize = 6;
 
 /// The only spend input that moves a row's address cost.
+#[cfg(any(test, feature = "operations"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowAuthorization {
+pub(crate) enum RowAuthorization {
     /// Every row signs in the owner run.
     Run,
     /// One row signs inside SPP's anonymous proof and spends ring notes only.
@@ -48,9 +44,10 @@ pub enum RowAuthorization {
     Hidden,
 }
 
+#[cfg(any(test, feature = "operations"))]
 impl RowAuthorization {
     /// Rows outside the owner run, each takes its nullifier PDA alone.
-    pub const fn unsigned_rows(self) -> usize {
+    pub(crate) const fn unsigned_rows(self) -> usize {
         match self {
             Self::Run => 0,
             Self::InProof | Self::Hidden => 1,
@@ -59,18 +56,20 @@ impl RowAuthorization {
 }
 
 /// What takes a v1 transaction's addresses beside its owner signers.
+#[cfg(any(test, feature = "operations"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TransferAddresses {
+pub(crate) struct TransferAddresses {
     /// The shape's nullifier PDAs.
     pub n_inputs: usize,
     pub co_signers: usize,
     pub legs: usize,
 }
 
+#[cfg(any(test, feature = "operations"))]
 impl TransferAddresses {
     /// The owner signers that fit, a co-signer takes its record too.
     #[must_use]
-    pub const fn owner_signers(self) -> usize {
+    pub(crate) const fn owner_signers(self) -> usize {
         MAX_TRANSACTION_ADDRESSES
             .saturating_sub(SPP_ADDRESSES + RING_ADDRESSES)
             .saturating_sub(self.n_inputs)
@@ -80,7 +79,7 @@ impl TransferAddresses {
 
     /// The rows that fit, one bound for the catalog's pools and the SDK's refusal.
     #[must_use]
-    pub const fn owner_rows(self, authorization: RowAuthorization) -> usize {
+    pub(crate) const fn owner_rows(self, authorization: RowAuthorization) -> usize {
         self.owner_signers() + authorization.unsigned_rows()
     }
 }
@@ -132,7 +131,7 @@ impl KeyWidths for RingCircuit {
     }
 
     fn record_pools(self) -> Option<RecordPools> {
-        TransferShape::of(self).map(|shape| shape.pools)
+        TransferShape::from_circuit(self).map(|shape| shape.pools)
     }
 }
 
@@ -222,17 +221,16 @@ mod tests {
     }
 
     const TWO: RingCircuit = TRANSFER_SHAPES[0].circuit();
-    const FOUR: RingCircuit = TRANSFER_SHAPES[1].circuit();
-    const EIGHT: RingCircuit = TRANSFER_SHAPES[2].circuit();
+    const TWO_INPUTS: RingCircuit = TRANSFER_SHAPES[1].circuit();
+    const FOUR: RingCircuit = TRANSFER_SHAPES[2].circuit();
+    const EIGHT: RingCircuit = TRANSFER_SHAPES[3].circuit();
     const WIDE: RingCircuit = TRANSFER_SHAPES[4].circuit();
-    const WIDE_INPUTS: RingCircuit = TRANSFER_SHAPES[5].circuit();
-    const ENTRY_FOUR: RingCircuit = TRANSFER_SHAPES[6].circuit();
-    const ENTRY_EIGHT_TWO: RingCircuit = TRANSFER_SHAPES[7].circuit();
-    const ENTRY_EIGHT_FIVE: RingCircuit = TRANSFER_SHAPES[8].circuit();
-    const WIDE_ENTRY: RingCircuit = TRANSFER_SHAPES[9].circuit();
+    const ENTRY_FOUR: RingCircuit = TRANSFER_SHAPES[5].circuit();
+    const ENTRY_EIGHT: RingCircuit = TRANSFER_SHAPES[6].circuit();
+    const WIDE_ENTRY: RingCircuit = TRANSFER_SHAPES[7].circuit();
 
     #[test]
-    fn a_narrow_spend_past_24_inputs_fits_the_wide_flag() {
+    fn a_narrow_spend_past_24_inputs_fits_the_32_input_key() {
         let fitted = |inputs| {
             TransferSpend {
                 inputs,
@@ -242,8 +240,10 @@ mod tests {
         };
         assert!(!fitted(24).wide);
         assert_eq!(RingCircuit::transfer(fitted(24)), Some(TWO));
-        assert!(fitted(25).wide);
-        assert_eq!(RingCircuit::transfer(fitted(25)), Some(WIDE_INPUTS));
+        assert!(!fitted(25).wide);
+        assert_eq!(RingCircuit::transfer(fitted(25)), Some(TWO_INPUTS));
+        assert_eq!(RingCircuit::transfer(fitted(32)), Some(TWO_INPUTS));
+        assert_eq!(RingCircuit::transfer(fitted(33)), None);
     }
 
     #[test]
@@ -260,10 +260,10 @@ mod tests {
             )
         };
         assert_eq!(entered(8, 2, 4, 8), Some(ENTRY_FOUR));
-        assert_eq!(entered(2, 8, 4, 2), Some(ENTRY_EIGHT_TWO));
+        assert_eq!(entered(4, 8, 4, 4), Some(ENTRY_EIGHT));
+        assert_eq!(entered(5, 8, 4, 4), Some(WIDE_ENTRY));
         assert_eq!(entered(1, 2, 5, 1), Some(WIDE_ENTRY));
         assert_eq!(entered(8, 2, 32, 8), Some(WIDE_ENTRY));
-        // Four and eight output entries past four legs fit one inline transaction.
         assert_eq!(entered(2, 4, 32, 2), Some(WIDE_ENTRY));
         assert_eq!(entered(1, 8, 27, 1), Some(WIDE_ENTRY));
         assert_eq!(entered(3, 8, 21, 3), Some(WIDE_ENTRY));
@@ -285,6 +285,7 @@ mod tests {
             .wide
         };
         assert!(!fitted(2, 24, 4, 4));
+        assert!(!fitted(2, 32, 4, 9));
         assert!(fitted(2, 1, 5, 1));
         assert!(fitted(2, 5, 0, 5));
         assert!(fitted(8, 17, 0, 1));
@@ -337,15 +338,14 @@ mod tests {
             let pools = circuit.record_pools().unwrap();
             (pools.own, pools.curator, pools.tracking)
         };
-        assert_eq!(pools(TWO), (39, 39, 6));
-        assert_eq!(pools(FOUR), (43, 43, 8));
-        assert_eq!(pools(EIGHT), (43, 43, 12));
-        assert_eq!(pools(WIDE), (142, 142, 42));
-        assert_eq!(pools(WIDE_INPUTS), (62, 62, 12));
-        assert_eq!(pools(ENTRY_FOUR), (63, 63, 16));
-        assert_eq!(pools(ENTRY_EIGHT_TWO), (55, 55, 14));
-        assert_eq!(pools(ENTRY_EIGHT_FIVE), (64, 64, 16));
-        assert_eq!(pools(WIDE_ENTRY), (121, 121, 41));
+        assert_eq!(pools(TWO), (39, 39, 10));
+        assert_eq!(pools(TWO_INPUTS), (61, 61, 15));
+        assert_eq!(pools(FOUR), (43, 43, 12));
+        assert_eq!(pools(EIGHT), (45, 45, 16));
+        assert_eq!(pools(WIDE), (99, 99, 42));
+        assert_eq!(pools(ENTRY_FOUR), (47, 47, 16));
+        assert_eq!(pools(ENTRY_EIGHT), (47, 47, 16));
+        assert_eq!(pools(WIDE_ENTRY), (94, 94, 41));
     }
 
     #[test]
@@ -360,7 +360,7 @@ mod tests {
             )
         };
         let tracked = RecordPools {
-            tracking: 7,
+            tracking: 11,
             ..RecordPools::default()
         };
         assert_eq!(fitted(2, tracked), Some(WIDE));
@@ -380,8 +380,8 @@ mod tests {
     }
 
     #[test]
-    fn forty_distinct_input_assets_fit_the_largest_input_key() {
-        let inputs = 40;
+    fn thirty_two_distinct_input_assets_fit_the_largest_input_key() {
+        let inputs = 32;
         let owner_subjects = 3;
         let candidate = TransferSpend {
             inputs,
@@ -392,8 +392,8 @@ mod tests {
             },
             ..spend(RingRail::Confidential, 2, false, false)
         };
-        assert_eq!(RingCircuit::transfer(candidate.fitted()), Some(WIDE_INPUTS));
-        let limit = WIDE_INPUTS.record_pools().unwrap().own;
+        assert_eq!(RingCircuit::transfer(candidate.fitted()), Some(TWO_INPUTS));
+        let limit = TWO_INPUTS.record_pools().unwrap().own;
         assert_eq!(
             RingCircuit::transfer(TransferSpend {
                 pools: RecordPools {
@@ -404,21 +404,5 @@ mod tests {
             }),
             None
         );
-    }
-
-    #[test]
-    fn ordinary_seals_keep_key_positions_across_input_and_output_capacities() {
-        for (smaller, larger) in [
-            (TRANSFER_SHAPES[0], TRANSFER_SHAPES[5]),
-            (TRANSFER_SHAPES[0], TRANSFER_SHAPES[4]),
-            (TRANSFER_SHAPES[2], TRANSFER_SHAPES[4]),
-        ] {
-            assert!(smaller.seals_like(larger));
-        }
-    }
-
-    #[test]
-    fn entry_seals_bind_input_capacity() {
-        assert!(!TRANSFER_SHAPES[7].seals_like(TRANSFER_SHAPES[8]));
     }
 }

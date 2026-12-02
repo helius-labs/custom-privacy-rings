@@ -1,19 +1,19 @@
 //! The account windows, policy sources and exit destinations a client derives beside a transfer frame.
 
 use custom_ring_interface::{
-    anonymous_exit::TokenAccountControl, cosign::CoSignRequirement, source_map_of, tag,
-    transfer_layout::TransferPrefix, CustomRingError, PolicyWithdrawal, RingPolicy,
-    RingTransactData, RootRead, TransferApproval, TransferLayout, RING_TRANSACT_RING_CONFIG_INDEX,
+    cosign::CoSignRequirement, source_map_of, tag, CustomRingError, PolicyWithdrawal, RingPolicy,
+    RingTransactData, RootRead, TokenAccountControl, TokenAccountState, TransferApproval,
+    TransferLayout, TransferPrefix, RING_TRANSACT_RING_CONFIG_INDEX,
 };
+use solana_account::Account;
 use solana_address::Address;
+use solana_sdk_ids::system_program;
 use spr_hasher::{
     primitives::{hash_bytes, solana_owner_identity},
     HasherError,
 };
-use spr_interface::SOL_ASSET_FIELD;
+use spr_interface::{SOL_ASSET_FIELD, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID};
 use zolana_ring_policy::{ListId, RuleTable, SourceMap};
-
-pub const SYSTEM_PROGRAM_ID: Address = Address::new_from_array([0u8; 32]);
 
 /// A prefix its builder or a located SPP window fixes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,6 +109,41 @@ pub enum AnonymousExitRefusal {
     AccountHasData(Address),
 }
 
+pub struct WithdrawalTokenAccount {
+    pub control: TokenAccountControl,
+    pub token_program: Address,
+}
+
+impl WithdrawalTokenAccount {
+    /// An empty system account can still receive an idempotent ATA create.
+    pub fn read(
+        account: Option<&Account>,
+        mint: &Address,
+    ) -> Result<Option<Self>, CustomRingError> {
+        let Some(account) = account else {
+            return Ok(None);
+        };
+        if account.owner == system_program::ID && account.data.is_empty() {
+            return Ok(None);
+        }
+        if !is_token_program(&account.owner) {
+            return Err(CustomRingError::AnonymousExitTokenAccountInvalid);
+        }
+        let state = TokenAccountState::unpack(&account.data)?;
+        if state.mint != mint.to_bytes() {
+            return Err(CustomRingError::AnonymousExitTokenAccountInvalid);
+        }
+        Ok(Some(Self {
+            control: state.control,
+            token_program: account.owner,
+        }))
+    }
+}
+
+pub(crate) fn is_token_program(program: &Address) -> bool {
+    [SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID].contains(program.as_array())
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum AnonymousExitDestination<'a> {
     Sol {
@@ -132,7 +167,7 @@ impl<'a> AnonymousExitDestination<'a> {
                 owner,
                 data_len,
             } => {
-                if *owner == SYSTEM_PROGRAM_ID && data_len == 0 {
+                if *owner == system_program::ID && data_len == 0 {
                     Ok(recipient.as_array())
                 } else {
                     Err(AnonymousExitRefusal::AccountHasData(*recipient))
@@ -171,7 +206,7 @@ impl WithdrawalLeg for PolicyWithdrawal {
     }
 }
 
-pub const TRANSFER_APPROVAL_DATA_LEN: usize = 1 + TransferApproval::BODY_LEN;
+const TRANSFER_APPROVAL_DATA_LEN: usize = 1 + TransferApproval::BODY_LEN;
 
 pub trait ApprovalEncode {
     /// The instruction data from the tag.
@@ -214,7 +249,7 @@ impl PolicySources for RingPolicy {
     }
 
     fn source_map(&self) -> Result<SourceMap, CustomRingError> {
-        source_map_of(&self.sources, self.ring_list_tag)
+        source_map_of(&self.sources)
     }
 
     fn rule_table(&self) -> Result<RuleTable, CustomRingError> {

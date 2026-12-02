@@ -427,7 +427,7 @@ describe("wallet relay", () => {
     const fixture = await ringFixture({ mode: "confidential", records: [] });
     const network = walletNetwork(fixture);
     const recipient = ShieldedKeypair.generate().shieldedAddress();
-    const approvals: ApprovalRequest[] = [];
+    const approvals: RingApprovalRequest[] = [];
     const depositorSigner = await generateKeyPairSigner();
     await expect(
       PreparedRingDeposit.prepareRelay({
@@ -452,7 +452,7 @@ describe("wallet relay", () => {
       quote: { feePayer: fixture.authority, validUntilSlot: 100n },
       approve: (request) => {
         approvals.push(request);
-        return approveUnattended(request);
+        return approveRingUnattended(request);
       },
     });
 

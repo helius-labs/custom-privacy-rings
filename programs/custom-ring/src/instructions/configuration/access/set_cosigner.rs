@@ -21,7 +21,7 @@ use crate::{
 };
 
 #[inline(never)]
-pub fn process_set_cosigner_ix(
+pub(crate) fn process_set_cosigner_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],
@@ -70,7 +70,7 @@ pub fn process_set_cosigner_ix(
 }
 
 #[inline(never)]
-pub fn process_clear_cosigner_ix(
+pub(crate) fn process_clear_cosigner_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

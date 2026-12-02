@@ -9,11 +9,10 @@
 use custom_ring_interface::{
     domain,
     key_catalog::RingCircuit,
-    owner_signature::Ed25519Signatures,
     storage::{RegistryId, Revision, StorageRegistry},
     storage_instruction::{
-        tag, ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, AssetWrite, EnrollmentWrite,
-        InitializeIxData, RecordWriteClassification, StorageUpdateIxData,
+        tag, ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, AssetWrite, InitializeIxData,
+        RecordWriteClassification, StorageUpdateIxData,
     },
     tag as ring_tag,
     tracking::TrackingEntry,
@@ -22,11 +21,12 @@ use custom_ring_interface::{
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_message::{Hash as Blockhash, VersionedMessage};
-use solana_sdk_ids::{ed25519_program, sysvar};
+use solana_sdk_ids::system_program;
 use spr_client::{compile_message, AsyncRpc, ComputeBudgetConfig};
 use spr_hasher::primitives::solana_owner_identity;
 use spr_indexer_api::Hash;
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zolana_ring_indexer::tracking::{
     GetTrackingApplyProofInputsRequest, GetTrackingApplyProofInputsResponse, RingTrackingEntryView,
 };
@@ -46,10 +46,8 @@ use crate::{
         PrivateOwnerRequest, RecordWriteProofInputRequest,
     },
     resolver::tracking_record,
-    rpc::SubmitEnrollmentRequest,
     submission::BoundRoot,
-    AsyncRingIndexer, CustomRing, EnrollmentRequestEncode, OwnerEnrollment, OwnerSignature,
-    RingError, SignatureInstruction, StorageRegistryAddress, StorageUpdateCodec, SYSTEM_PROGRAM_ID,
+    AsyncRingIndexer, CustomRing, RingError, StorageRegistryAddress, StorageUpdateCodec,
 };
 
 #[cfg(test)]
@@ -102,12 +100,20 @@ pub struct StorageApplyProof<'a> {
 }
 
 /// The owner and list salt behind the salted key at `write_index`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SaltedOwnerWrite {
     pub write_index: u8,
     pub owner: Address,
     pub list_salt: [u8; 32],
 }
+
+impl Drop for SaltedOwnerWrite {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SaltedOwnerWrite {}
 
 /// Proves a batch with salted owner writes, one per private write without a mint preimage.
 #[must_use]
@@ -171,7 +177,7 @@ impl InitializeStorage {
                 AccountMeta::new(self.payer, true),
                 AccountMeta::new_readonly(self.creator, true),
                 AccountMeta::new(self.registry(), false),
-                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+                AccountMeta::new_readonly(system_program::ID, false),
             ],
             [&[tag::INITIALIZE], bytemuck::bytes_of(&data)].concat(),
         )
@@ -234,7 +240,7 @@ impl StorageApplyProof<'_> {
             asset_writes: self.asset_writes,
             tracking: RecordTracking::Public,
         })?;
-        let key = ApplyKey::of(&statement)?;
+        let key = ApplyKey::from_statement(&statement)?;
         let body = key.body(self.inputs, &statement, Vec::new())?;
         prove_apply(client, key.circuit, &statement, &body).await
     }
@@ -245,7 +251,7 @@ impl PrivateStorageWrite<'_> {
         self,
         client: &RingClient<R, I>,
     ) -> Result<ProvenPrivateWrite, RingError> {
-        let plan = self.plan(client.zolana()).await?;
+        let plan = self.plan(client.spr()).await?;
         Ok(ProvenPrivateWrite {
             apply: prove_apply(client, plan.circuit, &plan.statement, &plan.body).await?,
             tracking_revision: plan.tracking_revision,
@@ -296,8 +302,7 @@ impl PrivateStorageWrite<'_> {
             }
             .read(rpc)
             .await?;
-            requests[usize::from(owner.write.write_index)] =
-                Some(owner.request(opening, &policy.ring_list_tag)?);
+            requests[usize::from(owner.write.write_index)] = Some(owner.request(opening)?);
         }
         let statement = self.inputs.statement(RecordStatementContext {
             registry: self.registry,
@@ -306,7 +311,7 @@ impl PrivateStorageWrite<'_> {
                 tracking_root: tracking.root,
             },
         })?;
-        let key = ApplyKey::of(&statement)?;
+        let key = ApplyKey::from_statement(&statement)?;
         let body = key.body(self.inputs, &statement, requests)?;
         Ok(PrivateWritePlan {
             circuit: key.circuit,
@@ -321,8 +326,6 @@ impl PrivateStorageWrite<'_> {
 struct BoundOwner {
     write: SaltedOwnerWrite,
     member: [u8; 32],
-    /// The written key sits under the ring salt.
-    ring: bool,
 }
 
 impl BoundOwner {
@@ -335,57 +338,38 @@ impl BoundOwner {
         }
     }
 
-    /// The written key names its family, the owner's salt or the ring's.
     fn keyed(write: &SaltedOwnerWrite, written: Option<[u8; 32]>) -> Result<Self, RingError> {
         let member = solana_owner_identity(write.owner.as_array())?;
         let owner = Member::from_bytes(member)?;
-        let keyed = |key: Member| written == Some(*key.as_bytes());
-        let ring = if Member::salted(&owner, &write.list_salt).is_ok_and(keyed) {
-            false
-        } else if keyed(Member::ring_salted(&owner, &write.list_salt)?) {
-            true
-        } else {
+        if !Member::salted(&owner, &write.list_salt)
+            .is_ok_and(|key| written == Some(*key.as_bytes()))
+        {
             return Err(RingError::ListKeyMismatch {
                 write_index: write.write_index,
             });
-        };
+        }
         Ok(Self {
-            write: *write,
+            write: write.clone(),
             member,
-            ring,
         })
     }
 
-    /// The circuit checks no ring tag, a salt off the committed one writes a record no proof reads.
-    fn request(
-        &self,
-        opening: TrackingOpening,
-        ring_list_tag: &[u8; 32],
-    ) -> Result<PrivateOwnerRequest, RingError> {
+    fn request(&self, opening: TrackingOpening) -> Result<PrivateOwnerRequest, RingError> {
         let write_index = self.write.write_index;
         let tag = domain::list_tag(&self.write.list_salt)?;
-        let (record, path, absent) = match (self.ring, opening) {
-            (true, _) if tag != *ring_list_tag => {
-                return Err(RingError::RingSaltUncommitted { write_index })
-            }
-            (true, TrackingOpening::Absent { low, path }) => (low, path, Some(self.member)),
-            (true, TrackingOpening::Present { record, path }) => (record, path, None),
-            (false, TrackingOpening::Present { record, path })
-                if record.nullifier_pk != ZERO_NULLIFIER_PUBKEY =>
-            {
-                if tag != record.list_tag {
-                    return Err(RingError::ListSaltMismatch {
-                        member: self.member,
-                    });
-                }
-                (record, path, None)
-            }
-            (false, _) => return Err(RingError::WriteOwnerNotEnrolled { write_index }),
+        let TrackingOpening::Present { record, path } = opening else {
+            return Err(RingError::WriteOwnerNotEnrolled { write_index });
         };
+        if record.nullifier_pk == ZERO_NULLIFIER_PUBKEY {
+            return Err(RingError::WriteOwnerNotEnrolled { write_index });
+        }
+        if tag != record.list_tag {
+            return Err(RingError::ListSaltMismatch {
+                member: self.member,
+            });
+        }
         Ok(PrivateOwnerRequest {
-            list_salt: self.write.list_salt,
-            ring: self.ring,
-            absent,
+            list_salt: Zeroizing::new(self.write.list_salt),
             record: (&record).into(),
             index: path.index,
             path: path.siblings.as_flattened().to_vec(),
@@ -401,7 +385,7 @@ struct ApplyKey {
 
 impl ApplyKey {
     /// The statement's mode picks the family, as Storage does from the classified writes.
-    fn of(statement: &ApplyRecordsStatement) -> Result<Self, RingError> {
+    fn from_statement(statement: &ApplyRecordsStatement) -> Result<Self, RingError> {
         match statement.circuit() {
             circuit @ RingCircuit::ApplyRecords { writes, .. } => Ok(Self {
                 circuit,
@@ -465,22 +449,24 @@ async fn prove_apply<R: AsyncRpc, I: RingIndexerBackend>(
     })
 }
 
-/// The writer's batch, signed by the ring's `EnrollmentWriter` role and preceded by every owner signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingEnrollmentIntent {
+    pub intent: Address,
+    pub payer: Address,
+    pub entry: TrackingEntry,
+}
+
 #[must_use]
 pub struct EnrollBatch<'a> {
     pub ring: CustomRing,
     pub writer: Address,
     pub tracking_registry: Address,
-    /// Owner writes in the order the batch applies them.
-    pub writes: &'a [SubmitEnrollmentRequest],
+    pub intents: &'a [PendingEnrollmentIntent],
 }
 
-/// The batch proven from the root the indexer's current revision holds.
 #[must_use]
 pub struct ProvenEnrollBatch {
-    /// The ed25519 precompile instruction, then the ring `EnrollBatch` it must directly precede.
-    pub instructions: [Instruction; 2],
-    /// A landed apply past it leaves the batch unsendable.
+    pub instruction: Instruction,
     pub revision: Revision,
 }
 
@@ -489,114 +475,19 @@ impl EnrollBatch<'_> {
         self,
         client: &RingClient<R, I>,
     ) -> Result<ProvenEnrollBatch, RingError> {
-        let writes = self.verified()?;
-        let ix = self.accounts().prove(&writes, client).await?;
-        Ok(ProvenEnrollBatch {
-            instructions: self.instructions(&ix, writes)?,
-            revision: ix.revision,
-        })
-    }
-
-    fn accounts(&self) -> EnrollmentAccounts {
-        EnrollmentAccounts {
-            ring: self.ring,
-            writer: self.writer,
-            tracking_registry: self.tracking_registry,
-            authorization: AccountMeta::new_readonly(sysvar::instructions::ID, false),
-        }
-    }
-
-    /// Each write verifies again, a write whose signature fails would refuse the whole batch.
-    pub(crate) fn verified(&self) -> Result<Vec<EnrollmentWrite<'_>>, RingError> {
-        Ok(self
-            .writes
-            .iter()
-            .map(|request| request.verify(&self.tracking_registry))
-            .collect::<Result<Vec<_>, _>>()?)
-    }
-
-    /// The ed25519 precompile instruction, then the ring `EnrollBatch` it must directly precede.
-    pub(crate) fn instructions(
-        &self,
-        ix: &ApplyEnrollmentsIxData,
-        writes: Vec<EnrollmentWrite<'_>>,
-    ) -> Result<[Instruction; 2], RingError> {
-        let writes_len = writes.len() as u64;
-        let signed = writes
-            .iter()
-            .map(|write| write.signed(&self.tracking_registry))
-            .collect::<Result<Vec<_>, _>>()?;
-        let raw: Vec<[u8; 64]> = self
-            .writes
-            .iter()
-            .map(|request| request.signature.0.into())
-            .collect();
-        let signatures: Vec<_> = writes
-            .iter()
-            .zip(&raw)
-            .zip(&signed)
-            .map(|((write, signature), signed)| OwnerSignature {
-                owner: write.owner,
-                signature,
-                message: &signed.message,
-            })
-            .collect();
-        // Storage reads the signatures from the instruction just before the top level one.
-        let precompile = Instruction {
-            program_id: ed25519_program::ID,
-            accounts: Vec::new(),
-            data: Ed25519Signatures::encode(&signatures)
-                .ok_or(RingError::EnrollmentBatchSize { writes: writes_len })?,
+        let count = self.intents.len() as u64;
+        let Some(circuit @ RingCircuit::ApplyEnrollments { writes: batch }) =
+            RingCircuit::apply_enrollments(count)
+        else {
+            return Err(RingError::EnrollmentBatchSize { writes: count });
         };
-        Ok([
-            precompile,
-            self.accounts()
-                .instruction(ApplyEnrollmentsRequest { ix, writes }),
-        ])
-    }
-}
-
-impl OwnerEnrollment {
-    /// The writer and the owner PDA must sign the ring invocation.
-    pub async fn prove_cpi<R: AsyncRpc, I: RingIndexerBackend>(
-        &self,
-        writer: Address,
-        client: &RingClient<R, I>,
-    ) -> Result<Instruction, RingError> {
-        let write = self.write();
-        write.check_pda_owner(&self.ring.ring_auth_pda())?;
-        let accounts = EnrollmentAccounts {
-            ring: self.ring,
-            writer,
-            tracking_registry: self.tracking_registry,
-            authorization: AccountMeta::new_readonly(self.owner, true),
-        };
-        let writes = vec![write];
-        let ix = accounts.prove(&writes, client).await?;
-        Ok(accounts.instruction(ApplyEnrollmentsRequest { ix: &ix, writes }))
-    }
-}
-
-pub(super) struct EnrollmentAccounts {
-    pub(super) ring: CustomRing,
-    pub(super) writer: Address,
-    pub(super) tracking_registry: Address,
-    pub(super) authorization: AccountMeta,
-}
-
-impl EnrollmentAccounts {
-    async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
-        &self,
-        writes: &[EnrollmentWrite<'_>],
-        client: &RingClient<R, I>,
-    ) -> Result<ApplyEnrollmentsIxData, RingError> {
-        // The apply proof covers the entries in write order from the current root.
-        let entries = writes
+        let entries = self
+            .intents
             .iter()
-            .map(|write| Ok(entry_view(&write.entry()?)))
-            .collect::<Result<Vec<_>, RingError>>()?;
+            .map(|pending| entry_view(&pending.entry))
+            .collect();
         let response = client
-            .zolana()
+            .spr()
             .get_tracking_apply_proof_inputs(GetTrackingApplyProofInputsRequest {
                 registry: self.tracking_registry.into(),
                 entries,
@@ -605,13 +496,6 @@ impl EnrollmentAccounts {
         let inputs = tracking_apply_inputs(&response)?;
         let revision = Revision::from(response.revision);
         let statement = inputs.statement();
-        let Some(circuit @ RingCircuit::ApplyEnrollments { writes: batch }) =
-            RingCircuit::apply_enrollments(statement.count)
-        else {
-            return Err(RingError::EnrollmentBatchSize {
-                writes: statement.count,
-            });
-        };
         let public_input_hash = statement.hash()?;
         let mut proof_writes: Vec<_> = inputs
             .writes
@@ -635,32 +519,37 @@ impl EnrollmentAccounts {
         let proof = RingRequest::new(circuit, &body)?
             .prove(client, public_input_hash)
             .await?;
-        Ok(ApplyEnrollmentsIxData {
+        let ix = ApplyEnrollmentsIxData {
             revision,
             proof: to_instruction_proof(proof)?,
             new_root: statement.new_root,
             new_next_index: statement.new_next_index.to_le_bytes(),
             count: body.count,
+        };
+        Ok(ProvenEnrollBatch {
+            instruction: self.instruction(&ix),
+            revision,
         })
     }
 
-    fn instruction(self, request: ApplyEnrollmentsRequest<'_>) -> Instruction {
-        self.ring.ix(
-            self.metas(),
-            [&[ring_tag::ENROLL_BATCH][..], &request.encode()].concat(),
-        )
-    }
-
-    pub(super) fn metas(self) -> Vec<AccountMeta> {
-        let ring = self.ring;
-        vec![
+    pub(crate) fn instruction(&self, ix: &ApplyEnrollmentsIxData) -> Instruction {
+        let mut accounts = Vec::with_capacity(5 + 2 * self.intents.len());
+        accounts.extend([
             AccountMeta::new_readonly(self.writer, true),
-            AccountMeta::new_readonly(ring.policy_pda(), false),
-            AccountMeta::new_readonly(ring.ring_auth_pda(), false),
+            AccountMeta::new_readonly(self.ring.policy_pda(), false),
+            AccountMeta::new_readonly(self.ring.ring_auth_pda(), false),
             AccountMeta::new(self.tracking_registry, false),
-            self.authorization,
             AccountMeta::new_readonly(STORAGE_PROGRAM_ID, false),
-        ]
+        ]);
+        for pending in self.intents {
+            accounts.push(AccountMeta::new(pending.intent, false));
+            accounts.push(AccountMeta::new(pending.payer, false));
+        }
+        let request = ApplyEnrollmentsRequest { ix };
+        self.ring.ix(
+            accounts,
+            [&[ring_tag::ENROLL_BATCH][..], request.encode()].concat(),
+        )
     }
 }
 

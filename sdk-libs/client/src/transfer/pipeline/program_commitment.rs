@@ -40,9 +40,9 @@ pub(super) struct CommittedHashes {
 }
 
 impl CommittedHashes {
-    pub(super) fn of(sealed: &SppProofInputs) -> Result<Self, RingError> {
-        let private_tx_hash = sealed.padding_independent_private_tx_hash()?;
-        let transfers: Vec<_> = sealed
+    pub(super) fn from_proof_inputs(encrypted: &SppProofInputs) -> Result<Self, RingError> {
+        let private_tx_hash = encrypted.padding_independent_private_tx_hash()?;
+        let transfers: Vec<_> = encrypted
             .external_data
             .interface_transfers
             .iter()
@@ -100,15 +100,15 @@ impl ProgramPlan {
         })
     }
 
-    pub(super) fn of(sealed: &SppProofInputs) -> Result<Self, RingError> {
-        let hashes = CommittedHashes::of(sealed)?;
+    pub(super) fn from_proof_inputs(encrypted: &SppProofInputs) -> Result<Self, RingError> {
+        let hashes = CommittedHashes::from_proof_inputs(encrypted)?;
         Ok(Self {
-            salt: sealed.external_data.salt,
-            blinding_seed: sealed.blinding_seed,
-            shape: Shape::new(sealed.input_utxos.len(), sealed.output_utxos.len()),
-            first_nullifier: sealed.first_nullifier()?,
-            output_tree_id: sealed.output_tree_id,
-            outputs: sealed.output_utxos.clone(),
+            salt: encrypted.external_data.salt,
+            blinding_seed: encrypted.blinding_seed,
+            shape: Shape::new(encrypted.input_utxos.len(), encrypted.output_utxos.len()),
+            first_nullifier: encrypted.first_nullifier()?,
+            output_tree_id: encrypted.output_tree_id,
+            outputs: encrypted.output_utxos.clone(),
             private_tx_hash: hashes.private_tx_hash,
             transaction_hash: hashes.transaction_hash,
         })

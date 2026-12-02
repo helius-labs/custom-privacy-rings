@@ -4,20 +4,17 @@
 
 use spr_event::{OutputDataEncoding, CONFIDENTIAL_ENCRYPTED_SCHEME_TAG};
 
-use crate::{audit_stream::RING_RECORD_LEN, CustomRingError};
+use crate::{audit_stream::RING_RECORD_LEN, CustomRingError, TAGGED_X25519_KEY_LEN};
 
 /// `u16le(body_len) || record || payload || reply`, one form on every rail, the reply absent without reply metadata.
 pub const RING_BODY_SCHEME_TAG: u8 = 10;
-
-/// `0x04 || u`, the recipient key a scheme 3 body leads with.
-pub const RECIPIENT_KEY_LEN: usize = 33;
 
 /// Asset id, amount and blinding open every confidential plaintext.
 const CONFIDENTIAL_PLAINTEXT_HEAD_LEN: usize = 8 + 8 + 32;
 
 /// Scheme 3 body of an output with no data and no ring id, each one zero byte.
 pub const CONFIDENTIAL_DATA_FREE_BODY_LEN: usize =
-    RECIPIENT_KEY_LEN + CONFIDENTIAL_PLAINTEXT_HEAD_LEN + 2;
+    TAGGED_X25519_KEY_LEN + CONFIDENTIAL_PLAINTEXT_HEAD_LEN + 2;
 
 /// The encoding tag and the u32 body length before the scheme byte.
 const BODY_OFFSET: usize = 1 + 4;

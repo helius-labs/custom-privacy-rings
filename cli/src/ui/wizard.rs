@@ -20,16 +20,16 @@ use crate::{
 };
 
 /// The curator catalogue of a cluster, read through its RPC URL.
-pub type Curators<'a> = &'a mut dyn FnMut(Target, &str) -> Catalogue;
+pub(crate) type Curators<'a> = &'a mut dyn FnMut(Target, &str) -> Catalogue;
 
-pub struct Wizard<'a> {
+pub(crate) struct Wizard<'a> {
     pub ask: &'a mut dyn Ask,
     pub curators: Curators<'a>,
     pub localnet: Urls,
     pub devnet: Urls,
 }
 
-pub struct Answers {
+pub(crate) struct Answers {
     pub name: String,
     pub target: Target,
     pub localnet: Urls,
@@ -69,7 +69,7 @@ const DEVNET_USDC: Address =
 /// Localnet offers only SOL, USDC is a devnet mint.
 const ASSET_PRESETS: [(&str, Address); 2] = [("SOL", SOL_MINT), ("USDC", DEVNET_USDC)];
 
-pub fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     match chars.next() {
         Some('a'..='z') if chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-')) => Ok(()),
@@ -90,7 +90,6 @@ fn check_address(text: &str) -> Result<(), String> {
 /// Below `i64::MAX`, the largest integer a toml file holds.
 fn check_amount(text: &str) -> Result<(), String> {
     match text.parse::<i64>() {
-        _ if text.is_empty() => Ok(()),
         Ok(amount) if amount > 0 => Ok(()),
         _ => Err(format!(
             "a positive whole number of base units up to {}",
@@ -118,10 +117,10 @@ fn rows_only(spec: &PolicySpec) -> PolicySpec {
 }
 
 /// `source` is a catalogue path or URL, `None` for the bundled file. A failure only warns.
-pub fn live_catalogue(source: Option<&str>, target: Target, rpc_url: &str) -> Catalogue {
+pub(crate) fn live_catalogue(source: Option<&str>, target: Target, rpc_url: &str) -> Catalogue {
     let shown = match source {
         None => "the bundled catalogue".to_owned(),
-        Some(url) if url.starts_with("http://") || url.starts_with("https://") => redact_url(url),
+        Some(url) if url.contains("://") => redact_url(url),
         Some(path) => path.to_owned(),
     };
     ui::hint(format!("loading curator definitions from {shown}"));
@@ -159,7 +158,11 @@ pub fn live_catalogue(source: Option<&str>, target: Target, rpc_url: &str) -> Ca
 
 impl Wizard<'_> {
     /// A supplied policy skips every policy question.
-    pub fn run(mut self, name: Option<String>, preset: Option<PolicySpec>) -> Result<Answers> {
+    pub(crate) fn run(
+        mut self,
+        name: Option<String>,
+        preset: Option<PolicySpec>,
+    ) -> Result<Answers> {
         let name = match name {
             Some(name) if check_name(&name).is_err() => {
                 bail!("{name} is not kebab-case, use lowercase letters, digits and dashes")
@@ -482,14 +485,14 @@ fn simple_rule(subject: SubjectName, source: SourceSpec) -> RuleSpec {
 fn require(subject: SubjectName, list: ListId) -> Result<RuleSpec> {
     Ok(simple_rule(
         subject,
-        SourceSpec::Require(ListName::of(list)?),
+        SourceSpec::Require(ListName::from_list_id(list)?),
     ))
 }
 
 fn forbid(subject: SubjectName, list: ListId) -> Result<RuleSpec> {
     Ok(simple_rule(
         subject,
-        SourceSpec::Forbid(ListName::of(list)?),
+        SourceSpec::Forbid(ListName::from_list_id(list)?),
     ))
 }
 
@@ -600,7 +603,7 @@ pub(crate) mod tests {
         assert_eq!(policy.rules[0].subject, SubjectName::Asset);
         assert_eq!(
             policy.rules[0].source,
-            SourceSpec::Require(ListName::of(ListId::Allow).unwrap())
+            SourceSpec::Require(ListName::from_list_id(ListId::Allow).unwrap())
         );
         assert!(policy
             .compile(Target::Devnet)
@@ -718,6 +721,7 @@ pub(crate) mod tests {
             table.admit(
                 &sources,
                 &TransferSubjects {
+                    has_delegate: false,
                     sender: RecordLists::default(),
                     ring_inputs: &[],
                     outputs: &[OutputSubjects {
@@ -875,7 +879,7 @@ pub(crate) mod tests {
         assert_eq!(policy.rules[0].above, Some(7));
         assert_eq!(
             policy.rules[0].source,
-            SourceSpec::Require(ListName::of(ListId::Allow).unwrap())
+            SourceSpec::Require(ListName::from_list_id(ListId::Allow).unwrap())
         );
         policy.compile(Target::Localnet).expect("compiles");
     }
@@ -934,7 +938,7 @@ pub(crate) mod tests {
             Target::Localnet,
             vec![simple_rule(
                 SubjectName::OutputOwner,
-                SourceSpec::Forbid(ListName::of(ListId::Block).unwrap()),
+                SourceSpec::Forbid(ListName::from_list_id(ListId::Block).unwrap()),
             )],
         );
         assert_eq!(spec.rules.len(), 1);
@@ -944,11 +948,11 @@ pub(crate) mod tests {
             vec![
                 simple_rule(
                     SubjectName::Sender,
-                    SourceSpec::Forbid(ListName::of(ListId::Frozen).unwrap()),
+                    SourceSpec::Forbid(ListName::from_list_id(ListId::Frozen).unwrap()),
                 ),
                 simple_rule(
                     SubjectName::Asset,
-                    SourceSpec::Forbid(ListName::of(ListId::Block).unwrap()),
+                    SourceSpec::Forbid(ListName::from_list_id(ListId::Block).unwrap()),
                 ),
             ],
         );
@@ -1064,8 +1068,11 @@ pub(crate) mod tests {
         assert!(check_url("http://example.com").is_err());
         assert!(check_url("127.0.0.1:8899").is_err());
         assert!(check_url("http:///path").is_err());
-        assert!(check_amount("").is_ok());
+        assert!(check_amount("").is_err());
+        assert!(check_amount(" ").is_err());
         assert!(check_amount("10").is_ok());
+        assert!(check_amount(&i64::MAX.to_string()).is_ok());
+        assert!(check_amount(&(i64::MAX as u64 + 1).to_string()).is_err());
         assert!(check_amount("0").is_err());
         assert!(check_amount("-1").is_err());
         assert!(check_amount(&u64::MAX.to_string()).is_err());

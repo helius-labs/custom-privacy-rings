@@ -10,7 +10,7 @@
 //! 1. `Allow`, `Approval` and `PrivateAllow` are grant lists, read by presence. A rule over several passes on any one, within the rule the lists join with OR.
 //! 2. `Block`, `Frozen`, `PrivateBlock` and `PrivateFrozen` are deny lists, read by absence, one per rule. Rules join with AND, so a public and a private block are two rules.
 //! 3. No rule reads `Reader` or the member written `RingViewing`, so an owner admits itself to nothing and a reader grant moves no funds.
-//! 4. `PrivateAllow`, `PrivateBlock` and `PrivateFrozen` are always salted. An owner reads them at its salted key once its tracking row is present, and an asset reads its public record. An owner with no row reads them at the key of the ring salt the table commits. Under a zero tag it reads no salted list, so a deny rule on one passes and an allow rule on one fails.
+//! 4. `PrivateAllow`, `PrivateBlock` and `PrivateFrozen` are always salted. An owner reads them at its salted key once its tracking row is present, and an asset reads its public record. An owner with no row reads no salted list, so a deny rule on one passes and an allow rule on one fails.
 //!
 //! Invariants of a stored table.
 //! 1. Every row is one `Rule::encoded` emits and no two rows share a signature, the circuit's equation alone admits more.
@@ -21,9 +21,8 @@
 use bytemuck::{Pod, Zeroable};
 use spr_hasher::{primitives::right_align, Hasher, HasherError, Poseidon};
 use thiserror::Error;
-use wincode::{SchemaRead, SchemaWrite};
 
-use crate::{field_u8, ListId, ListSet, Member};
+use crate::{field_u8, ListId, ListSet};
 
 /// Rule slots compiled into the circuit, a new value rotates the proving key.
 pub const MAX_RULES: usize = 16;
@@ -32,7 +31,7 @@ pub const MAX_SOURCES: usize = 9;
 /// `"CRTB"`, the first field of the table hash.
 pub const POLICY_TABLE_DOMAIN: u32 = 0x4352_5442;
 pub const POLICY_TABLE_FIELDS: usize =
-    (4 + 2 * MAX_SOURCES + MAX_RULES).div_ceil(POLICY_TABLE_RATE) * POLICY_TABLE_RATE;
+    (3 + 2 * MAX_SOURCES + MAX_RULES).div_ceil(POLICY_TABLE_RATE) * POLICY_TABLE_RATE;
 /// Fields absorbed per Poseidon call beside the accumulator, the 12-input syscall maximum.
 pub(crate) const POLICY_TABLE_RATE: usize = 11;
 
@@ -51,8 +50,6 @@ pub struct PolicySource {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceMap {
     slots: [PolicySource; MAX_SOURCES],
-    /// `Poseidon(CRPT, ring_salt)`, zero commits no ring salt.
-    ring_list_tag: [u8; 32],
 }
 
 impl SourceMap {
@@ -81,23 +78,9 @@ impl SourceMap {
                 return Err(SourceMapError::NotPositional);
             }
         }
-        let map = Self {
-            slots,
-            ring_list_tag: [0; 32],
-        };
+        let map = Self { slots };
         map.check_curators()?;
         Ok(map)
-    }
-
-    #[must_use]
-    pub const fn with_ring_list_tag(mut self, ring_list_tag: [u8; 32]) -> Self {
-        self.ring_list_tag = ring_list_tag;
-        self
-    }
-
-    /// An owner with no tracking row reads the salted lists under the salt of a nonzero tag.
-    pub const fn ring_list_tag(&self) -> &[u8; 32] {
-        &self.ring_list_tag
     }
 
     /// Every curator slot names the one registry the circuit opens beside the ring's own.
@@ -388,51 +371,6 @@ impl Rule {
     }
 }
 
-/// Bounds one transfer's outflow of `asset`, zero leaves a bound off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
-pub struct OutflowLimit {
-    asset: [u8; 32],
-    /// The transfer fails above it.
-    pub cap: u64,
-    /// The transfer needs the co-signer above it.
-    pub cosign_above: u64,
-}
-
-impl OutflowLimit {
-    pub const EMPTY: Self = Self {
-        asset: [0u8; 32],
-        cap: 0,
-        cosign_above: 0,
-    };
-
-    /// Both bounds off.
-    pub const fn of(asset: &Member) -> Self {
-        Self {
-            asset: *asset.as_bytes(),
-            cap: 0,
-            cosign_above: 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_cap(self, cap: u64) -> Self {
-        Self { cap, ..self }
-    }
-
-    #[must_use]
-    pub const fn with_cosign_above(self, cosign_above: u64) -> Self {
-        Self {
-            cosign_above,
-            ..self
-        }
-    }
-
-    /// The field public slots carry for the asset.
-    pub const fn asset(&self) -> &[u8; 32] {
-        &self.asset
-    }
-}
-
 /// The circuit can enforce every instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleTable {
@@ -490,7 +428,7 @@ impl RuleTable {
     /// polarity makes a set bit on a deny list grant and a set bit on a grant list deny.
     pub fn validate(&self) -> Result<(), RuleTableError> {
         let referenced = self.referenced();
-        if referenced.intersects(ListSet::MEMBER_LISTS) {
+        if referenced.intersects(ListSet::MEMBER_WRITES) {
             return Err(RuleTableError::MemberWrittenList);
         }
         if !referenced.is_subset(ListSet::POLICY_LISTS) {
@@ -594,7 +532,7 @@ pub struct EncodedRuleTable {
 }
 
 impl EncodedRuleTable {
-    pub const SIZE: usize = core::mem::size_of::<Self>();
+    const SIZE: usize = core::mem::size_of::<Self>();
 
     /// Checks the row count alone, `decode` checks the rows.
     pub fn from_rows(rows: &[[u8; 32]]) -> Result<Self, RuleTableError> {
@@ -671,8 +609,7 @@ impl EncodedRuleTable {
                 right_align(&sources.salted().bits().to_be_bytes()),
                 field_u8(self.rule_count),
             ])
-            .chain(self.rules.iter().copied())
-            .chain([*sources.ring_list_tag()]);
+            .chain(self.rules.iter().copied());
         let mut fields = [[0u8; 32]; POLICY_TABLE_FIELDS];
         for (field, value) in fields.iter_mut().zip(values) {
             *field = value;

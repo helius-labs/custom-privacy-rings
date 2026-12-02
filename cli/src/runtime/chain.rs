@@ -16,7 +16,7 @@ pub struct Zolana<R = SolanaRpc, I = SprIndexer> {
     runtime: BlockingRuntime,
 }
 
-pub type Chain<R = SolanaRpc, I = SprIndexer> = AsyncSprClient<Blocking<R>, Blocking<I>>;
+pub(crate) type Chain<R = SolanaRpc, I = SprIndexer> = AsyncSprClient<Blocking<R>, Blocking<I>>;
 
 /// `prover` proves the SPP statements and `ring_prover` the ring statements.
 pub struct ZolanaServices<R, I> {
@@ -44,15 +44,15 @@ impl<R, I> ZolanaServices<R, I> {
 
 impl<R, I> Zolana<R, I> {
     pub fn rpc(&self) -> &R {
-        self.chain.zolana().rpc().inner()
+        self.chain.spr().rpc().inner()
     }
 
     pub fn indexer(&self) -> &I {
-        self.chain.zolana().indexer().inner()
+        self.chain.spr().indexer().inner()
     }
 
     pub fn as_async(&self) -> &Chain<R, I> {
-        self.chain.zolana()
+        self.chain.spr()
     }
 
     pub fn ring_client(&self) -> &RingClient<Blocking<R>, Blocking<I>> {
@@ -71,7 +71,7 @@ impl<R, I> Zolana<R, I> {
     }
 }
 
-pub fn transaction_error(error: &ClientError) -> Option<TransactionError> {
+pub(crate) fn transaction_error(error: &ClientError) -> Option<TransactionError> {
     match error {
         ClientError::SolanaRpcTransaction { source, .. } => source.get_transaction_error(),
         _ => None,
@@ -79,7 +79,7 @@ pub fn transaction_error(error: &ClientError) -> Option<TransactionError> {
 }
 
 /// A transient refusal is polled again, any other refusal returns at once.
-pub async fn wait_for_indexed_transaction<I: AsyncRpc + ?Sized>(
+pub(crate) async fn wait_for_indexed_transaction<I: AsyncRpc + ?Sized>(
     indexer: &I,
     signature: Signature,
     retry: IndexerPollConfig,

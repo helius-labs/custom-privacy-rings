@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use custom_ring_interface::{NewRing, RingMode, RingRoles, RING_POLICY_PDA_SEED};
+use custom_ring_interface::{NewRing, RingMode, RingPolicy, RingRoles};
 use solana_account::Account;
 use solana_address::Address;
 use spr_client::{
@@ -44,8 +44,8 @@ use zk_ring_program::{
 };
 use zolana_ring_client::{
     AnonymousPayment, ApplicationData, AsyncRingIndexer, CustomRing, CustomRingTransfer,
-    CustomRingTransferInput, NoteData, ProgramCommitment, ProgramPlan, PublicOwnerTransfer,
-    RingClient, RingError,
+    CustomRingTransferInput, ProgramCommitment, ProgramPlan, PublicOwnerTransfer, RingClient,
+    RingError, UtxoData,
 };
 use zolana_ring_keys::RingAddress;
 
@@ -65,7 +65,7 @@ impl Chain {
     fn ring(mode: RingMode) -> Self {
         let ring = CustomRing::new(RING_PROGRAM);
         let policy = NewRing {
-            bump: Address::find_program_address(&[RING_POLICY_PDA_SEED], &RING_PROGRAM).1,
+            bump: Address::find_program_address(&[RingPolicy::SEED], &RING_PROGRAM).1,
             mode,
             roles: RingRoles {
                 admin: Address::new_from_array([0xa1; 32]),
@@ -287,12 +287,11 @@ impl Case {
             to: RingAddress {
                 recipient: to,
                 ring_program_id: RING_PROGRAM,
-                list_salt: [7; 32],
             },
             asset: self.mint,
             amount,
             reply: None,
-            data: NoteData {
+            data: UtxoData {
                 ring_data_hash: None,
                 application: output.data_hash.map(|hash| ApplicationData {
                     hash,

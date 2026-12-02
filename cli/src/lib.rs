@@ -124,7 +124,7 @@ use crate::{
     config::{CoSignClass, Mint, RingConfig, RoleName, Service, Target, ThresholdSpec, RING_TOML},
     list::{MemberArgs, MemberList},
     ring_rpc::Trust,
-    transact::{EntrySpendName, Funding, OwnerRail, Recipient},
+    transact::{DefaultRingInputs, Funding, OwnerAuth, Recipient},
     ui::{line, Ask},
 };
 pub use crate::{
@@ -207,8 +207,9 @@ pub fn parse_and_run() -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let silent = matches!(&cli.command, Command::New(args) if args.silent);
     let mut ask = ui::ask_for(silent);
+    let catalog = cli.catalog;
     if let Command::New(args) = cli.command {
-        return new::run(args, ask.as_mut(), cli.catalogue.as_deref());
+        return new::run(args, ask.as_mut(), catalog.as_deref());
     }
     let mut config = RingConfig::load(&cli.config)?;
     let recorded = match &cli.command {
@@ -238,7 +239,7 @@ fn run(cli: Cli) -> Result<()> {
                 config_path: cli.config,
                 config,
                 ask,
-                catalogue: cli.catalogue,
+                catalog,
                 prover_tee_policy,
                 fee_payer_keypair: cli.fee_payer_keypair,
             }
@@ -320,6 +321,27 @@ mod tests {
     #[test]
     fn the_command_tree_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn delegate_revoke_key_cancel_and_address_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["zolana-ring", "delegate", "revoke"]).map(|cli| cli.command),
+            Ok(Command::Delegate(DelegateCommand::Revoke))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zolana-ring", "key", "cancel"]).map(|cli| cli.command),
+            Ok(Command::Key(KeyCommand::Cancel))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zolana-ring", "address", "--bootstrap", "--list-salt"])
+                .map(|cli| cli.command),
+            Ok(Command::Address(AddressArgs {
+                bootstrap: true,
+                list_salt: true,
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -419,11 +441,17 @@ mod tests {
         assert_eq!(args.token_account, Some(token));
         assert_eq!((args.amount, args.outputs), (Some(123), Some(8)));
         assert_eq!(args.funding, Funding::Deposit);
-        let held = parse(&[&first, "--funding", "held"]).expect("held");
-        assert_eq!((held.funding, held.amount), (Funding::Held, None));
+        let wallet = parse(&[&first, "--funding", "wallet"]).expect("wallet");
+        assert_eq!((wallet.funding, wallet.amount), (Funding::Wallet, None));
         assert!(parse(&[]).is_err(), "a transfer names a recipient");
         assert!(parse(&[&first, "--funding", "faucet"]).is_err());
-        assert!(parse(&[&first, "--entry-spend", "always"]).is_err());
+        assert!(parse(&[&first, "--allow-default-ring-inputs", "always"]).is_err());
+        let allowed =
+            parse(&[&first, "--allow-default-ring-inputs", "allow"]).expect("default ring inputs");
+        assert_eq!(allowed.allow_default_ring_inputs, DefaultRingInputs::Allow);
+        let parsed = Cli::try_parse_from(["zolana-ring", "--catalog", "curators.toml", "status"])
+            .expect("catalog");
+        assert_eq!(parsed.catalog.as_deref(), Some("curators.toml"));
     }
 
     #[test]
@@ -436,17 +464,17 @@ mod tests {
         .unwrap()
         .to_string();
         assert_eq!(
-            transfer_args(&[&to]).expect("default").owner_rail,
-            OwnerRail::Signer
+            transfer_args(&[&to]).expect("default").owner_auth,
+            OwnerAuth::Signer
         );
-        let in_proof = transfer_args(&[&to, "--owner-rail", "in-proof"]).expect("in proof");
-        assert_eq!(in_proof.owner_rail, OwnerRail::InProof);
-        assert!(transfer_args(&[&to, "--owner-rail", "relay"]).is_err());
+        let in_proof = transfer_args(&[&to, "--owner-auth", "in-proof"]).expect("in proof");
+        assert_eq!(in_proof.owner_auth, OwnerAuth::InProof);
+        assert!(transfer_args(&[&to, "--owner-auth", "relay"]).is_err());
         assert!(matches!(
-            Cli::try_parse_from(["zolana-ring", "transact", "--owner-rail", "in-proof"])
+            Cli::try_parse_from(["zolana-ring", "transact", "--owner-auth", "in-proof"])
                 .map(|cli| cli.command),
             Ok(Command::Transact(TransactArgs {
-                owner_rail: OwnerRail::InProof,
+                owner_auth: OwnerAuth::InProof,
                 ..
             }))
         ));
@@ -461,17 +489,16 @@ mod tests {
                 _ => unreachable!("transact"),
             }
         };
-        let asked = transact(&["--enrol-allow"]);
-
         assert_eq!(
             transact(&[])
                 .allow_listing(Target::Localnet)
                 .expect("plain"),
             AllowListing::Refuse
         );
+        let asked = transact(&["--enroll-allow"]);
         assert_eq!(
             asked.allow_listing(Target::Localnet).expect("localnet"),
-            AllowListing::Enrol
+            AllowListing::Enroll
         );
         assert!(asked.allow_listing(Target::Devnet).is_err());
     }

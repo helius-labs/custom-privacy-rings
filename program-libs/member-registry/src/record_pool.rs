@@ -41,7 +41,7 @@ impl Canopy {
         Ok(Self { levels, height })
     }
 
-    pub const fn height(self) -> usize {
+    pub(crate) const fn height(self) -> usize {
         self.height
     }
 
@@ -50,7 +50,7 @@ impl Canopy {
     }
 
     /// The sibling levels each path keeps below the canopy.
-    pub const fn path_levels(self) -> usize {
+    pub(crate) const fn path_levels(self) -> usize {
         self.height - self.levels
     }
 
@@ -172,12 +172,7 @@ impl<L: IndexedLeaf + Default + Clone> RecordPoolOf<L> {
 }
 
 impl SharedProof {
-    /// Refuses unless the canopy roots `root` and path `i` folds `leaves[i]` into it.
-    pub fn verify(&self, root: &[u8; 32], leaves: &[[u8; 32]]) -> Result<(), RecordTreeError> {
-        self.verify_at(QUAD_HEIGHT, root, leaves)
-    }
-
-    pub fn verify_at(
+    fn verify_at(
         &self,
         height: usize,
         root: &[u8; 32],

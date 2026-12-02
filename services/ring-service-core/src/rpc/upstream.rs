@@ -16,18 +16,14 @@ use solana_rpc_client::{
 use solana_signature::Signature;
 use spr_api::SprApi;
 use spr_client::{
-    rpc::ProgramAccountsFilter, AsyncRpc, AsyncSolanaRpc, AsyncSprIndexer, ClientError,
-    GetShieldedTransactionsByTagsResponse, IndexerRpcConfig, RingHistoryOptions,
+    AsyncRpc, AsyncSolanaRpc, AsyncSprIndexer, ClientError, GetShieldedTransactionsByTagsResponse,
+    IndexerRpcConfig, RingHistoryOptions,
 };
 use spr_hasher::primitives::solana_owner_identity;
 use spr_indexer_api::Hash;
-use spr_interface::{
-    pda,
-    state::{discriminator::SPL_ASSET_REGISTRY, SplAssetRegistry},
-    BPF_LOADER_UPGRADEABLE_ID, PROGRAM_ID_PUBKEY,
-};
+use spr_interface::BPF_LOADER_UPGRADEABLE_ID;
 use spr_keypair::X25519Pubkey;
-use spr_transaction::{AssetRegistry, Mint, ShieldedTransaction, SOL_MINT};
+use spr_transaction::ShieldedTransaction;
 use zolana_ring_indexer::rpc::{
     GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse,
     GetStorageMemberRecordsRequest, GetStorageMemberRecordsResponse,
@@ -35,6 +31,7 @@ use zolana_ring_indexer::rpc::{
 use zolana_ring_transaction::RingAssets;
 
 use zolana_ring_client::{
+    fetch_spl_asset_registrations_async,
     history::{HistoryCursor, HistoryPosition},
     program_data,
     rpc::{RingChainStatus, WalletEnrollment},
@@ -305,11 +302,6 @@ impl RingConfiguration {
 
     pub fn delegate(&self) -> Option<Address> {
         self.policy.delegate().copied()
-    }
-
-    /// Zero commits no ring salt.
-    pub const fn ring_list_tag(&self) -> &[u8; 32] {
-        &self.policy.ring_list_tag
     }
 }
 
@@ -596,12 +588,17 @@ impl TransactionSource for ChainSource {
     }
 
     async fn salted_list_writers(&self, ring: Address) -> Result<Vec<Address>, ClientError> {
-        let (address, _) = Address::find_program_address(&[RingPolicy::SEED], &ring);
+        let (address, bump) = Address::find_program_address(&[RingPolicy::SEED], &ring);
         let Some(account) = self.owned_account(address, ring).await? else {
             return Ok(Vec::new());
         };
-        let policy = RingPolicy::decode(&account.owner, &ring, &account.data)
-            .ok_or_else(|| ClientError::Rpc(INVALID_POLICY.to_owned()))?;
+        let policy = CanonicalAccount {
+            account: &account,
+            ring,
+            bump,
+        }
+        .decode::<RingPolicy>()
+        .ok_or_else(|| ClientError::Rpc(INVALID_POLICY.to_owned()))?;
         let mut writers = Vec::new();
         for registry in policy.salted_registries() {
             let account = self.rpc.get_account(registry).await?;
@@ -627,9 +624,7 @@ impl TransactionSource for ChainSource {
         };
         let data = program_data(&account)
             .ok_or_else(|| ClientError::Rpc("program data account is invalid".to_owned()))?;
-        Ok(data
-            .upgrade_authority
-            .filter(|key| *key != Address::default()))
+        Ok(data.upgrade_authority)
     }
 
     async fn slot(&self) -> Result<u64, ClientError> {
@@ -806,31 +801,7 @@ impl TransactionSource for ChainSource {
     }
 
     async fn ring_assets(&self) -> Result<RingAssets, ClientError> {
-        let filter =
-            ProgramAccountsFilter::new(SplAssetRegistry::SIZE).with_memcmp(0, [SPL_ASSET_REGISTRY]);
-        let accounts = self
-            .rpc
-            .get_program_accounts_filtered(PROGRAM_ID_PUBKEY, &filter)
-            .await?;
-        let mut assets = AssetRegistry::default();
-        let mut mints = Vec::with_capacity(accounts.len());
-        for (address, account) in accounts {
-            let invalid = || ClientError::InvalidSplAssetRegistration { address };
-            if account.owner != PROGRAM_ID_PUBKEY || !filter.matches(&account.data) {
-                return Err(invalid());
-            }
-            let registration =
-                SplAssetRegistry::from_account_bytes(&account.data).map_err(|_| invalid())?;
-            if address != pda::spl_asset_registry(&registration.mint)
-                || registration.mint == SOL_MINT
-            {
-                return Err(invalid());
-            }
-            assets
-                .insert(registration.asset_id, registration.mint)
-                .map_err(|_| invalid())?;
-            mints.push(Mint::new(registration.mint, registration.asset_id));
-        }
+        let mints = fetch_spl_asset_registrations_async(&self.rpc, None).await?;
         RingAssets::new(mints).map_err(|error| ClientError::Rpc(error.to_string()))
     }
 }
@@ -855,6 +826,9 @@ impl CanonicalAccount<'_> {
     fn configuration(self) -> Result<RingConfiguration, ClientError> {
         let invalid = || ClientError::Rpc(INVALID_POLICY.to_owned());
         let config: RingPolicy = self.decode().ok_or_else(invalid)?;
+        if !custom_ring_interface::is_auditor_key(&config.auditor_pubkey) {
+            return Err(invalid());
+        }
         Ok(RingConfiguration {
             auditor_pubkey: X25519Pubkey::from_bytes(config.auditor_pubkey)
                 .map_err(|_| invalid())?,
@@ -871,7 +845,7 @@ pub(crate) mod origin_fixture;
 #[cfg(test)]
 mod tests {
     use bytemuck::{bytes_of, Pod};
-    use custom_ring_interface::{RING_POLICY, RING_POLICY_PDA_SEED};
+    use custom_ring_interface::RING_POLICY;
 
     use super::*;
 
@@ -933,7 +907,7 @@ mod tests {
     #[test]
     fn config_accounts_require_the_canonical_layout() {
         let ring = Address::new_from_array([9; 32]);
-        let bump = Address::find_program_address(&[RING_POLICY_PDA_SEED], &ring).1;
+        let bump = Address::find_program_address(&[RingPolicy::SEED], &ring).1;
         let key = spr_keypair::X25519Keypair::new().pubkey();
         let valid = config_account(ring, *key.as_bytes(), bump);
         let configuration = |account: &Account, bump| {
@@ -962,5 +936,70 @@ mod tests {
             let invalid = config_account(ring, invalid_key, bump);
             assert!(configuration(&invalid, bump).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn salted_list_writers_requires_canonical_policy_bump() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use jsonrpsee::{server::ServerBuilder, RpcModule};
+        use serde_json::json;
+
+        let ring = Address::new_from_array([9; 32]);
+        let (policy_pda, bump) = Address::find_program_address(&[RingPolicy::SEED], &ring);
+        let key = spr_keypair::X25519Keypair::new().pubkey();
+        let bad_bump = config_account(ring, *key.as_bytes(), bump.wrapping_add(1));
+        let encoded = STANDARD.encode(&bad_bump.data);
+
+        let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let mut methods = RpcModule::new(());
+        methods
+            .register_method("getAccountInfo", move |params, _, _| {
+                let (requested, _): (String, serde_json::Value) = params.parse().unwrap();
+                assert_eq!(requested, policy_pda.to_string());
+                json!({
+                    "context": { "slot": 1 },
+                    "value": {
+                        "lamports": 1,
+                        "owner": ring.to_string(),
+                        "data": [encoded, "base64"],
+                        "executable": false,
+                        "rentEpoch": 0
+                    }
+                })
+            })
+            .unwrap();
+        let _server = server.start(methods);
+        let clients = Upstreams {
+            indexer_url: "http://127.0.0.1:1",
+            rpc_url: &url,
+            timeout: Duration::from_secs(2),
+        }
+        .connect()
+        .unwrap();
+        let err = clients
+            .source()
+            .salted_list_writers(ring)
+            .await
+            .expect_err("non-canonical bump must fail");
+        assert!(err.to_string().contains(INVALID_POLICY), "{err}");
+    }
+
+    #[test]
+    fn configuration_refuses_low_order_auditor_pubkey() {
+        let ring = Address::new_from_array([9; 32]);
+        let (_, bump) = Address::find_program_address(&[RingPolicy::SEED], &ring);
+        let mut low_order = [0u8; 33];
+        low_order[0] = 4;
+        let low_order_account = config_account(ring, low_order, bump);
+        let Err(err) = CanonicalAccount {
+            account: &low_order_account,
+            ring,
+            bump,
+        }
+        .configuration() else {
+            panic!("low-order auditor key must fail");
+        };
+        assert!(err.to_string().contains(INVALID_POLICY), "{err}");
     }
 }

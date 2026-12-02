@@ -7,8 +7,7 @@
 //! root, and a transfer or deposit output under that key to an absent row. Without the row a sender could
 //! pay a key the auditor cannot open, and a wallet could skip its salted lists.
 //!
-//! No account exists per owner. The registry's authority, the ring's `ring_auth` acting for its
-//! `EnrollmentWriter`, submits owner-signed writes in batches, and each batch event carries every record.
+//! No permanent account exists per owner. Each owner opens a temporary `EnrollmentIntent` PDA directly or by CPI, and the registry authority (`ring_auth` acting for `EnrollmentWriter`) applies batches that close each consumed intent and return rent to its payer.
 //!
 //! A ring pins its tracking registry's address, `ring_id` and the seeds authenticate nothing.
 //!
@@ -16,7 +15,7 @@
 //! 1. A row's nullifier key, ciphertext hash and list tag never move after insert. A later entry of its owner moves only `viewing_hash`, and an owner holds one row.
 //! 2. Enrollment refuses `ZERO_NULLIFIER_PUBKEY` and proves every key a Poseidon output, so a present row's key is nonzero, and the policy circuit reads presence from the literal zero an absent query returns.
 //! 3. Only a proven entry inserts, a rotation of an absent owner changes nothing.
-//! 4. Every entry carries its owner's signature over the registry and the entry hash, so the writer submits only what the owner signed.
+//! 4. Every applied entry comes from an owner-signed `EnrollmentIntent` PDA for the registry, so the writer applies only what the owner submitted.
 //! 5. A retired tracking root serves its whole grace, an apply that would evict an unexpired root refuses. A source's `tracking_floor` is the one exception, and only on a salted read.
 
 use bytemuck::{Pod, Zeroable};
@@ -35,8 +34,8 @@ use crate::{
     domain,
     member_registry::GRACE_SLOTS,
     storage::{
-        advance_roots, chain_start_under, root_at, storage_account, Retirement, Revision, Root,
-        StorageError,
+        advance_roots, chain_start_under, check_advance_roots, root_at, storage_account,
+        Retirement, Revision, Root, StorageError,
     },
     storage_instruction::{EnrollIxData, InitializeTrackingIxData},
     TAGGED_X25519_KEY_LEN,
@@ -76,6 +75,7 @@ pub struct TrackingRegistry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackingEntry {
     pub member: [u8; 32],
+    /// Derived from one global `nullifier_secret` per owner matching SPP intentionally.
     pub nullifier_pk: [u8; 32],
     pub ct_hash: [u8; 32],
     pub list_tag: [u8; 32],
@@ -88,6 +88,7 @@ pub struct TrackingEntry {
 
 /// A proven application of a batch of entries.
 #[must_use]
+#[derive(Clone, Copy)]
 pub struct TrackingRootUpdate {
     /// The revision the proof was made against.
     pub revision: Revision,
@@ -131,12 +132,25 @@ impl TrackingRegistry {
         root_at(&self.roots, revision, slot)
     }
 
-    /// Writes nothing on a refusal, a retired root stays served for its whole grace.
-    pub fn update(&mut self, update: TrackingRootUpdate) -> Result<(), StorageError> {
+    pub fn check_update(&self, update: &TrackingRootUpdate) -> Result<(), StorageError> {
         // The circuit opens no leaf past the capacity, a larger index would name a leaf no path reaches.
         if !(1..=TRACKING_CAPACITY).contains(&update.new_next_index) {
             return Err(StorageError::TrackingTreeFull);
         }
+        check_advance_roots(
+            &self.roots,
+            update.revision,
+            Retirement::Retained {
+                slot: update.slot,
+                grace_slots: TRACKING_GRACE_SLOTS,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Writes nothing on a refusal, a retired root stays served for its whole grace.
+    pub fn update(&mut self, update: TrackingRootUpdate) -> Result<(), StorageError> {
+        self.check_update(&update)?;
         advance_roots(
             &mut self.roots,
             update.revision,
@@ -217,6 +231,7 @@ impl EnrollIxData {
     /// A zero key has no secret to seal, a program owner stays unenrolled instead.
     pub fn check(&self) -> Result<(), StorageError> {
         check_viewing_key(&self.viewing_u)?;
+        check_viewing_key(&self.eph_u)?;
         if self.nullifier_pk == ZERO_NULLIFIER_PUBKEY {
             return Err(StorageError::ZeroNullifierKey);
         }
@@ -229,8 +244,14 @@ impl EnrollIxData {
     }
 }
 
-/// A sender seals to the key, a zero u seals no secret and a noncanonical u re-encodes a canonical one.
-pub fn check_viewing_key(viewing_u: &[u8; 32]) -> Result<(), StorageError> {
+pub(crate) fn check_viewing_key(viewing_u: &[u8; 32]) -> Result<(), StorageError> {
+    if !crate::is_contributory_viewing_u(viewing_u) {
+        return Err(StorageError::NonCanonicalViewingKey);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_prior_viewing_u(viewing_u: &[u8; 32]) -> Result<(), StorageError> {
     if *viewing_u == [0; 32] || !is_canonical_x25519_public_key(viewing_u) {
         return Err(StorageError::NonCanonicalViewingKey);
     }
@@ -290,5 +311,83 @@ mod tests {
             zero = Poseidon::hashv(&[&zero, &zero, &zero, &zero]).unwrap();
         }
         assert_eq!(node, TRACKING_EMPTY_ROOT);
+    }
+
+    #[test]
+    fn check_update_enforces_same_preconditions_as_update_without_mutation() {
+        let mut registry = TrackingRegistry::zeroed();
+        registry.init(
+            Address::new_from_array([1; 32]),
+            &InitializeTrackingIxData {
+                ring_id: [2; 32],
+                auditor_pubkey: [crate::VIEWING_PUBKEY_TAG; TAGGED_X25519_KEY_LEN],
+            },
+        );
+        let valid = TrackingRootUpdate {
+            revision: Revision::from(0),
+            slot: 10,
+            new_root: [9; 32],
+            new_next_index: 2,
+        };
+        assert_eq!(registry.check_update(&valid), Ok(()));
+        for (bad, expected) in [
+            (
+                TrackingRootUpdate {
+                    new_next_index: 0,
+                    ..valid
+                },
+                StorageError::TrackingTreeFull,
+            ),
+            (
+                TrackingRootUpdate {
+                    new_next_index: TRACKING_CAPACITY + 1,
+                    ..valid
+                },
+                StorageError::TrackingTreeFull,
+            ),
+            (
+                TrackingRootUpdate {
+                    revision: Revision::from(1),
+                    ..valid
+                },
+                StorageError::RevisionChanged,
+            ),
+        ] {
+            let before = registry;
+            assert_eq!(registry.check_update(&bad), Err(expected));
+            assert_eq!(registry.update(bad), Err(expected));
+            assert_eq!(registry, before);
+        }
+
+        let mut retained = registry;
+        retained.roots[TRACKING_ROOT_HISTORY - 1].expires_at = 20u64.to_le_bytes();
+        assert_eq!(
+            retained.check_update(&valid),
+            Err(StorageError::RootHistoryRetained)
+        );
+        assert_eq!(
+            retained.update(valid),
+            Err(StorageError::RootHistoryRetained)
+        );
+
+        let mut max_rev = registry;
+        max_rev.roots[0].revision = Revision::from(u64::MAX);
+        let overflow = TrackingRootUpdate {
+            revision: Revision::from(u64::MAX),
+            ..valid
+        };
+        assert_eq!(
+            max_rev.check_update(&overflow),
+            Err(StorageError::RevisionOverflow)
+        );
+        assert_eq!(
+            max_rev.update(overflow),
+            Err(StorageError::RevisionOverflow)
+        );
+
+        registry.update(valid).unwrap();
+        assert_eq!(registry.newest().revision, Revision::from(1));
+        assert_eq!(registry.newest().hash, [9; 32]);
+        assert_eq!(registry.next_index(), 2);
     }
 }

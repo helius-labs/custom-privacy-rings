@@ -75,7 +75,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use custom_ring_cli::{wait_for, Landing, ModeName, Probe};
 use custom_ring_interface::{
     AnonymousProofData, CustomRingError, RailAuthorization, RingMode, RingPolicy, RingRail,
-    RingRole, RingTransactData, RING_POLICY, RING_POLICY_PDA_SEED,
+    RingRole, RingTransactData, RING_POLICY,
 };
 use custom_ring_test_validator::{
     cli::{merged, RingProject, RingToml},
@@ -117,7 +117,7 @@ use spr_interface::{
     },
     SHIELDED_POOL_PROGRAM_ID, ZERO_NULLIFIER_PUBKEY,
 };
-use spr_keypair::{random_blinding, NullifierKey, ShieldedAddress, ShieldedKeypair, X25519Keypair};
+use spr_keypair::{random_blinding, ShieldedAddress, ShieldedKeypair, X25519Keypair};
 use spr_program::instruction::{
     AssetDeposit, Deposit as SppDeposit, DepositAsset, DepositSplAccounts,
     TransactInterfaceTransferAccounts, TransactSplWithdrawalAccounts, UpdateRingConfig,
@@ -149,8 +149,9 @@ use zolana_ring_client::{
     RingError, RingMergeOperation, RingOperation, RingRecovery, RingRegistration, RingScan,
     SourceMember, ViewingHistory,
 };
-use zolana_ring_keys::ring_body_output;
-use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest};
+use zolana_ring_keys::{
+    bootstrap_slot_tag, ring_body_output, zero_nullifier_key, RingAddress, RingPaymentRequest,
+};
 use zolana_ring_policy::{ListId, Member, Rule, RuleTable, Subject};
 use zolana_ring_rpc::{Hub, ServiceIdentity};
 
@@ -883,7 +884,7 @@ impl<'a> AnonymousPayment<'a> {
             asset: Mint::SOL,
             amount: self.amount,
             reply: None,
-            data: zolana_ring_client::NoteData::default(),
+            data: zolana_ring_client::UtxoData::default(),
             request_tag: None,
         })?
         .with_shape(shape)?)
@@ -972,18 +973,43 @@ fn expect_foreign_ring(result: Result<ProvenRingTransfer, RingError>, ring: Addr
     }
 }
 
+struct PdaNote {
+    utxo: Utxo,
+    data_hash: Option<[u8; 32]>,
+    ring_data_hash: Option<[u8; 32]>,
+}
+
+impl PdaNote {
+    fn indexed(self, env: &TestEnv) -> Result<WalletUtxo> {
+        let tree_id = env.tree_id(env.tree)?;
+        let zero_key = zero_nullifier_key();
+        let hash = self.utxo.hash(
+            &zero_key.pubkey()?,
+            &self.data_hash.unwrap_or_default(),
+            &self.ring_data_hash.unwrap_or_default(),
+            tree_id,
+        )?;
+        let state = wait_for_merkle_proof(env.client.indexer(), env.tree, hash);
+        spr_test_utils::utxo::wallet(
+            self.utxo,
+            &zero_key,
+            tree_id,
+            state.leaf_index,
+            self.data_hash,
+            self.ring_data_hash,
+        )
+    }
+}
+
 /// A PDA's note proven by the indexer under the zero key.
+#[cfg(feature = "proofs")]
 fn pda_note(env: &TestEnv, utxo: Utxo, data_hash: Option<[u8; 32]>) -> Result<WalletUtxo> {
-    let tree_id = env.tree_id(env.tree)?;
-    let zero_key = NullifierKey::from_secret([0; 31]);
-    let hash = utxo.hash(
-        &zero_key.pubkey()?,
-        &data_hash.unwrap_or_default(),
-        &[0; 32],
-        tree_id,
-    )?;
-    let state = wait_for_merkle_proof(env.client.indexer(), env.tree, hash);
-    spr_test_utils::utxo::wallet(utxo, &zero_key, tree_id, state.leaf_index, data_hash, None)
+    PdaNote {
+        utxo,
+        data_hash,
+        ring_data_hash: None,
+    }
+    .indexed(env)
 }
 
 /// `output` as the note its PDA `holder` spends.
@@ -992,9 +1018,8 @@ fn pda_output(
     output: &SppProofOutputUtxo,
     holder: &ShieldedAddress,
 ) -> Result<WalletUtxo> {
-    pda_note(
-        env,
-        Utxo {
+    PdaNote {
+        utxo: Utxo {
             owner: holder.signing_pubkey,
             asset: output.asset,
             amount: output.amount,
@@ -1002,8 +1027,10 @@ fn pda_output(
             ring_program_id: output.ring_program_id,
             data: output.data.clone(),
         },
-        output.data_hash,
-    )
+        data_hash: output.data_hash,
+        ring_data_hash: output.ring_data_hash,
+    }
+    .indexed(env)
 }
 
 /// The ring keys of a PDA, its notes sealed to the operator's viewing key.
@@ -1011,7 +1038,7 @@ fn pda_keys(pda: &Address, operator: &ShieldedKeypair) -> Result<LocalShieldedKe
     Ok(LocalShieldedKeys::new(
         ShieldedAddress::for_pda(pda, ZERO_NULLIFIER_PUBKEY, operator.viewing_pubkey()),
         vec![operator.viewing_key.clone()],
-        NullifierKey::from_secret([0; 31]),
+        zero_nullifier_key(),
     )?)
 }
 

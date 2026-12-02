@@ -63,8 +63,6 @@ pub enum RecordTracking {
 #[derive(Debug, Error)]
 pub enum RecordStatementError {
     #[error(transparent)]
-    Tree(#[from] RecordTreeError),
-    #[error(transparent)]
     Storage(#[from] StorageError),
     #[error("proof inputs do not match the registry state")]
     RegistryStateMismatch,
@@ -96,7 +94,7 @@ impl MemberRecord {
 
     /// List bits outside the mask keep their value.
     #[must_use]
-    pub fn written(self, entry: &RecordWrite) -> Self {
+    fn written(self, entry: &RecordWrite) -> Self {
         Self {
             lists: (self.lists & !entry.mask) | entry.value,
             mint_policy: entry.mint_policy.unwrap_or(self.mint_policy),
@@ -104,12 +102,8 @@ impl MemberRecord {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.lists == 0 && self.mint_policy == MintPolicy::EMPTY
-    }
-
-    pub fn brackets(&self, member: &[u8; 32]) -> bool {
-        self.member < *member && *member < self.next
     }
 }
 
@@ -257,9 +251,8 @@ impl RecordWriteProofInput {
     pub fn restricts(&self) -> bool {
         let RecordWrite { mask, value, .. } = self.entry;
         let old = self.old_lists;
-        // 1. A private mask always restricts.
-        if mask & ListSet::PRIVATE_LISTS.record_bits() != 0
-            || old & mask & !value & ListSet::GRANT_LISTS.record_bits() != 0
+        // 1. Clearing a grant bit or setting a deny bit restricts.
+        if old & mask & !value & ListSet::GRANT_LISTS.record_bits() != 0
             || value & !old & ListSet::DENY_LISTS.record_bits() != 0
         {
             return true;

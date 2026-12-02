@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
-    net::{IpAddr, Ipv6Addr},
+    net::Ipv6Addr,
     num::NonZeroU32,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -28,20 +28,17 @@ use solana_address::Address;
 use thiserror::Error;
 use tower::{Layer, Service};
 
-use custom_ring_interface::storage_instruction::EnrollmentWrite;
 use zolana_ring_client::rpc::{
     CoSignTransactionRequest, CreateRecordsRegistryRequest, EditCoSignListRequest,
     PrepareAuthorityTransferRequest, RefuseListApprovalRequest, RegisterEnrollmentRingRequest,
-    SetMergeSettingsRequest, SetReaderGrantRequest, SignedVaultEnrollment, SubmitEnrollmentRequest,
-    SubmitRecordUpdateRequest, SubmitRelayRequest, CO_SIGN_TRANSACTION, CREATE_AUDITOR_KEY,
-    CREATE_RECORDS_REGISTRY, EDIT_CO_SIGN_LIST, GET_AUDITED_MERGES, GET_AUDITED_UTXOS,
-    GET_CO_SIGN_LISTS, GET_DECRYPTED_TRANSACTIONS, GET_DELEGATE_NOTES, GET_LIST_SALT,
-    GET_PENDING_LIST_APPROVALS, GET_RECORD_UPDATE_STATUS, GET_RELAY_QUOTE, GET_RELAY_STATUS,
-    GET_SPEND_COVERAGE, GET_WALLET_ACTIVITY, GET_WALLET_STATUS, HEALTH, PREPARE_AUTHORITY_TRANSFER,
-    PREPARE_RELAY, PREPARE_VAULT_ENROLLMENT, REFUSE_LIST_APPROVAL, REGISTER_ENROLLMENT_RING,
-    RELEASE_DELEGATE_SNAPSHOT, RELEASE_WALLET_SNAPSHOT, RING_STATUS, SET_MERGE_SETTINGS,
-    SET_READER_GRANT, SUBMIT_ENROLLMENT, SUBMIT_RECORD_UPDATE, SUBMIT_RELAY,
-    SUBMIT_VAULT_ENROLLMENT,
+    SetMergeSettingsRequest, SetReaderGrantRequest, SubmitRecordUpdateRequest, SubmitRelayRequest,
+    CO_SIGN_TRANSACTION, CREATE_AUDITOR_KEY, CREATE_RECORDS_REGISTRY, EDIT_CO_SIGN_LIST,
+    GET_AUDITED_MERGES, GET_AUDITED_UTXOS, GET_CO_SIGN_LISTS, GET_DECRYPTED_TRANSACTIONS,
+    GET_DELEGATE_NOTES, GET_LIST_SALT, GET_PENDING_LIST_APPROVALS, GET_RECORD_UPDATE_STATUS,
+    GET_RELAY_QUOTE, GET_RELAY_STATUS, GET_SPEND_COVERAGE, GET_WALLET_ACTIVITY, GET_WALLET_STATUS,
+    HEALTH, PREPARE_AUTHORITY_TRANSFER, PREPARE_RELAY, REFUSE_LIST_APPROVAL,
+    REGISTER_ENROLLMENT_RING, RELEASE_DELEGATE_SNAPSHOT, RELEASE_WALLET_SNAPSHOT, RING_STATUS,
+    SET_MERGE_SETTINGS, SET_READER_GRANT, SUBMIT_ENROLLMENT, SUBMIT_RECORD_UPDATE, SUBMIT_RELAY,
 };
 
 use ring_cosigner::cosigner::DirectCoSign;
@@ -116,13 +113,13 @@ pub struct ClientLimitArgs {
         default_value_t = DEFAULT_RATES.signed_writes.burst
     )]
     pub signed_write_burst: NonZeroU32,
-    /// A peer whose `x-forwarded-for` names the client, repeatable.
+    /// A peer IP or CIDR whose `x-forwarded-for` names the client, repeatable.
     #[arg(
         long = "trusted-proxy",
         env = "RING_RPC_TRUSTED_PROXIES",
         value_delimiter = ','
     )]
-    pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxies: Vec<ring_service_core::client_identity::TrustedProxy>,
     /// Lowercase hex SHA-256 of an `x-api-key` or `api-key` query value, repeatable.
     #[arg(
         long = "api-key-sha256",
@@ -226,7 +223,7 @@ const DEFAULT_RATES: ClientRates = ClientRates {
 
 impl BucketRate {
     /// Panics on zero, for constants only.
-    pub const fn new(per_minute: u32, burst: u32) -> Self {
+    pub(crate) const fn new(per_minute: u32, burst: u32) -> Self {
         let Some(per_minute) = NonZeroU32::new(per_minute) else {
             panic!("bucket rate is zero");
         };
@@ -343,7 +340,7 @@ impl ClientRateLimiter {
     ) -> Result<(), Admission> {
         let mut buckets = self.buckets.lock().map_err(|_| Admission::Unavailable)?;
         let class = call.class();
-        let rate = self.rates.of(class);
+        let rate = self.rates.for_class(class);
         let client_charge = Charge {
             key: BucketKey::Client(class, client),
             rate,
@@ -457,7 +454,7 @@ impl Admission {
 }
 
 impl ClientRates {
-    fn of(&self, class: MethodClass) -> BucketRate {
+    fn for_class(&self, class: MethodClass) -> BucketRate {
         match class {
             MethodClass::PublicRead => self.public_reads,
             MethodClass::SignedRead => self.signed_reads,
@@ -489,7 +486,7 @@ where
         request: Request<'a>,
     ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
         let now = Instant::now();
-        let call = RatedCall::of(&request);
+        let call = RatedCall::from_request(&request);
         let admission = match request.extensions().get::<ClientIdentity>() {
             Some(client) => self.limiter.admit(*client, call, now),
             None => Err(Admission::Unavailable),
@@ -539,7 +536,7 @@ impl RatedCall {
         }
     }
 
-    pub(crate) fn of(request: &Request<'_>) -> Self {
+    pub(crate) fn from_request(request: &Request<'_>) -> Self {
         let params = request.params();
         let write = |signer: Option<Address>| Self::SignedWrite { signer };
         match request.method_name() {
@@ -610,19 +607,8 @@ impl RatedCall {
                     .ok()
                     .map(|request| request.delegate.0),
             ),
-            SUBMIT_ENROLLMENT => write(params.parse::<SubmitEnrollmentRequest>().ok().and_then(
-                |request| {
-                    EnrollmentWrite::parse(&request.write.0)
-                        .ok()
-                        .map(|(write, _)| *write.owner)
-                },
-            )),
-            SUBMIT_VAULT_ENROLLMENT => write(
-                params
-                    .parse::<SignedVaultEnrollment>()
-                    .ok()
-                    .map(|request| request.enrollment.manager.0),
-            ),
+            // Enrollment submission carries no caller signature.
+            SUBMIT_ENROLLMENT => write(None),
             SUBMIT_RELAY => write(
                 params
                     .parse::<SubmitRelayRequest>()
@@ -635,8 +621,8 @@ impl RatedCall {
                     .ok()
                     .and_then(|request| DirectCoSign::fee_payer(&request)),
             ),
-            // The vault manager has not signed yet, the relay intent's signer sits in sealed inputs.
-            PREPARE_VAULT_ENROLLMENT | PREPARE_RELAY => write(None),
+            // Relay intent signer sits in sealed inputs.
+            PREPARE_RELAY => write(None),
             _ => Self::Unregistered,
         }
     }
@@ -719,6 +705,8 @@ fn unknown_api_key() -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
     use super::*;
 
     #[test]
@@ -750,5 +738,37 @@ mod tests {
             }))
         ));
         assert!(admit("2001:db8:1::").is_ok());
+    }
+
+    #[test]
+    fn unauthenticated_submit_enrollment_never_charges_victim_signer_bucket() {
+        use zolana_ring_client::rpc::SubmitEnrollmentRequest;
+
+        let limiter = ClientRateLimiter::new(ClientRates {
+            signed_writes: BucketRate::new(1, 2),
+            ..ClientRates::default()
+        });
+        let now = Instant::now();
+        let victim = Address::new_from_array([0xab; 32]);
+        let params = serde_json::value::to_raw_value(&SubmitEnrollmentRequest {
+            ring: Address::new_from_array([0xcd; 32]).into(),
+            owner: victim.into(),
+        })
+        .expect("params");
+        let request = Request::borrowed(SUBMIT_ENROLLMENT, Some(&params), Id::Number(1));
+        let enrollment = RatedCall::from_request(&request);
+        assert_eq!(enrollment, RatedCall::SignedWrite { signer: None });
+
+        for octet in 1u8..=8 {
+            let attacker = ClientIdentity::Address(IpAddr::from([198, 51, 100, octet]));
+            assert!(limiter.admit(attacker, enrollment, now).is_ok());
+            limiter.record_accepted(enrollment, now);
+        }
+
+        let victim_client = ClientIdentity::Address(IpAddr::from([203, 0, 113, 1]));
+        let victim_write = RatedCall::SignedWrite {
+            signer: Some(victim),
+        };
+        assert!(limiter.admit(victim_client, victim_write, now).is_ok());
     }
 }

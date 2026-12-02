@@ -32,6 +32,7 @@ import {
   createProofOutput,
 } from "@heliuslabs/spr/transaction";
 
+import { SecretReader } from "../../../src/protocol/codec/secret-reader.js";
 import { AnonymousPlan } from "../../../src/protocol/transaction/anonymous-plan.js";
 import {
   decodeRelayProofInputs,
@@ -144,6 +145,31 @@ function anonymousPayload() {
 }
 
 describe("relay proof inputs", () => {
+  it("preserves caller-owned relay bytes when it clears decoded secrets", async () => {
+    const { wire } = anonymousPayload();
+    const input = Buffer.from(wire);
+    await decodeRelayProofInputs(input, new AssetRegistry());
+    expect(new Uint8Array(input)).toEqual(wire);
+  });
+
+  it("refuses noncanonical encodings of the transaction viewing scalar", async () => {
+    const { wire, proofInputs } = anonymousPayload();
+    const scalar = proofInputs.txViewingKey.secretBytes();
+    const start = Buffer.from(wire).indexOf(scalar);
+    expect(start).toBeGreaterThanOrEqual(0);
+    for (const [byte, bit] of [
+      [0, 1],
+      [31, 0x40],
+      [31, 0x80],
+    ] as const) {
+      const alias = wire.slice();
+      alias[start + byte] = (alias[start + byte] ?? 0) ^ bit;
+      await expect(decodeRelayProofInputs(alias, new AssetRegistry())).rejects.toMatchObject({
+        code: "RING_AUDIT_NONCANONICAL_KEY",
+      });
+    }
+  });
+
   it("names the sender's and other owners' salts, a zero-key salt left out", () => {
     const { sender } = ownerSpend();
     const senderOwner = sender.signingPublicKey.ownerProofInputHash();
@@ -361,6 +387,40 @@ describe("relay proof inputs", () => {
         details: { reason: "nullifierKey" },
       }),
     );
+  });
+
+  it("clears private fields allocated before a trailing byte invalidates the relay", async () => {
+    const { proofInputs } = anonymousPayload();
+    const encoded = encodeRelayProofInputs({
+      ...proofInputs,
+      listSalts: [{ owner: filled(7) as Bytes32, salt: filled(8) as Bytes32 }],
+      approvalBlinder: filled(9) as Bytes32,
+    });
+    const names = [
+      "input.blinding",
+      "output.blinding",
+      "blindingSeed",
+      "listSalts.salt",
+      "approvalBlinder",
+    ];
+    const reads = vi.spyOn(SecretReader.prototype, "bytes");
+    try {
+      await expect(
+        decodeRelayProofInputs(Uint8Array.of(...encoded, 0), proofInputs.assets),
+      ).rejects.toThrow();
+      for (const name of names) {
+        const fields = reads.mock.calls.flatMap(([length, label], index) =>
+          length === 32 && label === name ? [reads.mock.results[index]!.value as Uint8Array] : [],
+        );
+        expect(fields.length, name).toBeGreaterThan(0);
+        expect(
+          fields.every((field) => field.every((byte) => byte === 0)),
+          name,
+        ).toBe(true);
+      }
+    } finally {
+      reads.mockRestore();
+    }
   });
 
   it("destroys allocated keys when decodeRelayProofInputs fails partway through", async () => {

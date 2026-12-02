@@ -1,6 +1,7 @@
 import type { MessagePartialSigner } from "@solana/kit";
 import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 import { addressBytes, copyBytes } from "@heliuslabs/spr/internal";
+import { randomBytes } from "../../crypto/random.js";
 import { signMessage, type RingReadSigner } from "../../protocol/ring-rpc/read-signer.js";
 import { checkedReaderKey, readerKeyBytes } from "../../protocol/membership/reader-access.js";
 import { base58Decoder, checkedUnixTimestamp, base64Decoder } from "./wire.js";
@@ -50,9 +51,7 @@ export function messageSignerReader(signer: MessagePartialSigner): RingReadSigne
 
 /** Minted once per request. */
 export function freshNonce(): Bytes32 {
-  const nonce = new Uint8Array(32);
-  globalThis.crypto.getRandomValues(nonce);
-  return nonce as Bytes32;
+  return randomBytes(32) as Bytes32;
 }
 
 export function timestampOrNow(timestamp: bigint | undefined): bigint {
@@ -61,19 +60,10 @@ export function timestampOrNow(timestamp: bigint | undefined): bigint {
     : checkedUnixTimestamp(timestamp, "timestamp");
 }
 
-/** A Ring RPC request whose every signature draws its own nonce. */
-export abstract class AttestationRequest {
-  #timestamp?: bigint;
-
-  /** Unix seconds, the RPC rejects a clock more than its skew away. */
-  at(timestamp: bigint): this {
-    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
-    return this;
-  }
-
-  protected stamp(): Readonly<{ timestamp: bigint; nonce: Bytes32 }> {
-    return { timestamp: timestampOrNow(this.#timestamp), nonce: freshNonce() };
-  }
+export function requestStamp(
+  timestamp: bigint | undefined,
+): Readonly<{ timestamp: bigint; nonce: Bytes32 }> {
+  return { timestamp: timestampOrNow(timestamp), nonce: freshNonce() };
 }
 
 export function authWire(

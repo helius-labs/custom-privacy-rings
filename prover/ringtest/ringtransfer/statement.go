@@ -14,6 +14,7 @@ import (
 type Statement struct {
 	Head                                           ringaudit.AuditHead
 	RailBits                                       [3]bool
+	HasDelegate                                    bool
 	ApprovalMask, ApprovalTotals                   *big.Int
 	NoSpend                                        bool
 	Outputs                                        []ringaudit.StatementOutput
@@ -31,6 +32,7 @@ func railValues(t testing.TB, c *transfer.TransferCircuit, a Assembled) Statemen
 	t.Helper()
 	s := values(t, &c.Sections, a)
 	s.RailBits = [3]bool{ringtest.AsBigInt(c.InProof).Sign() != 0, ringtest.AsBigInt(c.Hidden).Sign() != 0, ringtest.AsBigInt(c.Delegate).Sign() != 0}
+	s.HasDelegate = ringtest.AsBigInt(c.HasDelegate).Sign() != 0
 	s.Cells = []*big.Int{ringtest.AsBigInt(c.Sender), ringtest.AsBigInt(c.DelegateAsset)}
 	for _, party := range c.PartyIdentities {
 		s.Cells = append(s.Cells, ringtest.AsBigInt(party))
@@ -42,7 +44,7 @@ func railValues(t testing.TB, c *transfer.TransferCircuit, a Assembled) Statemen
 func (s Statement) Elements(t testing.TB) []*big.Int {
 	t.Helper()
 	elements := append(s.Head.ElementsUnder(t, shared.TransferStatementDomain),
-		bitField(s.RailBits[0]), bitField(s.RailBits[1]), bitField(s.RailBits[2]), s.ApprovalMask, s.ApprovalTotals, bitField(s.NoSpend),
+		bitField(s.RailBits[0]), bitField(s.RailBits[1]), bitField(s.RailBits[2]), bitField(s.HasDelegate), s.ApprovalMask, s.ApprovalTotals, bitField(s.NoSpend),
 		big.NewInt(int64(ringaudit.OutputCount(s.Outputs))), ringaudit.RecordChain(t, s.Outputs),
 		big.NewInt(int64(s.InputCount)), s.PrivateTxHash,
 	)

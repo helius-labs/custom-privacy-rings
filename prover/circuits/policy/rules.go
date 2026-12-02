@@ -73,8 +73,8 @@ func assertSubjectsAdmitted(api frontend.API, active []frontend.Variable, table 
 }
 
 // assertPaymentRules holds every live payment's owner and asset to every rule on them, inputs net same-ring receipts.
-func assertPaymentRules(api frontend.API, cmp comparator, active []frontend.Variable, table tableView, resolved subjects, payments []Payment, inputs []shared.Output) {
-	screen := newPaymentScreen(api, cmp, resolved, payments, inputs)
+func assertPaymentRules(api frontend.API, cmp comparator, active []frontend.Variable, table tableView, resolved subjects, payments []Payment, inputs []shared.Output, delistWithdrawalOnly frontend.Variable) {
+	screen := newPaymentScreen(api, cmp, resolved, payments, inputs, delistWithdrawalOnly)
 	for r, rule := range table.rules {
 		screen.assert(api, rule, api.Mul(active[r], api.Add(rule.onOwner, rule.onAsset)))
 	}
@@ -83,18 +83,20 @@ func assertPaymentRules(api frontend.API, cmp comparator, active []frontend.Vari
 type paymentGuard struct{ owner, asset frontend.Variable }
 
 type paymentScreen struct {
-	cmp                    comparator
-	resolved               subjects
-	payments               []Payment
-	liveOwner, assetExempt []frontend.Variable
-	guards                 []paymentGuard
+	cmp                               comparator
+	resolved                          subjects
+	payments                          []Payment
+	liveOwner, liveAsset, assetExempt []frontend.Variable
+	guards                            []paymentGuard
 }
 
-func newPaymentScreen(api frontend.API, cmp comparator, resolved subjects, payments []Payment, inputs []shared.Output) paymentScreen {
+func newPaymentScreen(api frontend.API, cmp comparator, resolved subjects, payments []Payment, inputs []shared.Output, delistWithdrawalOnly frontend.Variable) paymentScreen {
 	// 1. A zero owner carries no obligation, an asset needs no such gate since SPP refuses a UTXO of asset 0.
-	liveOwner := make([]frontend.Variable, len(payments))
+	liveOwner, liveAsset := make([]frontend.Variable, len(payments)), make([]frontend.Variable, len(payments))
 	for o, pay := range payments {
 		liveOwner[o] = api.Mul(pay.Active, ringgadget.IsNonZero(api, pay.Owner))
+		// Exits and withdrawals skip asset rules while DelistWithdrawalOnly holds, ring outputs stay screened.
+		liveAsset[o] = api.Select(delistWithdrawalOnly, api.Mul(pay.Active, pay.Ring), pay.Active)
 	}
 	// 2. A mint without a threshold reads zero, a positive guard then needs the lists.
 	guards := paymentGuards(api, cmp, payments, inputs)
@@ -102,13 +104,13 @@ func newPaymentScreen(api frontend.API, cmp comparator, resolved subjects, payme
 	for o := range payments {
 		assetExempt[o] = cmp.atMost(api, guards[o].owner, resolved.mintPolicies[o].threshold)
 	}
-	return paymentScreen{cmp: cmp, resolved: resolved, payments: payments, liveOwner: liveOwner, assetExempt: assetExempt, guards: guards}
+	return paymentScreen{cmp: cmp, resolved: resolved, payments: payments, liveOwner: liveOwner, liveAsset: liveAsset, assetExempt: assetExempt, guards: guards}
 }
 
 func (s paymentScreen) assert(api frontend.API, rule ruleFields, onPayment frontend.Variable) {
 	for o := range s.payments {
-		// An asset rule reads every live payment, an owner rule only a nonzero owner.
-		enabled := api.Mul(onPayment, api.Select(rule.onAsset, s.payments[o].Active, s.liveOwner[o]))
+		// An asset rule reads liveAsset, an owner rule only a nonzero owner.
+		enabled := api.Mul(onPayment, api.Select(rule.onAsset, s.liveAsset[o], s.liveOwner[o]))
 		refused := rule.refuses(api, subjectLists(api, rule.onAsset, s.resolved.assets[o], s.resolved.owners[o]))
 		total := api.Select(rule.onAsset, s.guards[o].asset, s.guards[o].owner)
 		scalar := api.Mul(rule.scalarGuard, s.cmp.atMost(api, total, rule.threshold))
@@ -173,8 +175,13 @@ func paymentGuards(api frontend.API, cmp comparator, payments []Payment, inputs 
 // A payment screens the asset it moves, and SPP's balance keeps a funded input's asset among the output and public assets. A zero value input can name any asset with nothing paid in it, the one spend the payment section never reads, and it would move a delisted note past the rules.
 //
 // A guarded rule stays out. Its obligation reads the payment totals, an input adds nothing to them, and a total of zero sits within every threshold. A guarded rule can then refuse only at a payment of the asset, and the payment section already holds that one.
-func assertInputAssetRules(api frontend.API, active []frontend.Variable, table tableView, resolved subjects) {
-	assertSubjectsAdmitted(api, active, table, resolved.inputAssets, resolved.liveInputs, func(rule ruleFields) frontend.Variable {
+func assertInputAssetRules(api frontend.API, active []frontend.Variable, table tableView, resolved subjects, inputs []shared.Output, delistWithdrawalOnly frontend.Variable) {
+	live := make([]frontend.Variable, len(inputs))
+	for i, input := range inputs {
+		// Spent ring notes skip unconditional asset rules while DelistWithdrawalOnly holds, default ring entries stay screened.
+		live[i] = api.Select(delistWithdrawalOnly, input.Exit, input.Utxo)
+	}
+	assertSubjectsAdmitted(api, active, table, resolved.inputAssets, live, func(rule ruleFields) frontend.Variable {
 		// The guard tags exclude each other, the difference reads the always guard.
 		return api.Mul(rule.onAsset, api.Sub(1, api.Add(rule.scalarGuard, rule.assetGuard)))
 	})

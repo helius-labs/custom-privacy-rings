@@ -19,6 +19,7 @@ use spr_hasher::{
     HasherError,
 };
 use spr_indexer_api::Hash;
+#[cfg(any(test, feature = "operations"))]
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{KeypairError, NullifierKey, X25519Keypair, X25519Pubkey};
 use thiserror::Error;
@@ -26,18 +27,21 @@ use zolana_ring_indexer::{
     rpc::MAX_RING_MEMBER_PAGE_LIMIT,
     tracking::{GetTrackingOpeningsRequest, RingTrackingOpening, RingTrackingRecordView},
 };
-use zolana_ring_keys::{RingAddress, RingKeyError};
+use zolana_ring_keys::RingKeyError;
+#[cfg(any(test, feature = "operations"))]
+use zolana_ring_keys::{RingAddress, RingPaymentRequest};
 use zolana_ring_member_registry::{RecordTreeError, TrackingOpening, TrackingRecord};
 
 use crate::{
     indexer::{AsyncRingIndexer, RingIndexerError},
     records::{OpeningError, ServedOpening},
-    AuditError, SealedNullifierKey,
+    AuditError, EncryptedNullifierKey,
 };
 
 /// The salt stays with the address it came from.
+#[cfg(any(test, feature = "operations"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResolvedRecipient {
+pub(crate) struct ResolvedRecipient {
     pub nullifier_pk: [u8; 32],
     /// The leaf's, a rotation moves it past the address.
     pub viewing_pubkey: X25519Pubkey,
@@ -78,9 +82,11 @@ pub enum ResolveError {
 }
 
 /// `registry` is the one the ring's policy names.
+#[cfg(any(test, feature = "operations"))]
 #[must_use]
-pub struct RecipientResolver<'a> {
+pub(crate) struct RecipientResolver<'a> {
     pub address: &'a RingAddress,
+    pub list_salt: Option<[u8; 32]>,
     pub registry: Address,
     pub root: [u8; 32],
 }
@@ -102,12 +108,13 @@ pub struct TrackingLeaf {
     pub viewing_u: [u8; 32],
     /// Rotations the leaf has taken, `viewing_hash` binds it.
     pub seq: u64,
-    pub seal: SealedNullifierKey,
+    pub seal: EncryptedNullifierKey,
 }
 
+#[cfg(any(test, feature = "operations"))]
 impl RecipientResolver<'_> {
     /// One opening under the frame's root settles presence and every key, a later rotation leaves the payment sealed to the key read.
-    pub async fn resolve<C: AsyncRingIndexer + ?Sized>(
+    pub(crate) async fn resolve<C: AsyncRingIndexer + ?Sized>(
         self,
         client: &C,
     ) -> Result<ResolvedRecipient, ResolveError> {
@@ -139,7 +146,9 @@ impl RecipientResolver<'_> {
         view: &RingTrackingOpening,
     ) -> Result<ResolvedRecipient, ResolveError> {
         let address = self.address;
-        RingAddress::check_list_salt(&address.recipient, &address.list_salt)?;
+        if let Some(list_salt) = &self.list_salt {
+            RingPaymentRequest::check_list_salt(&address.recipient, list_salt)?;
+        }
         let nullifier_pk = address.recipient.nullifier_pubkey;
         let opened = TrackingLeafCheck {
             view,
@@ -153,7 +162,9 @@ impl RecipientResolver<'_> {
         else {
             return Ok(ResolvedRecipient {
                 nullifier_pk,
-                viewing_pubkey: address.recipient.viewing_pubkey,
+                viewing_pubkey: zolana_ring_keys::checked_viewing_key(
+                    address.recipient.viewing_pubkey,
+                )?,
                 list_tag: None,
             });
         };
@@ -161,14 +172,19 @@ impl RecipientResolver<'_> {
             [0; 32]
         } else if record.nullifier_pk != nullifier_pk {
             return Err(ResolveError::NullifierKeyMismatch);
-        } else if domain::list_tag(&address.list_salt)? != record.list_tag {
-            return Err(ResolveError::ListTagMismatch);
+        } else if let Some(list_salt) = &self.list_salt {
+            if domain::list_tag(list_salt)? != record.list_tag {
+                return Err(ResolveError::ListTagMismatch);
+            }
+            record.list_tag
         } else {
             record.list_tag
         };
         Ok(ResolvedRecipient {
             nullifier_pk,
-            viewing_pubkey: X25519Pubkey::from_u(viewing_u)?,
+            viewing_pubkey: zolana_ring_keys::checked_viewing_key(X25519Pubkey::from_u(
+                viewing_u,
+            )?)?,
             list_tag: Some(list_tag),
         })
     }
@@ -201,8 +217,10 @@ impl TrackingLeafCheck<'_> {
         if viewing_hash(&viewing_u, served.seq)? != record.viewing_hash {
             return Err(ResolveError::ViewingKeyMismatch);
         }
-        let seal = SealedNullifierKey {
-            eph_pk: X25519Pubkey::from_bytes(fixed(&served.eph_pk.0)?)?,
+        let seal = EncryptedNullifierKey {
+            eph_pk: zolana_ring_keys::checked_viewing_key(X25519Pubkey::from_bytes(fixed(
+                &served.eph_pk.0,
+            )?)?)?,
             ciphertext: fixed(&served.ciphertext.0)?,
         };
         let owner = served.owner.0;
@@ -224,8 +242,9 @@ impl TrackingLeafCheck<'_> {
 impl TrackingLeaf {
     /// The auditor's opening of the seal, accepted only when its secrets derive the leaf's nullifier key and list tag.
     pub fn nullifier_key(&self, auditor: &X25519Keypair) -> Result<NullifierKey, AuditError> {
-        let key = self.seal.open(auditor)?;
-        let list_tag = domain::list_tag(&self.seal.open_list_salt(auditor)?)?;
+        let key = self.seal.decrypt(auditor)?;
+        let list_salt = self.seal.decrypt_list_salt(auditor)?;
+        let list_tag = domain::list_tag(&list_salt)?;
         if key.pubkey()? != self.record.nullifier_pk || list_tag != self.record.list_tag {
             return Err(AuditError::NullifierKeyMismatch);
         }
@@ -368,7 +387,6 @@ mod tests {
                 ..owner.shielded_address().unwrap()
             },
             ring_program_id: RING,
-            list_salt: [0; 32],
         }
     }
 
@@ -446,10 +464,13 @@ mod tests {
                     )
                 })
                 .collect();
-            Self::of(&entries, keys)
+            Self::from_entries(&entries, keys)
         }
 
-        fn of(entries: &[TrackingEntry], keys: HashMap<[u8; 32], (Address, [u8; 32])>) -> Self {
+        fn from_entries(
+            entries: &[TrackingEntry],
+            keys: HashMap<[u8; 32], (Address, [u8; 32])>,
+        ) -> Self {
             let tree = TrackingTree::new()
                 .unwrap()
                 .apply([0; 32], entries)
@@ -501,8 +522,17 @@ mod tests {
         }
 
         async fn resolve(&self, address: &RingAddress) -> Result<ResolvedRecipient, ResolveError> {
+            self.resolve_with_salt(address, None).await
+        }
+
+        async fn resolve_with_salt(
+            &self,
+            address: &RingAddress,
+            list_salt: Option<[u8; 32]>,
+        ) -> Result<ResolvedRecipient, ResolveError> {
             RecipientResolver {
                 address,
+                list_salt,
                 registry: REGISTRY,
                 root: self.tree.root().unwrap(),
             }
@@ -612,12 +642,14 @@ mod tests {
     #[tokio::test]
     async fn a_salt_of_another_list_tag_is_refused() {
         let owner = wallet(3);
-        let mut address = enrolled(&owner);
-        address.list_salt = [9; 32];
+        let address = enrolled(&owner);
+        let served = Served::new(&[(&owner, ViewingKey::new().pubkey())]);
+        assert!(served
+            .resolve_with_salt(&address, Some(*owner.list_salt(&RING).unwrap()))
+            .await
+            .is_ok());
         assert!(matches!(
-            Served::new(&[(&owner, ViewingKey::new().pubkey())])
-                .resolve(&address)
-                .await,
+            served.resolve_with_salt(&address, Some([9; 32])).await,
             Err(ResolveError::ListTagMismatch)
         ));
     }
@@ -629,7 +661,7 @@ mod tests {
         let mut leaf = entry(&owner, viewing);
         leaf.nullifier_pk = [8; 32];
         let solana = Address::new_from_array(solana_owner(&owner));
-        let served = Served::of(
+        let served = Served::from_entries(
             &[leaf],
             HashMap::from([(leaf.member, (solana, viewing.u()))]),
         );

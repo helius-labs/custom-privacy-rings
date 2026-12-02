@@ -25,31 +25,21 @@ export interface WalletStatusAttestationInput {
 }
 
 export function walletStatusAttestation(input: WalletStatusAttestationInput): Uint8Array {
-  return walletSnapshotMessage({ ...input, domain: WALLET_STATUS_DOMAIN });
+  return walletSnapshotMessage(WALLET_STATUS_DOMAIN, input);
 }
 
 export function walletSnapshotReleaseAttestation(
   input: WalletStatusAttestationInput & Readonly<{ cursor: Uint8Array }>,
 ): Uint8Array {
-  return walletSnapshotMessage({
-    ...input,
-    domain: "zolana/ring-rpc-wallet-snapshot-release",
-  });
+  return walletSnapshotMessage("zolana/ring-rpc-wallet-snapshot-release", input);
 }
 
-function walletSnapshotMessage(
-  input: WalletStatusAttestationInput & Readonly<{ domain: string }>,
-): Uint8Array {
-  return encoder.encode(
-    [
-      input.domain,
-      ...targetLines(input.target),
-      `timestamp: ${input.timestamp}`,
-      `nonce: ${base64Decoder.decode(input.nonce)}`,
-      `wallet: ${input.wallet}`,
-      `cursor: ${input.cursor === undefined ? "" : base64Decoder.decode(input.cursor)}`,
-    ].join("\n"),
-  );
+function walletSnapshotMessage(domain: string, input: WalletStatusAttestationInput): Uint8Array {
+  return encodeAttestation(domain, input.target, [
+    ...stampLines(input.timestamp, input.nonce),
+    `wallet: ${input.wallet}`,
+    cursorLine(input.cursor),
+  ]);
 }
 
 export interface DelegateNotesAttestationInput {
@@ -62,32 +52,22 @@ export interface DelegateNotesAttestationInput {
 }
 
 export function delegateNotesAttestation(input: DelegateNotesAttestationInput): Uint8Array {
-  return delegateSnapshotMessage({ ...input, domain: "zolana/ring-rpc-delegate-notes" });
+  return delegateSnapshotMessage("zolana/ring-rpc-delegate-notes", input);
 }
 
 export function delegateSnapshotReleaseAttestation(
   input: DelegateNotesAttestationInput & Readonly<{ cursor: Uint8Array }>,
 ): Uint8Array {
-  return delegateSnapshotMessage({
-    ...input,
-    domain: "zolana/ring-rpc-delegate-snapshot-release",
-  });
+  return delegateSnapshotMessage("zolana/ring-rpc-delegate-snapshot-release", input);
 }
 
-function delegateSnapshotMessage(
-  input: DelegateNotesAttestationInput & Readonly<{ domain: string }>,
-): Uint8Array {
-  return encoder.encode(
-    [
-      input.domain,
-      ...targetLines(input.target),
-      `delegate: ${input.delegate}`,
-      `owner: ${input.owner}`,
-      `cursor: ${input.cursor === undefined ? "" : base64Decoder.decode(input.cursor)}`,
-      `timestamp: ${input.timestamp}`,
-      `nonce: ${base64Decoder.decode(input.nonce)}`,
-    ].join("\n"),
-  );
+function delegateSnapshotMessage(domain: string, input: DelegateNotesAttestationInput): Uint8Array {
+  return encodeAttestation(domain, input.target, [
+    `delegate: ${input.delegate}`,
+    `owner: ${input.owner}`,
+    cursorLine(input.cursor),
+    ...stampLines(input.timestamp, input.nonce),
+  ]);
 }
 
 /** Mirrors Rust `SpendCoverageAttestation::message`. */
@@ -100,16 +80,27 @@ export function spendCoverageAttestation(
     cursor?: Uint8Array;
   }>,
 ): Uint8Array {
-  return encoder.encode(
-    [
-      SPEND_COVERAGE_DOMAIN,
-      ...targetLines(input.target),
-      `authority: ${input.authority}`,
-      `timestamp: ${input.timestamp}`,
-      `nonce: ${base64Decoder.decode(input.nonce)}`,
-      `cursor: ${input.cursor === undefined ? "" : base64Decoder.decode(input.cursor)}`,
-    ].join("\n"),
-  );
+  return encodeAttestation(SPEND_COVERAGE_DOMAIN, input.target, [
+    `authority: ${input.authority}`,
+    ...stampLines(input.timestamp, input.nonce),
+    cursorLine(input.cursor),
+  ]);
+}
+
+function cursorLine(cursor: Uint8Array | undefined): string {
+  return `cursor: ${cursor === undefined ? "" : base64Decoder.decode(cursor)}`;
+}
+
+function stampLines(timestamp: bigint, nonce: Bytes32): readonly string[] {
+  return [`timestamp: ${timestamp}`, `nonce: ${base64Decoder.decode(nonce)}`];
+}
+
+function encodeAttestation(
+  domain: string,
+  target: RingReadTarget,
+  lines: readonly string[],
+): Uint8Array {
+  return encoder.encode([domain, ...targetLines(target), ...lines].join("\n"));
 }
 
 /** Mirrors Rust `WalletView`, the sender is the anonymous sender or a confidential spender. */
@@ -130,13 +121,12 @@ export type RingWalletView =
     };
 
 /** `spent` takes precedence over `exposedIfSpent`, `unknown` never counts as unspent. */
-export type RingWalletNoteStatus = "spent" | "unspent" | "unknown" | "exposedIfSpent";
+export type RingWalletUtxoStatus = "spent" | "unspent" | "unknown" | "exposedIfSpent";
 
-/** Mirrors Rust `WalletNote`, a full opening rebuilds a note whose body was unusable. */
-export interface RingWalletNote {
+export interface RingWalletUtxo {
   readonly utxoHash: Bytes32;
-  readonly status: RingWalletNoteStatus;
-  /** Absent on a deposit whose capsule discloses the owner hash alone, and on a ring note whose owner's registered key the auditor has not read yet. */
+  readonly status: RingWalletUtxoStatus;
+  /** Absent on a deposit disclosing the owner hash alone or before the auditor reads the owner key. */
   readonly nullifierPk?: Bytes32;
   readonly asset: Bytes32;
   readonly mint?: Address;
@@ -187,18 +177,22 @@ export interface RingDelegateNotesPage {
 /** The key whose public half `note` commits, `undefined` under a key the owner never registered, Rust `GetDelegateNotesResponse::nullifier_key`. */
 export function delegateNoteKey(
   page: Pick<RingDelegateNotesPage, "nullifierSecret">,
-  note: Pick<RingWalletNote, "nullifierPk">,
+  utxo: Pick<RingWalletUtxo, "nullifierPk">,
 ): NullifierKey | undefined {
-  const committed = note.nullifierPk;
+  const committed = utxo.nullifierPk;
   if (committed === undefined) return undefined;
   if (equalBytes(committed, ZERO_NULLIFIER_PK))
     return NullifierKey.fromSecret(new Uint8Array(31) as Bytes31);
   const secret = page.nullifierSecret;
   if (secret === undefined || secret[0] !== 0) return undefined;
-  const key = NullifierKey.fromSecret(secret.slice(1) as Bytes31);
-  if (equalBytes(key.publicKey(), committed)) return key;
-  key.destroy();
-  return undefined;
+  const key = NullifierKey.fromSecret(secret.subarray(1) as Bytes31);
+  let matches = false;
+  try {
+    matches = equalBytes(key.publicKey(), committed);
+    return matches ? key : undefined;
+  } finally {
+    if (!matches) key.destroy();
+  }
 }
 
 /** Mirrors Rust `GetWalletStatusResponse`, it names nothing about any other transaction. */
@@ -209,7 +203,7 @@ export interface RingWalletStatusPage {
   readonly historyThrough: bigint;
   /** `unspent` notes alone, over every page. */
   readonly balances: readonly RingWalletBalance[];
-  readonly notes: readonly RingWalletNote[];
+  readonly notes: readonly RingWalletUtxo[];
   readonly cursor?: Uint8Array;
 }
 

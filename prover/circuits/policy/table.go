@@ -7,9 +7,9 @@
 //
 // Properties:
 // 1. While screened, the table is the preimage of policy_hash under the CRTB domain, in EncodedRuleTable::fields order.
-// 2. The first PolicyLen rows are active, a count past NRules has no solution.
+// 2. The first PolicyLen rows are active, a count past nRules has no solution.
 // 3. Each row decodes to one set of parts below 2^120, every part a bound width, and no part aliases another.
-// 4. Each list slot reads foreign or own from its Registry and salted or public from Salted, and RingListTag enters the hash after the rules.
+// 4. Each list slot reads foreign or own from its Registry and salted or public from Salted.
 // 5. A rule's admission is linear in the subject's list bits and never wraps to zero.
 
 package policy
@@ -29,19 +29,19 @@ import (
 
 // Table capacities, mirrored by program-libs/policy/src/rule_table/mod.rs.
 const (
-	NRules   = 16
+	nRules   = 16
 	NSources = 9
 )
 
 // Policy table hash layout, mirrored by EncodedRuleTable::hash in program-libs/policy/src/rule_table/mod.rs.
 const (
-	PolicyTableFields = 44
+	policyTableFields = 44
 	// PolicyTableRate fields join the accumulator per Poseidon call, twelve inputs is the syscall maximum.
 	PolicyTableRate = 11
 )
 
 // Every table hash call absorbs a full rate of fields.
-const _ = uint(-(PolicyTableFields % PolicyTableRate))
+const _ = uint(-(policyTableFields % PolicyTableRate))
 
 // Rule row values, mirrored by Subject, Mode and the guard tags of Rule::encoded in program-libs/policy/src/rule_table/mod.rs.
 const (
@@ -61,9 +61,7 @@ type Table struct {
 	Salted    frontend.Variable
 	PolicyLen frontend.Variable
 	// Each rule is its 32-byte row read as one field.
-	Rules [NRules]frontend.Variable
-	// Commits the salt an owner with no tracking row reads private lists under, zero commits none.
-	RingListTag frontend.Variable
+	Rules [nRules]frontend.Variable
 }
 
 // SourceWires slot i sources list i+1, a zero Registry names the ring's own registry.
@@ -74,7 +72,7 @@ type SourceWires struct {
 }
 
 type tableView struct {
-	rules      [NRules]ruleFields
+	rules      [nRules]ruleFields
 	ruleActive []frontend.Variable
 	sources    sourceView
 }
@@ -110,7 +108,7 @@ func (t Table) decodeWhen(api frontend.API, rc frontend.Rangechecker, screened, 
 func (t Table) view(api frontend.API, rc frontend.Rangechecker) tableView {
 	// 1. Each count selects its active rows, a count past its capacity selects none and fails.
 	d := tableView{
-		ruleActive: ringgadget.SelectCount(api, t.PolicyLen, 0, NRules+1).Active,
+		ruleActive: ringgadget.SelectCount(api, t.PolicyLen, 0, nRules+1).Active,
 		sources:    t.readSources(api),
 	}
 	// 2. Every row decodes, an inactive one too. A row's activity is a gate the rule sections read.
@@ -122,15 +120,14 @@ func (t Table) view(api frontend.API, rc frontend.Rangechecker) tableView {
 
 // Fields lists the hashed fields in EncodedRuleTable::fields order.
 func (t Table) Fields() []frontend.Variable {
-	fields := make([]frontend.Variable, 0, PolicyTableFields)
+	fields := make([]frontend.Variable, 0, policyTableFields)
 	fields = append(fields, shared.PolicyTableDomain)
 	for _, source := range t.Sources {
 		fields = append(fields, source.ListID, source.Registry)
 	}
 	fields = append(fields, t.Salted, t.PolicyLen)
 	fields = append(fields, t.Rules[:]...)
-	fields = append(fields, t.RingListTag)
-	for len(fields) < PolicyTableFields {
+	for len(fields) < policyTableFields {
 		fields = append(fields, 0)
 	}
 	return fields

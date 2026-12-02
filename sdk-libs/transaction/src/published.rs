@@ -9,8 +9,8 @@ use spr_transaction::{instructions::transact::SppProofInputs, SppProofOutputUtxo
 use zolana_ring_keys::ring_body_output;
 
 use crate::{
-    anonymous_rail::published_outputs, record_of, AnonymousSlot, BodyForm, ExitSlot, RingDelivery,
-    RingOutputRail, RingRailError, Slot,
+    anonymous_rail::{published_outputs, AnonymousSlot},
+    record_prefix, BodyForm, ExitSlot, RingDelivery, RingOutputRail, RingRailError, Slot,
 };
 
 #[derive(Clone, Copy)]
@@ -23,7 +23,7 @@ pub struct PublishedSlot<'a> {
     record: [u8; TRANSFER_RECORD_LEN],
     record_len: usize,
     /// Set on the anonymous rail.
-    pub anonymous: Option<AnonymousSlot>,
+    pub(crate) anonymous: Option<AnonymousSlot>,
     /// The sealed reply beside a recipient body, empty without reply metadata.
     pub reply: &'a [u8],
 }
@@ -35,7 +35,7 @@ zolana_ring_keys::redacted_debug!(PublishedSlot<'_> {
 
 impl<'a> PublishedSlot<'a> {
     /// [`SlotBody::record_len`] bytes under the frame's form.
-    pub fn record(&self) -> &[u8] {
+    fn record(&self) -> &[u8] {
         &self.record[..self.record_len]
     }
 
@@ -68,7 +68,7 @@ impl RingOutputRail {
             RingDelivery::Delivered => None,
         };
         let first_nullifier = inputs.first_nullifier()?;
-        let form = BodyForm::of(outputs)?.records;
+        let form = BodyForm::from_outputs(outputs)?.records;
         outputs
             .iter()
             .zip(published)
@@ -82,7 +82,7 @@ impl RingOutputRail {
                 let (hash, owner_tag) = inline(published, index)?;
                 let exit_record;
                 let published_record = match body {
-                    SlotBody::Recipient(body) => record_of(body, form, index)?,
+                    SlotBody::Recipient(body) => record_prefix(body, form, index)?,
                     SlotBody::Exit(_) => {
                         exit_record =
                             self.exit_record(output, &first_nullifier, ExitSlot { index, form })?;

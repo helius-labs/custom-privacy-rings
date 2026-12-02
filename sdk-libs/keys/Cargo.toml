@@ -17,6 +17,7 @@ percent-encoding = { workspace = true }
 sha2 = { workspace = true }
 solana-address = { workspace = true }
 thiserror = { workspace = true }
+subtle = { workspace = true }
 zeroize = { workspace = true }
 spr-event = { workspace = true }
 spr-hasher = { workspace = true }

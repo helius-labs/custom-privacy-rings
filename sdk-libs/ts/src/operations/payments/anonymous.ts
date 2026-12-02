@@ -10,7 +10,6 @@ import { isOffCurveAddress, type MessagePartialSigner } from "@solana/kit";
 
 import {
   ZERO_32,
-  SYSTEM_PROGRAM,
   addressBytes,
   checkedAddress,
   encodeBase58,
@@ -31,6 +30,8 @@ import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.j
 import { RingAddress, type RingPaymentRequest } from "../../crypto/keys/ring-address.js";
 
 import { RingError, type RingErrorCode } from "../../protocol/error.js";
+import { defined } from "../../protocol/defined.js";
+import { presentAccount } from "../../protocol/membership/config.js";
 import { inputClassOf } from "../../proof/audit-proof.js";
 import { InputClass } from "../../protocol/codec/audit-stream.js";
 import { signMessage } from "../../rpc/ring-rpc.js";
@@ -66,14 +67,15 @@ export interface AnonymousPayment {
   readonly data?: NoteData;
   /** The tag of the request it pays, the recipient's bootstrap tag without one. */
   readonly requestTag?: ViewTag;
+  readonly listSalt?: Bytes32;
 }
 
-export type PaymentPayee = Pick<AnonymousPayment, "to" | "requestTag">;
+export type PaymentPayee = Pick<AnonymousPayment, "to" | "requestTag" | "listSalt">;
 
 /** Every payment to a request takes its tag here, Rust `RingPayment::to_request`. */
 export function payeeOf(to: RingAddress | RingPaymentRequest): PaymentPayee {
   if (to instanceof RingAddress) return { to };
-  return to.tag === undefined ? { to: to.address } : { to: to.address, requestTag: to.tag };
+  return { to: to.address, ...defined({ requestTag: to.tag, listSalt: to.listSalt }) };
 }
 
 /** A payment to the tags' own key takes the sender tag, `undefined` reads as the recipient's bootstrap tag. */
@@ -86,6 +88,7 @@ export function paymentTag(
     : payment.requestTag;
 }
 
+/** Deposits require a non-bootstrap request or sender tag. */
 export function depositPaymentTag(payment: PaymentPayee, tags: TransferTags | undefined): ViewTag {
   const tag = paymentTag(payment, tags);
   if (
@@ -220,7 +223,7 @@ async function checkSolExit(
   if (recipient === input.hidden) throw exitRefused("RING_ANONYMOUS_EXIT_LINKS_OWNER", recipient);
   const account = await input.client.getAccount(recipient, context);
   // Data or a program owner could name a second key, SPP refuses both.
-  if (account !== undefined && (account.owner !== SYSTEM_PROGRAM || account.data.length > 0))
+  if (presentAccount(account) !== undefined)
     throw exitRefused("RING_ANONYMOUS_EXIT_ACCOUNT_HAS_DATA", recipient);
 }
 
@@ -260,7 +263,7 @@ export async function splDestination(
   context: RequestContext | undefined,
 ): Promise<Readonly<{ control: TokenAccountControl; tokenProgram: Address }> | undefined> {
   const { mint, tokenAccount } = input.transfer;
-  const account = await input.client.getAccount(tokenAccount, context);
+  const account = presentAccount(await input.client.getAccount(tokenAccount, context));
   if (account !== undefined) {
     const control = tokenAccountControl(account, mint);
     return control === undefined ? undefined : { control, tokenProgram: account.owner };

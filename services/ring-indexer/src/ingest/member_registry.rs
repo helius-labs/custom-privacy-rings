@@ -32,10 +32,7 @@ pub(crate) enum RecordRead<L = MemberRecord> {
 
 impl<L: StoredLeaf> TreeRead<L> {
     /// Reads for applying `entries`, each entry may insert a record.
-    pub fn batch(at: TreeVersion, entries: &[L::Entry]) -> Self
-    where
-        L: WritableLeaf,
-    {
+    pub(crate) fn batch(at: TreeVersion, entries: &[L::Entry]) -> Self {
         Self {
             at,
             records: RecordRead::Members(
@@ -49,7 +46,7 @@ impl<L: StoredLeaf> TreeRead<L> {
         }
     }
 
-    pub async fn load<C: ConnectionTrait>(
+    pub(crate) async fn load<C: ConnectionTrait>(
         self,
         store: &RegistryStore<'_, C, L>,
     ) -> anyhow::Result<LoadedRegistry<L>> {
@@ -117,13 +114,13 @@ pub(crate) struct AppliedBatch<'a, L: WritableLeaf> {
     pub revision: u64,
 }
 
-impl<L: StoredLeaf + WritableLeaf> AppliedBatch<'_, L>
+impl<L: StoredLeaf> AppliedBatch<'_, L>
 where
     L::Entry: Sync,
     L::WriteProof: Send,
 {
     /// The proof inputs the saved rows reach, in entry order.
-    pub async fn save<C: ConnectionTrait>(
+    pub(crate) async fn save<C: ConnectionTrait>(
         self,
         store: &RegistryStore<'_, C, L>,
     ) -> Result<ApplyProofInputs<L::WriteProof>, ApplyError> {

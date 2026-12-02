@@ -13,8 +13,8 @@
 //! 2. Policy. A transfer on a policy ring proves the rules under the hash and roots the ring pins.
 //! 3. Tracking. Owner keys resolve against the rows of the one tracking registry the ring pins.
 //! 4. Co-signers. The operation and the proven approval bits demand signed records, outside SPP's account list.
-//! 5. Hidden senders. The proof holds the hidden owner apart from the payer, the co-signers, the funders, the exit key and the owner run.
-//! 6. Delegate. One permanent key moves notes without owner signatures and outside every policy rule.
+//! 5. Hidden senders. The proof separates the hidden owner from co-signers and published owner signers.
+//! 6. Delegate. The admin can revoke the ring delegate.
 //!
 //! # What each side verifies in a transfer
 //!
@@ -96,6 +96,7 @@ pub fn process_instruction(
         InstructionTag::SetCoSigner => process_set_cosigner_ix(program_id, accounts, ix_data),
         InstructionTag::ClearCoSigner => process_clear_cosigner_ix(program_id, accounts, ix_data),
         InstructionTag::SetDelegate => process_set_delegate_ix(program_id, accounts, ix_data),
+        InstructionTag::RevokeDelegate => process_revoke_delegate_ix(program_id, accounts, ix_data),
         InstructionTag::ApproveTransfer => {
             process_approve_transfer_ix(program_id, accounts, ix_data)
         }

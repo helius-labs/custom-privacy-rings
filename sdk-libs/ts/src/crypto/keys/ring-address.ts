@@ -1,4 +1,5 @@
 /** Mirrors Rust `zolana_ring_keys::ring_address`, pinned by `test-vectors/wallet/ring_address.json`. */
+import { isSmallOrder } from "./x25519.js";
 import { equalBytes } from "@noble/ciphers/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
@@ -27,62 +28,48 @@ const base58Decoder = getBase58Decoder();
 const base58Encoder = getBase58Encoder();
 const encoder = new TextEncoder();
 
-export const RING_ADDRESS_CHECKSUM_DOMAIN = "zolana/ring-addr";
+const RING_ADDRESS_CHECKSUM_DOMAIN = "zolana/ring-addr";
 
-export const RING_PAYMENT_SCHEME = "zolana:";
+const RING_PAYMENT_SCHEME = "zolana:";
 
 const CHECKSUM_LENGTH = 4;
-/** `recipient ‖ ring_program_id ‖ list_salt`. */
-const BODY_LENGTH = SHIELDED_ADDRESS_LENGTH + 32 + 32;
+/** `recipient ‖ ring_program_id`. */
+const BODY_LENGTH = SHIELDED_ADDRESS_LENGTH + 32;
 const PROGRAM_OFFSET = SHIELDED_ADDRESS_LENGTH;
-const SALT_OFFSET = PROGRAM_OFFSET + 32;
 
-export const RING_ADDRESS_PAYLOAD_LENGTH = BODY_LENGTH + CHECKSUM_LENGTH;
+const RING_ADDRESS_PAYLOAD_LENGTH = BODY_LENGTH + CHECKSUM_LENGTH;
 
-/** Shared off chain, a payment to it publishes its recipient's bootstrap tag. */
+/** Static ring address shared off chain without per owner list salt. */
 export class RingAddress {
   readonly recipient: ShieldedAddress;
   readonly ringProgramId: Address;
-  /** Zero exactly under the zero key. */
-  readonly listSalt: Bytes32;
 
-  constructor(
-    fields: Readonly<{ recipient: ShieldedAddress; ringProgramId: Address; listSalt: Bytes32 }>,
-  ) {
-    const zeroKey = equalBytes(fields.recipient.nullifierPublicKey, ZERO_NULLIFIER_PK);
-    const salt = fields.listSalt;
-    if (
-      !(salt instanceof Uint8Array) ||
-      salt.length !== 32 ||
-      !isCanonicalField(salt) ||
-      zeroKey !== salt.every((byte) => byte === 0)
-    )
-      throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_LIST_SALT");
+  constructor(fields: Readonly<{ recipient: ShieldedAddress; ringProgramId: Address }>) {
+    if (!(fields.recipient instanceof ShieldedAddress))
+      throw new RingKeyError("KEYPAIR_INVALID_LENGTH", { name: "recipient" });
+    if (isSmallOrder(fields.recipient.viewingPublicKey))
+      throw new RingKeyError("KEYPAIR_NON_CONTRIBUTORY_KEY");
     this.recipient = fields.recipient;
-    this.ringProgramId = fields.ringProgramId;
-    this.listSalt = Uint8Array.from(salt) as Bytes32;
+    this.ringProgramId = checkedRingProgramId(fields.ringProgramId);
     Object.freeze(this);
   }
 
-  /** Reveals the owner's list status. */
   static async enrolled(
     holder: Pick<ShieldedKeypairLike, "shieldedAddress">,
     ringProgramId: Address,
-    listSalt: Bytes32,
   ): Promise<RingAddress> {
-    return new RingAddress({ recipient: await holder.shieldedAddress(), ringProgramId, listSalt });
+    return new RingAddress({ recipient: await holder.shieldedAddress(), ringProgramId });
   }
 
   equals(other: RingAddress): boolean {
     return equalBytes(this.toBytes(), other.toBytes());
   }
 
-  /** `recipient ‖ ring_program_id ‖ list_salt ‖ checksum`. */
+  /** `recipient ‖ ring_program_id ‖ checksum`. */
   toBytes(): Uint8Array {
     const body = concatBytes(
       this.recipient.toBytes(),
       new Uint8Array(addressEncoder.encode(this.ringProgramId)),
-      this.listSalt,
     );
     return concatBytes(body, checksum(body));
   }
@@ -93,10 +80,10 @@ export class RingAddress {
     const body = bytes.subarray(0, BODY_LENGTH);
     if (!equalBytes(bytes.subarray(BODY_LENGTH), checksum(body)))
       throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_CHECKSUM");
+    const recipient = ShieldedAddress.fromBytes(body.subarray(0, PROGRAM_OFFSET));
     return new RingAddress({
-      recipient: ShieldedAddress.fromBytes(body.subarray(0, PROGRAM_OFFSET)),
-      ringProgramId: addressDecoder.decode(body.subarray(PROGRAM_OFFSET, SALT_OFFSET)),
-      listSalt: body.slice(SALT_OFFSET) as Bytes32,
+      recipient,
+      ringProgramId: addressDecoder.decode(body.subarray(PROGRAM_OFFSET)),
     });
   }
 
@@ -128,9 +115,10 @@ export type RingPaymentRequestFields = Readonly<{
   mint?: Address | undefined;
   label?: string | undefined;
   tag?: Bytes32 | undefined;
+  listSalt?: Bytes32 | undefined;
 }>;
 
-/** `zolana:<address>?amount=&mint=&label=&tag=`, the query part is unauthenticated. */
+/** `zolana:<address>?amount=&mint=&label=&tag=&list_salt=`, the query part is unauthenticated. */
 export class RingPaymentRequest {
   readonly address: RingAddress;
   readonly amount: bigint | undefined;
@@ -138,13 +126,21 @@ export class RingPaymentRequest {
   readonly label: string | undefined;
   /** The recipient's request view tag, whoever reads it finds the payment. */
   readonly tag: Bytes32 | undefined;
+  /** Present only for self proved sends on a private list ring. */
+  readonly listSalt: Bytes32 | undefined;
 
   constructor(fields: RingPaymentRequestFields) {
+    if (!(fields.address instanceof RingAddress))
+      throw new RingKeyError("KEYPAIR_INVALID_LENGTH", { name: "address" });
     this.address = fields.address;
     this.amount = fields.amount === undefined ? undefined : checkedCounter(fields.amount, "amount");
-    this.mint = fields.mint;
-    this.label = fields.label;
+    this.mint = fields.mint === undefined ? undefined : parseMint(fields.mint);
+    this.label = fields.label === undefined ? undefined : checkedLabel(fields.label);
     this.tag = fields.tag === undefined ? undefined : checkedTag(fields.tag);
+    this.listSalt =
+      fields.listSalt === undefined
+        ? undefined
+        : checkedListSalt(fields.listSalt, fields.address.recipient);
     Object.freeze(this);
   }
 
@@ -154,6 +150,7 @@ export class RingPaymentRequest {
     if (this.mint !== undefined) query.push(`mint=${this.mint}`);
     if (this.label !== undefined) query.push(`label=${encodeLabel(this.label)}`);
     if (this.tag !== undefined) query.push(`tag=${base58Decoder.decode(this.tag)}`);
+    if (this.listSalt !== undefined) query.push(`list_salt=${base58Decoder.decode(this.listSalt)}`);
     const encoded = `${RING_PAYMENT_SCHEME}${this.address.toBase58()}`;
     return query.length === 0 ? encoded : `${encoded}?${query.join("&")}`;
   }
@@ -172,6 +169,7 @@ export class RingPaymentRequest {
     let mint: Address | undefined;
     let label: string | undefined;
     let tag: Bytes32 | undefined;
+    let listSalt: Bytes32 | undefined;
     for (const part of query) {
       const equals = part.indexOf("=");
       const key = equals === -1 ? part : part.slice(0, equals);
@@ -189,11 +187,14 @@ export class RingPaymentRequest {
         case "tag":
           tag = replaceOnce(tag, parseTag(value));
           break;
+        case "list_salt":
+          listSalt = replaceOnce(listSalt, parseListSalt(value));
+          break;
         default:
           throw new RingKeyError("KEYPAIR_UNKNOWN_RING_PAYMENT_KEY", { name: key });
       }
     }
-    return new RingPaymentRequest({ address, amount, mint, label, tag });
+    return new RingPaymentRequest({ address, amount, mint, label, tag, listSalt });
   }
 }
 
@@ -209,12 +210,32 @@ function parseAmount(value: string): bigint {
   return amount;
 }
 
+function checkedRingProgramId(value: Address): Address {
+  if (typeof value !== "string") throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_BASE58");
+  try {
+    return address(value);
+  } catch (error) {
+    throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_BASE58", undefined, error);
+  }
+}
+
 function parseMint(value: string): Address {
+  if (typeof value !== "string") throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_MINT");
   try {
     return address(value);
   } catch (error) {
     throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_MINT", undefined, error);
   }
+}
+
+function checkedLabel(label: string): string {
+  if (typeof label !== "string") throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_LABEL");
+  try {
+    encodeLabel(label);
+  } catch (error) {
+    throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_LABEL", undefined, error);
+  }
+  return label;
 }
 
 function parseTag(value: string): Bytes32 {
@@ -231,6 +252,30 @@ function checkedTag(tag: Uint8Array): Bytes32 {
   if (!(tag instanceof Uint8Array) || tag.length !== 32)
     throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_TAG");
   return Uint8Array.from(tag) as Bytes32;
+}
+
+function parseListSalt(value: string): Bytes32 {
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(base58Encoder.encode(value));
+  } catch (error) {
+    throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_LIST_SALT", undefined, error);
+  }
+  if (bytes.length !== 32) throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_LIST_SALT");
+  return bytes as Bytes32;
+}
+
+function checkedListSalt(salt: Uint8Array, recipient: ShieldedAddress): Bytes32 {
+  const zeroKey = equalBytes(recipient.nullifierPublicKey, ZERO_NULLIFIER_PK);
+  if (
+    !(salt instanceof Uint8Array) ||
+    salt.length !== 32 ||
+    !isCanonicalField(salt) ||
+    salt.every((byte) => byte === 0) ||
+    zeroKey
+  )
+    throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_LIST_SALT");
+  return Uint8Array.from(salt) as Bytes32;
 }
 
 /** RFC 3986 unreserved characters stay literal, everything else is percent-encoded. */

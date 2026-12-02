@@ -29,7 +29,7 @@ p256 = { workspace = true }
 ring-audit = { workspace = true }
 ring-cosigner = { workspace = true }
 ring-relay = { workspace = true }
-ring-service-core = { workspace = true }
+ring-service-core = { workspace = true, features = ["rpc-service"] }
 ring-writer = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -63,6 +63,7 @@ solana-message = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-signer = { workspace = true }
 solana-transaction = { workspace = true }
+spl-token-2022-interface = { workspace = true }
 spr-event = { workspace = true }
 spr-hasher = { workspace = true }
 spr-indexer-api = { workspace = true }

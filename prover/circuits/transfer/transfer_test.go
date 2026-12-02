@@ -693,21 +693,21 @@ func TestSaltedList(t *testing.T) {
 }
 
 // A count below the live notes leaves one past it.
-func Test40InputsOnTheWideKey(t *testing.T) {
-	shape := transfer.Shape{Inputs: 40, Outputs: 2, Withdrawals: 4, Owners: 9, Wide: true}
+func Test32InputsOnTheConsolidationKey(t *testing.T) {
+	shape := transfer.Shape{Inputs: 32, Outputs: 2, Withdrawals: 4, Owners: 9}
 	w := ringtransfer.Signed(shape)
 	sender, key, ring := ringtransfer.Sender(t), ringtransfer.SenderNullifierPk(t), ringID(t)
-	w.Inputs = make([]ringaudit.Input, 40)
+	w.Inputs = make([]ringaudit.Input, 32)
 	for i := range w.Inputs {
 		amount := uint64(4)
-		if i == 39 {
+		if i == 31 {
 			amount = 8
 		}
 		w.Inputs[i] = ringaudit.Input{Utxo: ringaudit.SpentUtxo(t, sender, key, ring, amount, int64(51+i)), OwnerKey: ringtransfer.SenderKey()}
 	}
 	built := w.Build(t)
 	requireSolved(t, built.Circuit)
-	built.Circuit.InputCount = 39
+	built.Circuit.InputCount = 31
 	refused(t, built.Circuit, "transfer.OpenInputs")
 }
 
@@ -759,9 +759,9 @@ func TestNarrowKeysFitTheWideKey(t *testing.T) {
 		}
 		// A row past the wide outputs reads its own salted records, a public and a salted record per tracked subject beside each output asset in rows spare inputs leave.
 		// ring-xtask inline-capacity pins both pools to what one inline transaction reaches.
-		if shape.Outputs > wide.Outputs {
-			if shape.Tracking < shape.Owners+shape.Outputs || shape.Records+shape.Inputs < 2*shape.Tracking+shape.Outputs {
-				t.Errorf("%s does not hold every subject, the wide key %s holds %d outputs", shape, wide, wide.Outputs)
+		if shape.Outputs > wide.Outputs || shape.Inputs > wide.Inputs {
+			if shape.Tracking < shape.Owners+shape.Outputs+shape.Withdrawals || shape.Records+shape.Inputs < 2*shape.Tracking+shape.Outputs {
+				t.Errorf("%s does not hold every subject, the wide key %s holds %d inputs and %d outputs", shape, wide, wide.Inputs, wide.Outputs)
 			}
 			continue
 		}
@@ -869,4 +869,66 @@ func TestDelegateAssetHoldsEveryNote(t *testing.T) {
 			refused(t, b.Circuit, "transfer.assertAsset")
 		})
 	}
+}
+
+func TestDelistWithdrawalOnlyEscape(t *testing.T) {
+	asset := ringtransfer.Asset(t)
+	delistedExit := func(hasDelegate bool) ringtransfer.Confidential {
+		w := ringtransfer.Signed(confidential2)
+		w.HasDelegate = hasDelegate
+		w.Policy.AssetAllow, w.Policy.DelistedAsset = true, true
+		w.Exits = []int{0, 1}
+		return w
+	}
+	delistedWithdrawal := func(hasDelegate bool) ringtransfer.Confidential {
+		w := ringtransfer.Signed(confidential2)
+		w.HasDelegate = hasDelegate
+		w.Policy.AssetAllow, w.Policy.DelistedAsset = true, true
+		w.AllDummies = true
+		w.Withdrawals = []ringtransfer.Withdrawal{{Owner: big.NewInt(0x0bb0), Asset: asset, Amount: 100}}
+		w.Public = []ringtransfer.PublicSlot{{Asset: asset, Net: -100, Gross: 100}}
+		return w
+	}
+	t.Run("hasDelegate 0 delisted ring input full exit passes", func(t *testing.T) {
+		requireSolved(t, delistedExit(false).Build(t).Circuit)
+	})
+	t.Run("hasDelegate 0 delisted ring input full withdrawal passes", func(t *testing.T) {
+		requireSolved(t, delistedWithdrawal(false).Build(t).Circuit)
+	})
+	t.Run("hasDelegate 0 delisted ring output refused", func(t *testing.T) {
+		w := delistedExit(false)
+		w.Exits = []int{0}
+		refused(t, w.Build(t).Circuit, "policy.paymentScreen.assert")
+	})
+	t.Run("hasDelegate 0 delisted default ring entry input refused", func(t *testing.T) {
+		w := ringtransfer.Signed(confEntry2)
+		w.HasDelegate = false
+		w.Policy.AssetAllow, w.Policy.DelistedAsset = true, true
+		w.Exits = []int{0, 1, 2, 3}
+		w.DefaultInput = true
+		refused(t, w.Build(t).Circuit, "policy.assertInputAssetRules")
+	})
+	t.Run("hasDelegate 1 delisted exit refused", func(t *testing.T) {
+		refused(t, delistedExit(true).Build(t).Circuit, "policy.paymentScreen.assert")
+	})
+	t.Run("hasDelegate 1 delisted withdrawal refused", func(t *testing.T) {
+		refused(t, delistedWithdrawal(true).Build(t).Circuit, "policy.paymentScreen.assert")
+	})
+	t.Run("delegate rail bypasses policy with hasDelegate 1 and with mint delegate when hasDelegate 0", func(t *testing.T) {
+		for _, hasDelegate := range []bool{true, false} {
+			w := onRail(confidential2, ringtransfer.Delegate)
+			w.HasDelegate = hasDelegate
+			w.Policy.AssetAllow, w.Policy.DelistedAsset = true, true
+			if !hasDelegate {
+				w.DelegateAsset = asset
+			}
+			requireSolved(t, w.Build(t).Circuit)
+		}
+	})
+	t.Run("non boolean hasDelegate refused", func(t *testing.T) {
+		b := delistedExit(false).Build(t)
+		b.Circuit.HasDelegate = 2
+		b.Rebind(t)
+		refused(t, b.Circuit, "transfer.(*TransferCircuit).assertRail")
+	})
 }

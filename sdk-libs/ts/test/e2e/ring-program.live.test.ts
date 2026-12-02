@@ -6,13 +6,8 @@ import { readFile } from "node:fs/promises";
 import { generateKeyPairSigner, lamports } from "@solana/kit";
 import { describe, expect, it } from "vitest";
 
-import {
-  deployRingProgram,
-  fetchRingPolicy,
-  initializeRingInstruction,
-  RingProgramBinary,
-  verifyRingProgram,
-} from "../../src/ring/index.js";
+import { initializeRingInstruction, RingProgramBinary } from "../../src/ring/advanced.js";
+import { deployRingProgram, fetchRingPolicy, verifyRingProgram } from "../../src/ring/index.js";
 import { liveClient, requiredEnv } from "./live-helpers.js";
 import { airdrop, sendInstruction } from "./ring-live-helpers.js";
 

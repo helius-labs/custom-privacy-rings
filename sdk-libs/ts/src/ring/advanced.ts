@@ -1,4 +1,5 @@
 /** Circuit-facing codecs, registry proofs, and policy primitives. */
+export { RING_ERROR_CODES } from "../protocol/error.js";
 export {
   AUDIT_ENC_INFO,
   auditSharedSecret,
@@ -18,7 +19,6 @@ export type {
 } from "../crypto/audit/audit.js";
 export {
   DEFAULT_NOTE_BITS_LEN,
-  TRANSFER_OUTPUT_CAPACITIES,
   DISCLOSURE_CHUNK_BYTES,
   ENTRY_RECORD_LEN,
   ENVELOPE_HEAD_LEN,
@@ -93,11 +93,11 @@ export type {
 } from "../protocol/codec/audit-stream.js";
 export {
   canonicalViewingKey,
+  decryptOutputSlot,
+  decryptRingDisclosure,
+  encryptOutputSlot,
+  encryptRingDisclosure,
   openExitRecord,
-  openOutputSlot,
-  openRingDisclosure,
-  sealOutputSlot,
-  sealRingDisclosure,
 } from "../crypto/audit/ring-disclosure.js";
 export type {
   OpenedOutput,
@@ -143,7 +143,7 @@ export {
   openRecipientNote,
   ringBlindingSeed,
   ringOutputBlinding,
-  type OpenedRingNote,
+  type DecryptedRingUtxo,
   type RingNoteOwner,
   type RingOutputReader,
 } from "../crypto/derivation/blinding.js";
@@ -164,12 +164,6 @@ export {
   ringTransactOutput,
   taggedX25519,
 } from "../protocol/transaction/transact.js";
-export {
-  encodeRingTransactInstructionData,
-  type AnonymousRingEddsaCircuit,
-  type RingCircuitId,
-  type RingTransactInstructionData,
-} from "../protocol/proof/circuit.js";
 export type {
   AnonymousProofData,
   AppMessage,
@@ -192,7 +186,7 @@ export {
   registerKeyStatementElements,
   registerKeyStatementHash,
   ringTransferStatement,
-  signerBinding,
+  signerCommitment,
   transferStatementElements,
   transferStatementHash,
 } from "../protocol/proof/statement.js";
@@ -201,7 +195,7 @@ export type {
   PrivateWrites,
   AuditHead,
   RegisterKeyStatement,
-  SignerBinding,
+  SignerCommitment,
   StatementOutput,
   TransferBinding,
   TransferFamily,
@@ -210,6 +204,24 @@ export type {
 } from "../protocol/proof/statement.js";
 export type { EncodedRuleTable } from "../protocol/codec/ring-codecs.js";
 
+export {
+  APPLY_BATCH,
+  QUAD_ARITY,
+  QUAD_CAPACITY,
+  QUAD_HEIGHT,
+  ROOT_HISTORY,
+  chainLink,
+  type ApplyProofInputs,
+  type IndexedOpening,
+  type MemberRecord,
+  type OrderedRecord,
+  type PoolSubject,
+  type QuadPath,
+  type RecordOpening,
+  type RecordPool,
+  type RecordWrite,
+  type RecordWriteProofInput,
+} from "../protocol/membership/member-registry.js";
 export {
   FIELD_MAX,
   MEMBER_REGISTRY_EMPTY_ROOT,
@@ -226,8 +238,20 @@ export {
 export { historyCursor, historyCursorToken, type HistoryStream } from "../rpc/history.js";
 
 export {
+  APPLY_ENROLLMENTS_IX_DATA_SIZE,
+  ENROLLMENT_INTENT_DISCRIMINATOR,
+  ENROLLMENT_INTENT_PAYLOAD_LEN,
+  ENROLLMENT_INTENT_SIZE,
+  decodeApplyEnrollmentsIxData,
+  decodeEnrollmentIntent,
   decodeStorageWrites,
+  encodeApplyEnrollmentsIxData,
   encodeStorageWrites,
+  enrollmentIntentEntry,
+  type ApplyEnrollmentsIxData,
+  type EnrollmentIntent,
+  type EnrollmentIntentBody,
+  type EnrollmentIntentKind,
   type StorageWrite,
 } from "../protocol/codec/storage-writes.js";
 
@@ -266,7 +290,6 @@ export {
 } from "../protocol/membership/policy.js";
 export { vouchDigest, type VouchMessage } from "../proof/vouch.js";
 export {
-  AWAITABLE_LISTS,
   recordUpdateMessage,
   recordUpdateWrite,
   recordUpdateStatementHash,
@@ -286,7 +309,11 @@ export type {
   SubmitEnrollmentRequest,
 } from "../protocol/ring-rpc/ring-rpc-types.js";
 export { RingMergeSettingsRequest, mergeSettingsAttestation } from "../rpc/ring-rpc.js";
-export { completeRingMerge, nullifierKeyMergeSealer } from "../crypto/audit/merge-disclosure.js";
+export {
+  completeRingMerge,
+  nullifierKeyMergeSealer,
+  type RingMergeEncryptor,
+} from "../crypto/audit/merge-disclosure.js";
 export { seededMergeOutputBlinding } from "../crypto/derivation/merge-seed.js";
 export {
   decodeStorageApplyProofInputs,
@@ -301,10 +328,12 @@ export type {
 } from "../protocol/indexer/indexer-types.js";
 export { isRingAuthorityShape } from "../protocol/transaction/spp.js";
 export type {
+  InputAssetSubject,
+  InputAssetSubjects,
   ListWriter,
   Member,
-  OutflowLimit,
   OutputSubjects,
+  PaymentSubjects,
   PinnedPolicy,
   PolicySource,
   PolicySources,
@@ -317,7 +346,6 @@ export type {
   RuleSource,
   RuleSubject,
   RuleTable,
-  RuleTableInput,
   TransferSubject,
   TransferSubjects,
 } from "../protocol/membership/policy.js";
@@ -328,3 +356,278 @@ export {
   type AssetLimits,
   type MintPolicy,
 } from "../protocol/membership/mint-policy.js";
+
+export {
+  enrollmentIntentAddress,
+  ownerGrantPda,
+  ringAuthAddress,
+  ringCoSignerAddress,
+  ringPolicyAddress,
+} from "../protocol/pda/index.js";
+export {
+  CUSTOM_RING_PROOF_LENGTH,
+  GRACE_SLOTS,
+  RING_COSIGN_APPROVE_OUTFLOW,
+  RING_COSIGN_APPROVE_WITHDRAWAL,
+  RING_COSIGN_DEPOSITS,
+  RING_COSIGN_SCOPE_MASK,
+  RING_COSIGN_TRANSFERS,
+  RING_COSIGN_WITHDRAWALS,
+  RING_ROLE_BYTES,
+  RING_ROLES,
+  RING_RULE_SLOTS,
+  RING_SOURCE_SLOTS,
+  checkedCustomRingProof,
+  decodeRingCoSigner,
+  decodeRingPolicy,
+  decodeStorageRegistry,
+  registryCurator,
+  registryRoot,
+  ringRootRegistries,
+  type RootReader,
+} from "../protocol/codec/ring-codecs.js";
+export {
+  BPF_LOADER_UPGRADEABLE_ID,
+  fetchSppRingConfig,
+  ringProgramDataAddress,
+  type SppRingConfig,
+} from "../protocol/membership/config.js";
+export { ringTreeIdResolver } from "../protocol/membership/trees.js";
+export {
+  RingInstructionTag,
+  clearRingCoSignerInstruction,
+  initializeRingInstruction,
+  recordsCreationTransaction,
+  revokeDelegateInstruction,
+  ringComputeUnitLimit,
+  setRingCoSignerInstruction,
+  setRingDelegateInstruction,
+  setRingPausedInstruction,
+  updateRingAuthorityInstruction,
+  updateRingPolicyInstruction,
+  type RingInitialPolicy,
+  type RingKind,
+} from "../operations/management/admin.js";
+export {
+  CLOCK_SYSVAR,
+  RENT_SYSVAR,
+  RingProgramBinary,
+  closeBufferInstruction,
+  closeRingProgramInstruction,
+  decodeRingProgramData,
+  deployWithMaxDataLenInstruction,
+  extendProgramInstruction,
+  fetchRingProgramData,
+  initializeBufferInstruction,
+  setUpgradeAuthorityInstruction,
+  upgradeInstruction,
+  writeBufferInstruction,
+} from "../protocol/transaction/program.js";
+export {
+  AUTHORITY_WRITABLE_LISTS,
+  MEMBER_WRITABLE_LISTS,
+} from "../protocol/membership/record-writes.js";
+export { MemberOpeningRead } from "../protocol/membership/member-opening.js";
+export { NF_KEY_ENC_INFO } from "../crypto/audit/audit.js";
+export {
+  decryptListSalt,
+  decryptNullifierKey,
+  encryptNullifierKey,
+  fetchEncryptedNullifierKey,
+  type NullifierKeyEnvelope,
+  type RingSealedKeyClient,
+  type RingSealedKeyEntry,
+} from "../operations/management/register-key.js";
+export {
+  TAG_WINDOW,
+  type RingViewingKeyEntry,
+  type StreamCounter,
+} from "../state/viewing-history.js";
+export type { PlannedPayment } from "../protocol/transaction/anonymous-plan.js";
+export { ringNoteCodec, type RingNoteCodecInput } from "../state/ring-sync.js";
+export { approveRingUnattended, ringIntentHash } from "../protocol/transaction/intent.js";
+export type { CircuitWidth } from "../operations/workflow/transfer-plan.js";
+export {
+  decodeApprovalOpening,
+  decodeRelayFunderTerms,
+  decodeRelayTransferTerms,
+  encodeApprovalOpening,
+  encodeRelayFunderTerms,
+  encodeRelayTransferTerms,
+} from "../rpc/relay-message.js";
+export {
+  ringTransactInstruction,
+  type AnonymousSpendValues,
+  type CoSignerForm,
+  type RingTransactAccounts,
+} from "../operations/workflow/pipeline.js";
+export { ProgramPlan, type ProgramCommitment } from "../operations/workflow/program-commitment.js";
+export {
+  MAX_TRANSFER_ACCOUNTS,
+  TransferApproval,
+  approveTransferInstruction,
+  approvedTransferCall,
+  type ApprovedTransferCall,
+} from "../protocol/transaction/transfer-approval.js";
+export type { BoundPolicy, BoundRoot } from "../proof/policy-proof.js";
+export { MAX_RING_TRANSFER_PAYMENTS } from "../operations/payments/transfer.js";
+export { MAX_RING_MERGE_INPUTS, ringMergeInstruction } from "../operations/payments/merge.js";
+export {
+  auditedUtxos,
+  auditorMessage,
+  knownUtxoHash,
+  openedUtxo,
+  resolveKnownUtxo,
+  unresolvedOwners,
+  unrebuiltUtxo,
+} from "../operations/audit/audit.js";
+export { classifyMergeNullifier } from "../operations/audit/audit-merge.js";
+export {
+  decodeRingMergeRequest,
+  decryptMergeRecord,
+  encodeRingMergeRequest,
+  encryptMergeRecord,
+  forwardedMergeData,
+  mergePublicInputElements,
+  mergePublicInputHash,
+  sppMergeBody,
+  type MergePublicInput,
+  type MergeSeal,
+  type RingMergeDisclosureRequest,
+  type RingMergeRequest,
+  type SealedMergeRecord,
+} from "../crypto/audit/merge-disclosure.js";
+export {
+  RpcTransactionOrigin,
+  confirmedInstructionGroups,
+  confirmedRingWithdrawals,
+  ringInstructionsIn,
+  ringInvokedIn,
+  ringWithdrawalsOf,
+  type ConfirmedEventKind,
+  type OriginInstruction,
+  type OriginInstructionGroup,
+  type RingWithdrawal,
+} from "../protocol/transaction/origin.js";
+export {
+  RING_AUDITED_UTXOS_LIMIT,
+  RING_PAYLOAD_ERROR_KINDS,
+  RING_READ_CURSOR_LIMIT,
+  RING_READ_PAGE_LIMIT,
+  listSaltAttestation,
+  auditedUtxosAttestation,
+  auditorKeyStatement,
+  authorityTransferAttestation,
+  auditorKeyRequestAttestation,
+  policyAuthorityAttestation,
+  readerGrantAttestation,
+  relayRequestAttestation,
+  ringReadAttestation,
+  walletStatusAttestation,
+  walletSnapshotReleaseAttestation,
+  delegateNoteKey,
+  delegateNotesAttestation,
+  delegateSnapshotReleaseAttestation,
+  signCoSignListsRequest,
+  signCreateRecordsRegistryRequest,
+  signEditCoSignListRequest,
+  signRegisterEnrollmentRingRequest,
+  signPendingListApprovalsRequest,
+  signRefuseListApprovalRequest,
+  type DelegateNotesAttestationInput,
+  type ListApprovalTarget,
+  type PolicyAuthorityAction,
+  type RelayRequest,
+  type WalletStatusAttestationInput,
+} from "../rpc/ring-rpc.js";
+export type { RelayLeg } from "../protocol/ring-rpc/relay-proof-inputs.js";
+export {
+  checkedReaderKey,
+  parseReaderKey,
+  readerKeyBytes,
+  readerKeyEquals,
+  readerKeyFromBytes,
+  readerKeyMember,
+  readerKeyToString,
+} from "../protocol/membership/reader-access.js";
+export {
+  APPLY_ENROLLMENTS_TAG,
+  CANCEL_ENROLLMENT_INTENT_TAG,
+  OWNER_GRANT_TAG,
+  SUBMIT_ENROLLMENT_INTENT_TAG,
+  applyEnrollmentsInstruction,
+  cancelEnrollmentIntentInstruction,
+  enrollBatchInstruction,
+  enrollmentRequest,
+  ownerGrantInstruction,
+  submitEnrollmentIntentInstruction,
+  type ApplyEnrollmentsInput,
+  type CancelEnrollmentIntent,
+  type EnrollBatchInput,
+  type PendingEnrollmentIntent,
+  type SubmitEnrollmentIntent,
+  type WriteOwnerGrant,
+} from "../operations/management/enrollment.js";
+export { enrollmentIntentInstruction } from "../operations/management/enrollment-submit.js";
+export { updateViewingKey } from "../operations/management/viewing-rotation.js";
+export {
+  TRACKING_CAPACITY,
+  TRACKING_EMPTY_ROOT,
+  TRACKING_QUAD_HEIGHT,
+  TRACKING_ROOT_HISTORY,
+  decodeOwnerGrant,
+  decodeTrackingRegistry,
+  trackingEntryHash,
+  trackingEntryOf,
+  trackingRotationOf,
+  trackingRecordHash,
+  verifyTrackingOpening,
+  viewingKeyHash,
+  type OwnerGrant,
+  type ServedTrackingPool,
+  type ServedTrackingRecord,
+  type TrackingEntry,
+  type TrackingFields,
+  type TrackingOpening,
+  type TrackingRecord,
+} from "../protocol/membership/tracking.js";
+export {
+  privateListKey,
+  privateRevocationKeys,
+  publicListKey,
+  type OwnerListSalts,
+  type OwnerListTags,
+  type PrivateListTarget,
+} from "../protocol/membership/private-list.js";
+export { listSaltOf, listTagOf } from "../crypto/keys/list-salt.js";
+export {
+  ENROLLMENT_BATCH,
+  EnrollmentKind,
+  encodeEnrollmentChange,
+  encodeEnrollmentRecord,
+  type EnrollmentChange,
+  type EnrollmentRecord,
+  type PreparedEnrollment,
+} from "../protocol/ring-rpc/enrollment-write.js";
+export type { TransactionSize } from "../operations/workflow/compile.js";
+export {
+  decideAddressCeiling,
+  TransactionFit,
+  type CeilingDecision,
+  type Fit,
+  type FitBudget,
+  type FitSigners,
+  type MergeGroup,
+  type SetupEffect,
+  type SpentInput,
+} from "../operations/workflow/address-ceiling.js";
+export { isZeroKeyNote, mintBalances, noteState } from "../state/exposed-notes.js";
+export { newestTrackingRoot } from "../rpc/tracking-resolver.js";
+export {
+  verifyViewingKeyHash,
+  type ServedTrackingOpening,
+  type TrackingOpenings,
+  type TrackingOpeningsRequest,
+  type TrackingRecordPoolRequest,
+  type TrackingSeal,
+} from "../protocol/indexer/tracking-codec.js";

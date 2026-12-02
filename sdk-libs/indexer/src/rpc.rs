@@ -1,13 +1,33 @@
+use custom_ring_interface::key_catalog::TRANSFER_SHAPES;
 use serde::{Deserialize, Serialize};
 use spr_indexer_api::{Context, Hash, RpcMethod, SerializablePubkey};
 use thiserror::Error;
 
-/// Pages and opening batches include one authentication path per record.
-pub const MAX_RING_MEMBER_PAGE_LIMIT: u64 = 100;
+const fn widest_record_pool() -> u64 {
+    let mut widest = 0usize;
+    let mut i = 0;
+    while i < TRANSFER_SHAPES.len() {
+        let pools = TRANSFER_SHAPES[i].pools;
+        if pools.own > widest {
+            widest = pools.own;
+        }
+        if pools.curator > widest {
+            widest = pools.curator;
+        }
+        if pools.tracking > widest {
+            widest = pools.tracking;
+        }
+        i += 1;
+    }
+    widest as u64
+}
+
+/// Widest record pool a catalog transfer key reads.
+pub const MAX_RING_MEMBER_PAGE_LIMIT: u64 = widest_record_pool();
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[repr(i32)]
-pub enum RingRpcError {
+pub enum RingIndexerError {
     #[error("the ring member registry indexer is catching up or recovering")]
     RegistryOutOfSync = -32070,
     #[error("the ring member registry root has changed")]
@@ -16,8 +36,8 @@ pub enum RingRpcError {
     RegistryPageGap = -32075,
 }
 
-impl RingRpcError {
-    pub const ALL: [Self; 3] = [
+impl RingIndexerError {
+    const ALL: [Self; 3] = [
         Self::RegistryOutOfSync,
         Self::RegistryRootChanged,
         Self::RegistryPageGap,
@@ -275,17 +295,34 @@ mod tests {
     #[test]
     fn error_codes_are_stable() {
         assert_eq!(
-            RingRpcError::ALL.map(RingRpcError::code),
+            RingIndexerError::ALL.map(RingIndexerError::code),
             [-32070, -32071, -32075]
         );
-        for error in RingRpcError::ALL {
+        for error in RingIndexerError::ALL {
             assert_eq!(
-                RingRpcError::from_code(i64::from(error.code())),
+                RingIndexerError::from_code(i64::from(error.code())),
                 Some(error)
             );
         }
-        assert_eq!(RingRpcError::from_code(-32072), None);
-        assert_eq!(RingRpcError::from_code(-32076), None);
-        assert_eq!(RingRpcError::from_code(-32603), None);
+        assert_eq!(RingIndexerError::from_code(-32072), None);
+        assert_eq!(RingIndexerError::from_code(-32076), None);
+        assert_eq!(RingIndexerError::from_code(-32603), None);
+    }
+
+    #[test]
+    fn page_limit_matches_widest_transfer_pool() {
+        let widest = TRANSFER_SHAPES
+            .iter()
+            .map(|shape| {
+                shape
+                    .pools
+                    .own
+                    .max(shape.pools.curator)
+                    .max(shape.pools.tracking)
+            })
+            .max()
+            .unwrap();
+        assert_eq!(MAX_RING_MEMBER_PAGE_LIMIT, widest as u64);
+        assert_eq!(MAX_RING_MEMBER_PAGE_LIMIT, 99);
     }
 }

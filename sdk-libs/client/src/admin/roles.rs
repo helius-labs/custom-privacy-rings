@@ -8,16 +8,14 @@ use custom_ring_interface::{
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
+use solana_sdk_ids::system_program;
 use spr_client::ComputeBudgetConfig;
 use spr_interface::pda;
 use spr_keypair::X25519Pubkey;
 use wincode::{config::DefaultConfig, SchemaWrite};
 use zolana_ring_policy::{ListId, ListSet, Rule, RuleTable, SourceMap};
 
-use crate::{
-    compute_unit_limit, submission::check_transaction_size, CustomRing, RingError,
-    SYSTEM_PROGRAM_ID,
-};
+use crate::{compute_unit_limit, submission::check_transaction_size, CustomRing, RingError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceOwner {
@@ -78,13 +76,20 @@ pub struct ClearCoSigner {
     pub rent_recipient: Address,
 }
 
-/// The admin and the delegate sign, the delegate is permanent.
+/// The admin and the delegate sign.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetDelegate {
     pub ring: CustomRing,
     pub authority: Address,
     pub delegate: Address,
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevokeDelegate {
+    pub ring: CustomRing,
+    pub authority: Address,
 }
 
 /// The program loads every registry a salted list of the proposed account reads, matched by address.
@@ -107,8 +112,6 @@ pub enum PolicyUpdate<'a> {
         list_id: ListId,
         source: SourceOwner,
     },
-    /// `list_tag` of the ring salt, zero commits none.
-    RingListTag([u8; 32]),
     /// Own lists read the new records from the next transfer on.
     Records(Address),
 }
@@ -129,12 +132,13 @@ struct TablePayload {
 
 impl Initialize<'_> {
     pub fn instruction(self) -> Result<Instruction, RingError> {
+        zolana_ring_keys::checked_viewing_key(self.auditor_pubkey)?;
         let ring = self.ring;
         let mut accounts = vec![
             AccountMeta::new(self.payer, true),
             AccountMeta::new_readonly(self.authority, true),
             AccountMeta::new(ring.policy_pda(), false),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(system_program::ID, false),
         ];
         accounts.extend(ring.upgrade_metas());
         accounts.extend([
@@ -199,7 +203,7 @@ impl SetCoSigner {
             AccountMeta::new_readonly(self.authority, true),
             AccountMeta::new(ring.policy_pda(), false),
             AccountMeta::new(ring.co_signer_pda(&self.signer), false),
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(system_program::ID, false),
         ];
         Ok(ring.ix(accounts, tagged(tag::SET_CO_SIGNER, &body)?))
     }
@@ -227,6 +231,15 @@ impl SetDelegate {
     }
 }
 
+impl RevokeDelegate {
+    pub fn instruction(self) -> Instruction {
+        self.ring.ix(
+            self.ring.ring_write_metas(self.authority),
+            vec![tag::REVOKE_DELEGATE],
+        )
+    }
+}
+
 impl UpdatePolicy<'_> {
     pub fn instruction(self) -> Result<Instruction, RingError> {
         let ring = self.ring;
@@ -246,7 +259,6 @@ impl UpdatePolicy<'_> {
                     source: u8::from(matches!(source, SourceOwner::Curator(_))),
                 })
             }
-            PolicyUpdate::RingListTag(tag) => UpdatePolicyIxData::RingListTag(tag),
             PolicyUpdate::Records(records) => {
                 accounts.push(AccountMeta::new_readonly(records, false));
                 UpdatePolicyIxData::Records

@@ -37,7 +37,7 @@ impl<C: ConnectionTrait> MergeInputs<'_, C> {
         Ok(())
     }
 
-    pub async fn held(&self, ring: &Address) -> Result<Vec<HeldInput>, DbErr> {
+    pub(crate) async fn held(&self, ring: &Address) -> Result<Vec<HeldInput>, DbErr> {
         let select = "SELECT merge_inputs.nullifier, relay_relays.status FROM merge_inputs \
                       JOIN relay_relays ON relay_relays.relay_id = merge_inputs.relay_id \
                       WHERE merge_inputs.ring=$1";
@@ -50,7 +50,7 @@ impl<C: ConnectionTrait> MergeInputs<'_, C> {
                 let status: String = row.try_get("", "status")?;
                 Ok(HeldInput {
                     nullifier: sql::read_bytes(row, "nullifier")?,
-                    phase: RelayPhase::of_status(&status)?,
+                    phase: RelayPhase::from_status(&status)?,
                 })
             })
             .collect()

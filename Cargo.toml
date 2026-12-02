@@ -53,7 +53,7 @@ zolana-ring-rpc = { path = "services/ring-rpc", version = "0.1.0" }
 ring-audit = { path = "services/ring-audit", version = "0.1.0" }
 ring-cosigner = { path = "services/ring-cosigner", version = "0.1.0" }
 ring-relay = { path = "services/ring-relay", version = "0.1.0" }
-ring-service-core = { path = "services/ring-service-core", version = "0.1.0" }
+ring-service-core = { path = "services/ring-service-core", version = "0.1.0", default-features = false }
 ring-writer = { path = "services/ring-writer", version = "0.1.0" }
 
 # Solana platform-tools Cargo 1.84 cannot build edition2024 crates pulled by
@@ -118,7 +118,7 @@ pinocchio = "0.11"
 pinocchio-system = "0.6.0"
 
 # Async, HTTP, logging, and utilities.
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 anyhow = "1.0"
 async-trait = "0.1.82"
 arrayvec = "0.7"
@@ -162,8 +162,8 @@ tracing-subscriber = { version = "0.3.18", features = ["env-filter", "json"] }
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
 psl = "2"
 ed25519-dalek = "2.2.0"
-aes = { version = "0.8", default-features = false }
-ctr = { version = "0.9", default-features = false }
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+ctr = { version = "0.9", default-features = false, features = ["zeroize"] }
 hkdf = "0.12"
 percent-encoding = "2.3"
 zeroize = "1"

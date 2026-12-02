@@ -112,6 +112,7 @@ pub(crate) struct Bind<'a> {
     pub relay_id: &'a RelayId,
     /// The message's own fee, past the allowance the relay stores no message to pay for.
     pub fee: u64,
+    pub landing_rent: u64,
     pub slot: u64,
 }
 
@@ -153,6 +154,18 @@ pub(crate) struct RelayReservations<'a, C> {
     db: &'a C,
 }
 
+impl Claim {
+    fn from_reservation(held: Reservation) -> Self {
+        Self {
+            lease: Lease {
+                key: held.key,
+                generation: held.generation,
+            },
+            held,
+        }
+    }
+}
+
 /// Random, a reinserted key never reissues a stalled holder's generation, top bits stay clear for
 /// raises.
 fn first_generation() -> u64 {
@@ -184,7 +197,7 @@ fn read_reservation(row: &QueryResult) -> Result<Reservation, DbErr> {
 const COLUMNS: &str = "key,relay_id,signer,lamports,landing_rent,generation,phase";
 
 impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
-    pub fn new(db: &'a C) -> Self {
+    pub(crate) fn new(db: &'a C) -> Self {
         Self { db }
     }
 
@@ -236,13 +249,7 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
             return Ok(Admission::Busy);
         };
         if claimed {
-            return Ok(Admission::Claimed(Box::new(Claim {
-                lease: Lease {
-                    key,
-                    generation: held.generation,
-                },
-                held,
-            })));
+            return Ok(Admission::Claimed(Box::new(Claim::from_reservation(held))));
         }
         // 3. Any other row answers with its phase and changes nothing, a bound row keeps its live message.
         Ok(match held.phase {
@@ -252,13 +259,7 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
     }
 
     pub(crate) async fn by_relay(&self, relay_id: &RelayId) -> Result<Option<Reservation>, DbErr> {
-        let row = sql::Query::new(
-            format!("SELECT {COLUMNS} FROM relay_reservations WHERE relay_id=$1"),
-            vec![sql::bytes(&relay_id.0 .0)],
-        )
-        .one(self.db)
-        .await?;
-        row.as_ref().map(read_reservation).transpose()
+        self.fetch_one("relay_id", &relay_id.0 .0).await
     }
 
     /// Runs in the transaction that stores the relay, an unfunded row or a holder that lost the
@@ -268,12 +269,14 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
             lease,
             relay_id,
             fee,
+            landing_rent,
             slot,
         } = bind;
         let updated = sql::Query::new(
-            "UPDATE relay_reservations SET phase=$3, relay_id=$4, lease_until_slot=0, \
-             touched_slot=$5 WHERE key=$1 AND generation=$2 AND phase=$6 \
-             AND lamports<>0 AND spent+$7 <= fee_allowance",
+            "UPDATE relay_reservations SET phase=$3, relay_id=$4, landing_rent=$8, \
+             lease_until_slot=0, touched_slot=$5 WHERE key=$1 AND generation=$2 AND phase=$6 \
+             AND lamports<>0 AND $7 <= fee_allowance AND spent <= fee_allowance - $7 \
+             AND landing_rent >= $8",
             vec![
                 sql::bytes(&lease.key),
                 sql::integer(lease.generation)?,
@@ -282,6 +285,7 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
                 sql::integer(slot)?,
                 PHASE_OPEN.into(),
                 sql::integer(fee)?,
+                sql::integer(landing_rent)?,
             ],
         )
         .execute(self.db)
@@ -355,13 +359,7 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
         if updated == 0 {
             return Ok(None);
         }
-        Ok(self.get(&held.key).await?.map(|held| Claim {
-            lease: Lease {
-                key: held.key,
-                generation: held.generation,
-            },
-            held,
-        }))
+        Ok(self.get(&held.key).await?.map(Claim::from_reservation))
     }
 
     /// Deletes an unfunded open row, any other row stays for a retry or the sweep.
@@ -390,9 +388,17 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
     }
 
     pub(crate) async fn get(&self, key: &[u8; 32]) -> Result<Option<Reservation>, DbErr> {
+        self.fetch_one("key", key).await
+    }
+
+    async fn fetch_one(
+        &self,
+        column: &str,
+        value: &[u8; 32],
+    ) -> Result<Option<Reservation>, DbErr> {
         let row = sql::Query::new(
-            format!("SELECT {COLUMNS} FROM relay_reservations WHERE key=$1"),
-            vec![sql::bytes(key)],
+            format!("SELECT {COLUMNS} FROM relay_reservations WHERE {column}=$1"),
+            vec![sql::bytes(value)],
         )
         .one(self.db)
         .await?;
@@ -406,14 +412,18 @@ impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
             return Ok(SpendCheck::Accepted);
         }
         Ok(match self.get(&lease.key).await? {
-            Some(held) if held.generation == lease.generation => SpendCheck::OverAllowance,
+            Some(held)
+                if held.generation == lease.generation && held.phase == AttemptPhase::Open =>
+            {
+                SpendCheck::OverAllowance
+            }
             _ => SpendCheck::LeaseLost,
         })
     }
 }
 
 impl<C: ConnectionTrait + TransactionTrait> RelayReservations<'_, C> {
-    /// The counters and the row commit together, a row an earlier holder funded keeps its charge.
+    /// Raises reserved counters and the open row in one transaction.
     pub(crate) async fn fund(&self, fund: Fund) -> Result<FundOutcome, DbErr> {
         let Fund {
             lease,
@@ -423,69 +433,99 @@ impl<C: ConnectionTrait + TransactionTrait> RelayReservations<'_, C> {
             budget,
         } = fund;
         let transaction = self.db.begin().await?;
-        let updated = sql::Query::new(
-            "UPDATE relay_reservations SET lamports=$3, fee_allowance=$4, landing_rent=$5 \
-             WHERE key=$1 AND generation=$2 AND lamports=0",
+        let row = sql::Query::new(
+            "UPDATE relay_reservations SET touched_slot=touched_slot \
+             WHERE key=$1 AND generation=$2 AND phase=$3 \
+             RETURNING signer,lamports,fee_allowance,landing_rent",
             vec![
                 sql::bytes(&lease.key),
                 sql::integer(lease.generation)?,
-                sql::integer(lamports)?,
-                sql::integer(fee_allowance)?,
-                sql::integer(landing_rent)?,
+                PHASE_OPEN.into(),
             ],
         )
-        .execute(&transaction)
+        .one(&transaction)
         .await?;
-        if updated == 0 {
+        let Some(row) = row else {
             transaction.rollback().await?;
-            return Ok(match self.get(&lease.key).await? {
-                Some(held) if held.generation == lease.generation => {
-                    FundOutcome::Held(Box::new(held))
-                }
-                _ => FundOutcome::LeaseLost,
-            });
+            return Ok(FundOutcome::LeaseLost);
+        };
+        let signer: Vec<u8> = row.try_get("", "signer")?;
+        let prev_lamports = read_integer(&row, "lamports")?;
+        let prev_fee_allowance = read_integer(&row, "fee_allowance")?;
+        let prev_landing_rent = read_integer(&row, "landing_rent")?;
+        let new_fee_allowance = prev_fee_allowance.max(fee_allowance);
+        let new_landing_rent = prev_landing_rent.max(landing_rent);
+        let required_lamports = new_landing_rent
+            .checked_add(new_fee_allowance)
+            .ok_or_else(|| DbErr::Custom("reservation lamports overflow".into()))?;
+        let new_lamports = prev_lamports.max(lamports).max(required_lamports);
+        let delta = new_lamports.saturating_sub(prev_lamports);
+        if delta > 0 {
+            let raise = |scope: &[u8], bound: u64| -> Result<_, DbErr> {
+                Ok(sql::Query::new(
+                    "INSERT INTO relay_reserved(scope,committed) SELECT $1,$2 WHERE $2 <= $3 \
+                     ON CONFLICT(scope) DO UPDATE SET committed = relay_reserved.committed + $2 \
+                     WHERE $2 <= $3 AND relay_reserved.committed <= $3 - $2",
+                    vec![
+                        sql::bytes(scope),
+                        sql::integer(delta)?,
+                        sql::integer(bound)?,
+                    ],
+                ))
+            };
+            if raise(&TOTAL_SCOPE, budget.total_lamports)?
+                .execute(&transaction)
+                .await?
+                == 0
+            {
+                transaction.rollback().await?;
+                return Ok(FundOutcome::OverTotal);
+            }
+            if raise(&signer, budget.signer_lamports)?
+                .execute(&transaction)
+                .await?
+                == 0
+            {
+                transaction.rollback().await?;
+                return Ok(FundOutcome::OverSigner);
+            }
         }
-        let signer = sql::Query::new(
-            "SELECT signer FROM relay_reservations WHERE key=$1",
+        if new_lamports != prev_lamports
+            || new_fee_allowance != prev_fee_allowance
+            || new_landing_rent != prev_landing_rent
+        {
+            let updated = sql::Query::new(
+                "UPDATE relay_reservations SET lamports=$3, fee_allowance=$4, landing_rent=$5 \
+                 WHERE key=$1 AND generation=$2 AND phase=$6 AND lamports=$7",
+                vec![
+                    sql::bytes(&lease.key),
+                    sql::integer(lease.generation)?,
+                    sql::integer(new_lamports)?,
+                    sql::integer(new_fee_allowance)?,
+                    sql::integer(new_landing_rent)?,
+                    PHASE_OPEN.into(),
+                    sql::integer(prev_lamports)?,
+                ],
+            )
+            .execute(&transaction)
+            .await?;
+            if updated == 0 {
+                transaction.rollback().await?;
+                return Ok(FundOutcome::LeaseLost);
+            }
+        }
+        let held = sql::Query::new(
+            format!("SELECT {COLUMNS} FROM relay_reservations WHERE key=$1"),
             vec![sql::bytes(&lease.key)],
         )
         .one(&transaction)
         .await?
-        .ok_or_else(|| DbErr::Custom("a reservation vanished".into()))?
-        .try_get::<Vec<u8>>("", "signer")?;
-        let raise = |scope: &[u8], bound: u64| -> Result<_, DbErr> {
-            Ok(sql::Query::new(
-                "INSERT INTO relay_reserved(scope,committed) SELECT $1,$2 WHERE $2 <= $3 \
-                 ON CONFLICT(scope) DO UPDATE SET committed = relay_reserved.committed + $2 \
-                 WHERE relay_reserved.committed + $2 <= $3",
-                vec![
-                    sql::bytes(scope),
-                    sql::integer(lamports)?,
-                    sql::integer(bound)?,
-                ],
-            ))
-        };
-        if raise(&TOTAL_SCOPE, budget.total_lamports)?
-            .execute(&transaction)
-            .await?
-            == 0
-        {
-            transaction.rollback().await?;
-            return Ok(FundOutcome::OverTotal);
-        }
-        if raise(&signer, budget.signer_lamports)?
-            .execute(&transaction)
-            .await?
-            == 0
-        {
-            transaction.rollback().await?;
-            return Ok(FundOutcome::OverSigner);
-        }
+        .as_ref()
+        .map(read_reservation)
+        .transpose()?
+        .ok_or_else(|| DbErr::Custom("a reservation vanished".into()))?;
         transaction.commit().await?;
-        self.get(&lease.key)
-            .await?
-            .map(|held| FundOutcome::Held(Box::new(held)))
-            .ok_or_else(|| DbErr::Custom("a reservation vanished".into()))
+        Ok(FundOutcome::Held(Box::new(held)))
     }
 
     /// The delete reads what it removes in one statement, a concurrent charge cannot slip past it.
@@ -755,6 +795,7 @@ mod tests {
                 lease: resumed.lease,
                 relay_id: &relay_id(1),
                 fee: 5,
+                landing_rent: 0,
                 slot: LATER,
             })
             .await
@@ -784,6 +825,7 @@ mod tests {
                     lease: resumed.lease,
                     relay_id: &live,
                     fee: 5,
+                    landing_rent: 0,
                     slot: LATER,
                 })
                 .await
@@ -817,6 +859,7 @@ mod tests {
                 lease: first.lease,
                 relay_id: &relay_id(1),
                 fee: 0,
+                landing_rent: 0,
                 slot: 1,
             })
             .await
@@ -844,6 +887,7 @@ mod tests {
                 lease: second.lease,
                 relay_id: &newer,
                 fee: 0,
+                landing_rent: 0,
                 slot: 2,
             })
             .await
@@ -908,6 +952,7 @@ mod tests {
                 lease: stalled.lease,
                 relay_id: &relay_id(1),
                 fee: 5,
+                landing_rent: 0,
                 slot: 11,
             })
             .await
@@ -931,6 +976,7 @@ mod tests {
                 lease: held.lease,
                 relay_id: &live,
                 fee: 10,
+                landing_rent: 0,
                 slot: 2,
             })
             .await
@@ -979,6 +1025,7 @@ mod tests {
                 lease: first.lease,
                 relay_id: &relay_id(1),
                 fee: 5,
+                landing_rent: 0,
                 slot: LATER,
             })
             .await
@@ -1009,6 +1056,7 @@ mod tests {
             lease: held.lease,
             relay_id: &live,
             fee,
+            landing_rent: 0,
             slot: 12,
         };
         assert_eq!(
@@ -1056,6 +1104,7 @@ mod tests {
                     lease: held.lease,
                     relay_id: &live,
                     fee: 5,
+                    landing_rent: 0,
                     slot: 2,
                 })
                 .await
@@ -1097,6 +1146,7 @@ mod tests {
             lease: held.lease,
             relay_id: &live,
             fee: 0,
+            landing_rent: 0,
             slot: 2,
         };
         assert_eq!(
@@ -1115,5 +1165,175 @@ mod tests {
             store.bind(bind()).await.expect("bind"),
             SpendCheck::Accepted
         );
+    }
+
+    async fn committed(store: &Store0<'_>, scope: &[u8]) -> i64 {
+        sql::Query::new(
+            "SELECT CAST(COALESCE(SUM(committed), 0) AS BIGINT) AS total \
+             FROM relay_reserved WHERE scope=$1",
+            vec![sql::bytes(scope)],
+        )
+        .one(store.db)
+        .await
+        .expect("read")
+        .expect("row")
+        .try_get("", "total")
+        .expect("total")
+    }
+
+    #[tokio::test]
+    async fn bind_refuses_landing_rent_above_reserved_amount() {
+        let database = test_store().await;
+        let store = RelayReservations::new(database.connection());
+        let held = claim(&store, 1, signer(1), 1).await;
+        let funded = store
+            .fund(Fund {
+                lease: held.lease,
+                lamports: 25,
+                fee_allowance: 15,
+                landing_rent: 10,
+                budget: BUDGET,
+            })
+            .await
+            .expect("fund");
+        assert!(matches!(funded, FundOutcome::Held(_)));
+        let live = relay_id(1);
+        assert_eq!(
+            store
+                .bind(Bind {
+                    lease: held.lease,
+                    relay_id: &live,
+                    fee: 10,
+                    landing_rent: 11,
+                    slot: 2,
+                })
+                .await
+                .expect("bind"),
+            SpendCheck::OverAllowance
+        );
+        let row = store.get(&[1; 32]).await.expect("read").expect("row");
+        assert_eq!(row.phase, AttemptPhase::Open);
+        assert_eq!(row.landing_rent, 10);
+        assert_eq!(
+            store
+                .bind(Bind {
+                    lease: held.lease,
+                    relay_id: &live,
+                    fee: 10,
+                    landing_rent: 10,
+                    slot: 2,
+                })
+                .await
+                .expect("bind"),
+            SpendCheck::Accepted
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_fund_tops_up_both_counters_and_enforces_both_caps() {
+        let database = test_store().await;
+        let store = RelayReservations::new(database.connection());
+        let who = signer(1);
+        let first = claim(&store, 1, who, 10).await;
+        let FundOutcome::Held(initial) = store
+            .fund(Fund {
+                lease: first.lease,
+                lamports: 10,
+                fee_allowance: 10,
+                landing_rent: 0,
+                budget: BUDGET,
+            })
+            .await
+            .expect("initial fund")
+        else {
+            panic!("initial fund fits");
+        };
+        assert_eq!((initial.lamports, initial.landing_rent), (10, 0));
+        store.yield_lease(&first.lease).await.expect("yield");
+
+        let retry = claim(&store, 1, who, 11).await;
+        assert_eq!(
+            store
+                .fund(Fund {
+                    lease: retry.lease,
+                    lamports: 61,
+                    fee_allowance: 10,
+                    landing_rent: 51,
+                    budget: BUDGET,
+                })
+                .await
+                .expect("over signer"),
+            FundOutcome::OverSigner
+        );
+        assert_eq!(committed(&store, &TOTAL_SCOPE).await, 10);
+        assert_eq!(committed(&store, who.as_ref()).await, 10);
+        let unchanged = store.get(&[1; 32]).await.expect("read").expect("row");
+        assert_eq!((unchanged.lamports, unchanged.landing_rent), (10, 0));
+
+        assert!(matches!(
+            reserve(&store, 2, signer(2), 50).await,
+            FundOutcome::Held(_)
+        ));
+        assert_eq!(
+            store
+                .fund(Fund {
+                    lease: retry.lease,
+                    lamports: 51,
+                    fee_allowance: 10,
+                    landing_rent: 41,
+                    budget: BUDGET,
+                })
+                .await
+                .expect("over total"),
+            FundOutcome::OverTotal
+        );
+        assert_eq!(committed(&store, &TOTAL_SCOPE).await, 60);
+        assert_eq!(committed(&store, who.as_ref()).await, 10);
+
+        let FundOutcome::Held(topped) = store
+            .fund(Fund {
+                lease: retry.lease,
+                lamports: 50,
+                fee_allowance: 10,
+                landing_rent: 40,
+                budget: BUDGET,
+            })
+            .await
+            .expect("top up")
+        else {
+            panic!("top up fits");
+        };
+        assert_eq!((topped.lamports, topped.landing_rent), (50, 40));
+        assert_eq!(committed(&store, &TOTAL_SCOPE).await, 100);
+        assert_eq!(committed(&store, who.as_ref()).await, 50);
+
+        let live = relay_id(1);
+        assert_eq!(
+            store
+                .bind(Bind {
+                    lease: retry.lease,
+                    relay_id: &live,
+                    fee: 10,
+                    landing_rent: 40,
+                    slot: 12,
+                })
+                .await
+                .expect("bind"),
+            SpendCheck::Accepted
+        );
+        let bound = store.by_relay(&live).await.expect("read").expect("row");
+        assert_eq!((bound.lamports, bound.landing_rent), (50, 40));
+        store
+            .release(Release {
+                key: &bound.key,
+                relay_id: &live,
+                end: AttemptEnd::Landed {
+                    lamports: bound.landing_rent + 10,
+                },
+            })
+            .await
+            .expect("release");
+        assert_eq!(committed(&store, &TOTAL_SCOPE).await, 100);
+        assert_eq!(committed(&store, who.as_ref()).await, 0);
     }
 }

@@ -14,13 +14,13 @@ use spr_transaction::{
     AssetRegistry, TransactionError, WalletUtxo,
 };
 use zolana_ring_keys::bootstrap_slot_tag;
-use zolana_ring_transaction::{AnonymousPlan, RingDelivery, RingOutputRail, ShapedSeal};
+use zolana_ring_transaction::{AnonymousPlan, OutputEncryptor, RingDelivery, RingOutputRail};
 
 use super::{
-    canonical_shape, sealed,
+    canonical_shape, delivered_rail, sealed,
     selection::{payment_total, spanned_trees, widest, Candidate},
-    shape_keyed, ApprovalDisclosure, CoOwner, CoOwnerKey, DeliveredRail, OwnerKey, Rail, RailKind,
-    RingTransfer, Spend, Staged, TransferAuthority,
+    shape_keyed, CoOwner, CoOwnerKey, OwnerKey, Rail, RailKind, RingTransfer, Spend, Staged,
+    TransferAuthority,
 };
 use crate::{
     client::{RingClient, RingIndexerBackend},
@@ -149,21 +149,19 @@ impl From<crate::rpc::AuthorityWithdrawal> for DelegateWithdrawal {
     }
 }
 
-impl sealed::Sealed for Delegated<'_> {}
-
-impl Rail for Delegated<'_> {
+impl sealed::Sealed for Delegated<'_> {
     fn kind(&self) -> RailKind<'_> {
         RailKind::Delegated(self)
     }
 }
 
+impl Rail for Delegated<'_> {}
+
 impl<'a> RingTransfer<Delegated<'a>> {
     pub fn new(input: DelegateTransferInput<'_>) -> Self {
-        Self {
-            ring: input.ring,
-            co_signers: Vec::new(),
-            priority_fee: None,
-            rail: Delegated {
+        Self::from_rail(
+            input.ring,
+            Delegated {
                 delegate: input.delegate,
                 payer: input.payer,
                 source: input.source,
@@ -178,12 +176,7 @@ impl<'a> RingTransfer<Delegated<'a>> {
                 assets: None,
                 tx_viewing_key: ViewingKey::new(),
             },
-            list_salts: Vec::new(),
-            ring_salt: None,
-            approval: ApprovalDisclosure::None,
-            seal_row: None,
-            program: None,
-        }
+        )
     }
 
     #[must_use = "use the updated move"]
@@ -257,8 +250,8 @@ impl<'a> DelegateMove<'a> {
         };
         let mut candidates = funding.candidates()?;
         for source in &self.sources {
-            for note in source.utxos.iter().filter(|note| self.spends(source, note)) {
-                candidates.observe(note);
+            for utxo in source.utxos.iter().filter(|utxo| self.spends(source, utxo)) {
+                candidates.observe(utxo);
             }
         }
         let funded = candidates.funded()?;
@@ -445,9 +438,9 @@ impl DelegateFunding<'_> {
 }
 
 impl DelegateCandidates {
-    pub fn observe(&mut self, note: &WalletUtxo) {
-        if let Some(asset) = self.assets.get_mut(&note.utxo.asset.asset) {
-            asset.observe(note);
+    pub fn observe(&mut self, utxo: &WalletUtxo) {
+        if let Some(asset) = self.assets.get_mut(&utxo.utxo.asset.asset) {
+            asset.observe(utxo);
         }
     }
 
@@ -467,16 +460,16 @@ impl DelegateCandidates {
                 .assets
                 .remove(&asset)
                 .ok_or(TransactionError::NoSpendableBalance { asset })?;
-            let notes = candidates.select(SpendRequest {
+            let utxos = candidates.select(SpendRequest {
                 asset,
                 amount,
                 max_inputs: remaining,
             })?;
-            remaining -= notes.len();
+            remaining -= utxos.len();
             funded.push(FundedMint {
                 mint: asset,
                 amount,
-                utxos: notes,
+                utxos,
             });
         }
         let trees = spanned_trees(funded.iter().flat_map(|mint| &mint.utxos));
@@ -690,15 +683,11 @@ impl Delegated<'_> {
             if requested {
                 return Err(RingError::RequestedTagUnpublished);
             }
-            DeliveredRail {
-                outputs: shape.n_outputs(),
-                rail: ring_rail,
-            }
-            .delivery()?
+            delivered_rail(shape.n_outputs(), ring_rail)?
         };
         let rail =
             RingOutputRail::new(self.tx_viewing_key.clone(), config.auditor_pubkey, delivery);
-        let proof_inputs = ShapedSeal {
+        let proof_inputs = OutputEncryptor {
             rail: &rail,
             shape,
             sender: &self.source,
@@ -719,7 +708,7 @@ impl Delegated<'_> {
                 co_owners: self
                     .co_sources
                     .iter()
-                    .map(CoOwnerKey::of)
+                    .map(CoOwnerKey::from_co_owner)
                     .collect::<Result<_, RingError>>()?,
                 owner: Some(OwnerKey::Held(&self.source_key)),
             },

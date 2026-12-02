@@ -20,7 +20,7 @@ use zolana_ring_keys::bootstrap_slot_tag;
 use zolana_ring_keys::encode_ring_body_output;
 use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::OutputRecord;
-use zolana_ring_transaction::{record_key, RecipientBody};
+use zolana_ring_transaction::{record_key, RecipientOutput};
 
 use super::{
     fixtures::{keypair, Member, RING},
@@ -70,34 +70,32 @@ fn slot_secret(
     .unwrap()
 }
 
-/// The ring body of `sealed` at slot 0, its record alone.
 fn ring_body(
-    sealed: &Sealed<'_>,
+    output: &EncryptedOutput<'_>,
     owner: &ShieldedAddress,
     blinding: [u8; 32],
     secret: &zolana_ring_keys::SlotSecret,
 ) -> Vec<u8> {
     let record = OutputRecord {
         kind: RecordKind::Ring,
-        amount: sealed.amount,
+        amount: output.amount,
         owner_key: owner.signing_pubkey.confidential_view_tag().unwrap(),
-        mint: sealed.asset.asset.to_bytes(),
+        mint: output.asset.asset.to_bytes(),
         blinding,
         key: record_key(RecordKind::Ring, owner.nullifier_pubkey),
         ..OutputRecord::default()
     };
-    let ciphertext = RecipientBody {
+    let ciphertext = RecipientOutput {
         record: &record,
         form: RecordForm::default(),
         payload: None,
     }
-    .seal(secret)
+    .encrypt(secret)
     .unwrap();
     encode_ring_body_output(&ciphertext, &[]).unwrap()
 }
 
-/// One ring output, sealed at slot 0 as either rail seals it.
-struct Sealed<'a> {
+struct EncryptedOutput<'a> {
     sender: &'a ShieldedKeypair,
     owner: &'a ShieldedKeypair,
     first_nullifier: [u8; 32],
@@ -107,21 +105,20 @@ struct Sealed<'a> {
 }
 
 impl Ledger {
-    /// A payment from `sealed.sender` to `sealed.owner`, its ring body at output 0.
-    fn payment(&mut self, sealed: Sealed<'_>) -> [u8; 32] {
-        let owner = sealed.owner.shielded_address().unwrap();
-        let tx = sealed
+    fn payment(&mut self, output: EncryptedOutput<'_>) -> [u8; 32] {
+        let owner = output.owner.shielded_address().unwrap();
+        let tx = output
             .sender
             .viewing_key
-            .get_transaction_viewing_key(&sealed.first_nullifier)
+            .get_transaction_viewing_key(&output.first_nullifier)
             .unwrap();
-        let blinding = derive_transact_output_blinding(&sealed.first_nullifier, &SEED, 0).unwrap();
-        let secret = slot_secret(&tx, &owner, &sealed.first_nullifier, 0);
-        let payload = ring_body(&sealed, &owner, blinding, &secret);
+        let blinding = derive_transact_output_blinding(&output.first_nullifier, &SEED, 0).unwrap();
+        let secret = slot_secret(&tx, &owner, &output.first_nullifier, 0);
+        let payload = ring_body(&output, &owner, blinding, &secret);
         let hash = Utxo {
             owner: owner.signing_pubkey,
-            asset: sealed.asset,
-            amount: sealed.amount,
+            asset: output.asset,
+            amount: output.amount,
             blinding,
             ring_program_id: Some(RING),
             data: Data::default(),
@@ -130,7 +127,7 @@ impl Ledger {
         .unwrap();
         self.transactions.push(ShieldedTransaction {
             slot: 5,
-            tx_signature: Signature::from([sealed.leaf as u8 + 1; 64]),
+            tx_signature: Signature::from([output.leaf as u8 + 1; 64]),
             event_index: Some(0),
             tx_viewing_pk: Some(tx.pubkey()),
             salt: Some(SALT),
@@ -139,12 +136,12 @@ impl Ledger {
                 output_context: OutputContext {
                     hash,
                     tree_id: TREE,
-                    leaf_index: sealed.leaf,
+                    leaf_index: output.leaf,
                 },
                 payload,
             }],
             messages: Vec::new(),
-            nullifiers: vec![sealed.first_nullifier],
+            nullifiers: vec![output.first_nullifier],
             proofless: false,
             ring_config: None,
             ring_program_id: Some(RING),
@@ -270,7 +267,7 @@ impl Rpc for NoRpc {}
 
 impl Member {
     fn scan(&self, zolana: &Zolana<NoRpc, Ledger>) -> Vec<[u8; 32]> {
-        self.scan_notes(zolana)
+        self.scan_utxos(zolana)
             .spendable
             .utxos()
             .map(|utxo| utxo.utxo_hash)
@@ -278,7 +275,7 @@ impl Member {
     }
 
     /// Registers nothing up front, the chain's assets name the ledger's mints.
-    fn scan_notes(&self, zolana: &Zolana<NoRpc, Ledger>) -> RingWalletNotes {
+    fn scan_utxos(&self, zolana: &Zolana<NoRpc, Ledger>) -> RingWalletNotes {
         self.scan_through(zolana, u64::MAX)
     }
 
@@ -298,7 +295,7 @@ impl Member {
     }
 
     fn payment_from_2(&self, ledger: &mut Ledger, asset: Mint) -> [u8; 32] {
-        ledger.payment(Sealed {
+        ledger.payment(EncryptedOutput {
             sender: &keypair(2),
             owner: &self.keys,
             first_nullifier: [0x11; 32],
@@ -312,9 +309,9 @@ impl Member {
 #[test]
 fn one_sync_finds_a_ring_payment_and_the_next_drops_it_once_spent() {
     let wallet = Member::new(1, "spent-payment");
-    let ring_notes = |ledger: Ledger| -> Vec<WalletUtxo> {
-        let notes = wallet.scan_notes(&ledger.client());
-        let ring = notes.spendable.ring_balances().remove(&RING);
+    let ring_utxos = |ledger: Ledger| -> Vec<WalletUtxo> {
+        let scanned = wallet.scan_utxos(&ledger.client());
+        let ring = scanned.spendable.ring_balances().remove(&RING);
         ring.into_iter()
             .flat_map(|balances| balances.assets)
             .flat_map(|balance| balance.utxos)
@@ -322,13 +319,13 @@ fn one_sync_finds_a_ring_payment_and_the_next_drops_it_once_spent() {
     };
     let mut ledger = Ledger::default();
     let paid = wallet.payment_from_2(&mut ledger, Mint::SOL);
-    let found = ring_notes(ledger);
+    let found = ring_utxos(ledger);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].utxo_hash, paid);
     let mut ledger = Ledger::default();
     wallet.payment_from_2(&mut ledger, Mint::SOL);
     ledger.spend(found[0].nullifier);
-    assert!(ring_notes(ledger).is_empty());
+    assert!(ring_utxos(ledger).is_empty());
 }
 
 #[test]
@@ -348,12 +345,12 @@ fn the_wallet_resumes_at_the_last_finalized_slot() {
             .tag_position(),
         Some(4)
     );
-    let notes = wallet.scan_through(&zolana, 5);
+    let scanned = wallet.scan_through(&zolana, 5);
     assert_eq!(
-        notes
+        scanned
             .spendable
             .utxos()
-            .map(|note| note.utxo_hash)
+            .map(|utxo| utxo.utxo_hash)
             .collect::<Vec<_>>(),
         [paid]
     );
@@ -407,7 +404,7 @@ fn a_scan_reads_the_finalized_slot_once() {
     };
     let assets = RingAssets::new([]).unwrap();
     let keys = zolana_ring_keys::RotatingRingKeys::new(&wallet.keys).unwrap();
-    let notes = ScanAt {
+    let scanned = ScanAt {
         sync: RingWalletSync::new(&keys, &assets)
             .with_chain_assets(&|| Ok(RingAssets::new(zolana.indexer().mints.clone())?)),
         store: &wallet.store,
@@ -417,10 +414,10 @@ fn a_scan_reads_the_finalized_slot_once() {
     .unwrap();
     assert_eq!(origin.calls.load(Ordering::Acquire), 1);
     assert_eq!(
-        notes
+        scanned
             .spendable
             .utxos()
-            .map(|note| note.utxo_hash)
+            .map(|utxo| utxo.utxo_hash)
             .collect::<Vec<_>>(),
         [paid]
     );
@@ -477,7 +474,7 @@ fn a_note_waits_pending_until_its_mint_registers() {
         (paid, ledger.client())
     };
     let (paid, unregistered) = chain(Vec::new());
-    let synced = wallet.scan_notes(&unregistered);
+    let synced = wallet.scan_utxos(&unregistered);
     assert_eq!(synced.spendable.utxos().count(), 0);
     assert!(synced.spendable.unknown_mints.contains(&mint.asset));
     let pending = wallet.store.load().unwrap().pending_notes().to_vec();

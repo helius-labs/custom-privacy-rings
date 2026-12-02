@@ -26,9 +26,8 @@ use spr_client::ClientError;
 use spr_hasher::primitives::hash_bytes;
 use spr_keypair::{hash::owner_hash, NullifierKey, PublicKey, X25519Keypair, X25519Pubkey};
 use thiserror::Error;
-use zolana_ring_client::{
-    records::path_of, resolver::tracking_record, RingIndexerError, SealedNullifierKey,
-};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zolana_ring_client::{path_of, tracking_record, EncryptedNullifierKey, RingIndexerError};
 use zolana_ring_indexer::tracking::{
     GetTrackingRecordsRequest, GetTrackingRecordsResponse, RingIndexedTrackingRecordView,
     FIRST_TRACKING_LEAF,
@@ -43,7 +42,7 @@ use ring_service_core::{
 
 use crate::{error::RingAuditError, spent_index::ProjectionWriter, utxos::AuditStore};
 
-const TRACKING_PAGE_ROWS: u64 = 100;
+const TRACKING_PAGE_ROWS: u64 = zolana_ring_indexer::rpc::MAX_RING_MEMBER_PAGE_LIMIT;
 /// The next refresh resumes from the cursor the cap leaves.
 pub(crate) const MAX_TRACKING_PAGES: usize = 64;
 
@@ -64,7 +63,7 @@ pub enum TrackingRefusal {
 }
 
 /// Opened once at admission, the secrets never stay in the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HeldEnrollment {
     pub owner_key: [u8; 32],
     pub(crate) owner_hash: [u8; 32],
@@ -77,11 +76,18 @@ pub struct HeldEnrollment {
     pub(crate) list_key: [u8; 32],
 }
 
+zolana_ring_keys::redacted_debug!(HeldEnrollment {
+    shown: [owner_key, owner_hash, member, nullifier_pk, list_tag, eph_u],
+    hidden: [list_key, ciphertext],
+});
+
 /// The seal's two secrets, each checked against the public value its row binds.
 pub struct EnrollmentSecrets {
     pub nullifier_key: NullifierKey,
-    pub(crate) list_salt: [u8; 32],
+    pub(crate) list_salt: Zeroizing<[u8; 32]>,
 }
+
+impl ZeroizeOnDrop for EnrollmentSecrets {}
 
 /// `Unknown` only while the scan has not reached the root's next index.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,9 +180,9 @@ impl HeldEnrollment {
         )
     }
 
-    /// Opened per use, the secrets never stay in the store.
+    /// Decrypted per use, secrets never stay in the store.
     pub fn secrets(&self, auditor: &X25519Keypair) -> Result<EnrollmentSecrets, TrackingRefusal> {
-        open_seal(
+        decrypt_enrollment_secrets(
             &self.eph_u,
             &self.ciphertext,
             &self.nullifier_pk,
@@ -401,8 +407,8 @@ impl<S: TrackingSource> TrackingScan<'_, S> {
         {
             return Err(TrackingRefusal::SealMismatch);
         }
-        // 3. The auditor opens the seal once here, its list key derives from the opened salt.
-        let secrets = open_seal(
+        // 3. The auditor decrypts the ciphertext once here, its list key derives from the decrypted salt.
+        let secrets = decrypt_enrollment_secrets(
             &eph_u,
             &ciphertext,
             &record.nullifier_pk,
@@ -450,21 +456,23 @@ fn checked_page(
     Ok(TrackingCursor(next))
 }
 
-fn open_seal(
+fn decrypt_enrollment_secrets(
     eph_u: &[u8; 32],
     ciphertext: &[u8; REGISTER_KEY_CIPHERTEXT_LEN],
     nullifier_pk: &[u8; 32],
     list_tag: &[u8; 32],
     auditor: &X25519Keypair,
 ) -> Result<EnrollmentSecrets, TrackingRefusal> {
-    let sealed = SealedNullifierKey {
+    let encrypted = EncryptedNullifierKey {
         eph_pk: X25519Pubkey::from_u(*eph_u).map_err(|_| TrackingRefusal::Sealed)?,
         ciphertext: *ciphertext,
     };
-    // The seal's pad alone binds neither value, each must match the row's public hash of it.
-    let nullifier_key = sealed.open(auditor).map_err(|_| TrackingRefusal::Sealed)?;
-    let list_salt = sealed
-        .open_list_salt(auditor)
+    // The ciphertext's pad alone binds neither value, each must match the row's public hash of it.
+    let nullifier_key = encrypted
+        .decrypt(auditor)
+        .map_err(|_| TrackingRefusal::Sealed)?;
+    let list_salt = encrypted
+        .decrypt_list_salt(auditor)
         .map_err(|_| TrackingRefusal::Sealed)?;
     if nullifier_key.pubkey().ok().as_ref() != Some(nullifier_pk)
         || domain::list_tag(&list_salt).ok().as_ref() != Some(list_tag)

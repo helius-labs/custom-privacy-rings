@@ -17,18 +17,18 @@ use sea_orm::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use solana_address::Address;
 use zolana_ring_indexer::tree::{
-    IndexedLeaf, IndexedRecord, MemberRecord, NodePosition, TrackingRecord,
+    IndexedRecord, MemberRecord, NodePosition, TrackingRecord, WritableLeaf,
 };
 
 use ring_service_core::sql::{
-    bytes, integer, read_bytes, read_integer, statement, Query, KEYS_PER_STATEMENT,
+    bytes, count, integer, read_bytes, read_integer, statement, Chunks, Query,
 };
 
 use crate::block::BlockMetadata;
 
 mod tracking;
 
-pub(crate) use tracking::{LeafSeal, LeafStamp};
+pub(crate) use tracking::{EncryptedLeafKey, LeafEncryptionMeta};
 
 /// A read takes each row's newest version at or below `version`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub(crate) struct RingCursor {
 }
 
 impl RingCursor {
-    pub fn new(start_slot: u64) -> Self {
+    pub(crate) fn new(start_slot: u64) -> Self {
         Self {
             start_slot,
             scanned_slot: start_slot,
@@ -55,20 +55,20 @@ impl RingCursor {
         }
     }
 
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.ready
     }
 
-    pub fn tip_slot(&self) -> u64 {
+    pub(crate) fn tip_slot(&self) -> u64 {
         self.tip.as_ref().map_or(self.start_slot, |tip| tip.slot)
     }
 
-    pub async fn suspend<C: ConnectionTrait>(&mut self, conn: &C) -> Result<()> {
+    pub(crate) async fn suspend<C: ConnectionTrait>(&mut self, conn: &C) -> Result<()> {
         self.ready = false;
         save_cursor(conn, self).await
     }
 
-    pub async fn resume<C: ConnectionTrait>(&mut self, conn: &C) -> Result<()> {
+    pub(crate) async fn resume<C: ConnectionTrait>(&mut self, conn: &C) -> Result<()> {
         self.ready = true;
         save_cursor(conn, self).await
     }
@@ -88,7 +88,7 @@ pub(crate) struct BlockJournal {
 }
 
 /// A leaf a registry's table stores, versioned by the revision that wrote it.
-pub(crate) trait StoredLeaf: IndexedLeaf + Default + Send + Sync {
+pub(crate) trait StoredLeaf: WritableLeaf + Default + Send + Sync {
     const TABLE: &'static str;
     const COLUMNS: &'static str;
 
@@ -226,7 +226,7 @@ pub(crate) struct StorageRoot {
 }
 
 impl StorageRoot {
-    pub fn current<A: ProjectedAccount>(account: &A) -> Self {
+    pub(crate) fn current<A: ProjectedAccount>(account: &A) -> Self {
         let current = account.roots()[0];
         Self {
             root: current.hash,
@@ -235,7 +235,7 @@ impl StorageRoot {
         }
     }
 
-    pub fn tree(&self) -> TreeVersion {
+    pub(crate) fn tree(&self) -> TreeVersion {
         TreeVersion {
             version: self.revision,
             next_index: self.next_index,
@@ -342,7 +342,7 @@ pub(crate) struct RegistryStore<'c, C, L = MemberRecord> {
 }
 
 impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
-    pub fn new(conn: &'c C, program: [u8; 32]) -> Self {
+    pub(crate) fn new(conn: &'c C, program: [u8; 32]) -> Self {
         Self {
             conn,
             program,
@@ -350,7 +350,7 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         }
     }
 
-    pub async fn record(
+    pub(crate) async fn record(
         &self,
         member: &[u8; 32],
         applied: u64,
@@ -366,7 +366,11 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         row.as_ref().map(stored_record).transpose()
     }
 
-    pub async fn low_record(&self, member: &[u8; 32], applied: u64) -> Result<IndexedRecord<L>> {
+    pub(crate) async fn low_record(
+        &self,
+        member: &[u8; 32],
+        applied: u64,
+    ) -> Result<IndexedRecord<L>> {
         let sql = format!(
             "SELECT leaf_index, {} FROM {} WHERE program=$1 AND member<$2 \
              AND applied<=$3 ORDER BY member DESC, applied DESC LIMIT 1",
@@ -379,7 +383,7 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
     }
 
     /// A gap shortens the result.
-    pub async fn records_by_index(
+    pub(crate) async fn records_by_index(
         &self,
         leaves: Range<u64>,
         applied: u64,
@@ -400,7 +404,11 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         rows.iter().map(stored_record).collect()
     }
 
-    pub async fn save_records(&self, records: &[IndexedRecord<L>], applied: u64) -> Result<()> {
+    pub(crate) async fn save_records(
+        &self,
+        records: &[IndexedRecord<L>],
+        applied: u64,
+    ) -> Result<()> {
         for indexed in records {
             let mut values = vec![integer(indexed.index)?, integer(applied)?];
             values.extend(indexed.record.values()?);
@@ -418,38 +426,35 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         Ok(())
     }
 
-    pub async fn nodes(
+    pub(crate) async fn nodes(
         &self,
         keys: &BTreeSet<NodePosition>,
         applied: u64,
     ) -> Result<BTreeMap<NodePosition, [u8; 32]>> {
         let applied = integer(applied)?;
-        let mut keys = keys.iter();
+        let keys: Vec<_> = keys.iter().copied().collect();
+        let rows = Chunks::new(&keys)
+            .query_all(self.conn, |batch| self.node_query(batch, applied.clone()))
+            .await?;
         let mut nodes = BTreeMap::new();
-        loop {
-            let batch: Vec<_> = keys.by_ref().take(KEYS_PER_STATEMENT).collect();
-            if batch.is_empty() {
-                return Ok(nodes);
-            }
-            let statement = self.node_statement(&batch, applied.clone())?;
-            for row in self.conn.query_all(statement).await? {
-                let Some(hash) = row.try_get::<Option<Vec<u8>>>("", "hash")? else {
-                    continue;
-                };
-                let at = NodePosition {
-                    level: usize::try_from(read_integer(&row, "level")?)?,
-                    position: read_integer(&row, "position")?,
-                };
-                nodes.insert(
-                    at,
-                    hash.try_into()
-                        .map_err(|_| anyhow::anyhow!("invalid node hash length"))?,
-                );
-            }
+        for row in rows {
+            let Some(hash) = row.try_get::<Option<Vec<u8>>>("", "hash")? else {
+                continue;
+            };
+            let at = NodePosition {
+                level: usize::try_from(read_integer(&row, "level")?)?,
+                position: read_integer(&row, "position")?,
+            };
+            nodes.insert(
+                at,
+                hash.try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid node hash length"))?,
+            );
         }
+        Ok(nodes)
     }
 
-    pub async fn save_nodes(
+    pub(crate) async fn save_nodes(
         &self,
         nodes: &BTreeMap<NodePosition, [u8; 32]>,
         applied: u64,
@@ -468,11 +473,13 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         Ok(())
     }
 
-    fn node_statement(&self, keys: &[&NodePosition], applied: Value) -> Result<Statement> {
-        let mut values = vec![applied];
+    fn node_query(&self, keys: &[NodePosition], applied: Value) -> Result<Query, sea_orm::DbErr> {
+        let mut values = Vec::with_capacity(2 + keys.len() * 2);
+        values.push(bytes(&self.program));
+        values.push(applied);
         let mut requested = Vec::with_capacity(keys.len());
         for (index, at) in keys.iter().enumerate() {
-            values.push(integer(u64::try_from(at.level)?)?);
+            values.push(count(at.level)?);
             values.push(integer(at.position)?);
             let level_param = index * 2 + 3;
             let position_param = level_param + 1;
@@ -489,7 +496,7 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
              FROM requested",
             requested.join(",")
         );
-        Ok(self.statement(&sql, values))
+        Ok(Query::new(sql, values))
     }
 
     fn statement(&self, sql: &str, values: Vec<Value>) -> Statement {
@@ -520,23 +527,23 @@ pub(crate) type StorageStore<'c, C> = ProjectedStore<'c, C, StorageRegistry>;
 pub(crate) type TrackingStore<'c, C> = ProjectedStore<'c, C, TrackingRegistry>;
 
 impl<'c, C: ConnectionTrait, A: ProjectedAccount> ProjectedStore<'c, C, A> {
-    pub fn new(conn: &'c C, registry: [u8; 32]) -> Self {
+    pub(crate) fn new(conn: &'c C, registry: [u8; 32]) -> Self {
         Self {
             tree: RegistryStore::new(conn, registry),
         }
     }
 
-    pub fn tree(&self) -> &RegistryStore<'c, C, A::Leaf> {
+    pub(crate) fn tree(&self) -> &RegistryStore<'c, C, A::Leaf> {
         &self.tree
     }
 
-    pub async fn state(&self) -> Result<Option<RegistryState<A>>> {
+    pub(crate) async fn state(&self) -> Result<Option<RegistryState<A>>> {
         let sql = format!("SELECT state FROM {} WHERE registry=$1", A::STATES);
         let row = self.tree.query_one(&sql, vec![]).await?;
         row.as_ref().map(stored_state).transpose()
     }
 
-    pub async fn save_state(&self, value: &RegistryState<A>) -> Result<()> {
+    pub(crate) async fn save_state(&self, value: &RegistryState<A>) -> Result<()> {
         let sql = format!(
             "INSERT INTO {}(registry,state) VALUES($1,$2) \
              ON CONFLICT(registry) DO UPDATE SET state=excluded.state",
@@ -545,7 +552,7 @@ impl<'c, C: ConnectionTrait, A: ProjectedAccount> ProjectedStore<'c, C, A> {
         self.tree.exec(&sql, vec![json(value)?]).await
     }
 
-    pub async fn root(&self, revision: u64) -> Result<Option<StorageRoot>> {
+    pub(crate) async fn root(&self, revision: u64) -> Result<Option<StorageRoot>> {
         let sql = "SELECT root, revision, next_index FROM storage_roots \
                    WHERE registry=$1 AND revision=$2";
         let row = self.tree.query_one(sql, vec![integer(revision)?]).await?;
@@ -560,7 +567,7 @@ impl<'c, C: ConnectionTrait, A: ProjectedAccount> ProjectedStore<'c, C, A> {
             .transpose()
     }
 
-    pub async fn save_root(&self, root: &StorageRoot) -> Result<()> {
+    pub(crate) async fn save_root(&self, root: &StorageRoot) -> Result<()> {
         let sql = "INSERT INTO storage_roots(registry,revision,root,next_index) \
                    VALUES($1,$2,$3,$4)";
         let values = vec![
@@ -652,14 +659,14 @@ mod account_image {
     use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
     use spr_indexer_api::Base64String;
 
-    pub fn serialize<S: Serializer, A: Deref<Target = T>, T: Pod>(
+    pub(super) fn serialize<S: Serializer, A: Deref<Target = T>, T: Pod>(
         value: &A,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         Base64String(bytemuck::bytes_of(&**value).to_vec()).serialize(serializer)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>, A: super::ProjectedAccount>(
+    pub(super) fn deserialize<'de, D: Deserializer<'de>, A: super::ProjectedAccount>(
         deserializer: D,
     ) -> Result<Box<A>, D::Error> {
         let Base64String(bytes) = Base64String::deserialize(deserializer)?;
@@ -758,8 +765,9 @@ mod tests {
             .await
             .unwrap();
         let mut query = store
-            .node_statement(&keys.iter().collect::<Vec<_>>(), integer(7).unwrap())
-            .unwrap();
+            .node_query(&keys, integer(7).unwrap())
+            .unwrap()
+            .statement(&db);
         query.sql.insert_str(0, "EXPLAIN QUERY PLAN ");
         let plan: Vec<String> = db
             .query_all(query)
@@ -817,10 +825,11 @@ mod tests {
         let keys: BTreeSet<_> = (0..513)
             .map(|position| NodePosition { level: 0, position })
             .collect();
-        let plan_keys: Vec<_> = keys.iter().take(2).collect();
+        let plan_keys: Vec<_> = keys.iter().copied().take(2).collect();
         let mut query = store
-            .node_statement(&plan_keys, integer(31).unwrap())
-            .unwrap();
+            .node_query(&plan_keys, integer(31).unwrap())
+            .unwrap()
+            .statement(&db);
         query.sql.insert_str(0, "EXPLAIN (COSTS OFF) ");
         let plan: Vec<String> = db
             .query_all(query)

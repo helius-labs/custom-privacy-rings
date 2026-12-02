@@ -437,3 +437,333 @@ fn the_key_enrollment_lifecycle_ends_in_a_delegate_move() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn delisted_asset_escape_applies_only_without_delegate() -> Result<()> {
+    const ALLOWED_ASSETS: RuleTable = RuleTable::builder()
+        .rule(Rule::require(Subject::Asset, ListId::Allow))
+        .build();
+    const NOTE_AMOUNT: u64 = 1_000_000_000;
+    const DESTINATION_FUNDING: u64 = 1_000_000;
+
+    let env = setup()?;
+    let rpc = env.client.rpc();
+    let indexer = env.client.indexer();
+    let ring_program = custom_ring_program_id()?;
+    let ring = CustomRing::new(ring_program);
+    let auditor = X25519Keypair::new();
+    let auditor_tag = auditor_view_tag(&auditor.pubkey());
+    RegisterRing {
+        ring,
+        payer: &env.payer,
+        auditor_pubkey: auditor.pubkey(),
+        tier: Tier::policy(&ALLOWED_ASSETS),
+    }
+    .send(&env.client)?;
+    enroll_actors(&env, ring)?;
+
+    let sol_asset = Member::asset(&SOL_MINT)?;
+    RegistryWrite {
+        ring,
+        list_id: ListId::Allow,
+        member: sol_asset,
+        present: true,
+        env: &env,
+    }
+    .send()?;
+
+    let sender = &env.sender.keypair;
+    let recipient_address = env.recipient.keypair.shielded_address()?;
+    let ring_notes = RingNotes {
+        ring,
+        owner: sender,
+        amount: NOTE_AMOUNT,
+        asset: DepositAsset::Sol,
+        count: 3,
+        env: &env,
+    }
+    .deposit()?;
+    let mut notes = Vec::with_capacity(ring_notes.len());
+    for utxo in ring_notes {
+        notes.push(indexed_note(utxo, sender, &env, env.tree)?);
+    }
+    let default_note = DefaultRingDeposit {
+        depositor: sender,
+        tree: env.tree,
+        asset: DepositAsset::Sol,
+        amount: NOTE_AMOUNT,
+    }
+    .send(rpc, indexer, &env.assets)?
+    .input_utxo(&env)?;
+    wait_for_merkle_proof(indexer, env.tree, default_note.utxo_hash);
+
+    let destination = Keypair::new().pubkey();
+    env.fund(destination, DESTINATION_FUNDING)?;
+    let dest_before = lamports(rpc, destination)?;
+
+    RegistryWrite {
+        ring,
+        list_id: ListId::Allow,
+        member: sol_asset,
+        present: false,
+        env: &env,
+    }
+    .send()?;
+
+    let tree_id = env.tree_id(env.tree)?;
+    let unreachable = env.client_with(|| {
+        AsyncProverClient::new("http://127.0.0.1:1".to_owned())
+            .with_proof_data_source(ProofDataSource::Client)
+    });
+    let expect_refusal = |transaction: ConfidentialTransaction,
+                          settlements: Vec<TransactInterfaceTransferAccounts>|
+     -> Result<()> {
+        let transfer = CustomRingTransfer::new(CustomRingTransferInput {
+            ring,
+            sender,
+            nullifier_key: Some(&sender.nullifier_key),
+            transaction,
+        })
+        .with_interface_transfer_accounts(settlements);
+        match unreachable.block_on(transfer.prove(unreachable.ring_client())) {
+            Err(RingError::PolicyRuleUnsatisfied(_)) => Ok(()),
+            Err(other) => bail!("expected PolicyRuleUnsatisfied, got {other}"),
+            Ok(_) => bail!("expected PolicyRuleUnsatisfied, transfer was proven"),
+        }
+    };
+    let build_full_exit = |note: WalletUtxo| -> Result<ConfidentialTransaction> {
+        let mut tx =
+            ConfidentialTransaction::new_with_ring(vec![note], sender.pubkey(), ring_program)?
+                .with_output_tree_id(tree_id)?;
+        tx.transfer_with_ring(&recipient_address, Mint::SOL, NOTE_AMOUNT, None)?;
+        Ok(tx)
+    };
+    let build_full_withdrawal = |note: WalletUtxo| -> Result<(
+        ConfidentialTransaction,
+        Vec<TransactInterfaceTransferAccounts>,
+    )> {
+        let mut tx =
+            ConfidentialTransaction::new_with_ring(vec![note], env.payer.pubkey(), ring_program)?
+                .with_output_tree_id(tree_id)?;
+        let settlement = tx.withdraw_to(SOL_MINT, NOTE_AMOUNT, destination, None)?;
+        Ok((tx, vec![settlement]))
+    };
+
+    let mut ring_output = ConfidentialTransaction::new_with_ring(
+        vec![notes[0].clone()],
+        sender.pubkey(),
+        ring_program,
+    )?
+    .with_output_tree_id(tree_id)?;
+    ring_output.transfer_sol(&recipient_address, NOTE_AMOUNT / 2)?;
+    expect_refusal(ring_output, Vec::new())?;
+
+    let mut partial_withdrawal = ConfidentialTransaction::new_with_ring(
+        vec![notes[0].clone()],
+        sender.pubkey(),
+        ring_program,
+    )?
+    .with_output_tree_id(tree_id)?;
+    let partial_settlement =
+        partial_withdrawal.withdraw_to(SOL_MINT, NOTE_AMOUNT / 2, destination, None)?;
+    expect_refusal(partial_withdrawal, vec![partial_settlement])?;
+
+    expect_refusal(build_full_exit(default_note)?, Vec::new())?;
+
+    let exit_tx = build_full_exit(notes[0].clone())?;
+    let exit_proven = env.run(
+        CustomRingTransfer::new(CustomRingTransferInput {
+            ring,
+            sender,
+            nullifier_key: Some(&sender.nullifier_key),
+            transaction: exit_tx,
+        })
+        .prove(env.client.ring_client()),
+    )?;
+    let exit_sig = land(&env, exit_proven.instruction()?, sender, &[])?;
+    wait_for_indexed_transaction(indexer, auditor_tag, exit_sig);
+
+    let (withdraw_tx, withdraw_settlements) = build_full_withdrawal(notes[1].clone())?;
+    let withdraw_proven = env.run(
+        CustomRingTransfer::new(CustomRingTransferInput {
+            ring,
+            sender,
+            nullifier_key: Some(&sender.nullifier_key),
+            transaction: withdraw_tx,
+        })
+        .with_interface_transfer_accounts(withdraw_settlements)
+        .prove(env.client.ring_client()),
+    )?;
+    let withdraw_sig = land(&env, withdraw_proven.instruction()?, &env.payer, &[sender])?;
+    wait_for_indexed_transaction(indexer, auditor_tag, withdraw_sig);
+    assert_eq!(lamports(rpc, destination)?, dest_before + NOTE_AMOUNT);
+
+    let delegate = Keypair::new();
+    DelegateAppointment {
+        ring,
+        delegate: &delegate,
+    }
+    .send(&env)?;
+    assert_eq!(
+        policy_registry(ring, &env)?.delegate(),
+        Some(&delegate.pubkey())
+    );
+
+    let (blocked_withdraw, blocked_settlements) = build_full_withdrawal(notes[2].clone())?;
+    expect_refusal(blocked_withdraw, blocked_settlements)?;
+    expect_refusal(build_full_exit(notes[2].clone())?, Vec::new())?;
+
+    let unauthorized = send_expecting_rejection(
+        rpc,
+        &env.payer,
+        zolana_ring_client::RevokeDelegate {
+            ring,
+            authority: env.payer.pubkey(),
+        }
+        .instruction(),
+    )?;
+    Rejection::custom(CustomRingError::UnauthorizedAuthority as u32)
+        .at(0)
+        .assert_client(&unauthorized);
+
+    let admin = RingRoleKeys::of(&env.payer).admin;
+    SendAs {
+        rpc,
+        payer: &env.payer,
+        holder: &admin,
+    }
+    .send(&[zolana_ring_client::RevokeDelegate {
+        ring,
+        authority: admin.pubkey(),
+    }
+    .instruction()])?;
+    assert_eq!(policy_registry(ring, &env)?.delegate(), None);
+
+    let disabled = RejectedTransact {
+        payer: &env.payer,
+        signers: &[&admin],
+        instruction: zolana_ring_client::RevokeDelegate {
+            ring,
+            authority: admin.pubkey(),
+        }
+        .instruction(),
+    }
+    .send(rpc)?;
+    Rejection::custom(CustomRingError::DelegateDisabled as u32)
+        .at(0)
+        .assert_client(&disabled);
+
+    let (restored_tx, restored_settlements) = build_full_withdrawal(notes[2].clone())?;
+    let restored_proven = env.run(
+        CustomRingTransfer::new(CustomRingTransferInput {
+            ring,
+            sender,
+            nullifier_key: Some(&sender.nullifier_key),
+            transaction: restored_tx,
+        })
+        .with_interface_transfer_accounts(restored_settlements)
+        .prove(env.client.ring_client()),
+    )?;
+    let restored_sig = land(&env, restored_proven.instruction()?, &env.payer, &[sender])?;
+    wait_for_indexed_transaction(indexer, auditor_tag, restored_sig);
+    assert_eq!(lamports(rpc, destination)?, dest_before + 2 * NOTE_AMOUNT);
+    Ok(())
+}
+
+#[test]
+fn private_allow_addition_preserves_root_history_while_denies_and_revokes_wipe_it() -> Result<()> {
+    let env = setup()?;
+    let ring = CustomRing::new(custom_ring_program_id()?);
+    RegisterRing {
+        ring,
+        payer: &env.payer,
+        auditor_pubkey: X25519Keypair::new().pubkey(),
+        tier: Tier::policy(&EMPTY),
+    }
+    .send(&env.client)?;
+    enroll_actors(&env, ring)?;
+    let records_address = policy_registry(ring, &env)?.records;
+    let read_records = || -> Result<custom_ring_interface::storage::StorageRegistry> {
+        Ok(fetch_state(env.client.rpc(), &records_address)?)
+    };
+    let rev0_root = read_records()?.newest().hash;
+    let sender = &env.sender.keypair;
+    let recipient = &env.recipient.keypair;
+
+    custom_ring_test_validator::policy::PrivateListWrites {
+        ring,
+        list_id: ListId::PrivateAllow,
+        owners: &[sender],
+        present: true,
+        env: &env,
+    }
+    .send()?;
+    let state = read_records()?;
+    assert_eq!(state.newest().revision.value(), 1);
+    assert_eq!(state.roots[1].hash, rev0_root);
+    assert_eq!(state.roots[1].revision.value(), 0);
+    assert_ne!(state.roots[1].expires_at(), 0);
+
+    custom_ring_test_validator::policy::PrivateListWrites {
+        ring,
+        list_id: ListId::PrivateAllow,
+        owners: &[sender],
+        present: false,
+        env: &env,
+    }
+    .send()?;
+    let state = read_records()?;
+    assert_eq!(state.newest().revision.value(), 2);
+    assert_eq!(state.roots[1].hash, [0; 32]);
+
+    custom_ring_test_validator::policy::PrivateListWrites {
+        ring,
+        list_id: ListId::PrivateAllow,
+        owners: &[sender],
+        present: true,
+        env: &env,
+    }
+    .send()?;
+    let state = read_records()?;
+    assert_eq!(state.newest().revision.value(), 3);
+    assert_ne!(state.roots[1].hash, [0; 32]);
+    assert_eq!(state.roots[1].revision.value(), 2);
+
+    custom_ring_test_validator::policy::PrivateListWrites {
+        ring,
+        list_id: ListId::PrivateBlock,
+        owners: &[recipient],
+        present: true,
+        env: &env,
+    }
+    .send()?;
+    let state = read_records()?;
+    assert_eq!(state.newest().revision.value(), 4);
+    assert_eq!(state.roots[1].hash, [0; 32]);
+
+    custom_ring_test_validator::policy::PrivateListWrites {
+        ring,
+        list_id: ListId::PrivateAllow,
+        owners: &[recipient],
+        present: true,
+        env: &env,
+    }
+    .send()?;
+    let state = read_records()?;
+    assert_eq!(state.newest().revision.value(), 5);
+    assert_ne!(state.roots[1].hash, [0; 32]);
+    assert_eq!(state.roots[1].revision.value(), 4);
+
+    custom_ring_test_validator::policy::PrivateListWrites {
+        ring,
+        list_id: ListId::PrivateFrozen,
+        owners: &[recipient],
+        present: true,
+        env: &env,
+    }
+    .send()?;
+    let state = read_records()?;
+    assert_eq!(state.newest().revision.value(), 6);
+    assert_eq!(state.roots[1].hash, [0; 32]);
+    Ok(())
+}

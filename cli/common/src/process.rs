@@ -57,7 +57,7 @@ pub fn stop_owned_listener(scope: &Path, port: u16) -> Result<()> {
     // A stopped service keeps its socket until its last thread exits.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     ensure!(
-        wait_until(TERMINATION_GRACE_PERIOD, POLL, || !answers(addr)),
+        wait_until(TERMINATION_GRACE_PERIOD, POLL, || !is_tcp_listening(addr)),
         "port {port} is held by a process the cli did not start"
     );
     Ok(())
@@ -92,7 +92,7 @@ fn stop_owned_pid(scope: &Path, target: &str) {
     }
 }
 
-pub fn answers(addr: SocketAddr) -> bool {
+pub fn is_tcp_listening(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, POLL).is_ok()
 }
 
@@ -113,7 +113,7 @@ struct OwnedReceipt {
     identity: String,
 }
 
-const MAX_RECEIPT_BYTES: u64 = 4096;
+const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
 
 impl OwnedReceipt {
     fn read(path: &Path) -> Option<Self> {

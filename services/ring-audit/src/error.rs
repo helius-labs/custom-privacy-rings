@@ -7,8 +7,7 @@ use zolana_ring_client::rpc::{
 };
 use zolana_ring_policy::MemberError;
 
-pub use ring_service_core::ServiceError;
-use ring_service_core::{error::CarriedFault, service_faults};
+use ring_service_core::{error::CarriedFault, service_faults, ServiceError};
 
 use crate::tracking::TrackingRefusal;
 
@@ -16,7 +15,7 @@ use crate::tracking::TrackingRefusal;
 pub enum RingAuditError {
     #[error(transparent)]
     Service(#[from] ServiceError),
-    #[error("ring_program_id is required when keys are derived per ring")]
+    #[error("ringProgramId is required when keys are derived per ring")]
     RingRequired,
     #[error("ring is not served by the local auditor key")]
     RingNotServed,

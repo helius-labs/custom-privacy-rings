@@ -8,12 +8,12 @@ use async_trait::async_trait;
 
 pub use self::admin::{co_sign_lists, edit_co_sign_list};
 #[cfg(test)]
-pub(crate) use self::decision::{List, ListEntry};
+pub(crate) use self::decision::{List, ListEntry, Lists};
 pub(crate) use self::{
     decision::{ListDecision, Parties, Subject},
     store::StoredLists,
 };
-use super::rule::{CoSignRule, Operation, Verdict};
+use super::rule::{ApprovalDecision, CoSignRule, Operation};
 use crate::{cosign::CoSignFlows, error::RingCosignerError, transfer_debits::FrameSource};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,10 +44,13 @@ impl<P: PartySource> ListRule<P> {
 
 #[async_trait]
 impl<P: PartySource> CoSignRule for ListRule<P> {
-    async fn admit(&self, operation: &Operation<'_>) -> Result<Verdict, RingCosignerError> {
+    async fn check_allowed(
+        &self,
+        operation: &Operation<'_>,
+    ) -> Result<ApprovalDecision, RingCosignerError> {
         let parties = match operation.flows {
             CoSignFlows::Frame => match self.parties.parties(&operation.frame).await? {
-                FrameParties::Delegate => return Ok(Verdict::Admitted),
+                FrameParties::Delegate => return Ok(ApprovalDecision::Allowed),
                 FrameParties::Transfer(parties) => parties,
             },
             // The caller's rows name no owner the frame binds, the assets alone are screened.

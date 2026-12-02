@@ -7,7 +7,7 @@ import {
   targetLines,
   walletLines,
   checkedReadTarget,
-  AttestationRequest,
+  requestStamp,
   authWire,
 } from "./signed-request.js";
 import {
@@ -77,30 +77,42 @@ export interface SignedRingRead {
   readonly signature: Uint8Array | WebAuthnSignature;
 }
 
+const RING_READ_REQUEST_TOKEN = Symbol("RingReadRequest");
+
 /** Mirrors Rust `ReadRequest`, every signature draws its own nonce. */
-export class RingReadRequest extends AttestationRequest {
+export class RingReadRequest {
   readonly #method: RingPagedRead;
   readonly #target: RingReadTarget;
   #cursor?: Uint8Array;
   #limit?: bigint;
   #wallet?: Address;
+  #timestamp?: bigint;
 
-  private constructor(method: RingPagedRead, target: RingReadTarget) {
-    super();
+  private constructor(token: symbol, method: RingPagedRead, target: RingReadTarget) {
+    if (token !== RING_READ_REQUEST_TOKEN)
+      throw new TypeError("RingReadRequest constructor is internal");
     this.#method = method;
     this.#target = checkedReadTarget(target);
   }
 
   static decryptedTransactions(target: RingReadTarget): RingReadRequest {
-    return new RingReadRequest("getDecryptedTransactions", target);
+    return new RingReadRequest(RING_READ_REQUEST_TOKEN, "getDecryptedTransactions", target);
   }
 
   static walletActivity(target: RingReadTarget, wallet: Address): RingReadRequest {
-    return new RingReadRequest("getWalletActivity", target).withWallet(wallet);
+    return new RingReadRequest(RING_READ_REQUEST_TOKEN, "getWalletActivity", target).withWallet(
+      wallet,
+    );
   }
 
   static auditedMerges(target: RingReadTarget): RingReadRequest {
-    return new RingReadRequest("getAuditedMerges", target);
+    return new RingReadRequest(RING_READ_REQUEST_TOKEN, "getAuditedMerges", target);
+  }
+
+  /** Unix seconds, rejected past RPC clock skew. */
+  at(timestamp: bigint): this {
+    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
+    return this;
   }
 
   withCursor(cursor: Uint8Array): this {
@@ -120,7 +132,7 @@ export class RingReadRequest extends AttestationRequest {
   }
 
   async sign(signer: RingReadSigner): Promise<SignedRingRead> {
-    const { timestamp, nonce } = this.stamp();
+    const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signer.sign(
       ringReadAttestation({
         method: this.#method,
@@ -235,7 +247,7 @@ const SIGNED_READ_REQUIRED_FIELDS = new Set([
 ]);
 const WEBAUTHN_FIELDS = new Set(["signature", "authenticatorData", "clientDataJSON"]);
 
-function checkedReaderBytes(value: unknown): Uint8Array {
+export function checkedReaderBytes(value: unknown): Uint8Array {
   if (!(value instanceof Uint8Array) || value.length !== 34) {
     throw new RingError("RING_READER_KEY", {
       details: { length: value instanceof Uint8Array ? value.length : -1 },

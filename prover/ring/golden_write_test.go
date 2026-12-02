@@ -43,7 +43,7 @@ func TestWriteRequestFixtures(t *testing.T) {
 	}
 	paths := map[common.CircuitType]string{}
 	for _, key := range Keys {
-		paths[key.Circuit] = filepath.Join(dir, strings.TrimSuffix(key.KeyFile(), ".key")+".json")
+		paths[key.Circuit] = filepath.Join(dir, strings.TrimSuffix(key.keyFile(), ".key")+".json")
 	}
 	writeSolved(t, paths)
 }

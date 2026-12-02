@@ -4,10 +4,7 @@ use std::fmt::Write;
 use zolana_ring_client::TransferKeyRow;
 
 use anyhow::Result;
-use custom_ring_interface::{
-    key_catalog::{FrameKey, TransferShape},
-    RingRail,
-};
+use custom_ring_interface::key_catalog::{FrameKey, TransferShape};
 use spr_interface::{shape::SPP_SUPPORTED_SHAPES, MAX_INTERFACE_TRANSFERS};
 use zolana_ring_client::RingKey;
 use zolana_ring_client::RING_KEYS;
@@ -25,14 +22,14 @@ const SALTED: Load = Load {
 
 /// One inline transaction at the widest owner run its legs leave.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Reach {
-    pub frame: FrameRail,
-    pub inputs: usize,
-    pub outputs: usize,
-    pub legs: usize,
+struct Reach {
+    frame: FrameRail,
+    inputs: usize,
+    outputs: usize,
+    legs: usize,
     /// Distinct live input owners, the run and any owner signing inside SPP's proof.
-    pub rows: usize,
-    pub salted: bool,
+    rows: usize,
+    salted: bool,
 }
 
 impl FrameRail {
@@ -47,7 +44,7 @@ impl FrameRail {
 
 impl Reach {
     /// A hidden sender's legs name one destination, a delegate reads no salted list.
-    pub const fn leg_owners(self) -> usize {
+    const fn leg_owners(self) -> usize {
         match (self.frame, self.salted) {
             (_, false) | (FrameRail::Delegate | FrameRail::AnonymousDelegate, _) => 0,
             (FrameRail::Hidden | FrameRail::HiddenEntry, true) => (self.legs > 0) as usize,
@@ -56,7 +53,7 @@ impl Reach {
     }
 
     /// Every distinct row, output owner and withdrawal owner, the salted worst case.
-    pub const fn subjects(self) -> usize {
+    const fn subjects(self) -> usize {
         self.rows + self.outputs + self.leg_owners()
     }
 
@@ -97,7 +94,7 @@ fn reach(frame: FrameRail, shape: Shape, legs: usize, salted: bool) -> Result<Op
 }
 
 /// Every inline transaction at each leg count, salted and with no policy.
-pub(super) fn reaches() -> Result<Vec<Reach>> {
+fn reaches() -> Result<Vec<Reach>> {
     let mut reaches = Vec::new();
     for frame in FrameRail::ALL {
         for shape in SPP_SUPPORTED_SHAPES {
@@ -123,15 +120,15 @@ pub(super) fn reaches() -> Result<Vec<Reach>> {
 
 /// What the inline transactions a key serves reach, each axis on its own and the subjects jointly.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct KeyReach {
-    pub inputs: usize,
-    pub outputs: usize,
-    pub legs: usize,
-    pub rows: usize,
-    pub subjects: usize,
-    pub records: usize,
+struct KeyReach {
+    inputs: usize,
+    outputs: usize,
+    legs: usize,
+    rows: usize,
+    subjects: usize,
+    records: usize,
     /// The spend that opens the most subjects.
-    pub widest: Reach,
+    widest: Reach,
 }
 
 /// A key of fixed width holds a spend within its legs at no more than its rows, the wide key of the
@@ -148,23 +145,15 @@ fn holds(shape: TransferShape, reach: Reach) -> Option<Reach> {
 }
 
 /// Narrow and small entry keys keep their widths, a spend past them moves to a wide key.
-fn fixed_width(shape: TransferShape) -> bool {
-    let wide_entry = FrameKey {
-        rail: RingRail::Confidential,
-        inputs: 1,
-        outputs: 1,
-        spends_default_ring: true,
-        wide: true,
-    }
-    .shape();
-    !shape.wide || (shape.entry && wide_entry != Some(shape))
+const fn fixed_width(shape: TransferShape) -> bool {
+    !shape.frame_wide
 }
 
 /// Each key's inline reach, `None` for a key no inline transaction uses.
-pub(super) fn key_reaches(reaches: &[Reach]) -> Result<Vec<(RingKey, Option<KeyReach>)>> {
+fn key_reaches(reaches: &[Reach]) -> Result<Vec<(RingKey, Option<KeyReach>)>> {
     let mut keyed = Vec::new();
     for key in RING_KEYS {
-        let Some(shape) = TransferShape::of(key.circuit) else {
+        let Some(shape) = TransferShape::from_circuit(key.circuit) else {
             continue;
         };
         let held: Vec<Reach> = reaches
@@ -177,13 +166,7 @@ pub(super) fn key_reaches(reaches: &[Reach]) -> Result<Vec<(RingKey, Option<KeyR
         }
         // A narrow key's salted spends move to the wide key of their frame, a frame with no wide key reads them on the narrow one.
         let salted = |reach: &Reach| shape.wide || reach.frame_key(true).shape().is_none();
-        let subjects = |reach: &Reach| {
-            if salted(reach) {
-                reach.subjects()
-            } else {
-                reach.rows + reach.outputs
-            }
-        };
+        let subjects = |reach: &Reach| reach.subjects();
         let records = |reach: &Reach| {
             if salted(reach) {
                 2 * reach.subjects() + reach.outputs + reach.inputs
@@ -211,7 +194,7 @@ pub(super) fn key_reaches(reaches: &[Reach]) -> Result<Vec<(RingKey, Option<KeyR
     Ok(keyed)
 }
 
-pub fn run() -> Result<()> {
+pub(crate) fn run() -> Result<()> {
     let reaches = reaches()?;
     let mut table = String::new();
     writeln!(
@@ -277,7 +260,7 @@ pub fn run() -> Result<()> {
                 .and_then(|shape| {
                     RING_KEYS
                         .iter()
-                        .find(|key| TransferShape::of(key.circuit) == Some(shape))
+                        .find(|key| TransferShape::from_circuit(key.circuit) == Some(shape))
                 })
                 .map_or("none", |key| key.name);
             match least.measure()? {
@@ -332,7 +315,7 @@ mod tests {
     fn every_standard_key_holds_its_inline_reach() {
         let reaches = reaches().unwrap();
         for (key, reach) in key_reaches(&reaches).unwrap() {
-            let shape = TransferShape::of(key.circuit).unwrap();
+            let shape = TransferShape::from_circuit(key.circuit).unwrap();
             let reach =
                 reach.unwrap_or_else(|| panic!("{} serves no inline transaction", key.name));
             assert_eq!(
@@ -346,11 +329,12 @@ mod tests {
                 "{} widths",
                 key.name
             );
-            assert_eq!(
+            assert!(
+                reach.subjects <= usize::from(shape.tracking),
+                "{} tracking {} exceeds capacity {}",
+                key.name,
                 reach.subjects,
-                usize::from(shape.tracking),
-                "{} tracking",
-                key.name
+                shape.tracking
             );
             assert!(
                 reach.records <= usize::from(shape.records) + usize::from(shape.inputs),

@@ -1,9 +1,6 @@
 import type { Address } from "@solana/kit";
 
-import {
-  type RingSealedKey,
-  type RingSealedNullifierKey as SealedNullifierKey,
-} from "../../rpc/ports.js";
+import { type RingSealedKey, type RingSealedNullifierKey } from "../../rpc/ports.js";
 import type { ChainReader } from "@heliuslabs/spr/client";
 import {
   addressBytes,
@@ -13,7 +10,8 @@ import {
   rightAlign,
   waitForProjection,
 } from "@heliuslabs/spr/internal";
-import type { Bytes31, Bytes32, Bytes33, Bytes64, RequestContext } from "@heliuslabs/spr/interface";
+import type { Bytes31, Bytes32, Bytes64, RequestContext } from "@heliuslabs/spr/interface";
+import { checkedViewingKey } from "../../crypto/keys/x25519.js";
 import { NullifierKey, X25519Keypair, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { QuadPath } from "../../protocol/membership/member-registry.js";
 import {
@@ -24,7 +22,6 @@ import {
 import { STREAM_FIRST_COUNTER } from "../../protocol/codec/ring-disclosure-layout.js";
 
 import { RingError } from "../../protocol/error.js";
-import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import { listTagOf } from "../../crypto/keys/list-salt.js";
 import { memberOfTag } from "../../protocol/membership/policy.js";
 import { verifyTrackingOpening, type TrackingRecord } from "../../protocol/membership/tracking.js";
@@ -35,12 +32,10 @@ import { newestTrackingRoot } from "../../rpc/tracking-resolver.js";
 
 const KEY_STREAM = Object.freeze({ label: NF_KEY_ENC_INFO, counter: STREAM_FIRST_COUNTER });
 
-export type { SealedNullifierKey };
-
 /** Rust `NullifierKeyEnvelope`, the sealed key and the ephemeral secret its proof witnesses. */
 export interface NullifierKeyEnvelope {
   readonly ephemeralSecret: Bytes32;
-  readonly sealed: SealedNullifierKey;
+  readonly sealed: RingSealedNullifierKey;
   readonly nullifierPublicKey: Bytes32;
 }
 
@@ -57,16 +52,15 @@ export interface RingSealedKeyEntry {
 }
 
 /** The key `member` enrolled, refused unless its applied row binds the served seal. */
-export function fetchRingSealedKey(
+export function fetchEncryptedNullifierKey(
   input: Readonly<{ client: RingSealedKeyClient; ringProgramId: Address; member: Bytes32 }>,
   context?: RequestContext,
 ): Promise<RingSealedKeyEntry> {
   const { client, ringProgramId, member } = input;
   return waitForProjection(
     async (attempt) => {
-      const { tracking } = await fetchRingPolicy(client, ringProgramId, attempt);
-      const { root } = await newestTrackingRoot(
-        { client, trackingRegistry: tracking, ring: ringProgramId },
+      const { root, registry: tracking } = await newestTrackingRoot(
+        { client, ring: ringProgramId },
         attempt,
       );
       const { openings } = await client.getTrackingOpenings(
@@ -92,8 +86,11 @@ export function fetchRingSealedKey(
   );
 }
 
-export function openRingSealedKey(entry: RingSealedKeyEntry, auditor: X25519Keypair): NullifierKey {
-  return withOpenedKey(entry.sealed, auditor, (secret, salt) => {
+export function decryptNullifierKey(
+  entry: RingSealedKeyEntry,
+  auditor: X25519Keypair,
+): NullifierKey {
+  return withDecryptedKey(entry.sealed, auditor, (secret, salt) => {
     checkedSalt(salt, entry.record);
     const key = NullifierKey.fromSecret(secret);
     if (equalBytes(key.publicKey(), entry.record.nullifierPk)) return key;
@@ -103,52 +100,57 @@ export function openRingSealedKey(entry: RingSealedKeyEntry, auditor: X25519Keyp
 }
 
 /** `(ephemeral, auditor)` fixes the keystream, the ephemeral scalar is never taken from a caller. */
-export function sealNullifierKey(
+export function encryptNullifierKey(
   nullifierKey: NullifierKey,
   listSalt: Bytes32,
   auditorPublicKey: X25519PublicKey,
 ): NullifierKeyEnvelope {
   const ephemeral = X25519Keypair.generate();
   try {
-    return sealNullifierKeyWith(ephemeral, nullifierKey, listSalt, auditorPublicKey);
+    return encryptNullifierKeyWith(ephemeral, nullifierKey, listSalt, auditorPublicKey);
   } finally {
     ephemeral.destroy();
   }
 }
 
 /** @internal Bytes 0 and 32 of the plaintext are the pads the circuit pins. */
-export function sealNullifierKeyWith(
+export function encryptNullifierKeyWith(
   ephemeral: X25519Keypair,
   nullifierKey: NullifierKey,
   listSalt: Bytes32,
   auditorPublicKey: X25519PublicKey,
 ): NullifierKeyEnvelope {
-  const secret = nullifierKey.secretBytes();
-  const aligned = rightAlign(secret);
-  const plaintext = concatBytes(aligned, listSalt);
-  aligned.fill(0);
+  let secret: Uint8Array | undefined;
+  let aligned: Bytes32 | undefined;
+  let plaintext: Uint8Array | undefined;
   let dh: Bytes32 | undefined;
   let shared: Bytes32 | undefined;
   try {
+    secret = nullifierKey.secretBytes();
+    aligned = rightAlign(secret);
+    plaintext = concatBytes(aligned, listSalt);
+    aligned.fill(0);
     const ephemeralPublicKey = ephemeral.publicKey();
+    const nullifierPublicKey = nullifierKey.publicKey();
     dh = ephemeral.ecdh(auditorPublicKey);
     shared = auditSharedSecret(dh, ephemeralPublicKey, auditorPublicKey);
     const ciphertext = symmetricAuditApply(shared, KEY_STREAM, plaintext) as Bytes64;
     return Object.freeze({
       ephemeralSecret: ephemeral.secretBytes(),
       sealed: Object.freeze({ ephemeralPublicKey, ciphertext }),
-      nullifierPublicKey: nullifierKey.publicKey(),
+      nullifierPublicKey,
     });
   } finally {
-    secret.fill(0);
-    plaintext.fill(0);
+    secret?.fill(0);
+    aligned?.fill(0);
+    plaintext?.fill(0);
     dh?.fill(0);
     shared?.fill(0);
   }
 }
 
-export function openListSalt(entry: RingSealedKeyEntry, auditor: X25519Keypair): Bytes32 {
-  return withOpenedKey(
+export function decryptListSalt(entry: RingSealedKeyEntry, auditor: X25519Keypair): Bytes32 {
+  return withDecryptedKey(
     entry.sealed,
     auditor,
     (_, salt) => checkedSalt(salt, entry.record).slice() as Bytes32,
@@ -161,8 +163,8 @@ function checkedSalt(salt: Bytes32, record: TrackingRecord): Bytes32 {
   return salt;
 }
 
-function withOpenedKey<T>(
-  sealed: SealedNullifierKey,
+function withDecryptedKey<T>(
+  sealed: RingSealedNullifierKey,
   auditor: X25519Keypair,
   read: (secret: Bytes31, salt: Bytes32) => T,
 ): T {
@@ -200,7 +202,7 @@ function boundSeal(seal: TrackingSeal, record: TrackingRecord): RingSealedKey {
 
 function ephemeralKey(bytes: Uint8Array): X25519PublicKey {
   try {
-    return X25519PublicKey.fromBytes(bytes as Bytes33);
+    return checkedViewingKey(bytes);
   } catch (cause) {
     throw new RingError("RING_KEY_ENVELOPE_INVALID", { cause });
   }

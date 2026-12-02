@@ -5,8 +5,9 @@ use custom_ring_interface::{
 };
 use solana_account::Account;
 use solana_address::Address;
+use solana_loader_v3_interface::get_program_data_address;
 use spr_client::AsyncRpc;
-use spr_interface::{pda, state::RingConfig, BPF_LOADER_UPGRADEABLE_ID, RING_AUTH_PDA_SEED};
+use spr_interface::{pda, state::RingConfig};
 use spr_keypair::X25519Pubkey;
 use zolana_ring_policy::{ring_id_field, RuleTable, SourceMap};
 
@@ -91,7 +92,7 @@ impl CustomRing {
 
     /// SPP stores the ring config here and requires it as the signer of ring CPIs.
     pub fn ring_auth_pda(self) -> Address {
-        self.pda(&[RING_AUTH_PDA_SEED]).0
+        pda::ring_auth(&self.program_id).0
     }
 
     /// Seeded by the ring PDA and the ring id.
@@ -100,11 +101,7 @@ impl CustomRing {
     }
 
     pub fn program_data_pda(self) -> Address {
-        Address::find_program_address(
-            &[self.program_id.as_ref()],
-            &Address::new_from_array(BPF_LOADER_UPGRADEABLE_ID),
-        )
-        .0
+        get_program_data_address(&self.program_id)
     }
 
     /// The canonical account of `A`, `None` when absent.
@@ -180,7 +177,7 @@ impl CustomRing {
         self,
         rpc: &(impl AsyncRpc + ?Sized),
     ) -> Result<Option<RingRegistration>, RingError> {
-        let (address, bump) = self.pda(&[RING_AUTH_PDA_SEED]);
+        let (address, bump) = pda::ring_auth(&self.program_id);
         let Some(account) = rpc.get_account(address).await? else {
             return Ok(None);
         };
@@ -194,7 +191,10 @@ impl CustomRing {
     }
 
     /// SPP's deposit, transfer and merge rails refuse a ring not registered, not activated or paused.
-    pub async fn require_active(self, rpc: &(impl AsyncRpc + ?Sized)) -> Result<(), RingError> {
+    pub(crate) async fn require_active(
+        self,
+        rpc: &(impl AsyncRpc + ?Sized),
+    ) -> Result<(), RingError> {
         match self.registration(rpc).await? {
             None => Err(RingError::RingNotRegistered),
             Some(registration) if !registration.activated => Err(RingError::RingNotActivated),
@@ -220,6 +220,9 @@ impl CustomRingCoSigner {
 impl CustomRingConfig {
     fn new(account: Box<RingPolicy>, address: Address) -> Result<Self, RingError> {
         let invalid = || RingError::InvalidAccount { address };
+        if !custom_ring_interface::is_auditor_key(&account.auditor_pubkey) {
+            return Err(invalid());
+        }
         Ok(Self {
             roles: account.roles,
             auditor_pubkey: X25519Pubkey::from_bytes(account.auditor_pubkey)
@@ -240,7 +243,7 @@ impl CustomRingConfig {
 
 impl PinnedPolicy {
     /// The stored table and sources, refused unless they reproduce the pinned hash.
-    pub fn of(policy: &RingPolicy) -> Result<Self, RingError> {
+    pub fn from_policy(policy: &RingPolicy) -> Result<Self, RingError> {
         let policy_hash = *policy.policy_hash()?;
         let sources = policy.source_map()?;
         let table = policy.rule_table()?;
@@ -260,6 +263,14 @@ impl PinnedPolicy {
             return Err(RingError::TableMismatch);
         }
         Ok(())
+    }
+}
+
+impl TryFrom<&RingPolicy> for PinnedPolicy {
+    type Error = RingError;
+
+    fn try_from(policy: &RingPolicy) -> Result<Self, Self::Error> {
+        Self::from_policy(policy)
     }
 }
 

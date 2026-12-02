@@ -12,6 +12,7 @@ rand = { workspace = true }
 solana-address = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true }
+subtle = { workspace = true }
 zeroize = { workspace = true }
 spr-event = { workspace = true }
 spr-hasher = { workspace = true }

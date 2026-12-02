@@ -4,7 +4,7 @@ use spr_keypair::{ShieldedKeypair, X25519Pubkey};
 
 use crate::{file, ui::line, wallet::WalletScan, Context, ReplyClaimsArgs};
 
-pub fn run(ctx: &Context, args: ReplyClaimsArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: ReplyClaimsArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     ensure!(
         config.mode == RingMode::Anonymous,
@@ -29,7 +29,7 @@ pub fn run(ctx: &Context, args: ReplyClaimsArgs) -> Result<()> {
             .ok()
             .and_then(|bytes| bytes.try_into().ok())
             .context("--confirm takes a viewing key as 33 hex bytes")?;
-        let sender = X25519Pubkey::from_bytes(bytes)?;
+        let sender = zolana_ring_keys::checked_viewing_key(X25519Pubkey::from_bytes(bytes)?)?;
         store.update(|wallet| Ok(wallet.confirm_claim(sender)?))?;
         line("confirmed by you", claimed);
     }

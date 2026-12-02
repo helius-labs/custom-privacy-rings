@@ -17,6 +17,7 @@ use zolana_ring_client::{
 
 use super::*;
 use std::time::Instant;
+use zolana_ring_keys::ListSaltHolder;
 use zolana_ring_rpc::ClientRates;
 
 #[test]
@@ -62,6 +63,133 @@ fn a_relayed_anonymous_payment_reaches_its_recipient() -> Result<()> {
     assert_eq!(
         sorted_notes(sender_wallet.unspent()),
         [(SOL_MINT, 2 * DEPOSIT - TRANSFER_AMOUNT, Some(ring_program))]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_relayed_salted_payment_resolves_recipient_list_salt_and_self_proved_uses_request_salt(
+) -> Result<()> {
+    const PRIVATE_OUTPUT_BLOCK: RuleTable = RuleTable::builder()
+        .rule(Rule::forbid(Subject::OutputOwner, ListId::PrivateBlock))
+        .build();
+
+    let relayed = RelayedRing::register(Tier::anonymous_policy(&PRIVATE_OUTPUT_BLOCK))?;
+    let env = &relayed.env;
+    let ring_rpc = relayed.serve()?;
+    let (sender, recipient) = (&env.sender.keypair, &env.recipient.keypair);
+    let ring_program = relayed.ring.program_id();
+    relayed.notes(sender, 2).deposit_hidden_from(&env.payer)?;
+    let mut sender_wallet = RingWallet::new(sender, env.ring_assets()?);
+    sender_wallet.sync(env)?;
+
+    let static_address = ring_address(recipient, ring_program)?;
+    assert_eq!(
+        RingAddress::from_base58(&static_address.to_base58())?,
+        static_address
+    );
+
+    let refill = Duration::from_secs(60) / ClientRates::default().signed_writes.per_minute.get();
+    let mut sent: Option<Instant> = None;
+    let relay_id = wait_for("the relay to resolve enrolled list salts", || {
+        if sent.is_some_and(|at| at.elapsed() < refill) {
+            return Ok(Probe::NotYet);
+        }
+        sent = Some(Instant::now());
+        let transfer = AnonymousPayment {
+            ring: relayed.ring,
+            sender,
+            payer: ring_rpc.fee_payer,
+            inputs: sender_wallet.unspent().cloned().collect(),
+            to: static_address.clone(),
+            amount: TRANSFER_AMOUNT,
+        }
+        .transfer()?;
+        let quote = ring_rpc.quote(env, RelayOperation::Anonymous)?;
+        let prepared = env
+            .run(transfer.prepare_relay(env.client.as_async(), quote))?
+            .sign()?;
+        Ok(match env.run(prepared.send(&ring_rpc.relay)) {
+            Ok(outcome) => Probe::Ready(outcome.submitted()?),
+            Err(error) => Probe::Retry(error.into()),
+        })
+    })?;
+    ring_rpc.confirmed(env, &relay_id)?;
+
+    let mut recipient_wallet = RingWallet::new(recipient, env.ring_assets()?);
+    recipient_wallet.sync(env)?;
+    sender_wallet.sync(env)?;
+    assert_eq!(
+        sorted_notes(recipient_wallet.unspent()),
+        [(SOL_MINT, TRANSFER_AMOUNT, Some(ring_program))]
+    );
+
+    let sender_member = Member::from_bytes(
+        sender
+            .shielded_address()?
+            .signing_pubkey
+            .owner_proof_input_hash()?,
+    )?;
+    let recipient_hash = recipient
+        .shielded_address()?
+        .signing_pubkey
+        .owner_proof_input_hash()?;
+    let recipient_member = Member::from_bytes(recipient_hash)?;
+
+    let unreachable = env.client_with(|| {
+        AsyncProverClient::new("http://127.0.0.1:1".to_owned())
+            .with_proof_data_source(ProofDataSource::Client)
+    });
+    let missing_salt = AnonymousPayment {
+        ring: relayed.ring,
+        sender,
+        payer: env.payer.pubkey(),
+        inputs: sender_wallet.unspent().cloned().collect(),
+        to: static_address.clone(),
+        amount: TRANSFER_AMOUNT,
+    }
+    .transfer()?
+    .with_list_salt(sender_member, *sender.list_salt(&ring_program)?);
+    match unreachable.block_on(missing_salt.prove(unreachable.ring_client())) {
+        Err(RingError::ListSaltUnknown { member }) => assert_eq!(member, recipient_hash),
+        Err(other) => bail!("expected ListSaltUnknown, got {other}"),
+        Ok(_) => bail!("expected ListSaltUnknown, transfer was proven"),
+    }
+
+    let request = RingPaymentRequest::new(static_address)
+        .with_list_salt(*recipient.list_salt(&ring_program)?)?;
+    let parsed: RingPaymentRequest = request.to_string().parse()?;
+    assert_eq!(parsed.list_salt().copied(), request.list_salt().copied());
+    let recipient_salt = parsed
+        .list_salt()
+        .copied()
+        .context("payment request list_salt")?;
+
+    let self_proved = AnonymousPayment {
+        ring: relayed.ring,
+        sender,
+        payer: env.payer.pubkey(),
+        inputs: sender_wallet.unspent().cloned().collect(),
+        to: parsed.address().clone(),
+        amount: TRANSFER_AMOUNT,
+    }
+    .transfer()?
+    .with_list_salt(sender_member, *sender.list_salt(&ring_program)?)
+    .with_list_salt(recipient_member, recipient_salt);
+    let proven = env.run(self_proved.prove(env.client.ring_client()))?;
+    let signature = land(env, proven.instruction()?, &env.payer, &[])?;
+    wait_for_indexed_transaction(
+        env.client.indexer(),
+        auditor_view_tag(&relayed.auditor.pubkey()),
+        signature,
+    );
+    recipient_wallet.sync(env)?;
+    assert_eq!(
+        sorted_notes(recipient_wallet.unspent()),
+        [
+            (SOL_MINT, TRANSFER_AMOUNT, Some(ring_program)),
+            (SOL_MINT, TRANSFER_AMOUNT, Some(ring_program)),
+        ]
     );
     Ok(())
 }

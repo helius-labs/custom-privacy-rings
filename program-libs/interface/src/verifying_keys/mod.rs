@@ -32,132 +32,230 @@ pub mod apply_records_private_8_verifying_key;
 pub mod merge_verifying_key;
 #[path = "records/register_key_verifying_key.rs"]
 pub mod register_key_verifying_key;
-#[path = "transfer/transfer_16_in4_w4_s2_verifying_key.rs"]
-pub mod transfer_16_in4_w4_s2_verifying_key;
 #[path = "transfer/transfer_2_in24_w4_s4_verifying_key.rs"]
 pub mod transfer_2_in24_w4_s4_verifying_key;
+#[path = "transfer/transfer_2_in32_w4_s9_verifying_key.rs"]
+pub mod transfer_2_in32_w4_s9_verifying_key;
 #[path = "transfer/transfer_4_in24_w4_s4_verifying_key.rs"]
 pub mod transfer_4_in24_w4_s4_verifying_key;
 #[path = "transfer/transfer_8_in16_w4_s4_verifying_key.rs"]
 pub mod transfer_8_in16_w4_s4_verifying_key;
 #[path = "transfer/transfer_entry_4_in8_w4_s8_verifying_key.rs"]
 pub mod transfer_entry_4_in8_w4_s8_verifying_key;
-#[path = "transfer/transfer_entry_8_in2_w4_s2_verifying_key.rs"]
-pub mod transfer_entry_8_in2_w4_s2_verifying_key;
-#[path = "transfer/transfer_entry_8_in5_w4_s4_verifying_key.rs"]
-pub mod transfer_entry_8_in5_w4_s4_verifying_key;
+#[path = "transfer/transfer_entry_8_in4_w4_s4_verifying_key.rs"]
+pub mod transfer_entry_8_in4_w4_s4_verifying_key;
 #[path = "transfer/transfer_entry_8_in8_w32_s8_verifying_key.rs"]
 pub mod transfer_entry_8_in8_w32_s8_verifying_key;
-#[path = "transfer/transfer_wide_2_in40_w4_s9_verifying_key.rs"]
-pub mod transfer_wide_2_in40_w4_s9_verifying_key;
 #[path = "transfer/transfer_wide_8_in24_w32_s13_verifying_key.rs"]
 pub mod transfer_wide_8_in24_w32_s13_verifying_key;
-pub const PROVING_KEY_SHA256S: &[(&str, [u8; 32])] = &[
-    (
-        "custom_ring_transfer_2_in24_w4_s4.key",
-        transfer_2_in24_w4_s4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_4_in24_w4_s4.key",
-        transfer_4_in24_w4_s4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_8_in16_w4_s4.key",
-        transfer_8_in16_w4_s4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_16_in4_w4_s2.key",
-        transfer_16_in4_w4_s2_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_wide_8_in24_w32_s13.key",
-        transfer_wide_8_in24_w32_s13_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_wide_2_in40_w4_s9.key",
-        transfer_wide_2_in40_w4_s9_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_entry_4_in8_w4_s8.key",
-        transfer_entry_4_in8_w4_s8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_entry_8_in2_w4_s2.key",
-        transfer_entry_8_in2_w4_s2_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_entry_8_in5_w4_s4.key",
-        transfer_entry_8_in5_w4_s4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_transfer_entry_8_in8_w32_s8.key",
-        transfer_entry_8_in8_w32_s8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_1.key",
-        apply_records_1_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_2.key",
-        apply_records_2_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_4.key",
-        apply_records_4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_8.key",
-        apply_records_8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_16.key",
-        apply_records_16_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_private_1.key",
-        apply_records_private_1_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_private_2.key",
-        apply_records_private_2_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_private_4.key",
-        apply_records_private_4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_private_8.key",
-        apply_records_private_8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_records_private_16.key",
-        apply_records_private_16_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_enrollments_1.key",
-        apply_enrollments_1_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_enrollments_2.key",
-        apply_enrollments_2_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_enrollments_4.key",
-        apply_enrollments_4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_apply_enrollments_8.key",
-        apply_enrollments_8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_register_key.key",
-        register_key_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-    (
-        "custom_ring_merge.key",
-        merge_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256,
-    ),
-];
+const fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+const _: () = {
+    assert!(crate::PROVING_KEY_SHA256S.len() == 24);
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[0].0.as_bytes(),
+        "custom_ring_transfer_2_in24_w4_s4.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[0].1,
+        &transfer_2_in24_w4_s4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[1].0.as_bytes(),
+        "custom_ring_transfer_2_in32_w4_s9.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[1].1,
+        &transfer_2_in32_w4_s9_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[2].0.as_bytes(),
+        "custom_ring_transfer_4_in24_w4_s4.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[2].1,
+        &transfer_4_in24_w4_s4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[3].0.as_bytes(),
+        "custom_ring_transfer_8_in16_w4_s4.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[3].1,
+        &transfer_8_in16_w4_s4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[4].0.as_bytes(),
+        "custom_ring_transfer_wide_8_in24_w32_s13.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[4].1,
+        &transfer_wide_8_in24_w32_s13_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[5].0.as_bytes(),
+        "custom_ring_transfer_entry_4_in8_w4_s8.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[5].1,
+        &transfer_entry_4_in8_w4_s8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[6].0.as_bytes(),
+        "custom_ring_transfer_entry_8_in4_w4_s4.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[6].1,
+        &transfer_entry_8_in4_w4_s4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[7].0.as_bytes(),
+        "custom_ring_transfer_entry_8_in8_w32_s8.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[7].1,
+        &transfer_entry_8_in8_w32_s8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[8].0.as_bytes(),
+        "custom_ring_apply_records_1.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[8].1,
+        &apply_records_1_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[9].0.as_bytes(),
+        "custom_ring_apply_records_2.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[9].1,
+        &apply_records_2_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[10].0.as_bytes(),
+        "custom_ring_apply_records_4.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[10].1,
+        &apply_records_4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[11].0.as_bytes(),
+        "custom_ring_apply_records_8.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[11].1,
+        &apply_records_8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[12].0.as_bytes(),
+        "custom_ring_apply_records_16.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[12].1,
+        &apply_records_16_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[13].0.as_bytes(),
+        "custom_ring_apply_records_private_1.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[13].1,
+        &apply_records_private_1_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[14].0.as_bytes(),
+        "custom_ring_apply_records_private_2.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[14].1,
+        &apply_records_private_2_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[15].0.as_bytes(),
+        "custom_ring_apply_records_private_4.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[15].1,
+        &apply_records_private_4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[16].0.as_bytes(),
+        "custom_ring_apply_records_private_8.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[16].1,
+        &apply_records_private_8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[17].0.as_bytes(),
+        "custom_ring_apply_records_private_16.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[17].1,
+        &apply_records_private_16_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[18].0.as_bytes(),
+        "custom_ring_apply_enrollments_1.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[18].1,
+        &apply_enrollments_1_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[19].0.as_bytes(),
+        "custom_ring_apply_enrollments_2.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[19].1,
+        &apply_enrollments_2_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[20].0.as_bytes(),
+        "custom_ring_apply_enrollments_4.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[20].1,
+        &apply_enrollments_4_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[21].0.as_bytes(),
+        "custom_ring_apply_enrollments_8.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[21].1,
+        &apply_enrollments_8_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[22].0.as_bytes(),
+        "custom_ring_register_key.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[22].1,
+        &register_key_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+    assert!(same_bytes(
+        crate::PROVING_KEY_SHA256S[23].0.as_bytes(),
+        "custom_ring_merge.key".as_bytes()
+    ));
+    assert!(same_bytes(
+        &crate::PROVING_KEY_SHA256S[23].1,
+        &merge_verifying_key::VERIFYINGKEY_PROVING_KEY_SHA256
+    ));
+};
 pub fn verifying_key(
     circuit: key_catalog::RingCircuit,
 ) -> Option<&'static groth16_solana::groth16::Groth16Verifyingkey<'static>> {
@@ -170,6 +268,14 @@ pub fn verifying_key(
             entry: false,
             wide: false,
         } => Some(&transfer_2_in24_w4_s4_verifying_key::VERIFYINGKEY),
+        key_catalog::RingCircuit::Transfer {
+            outputs: 2,
+            inputs: 32,
+            withdrawals: 4,
+            owners: 9,
+            entry: false,
+            wide: false,
+        } => Some(&transfer_2_in32_w4_s9_verifying_key::VERIFYINGKEY),
         key_catalog::RingCircuit::Transfer {
             outputs: 4,
             inputs: 24,
@@ -187,14 +293,6 @@ pub fn verifying_key(
             wide: false,
         } => Some(&transfer_8_in16_w4_s4_verifying_key::VERIFYINGKEY),
         key_catalog::RingCircuit::Transfer {
-            outputs: 16,
-            inputs: 4,
-            withdrawals: 4,
-            owners: 2,
-            entry: false,
-            wide: false,
-        } => Some(&transfer_16_in4_w4_s2_verifying_key::VERIFYINGKEY),
-        key_catalog::RingCircuit::Transfer {
             outputs: 8,
             inputs: 24,
             withdrawals: 32,
@@ -202,14 +300,6 @@ pub fn verifying_key(
             entry: false,
             wide: true,
         } => Some(&transfer_wide_8_in24_w32_s13_verifying_key::VERIFYINGKEY),
-        key_catalog::RingCircuit::Transfer {
-            outputs: 2,
-            inputs: 40,
-            withdrawals: 4,
-            owners: 9,
-            entry: false,
-            wide: true,
-        } => Some(&transfer_wide_2_in40_w4_s9_verifying_key::VERIFYINGKEY),
         key_catalog::RingCircuit::Transfer {
             outputs: 4,
             inputs: 8,
@@ -220,20 +310,12 @@ pub fn verifying_key(
         } => Some(&transfer_entry_4_in8_w4_s8_verifying_key::VERIFYINGKEY),
         key_catalog::RingCircuit::Transfer {
             outputs: 8,
-            inputs: 2,
-            withdrawals: 4,
-            owners: 2,
-            entry: true,
-            wide: true,
-        } => Some(&transfer_entry_8_in2_w4_s2_verifying_key::VERIFYINGKEY),
-        key_catalog::RingCircuit::Transfer {
-            outputs: 8,
-            inputs: 5,
+            inputs: 4,
             withdrawals: 4,
             owners: 4,
             entry: true,
             wide: true,
-        } => Some(&transfer_entry_8_in5_w4_s4_verifying_key::VERIFYINGKEY),
+        } => Some(&transfer_entry_8_in4_w4_s4_verifying_key::VERIFYINGKEY),
         key_catalog::RingCircuit::Transfer {
             outputs: 8,
             inputs: 8,

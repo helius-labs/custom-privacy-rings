@@ -1,4 +1,4 @@
-import { bigIntBytes, bytesToBigInt, equalBytes } from "@heliuslabs/spr/internal";
+import { bigIntBytes, bytesToBigInt, equalBytes, U64_MAX } from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 import { RingError } from "../error.js";
 
@@ -56,14 +56,12 @@ export const EMPTY_MINT_POLICY: MintPolicy = Object.freeze({
   limits: EMPTY_ASSET_LIMITS,
 });
 
-const U64_MAX = 0xffff_ffff_ffff_ffffn;
-
 /** Three u64 amounts packed in the same order as Rust `MintPolicy::field`. */
 export function mintPolicyField(policy: MintPolicy): Bytes32 {
   if (
     typeof policy.withdrawalThreshold !== "bigint" ||
     policy.withdrawalThreshold < 0n ||
-    policy.withdrawalThreshold > 0xffff_ffff_ffff_ffffn
+    policy.withdrawalThreshold > U64_MAX
   )
     throw new RingError("RING_MEMBER_REGISTRY_INVALID");
   return packed([policy.threshold, policy.cap, policy.cosignAbove]);
@@ -78,6 +76,7 @@ export function mintPolicyWriteField(policy: MintPolicy | undefined): Bytes32 {
 
 /** Rust `AssetLimits::fields`, the three leaf fields after the withdrawal threshold. */
 export function assetLimitsFields(limits: AssetLimits): readonly [Bytes32, Bytes32, Bytes32] {
+  checkLimitWindows(limits);
   const amounts = ASSET_LIMIT_KEYS.map((key) => limits[key]);
   return [packed(amounts.slice(0, 3)), packed(amounts.slice(3, 6)), packed(amounts.slice(6))];
 }
@@ -86,7 +85,6 @@ export function assetLimitsFields(limits: AssetLimits): readonly [Bytes32, Bytes
 export function mintPolicyWrite(policy: MintPolicy | undefined): Uint8Array {
   const write = new Uint8Array(1 + MINT_POLICY_LEN);
   if (policy === undefined) return write;
-  checkAssetLimits(policy.limits);
   write[0] = 1;
   write.set(mintPolicyBytes(policy), 1);
   return write;
@@ -95,19 +93,39 @@ export function mintPolicyWrite(policy: MintPolicy | undefined): Uint8Array {
 /** Rust `MintPolicy::from_bytes`. */
 export function mintPolicyFromBytes(bytes: Uint8Array): MintPolicy {
   if (bytes.length !== MINT_POLICY_LEN) throw new RingError("RING_MEMBER_REGISTRY_INVALID");
-  const [threshold = 0n, cap = 0n, cosignAbove = 0n, withdrawalThreshold = 0n, ...amounts] =
-    Array.from({ length: MINT_POLICY_LEN / 8 }, (_, index) =>
-      bytesToBigInt(bytes.subarray(8 * index, 8 * index + 8)),
-    );
-  const limits = Object.fromEntries(
-    ASSET_LIMIT_KEYS.map((key, index) => [key, amounts[index] ?? 0n]),
-  ) as unknown as AssetLimits;
+  const [
+    threshold = 0n,
+    cap = 0n,
+    cosignAbove = 0n,
+    withdrawalThreshold = 0n,
+    senderCap = 0n,
+    senderWindowSlots = 0n,
+    volumeCap = 0n,
+    volumeWindowSlots = 0n,
+    depositCap = 0n,
+    depositWindowSlots = 0n,
+    withdrawalCap = 0n,
+    withdrawalWindowSlots = 0n,
+  ] = Array.from({ length: MINT_POLICY_LEN / 8 }, (_, index) =>
+    bytesToBigInt(bytes.subarray(8 * index, 8 * index + 8)),
+  );
+  const limits: AssetLimits = Object.freeze({
+    senderCap,
+    senderWindowSlots,
+    volumeCap,
+    volumeWindowSlots,
+    depositCap,
+    depositWindowSlots,
+    withdrawalCap,
+    withdrawalWindowSlots,
+  });
+  checkLimitWindows(limits);
   return Object.freeze({
     threshold,
     cap,
     cosignAbove,
     withdrawalThreshold,
-    limits: Object.freeze(limits),
+    limits,
   });
 }
 
@@ -120,8 +138,7 @@ export function isEmptyMintPolicy(policy: MintPolicy): boolean {
 }
 
 /** Rust `AssetLimits::check`, each cap and its window are both zero or both nonzero. */
-export function checkAssetLimits(limits: AssetLimits): AssetLimits {
-  assetLimitsFields(limits);
+function checkLimitWindows(limits: AssetLimits): void {
   const unpaired = (cap: bigint, windowSlots: bigint): boolean =>
     (cap === 0n) !== (windowSlots === 0n);
   if (
@@ -133,7 +150,6 @@ export function checkAssetLimits(limits: AssetLimits): AssetLimits {
     throw new RingError("RING_MEMBER_REGISTRY_INVALID", {
       details: { reason: "UnpairedWindow" },
     });
-  return limits;
 }
 
 /** Rust `MintPolicy::LEN`. */

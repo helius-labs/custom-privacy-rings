@@ -6,41 +6,21 @@ use spr_transaction::utxo::SppProofInputUtxo;
 
 use crate::RingRailError;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputClass {
-    Note,
-    Address,
-    Dummy,
-}
-
 pub trait ClassifiedInput {
-    fn input_class(&self) -> InputClass;
-
-    /// A spent note, the only input whose owner and amount the ring screens.
-    fn is_note(&self) -> bool {
-        self.input_class() == InputClass::Note
-    }
+    fn is_utxo(&self) -> bool;
 }
 
 impl ClassifiedInput for SppProofInputUtxo {
-    /// The address flag decides first, a dummy is the zero owner.
-    fn input_class(&self) -> InputClass {
-        if self.is_address() {
-            InputClass::Address
-        } else if self.is_dummy() {
-            InputClass::Dummy
-        } else {
-            InputClass::Note
-        }
+    fn is_utxo(&self) -> bool {
+        !self.is_address() && !self.is_dummy()
     }
 }
 
-/// `R`, the envelope's count of spent notes.
-pub fn note_count(inputs: &[SppProofInputUtxo]) -> Result<u8, RingRailError> {
-    let notes = inputs.iter().filter(|input| input.is_note()).count();
-    u8::try_from(notes).map_err(|_| {
+pub fn utxo_count(inputs: &[SppProofInputUtxo]) -> Result<u8, RingRailError> {
+    let utxos = inputs.iter().filter(|input| input.is_utxo()).count();
+    u8::try_from(utxos).map_err(|_| {
         spr_transaction::TransactionError::TooManyInputs {
-            got: notes,
+            got: utxos,
             max: usize::from(u8::MAX),
         }
         .into()

@@ -75,22 +75,21 @@ mod sealed {
 
 macro_rules! ring_accounts {
     ($(
-        $ty:ident = $disc:ident: $disc_value:literal, $seed:ident: $seed_value:literal,
+        $ty:ident = $disc:ident: $disc_value:literal, $seed_value:literal,
         $invalid:ident, $exists:ident $(, $valid:expr)?;
     )*) => {$(
         pub const $disc: u8 = $disc_value;
-        pub const $seed: &[u8] = $seed_value;
 
         impl sealed::Sealed for $ty {}
 
         impl $ty {
-            pub const SEED: &'static [u8] = $seed;
+            pub const SEED: &'static [u8] = $seed_value;
             pub const SIZE: usize = core::mem::size_of::<Self>();
         }
 
         impl RingAccount for $ty {
             const DISCRIMINATOR: u8 = $disc;
-            const SEED: &'static [u8] = $seed;
+            const SEED: &'static [u8] = $seed_value;
             const INVALID: CustomRingError = CustomRingError::$invalid;
             const EXISTS: CustomRingError = CustomRingError::$exists;
 
@@ -110,10 +109,10 @@ macro_rules! ring_accounts {
 
 // Discriminator zero marks an uninitialized account.
 ring_accounts! {
-    RingPolicy = RING_POLICY: 15, RING_POLICY_PDA_SEED: b"policy",
+    RingPolicy = RING_POLICY: 15, b"policy",
         InvalidRingPolicy, RingPolicyAlreadyExists,
         |ring: &RingPolicy| ring.mode().is_ok();
-    CoSigner = CO_SIGNER: 14, CO_SIGNER_PDA_SEED: b"co_signer",
+    CoSigner = CO_SIGNER: 14, b"co_signer",
         InvalidCoSignerRecord, CoSignerRecordAlreadyExists,
         |record: &CoSigner| record.scope().is_some() && record.signer != Address::default();
 }
@@ -144,7 +143,7 @@ pub struct RingPolicy {
     pub roles: RingRoles,
     /// Zero without a delegate.
     pub delegate: Address,
-    /// Auditor X25519 public key as `0x04 || canonical little-endian u`.
+    /// Immutable `0x04 || canonical u` auditor key fixed at creation for permanent audit recovery.
     pub auditor_pubkey: [u8; TAGGED_X25519_KEY_LEN],
     /// Little endian, the slot `Initialize` ran in.
     pub created_slot: [u8; 8],
@@ -161,11 +160,9 @@ pub struct RingPolicy {
     pub generation: [u8; 4],
     /// Little endian, the slot of the write `generation` counts.
     pub generation_slot: [u8; 8],
-    /// `list_tag` of the ring salt, zero commits none.
-    pub ring_list_tag: [u8; 32],
 }
 
-/// At `[CO_SIGNER_PDA_SEED, signer]`.
+/// At `[CoSigner::SEED, signer]`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct CoSigner {
@@ -266,7 +263,7 @@ impl RingPolicy {
             rules,
             slot,
         } = update;
-        let source_map = source_map_of(&sources, self.ring_list_tag)?;
+        let source_map = source_map_of(&sources)?;
         rules.validate(&source_map)?;
         let policy_hash = rules.hash(&source_map)?;
         self.count_generation(slot)?;
@@ -274,24 +271,6 @@ impl RingPolicy {
         self.sources = sources;
         self.rules = rules;
         Ok(())
-    }
-
-    /// A tag off the field fails the table hash.
-    pub fn set_ring_list_tag(
-        &mut self,
-        ring_list_tag: [u8; 32],
-        slot: u64,
-    ) -> Result<(), CustomRingError> {
-        let previous = core::mem::replace(&mut self.ring_list_tag, ring_list_tag);
-        let written = self.set_policy(PolicyUpdate {
-            sources: self.sources,
-            rules: self.rules,
-            slot,
-        });
-        if written.is_err() {
-            self.ring_list_tag = previous;
-        }
-        written
     }
 
     pub fn rebind_records(&mut self, records: Address, slot: u64) -> Result<(), CustomRingError> {
@@ -368,7 +347,7 @@ impl RingPolicy {
     }
 
     /// The ring maps a private list to the source at `address`.
-    pub fn reads_salted(&self, address: &Address) -> bool {
+    fn reads_salted(&self, address: &Address) -> bool {
         self.salted()
             .iter()
             .any(|list_id| source_address(&self.sources[list_id.slot()], &self.records) == address)
@@ -400,7 +379,7 @@ pub struct SourceSlot {
 
 impl SourceSlot {
     /// The field the policy hash and the circuit read for the slot.
-    pub fn policy_source(&self) -> Result<PolicySource, HasherError> {
+    fn policy_source(&self) -> Result<PolicySource, HasherError> {
         let registry = if self.registry == Address::default() {
             [0u8; 32]
         } else {
@@ -613,7 +592,7 @@ impl CoSignScope {
         self.0 & other.0 == other.0
     }
 
-    pub const fn intersects(self, other: Self) -> bool {
+    pub(crate) const fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 
@@ -687,20 +666,17 @@ fn source_address<'a>(slot: &'a SourceSlot, records: &'a Address) -> &'a Address
     }
 }
 
-pub fn source_map_of(
-    sources: &[SourceSlot; N_SOURCE_SLOTS],
-    ring_list_tag: [u8; 32],
-) -> Result<SourceMap, CustomRingError> {
+pub fn source_map_of(sources: &[SourceSlot; N_SOURCE_SLOTS]) -> Result<SourceMap, CustomRingError> {
     let mut slots = [PolicySource::default(); N_SOURCE_SLOTS];
     for (dst, slot) in slots.iter_mut().zip(sources) {
         *dst = slot.policy_source()?;
     }
-    Ok(SourceMap::from_slots(slots)?.with_ring_list_tag(ring_list_tag))
+    Ok(SourceMap::from_slots(slots)?)
 }
 
 const _: () = assert!(core::mem::size_of::<SourceSlot>() == 33);
 const _: () = assert!(ROOT_HISTORY <= u8::MAX as usize);
-const _: () = assert!(RingPolicy::SIZE == 1189);
+const _: () = assert!(RingPolicy::SIZE == 1157);
 const _: () = assert!(core::mem::offset_of!(RingPolicy, roles) == 6);
 const _: () = assert!(core::mem::offset_of!(RingPolicy, delegate) == 166);
 const _: () = assert!(core::mem::offset_of!(RingPolicy, auditor_pubkey) == 198);

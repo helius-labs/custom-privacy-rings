@@ -25,12 +25,12 @@ pub struct DirectCoSign<'a> {
 impl DirectCoSign<'_> {
     /// The first account key, a signature the request must carry before the co-signer signs.
     pub fn fee_payer(request: &CoSignTransactionRequest) -> Option<Address> {
-        if request.transaction.0.len() > solana_message::v1::MAX_TRANSACTION_SIZE {
-            return None;
-        }
-        let transaction: VersionedTransaction =
-            wincode::deserialize(&request.transaction.0).ok()?;
-        transaction.message.static_account_keys().first().copied()
+        decode_transaction(request)
+            .ok()?
+            .message
+            .static_account_keys()
+            .first()
+            .copied()
     }
 
     pub async fn sign(
@@ -38,19 +38,16 @@ impl DirectCoSign<'_> {
         request: &CoSignTransactionRequest,
     ) -> Result<CoSignTransactionResponse, RingCosignerError> {
         let signer = self.policy.signer().ok_or(CoSignError::Disabled)?;
-        if request.transaction.0.len() > solana_message::v1::MAX_TRANSACTION_SIZE {
-            return Err(CoSignError::MessageScope.into());
-        }
         let VersionedTransaction {
             signatures,
             message,
-        } = wincode::deserialize(&request.transaction.0).map_err(|_| CoSignError::MessageScope)?;
+        } = decode_transaction(request)?;
         let scoped = SignerScope {
             ring: request.ring.0,
             signer,
             approved_transfer: request.approved_transfer.clone(),
         }
-        .admit(message)?;
+        .check_allowed(message)?;
         OtherSigners {
             message: scoped.message(),
             signatures: &signatures,
@@ -84,6 +81,15 @@ impl DirectCoSign<'_> {
             CoSignDecision::Refused(refusal) => Err(CoSignError::from(refusal).into()),
         }
     }
+}
+
+fn decode_transaction(
+    request: &CoSignTransactionRequest,
+) -> Result<VersionedTransaction, CoSignError> {
+    if request.transaction.0.len() > solana_message::v1::MAX_TRANSACTION_SIZE {
+        return Err(CoSignError::MessageScope);
+    }
+    wincode::deserialize(&request.transaction.0).map_err(|_| CoSignError::MessageScope)
 }
 
 struct OtherSigners<'a> {
@@ -207,10 +213,6 @@ mod tests {
 
         async fn block_height(&self) -> Result<u64, ServiceError> {
             unreachable!("a direct co-sign tracks no landing")
-        }
-
-        async fn account_data(&self, _address: Address) -> Result<Option<Vec<u8>>, ServiceError> {
-            unreachable!("a direct co-sign reads no account")
         }
 
         async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {

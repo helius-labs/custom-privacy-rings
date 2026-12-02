@@ -39,7 +39,7 @@ solana-transaction = { workspace = true }
 solana-transaction-status-client-types = { workspace = true, features = ["agave-unstable-api"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "signal", "time"] }
-tower = { workspace = true }
+tower = { workspace = true, features = ["timeout"] }
 tower-http = { workspace = true }
 tracing-subscriber = { workspace = true }
 spr-hasher = { workspace = true }

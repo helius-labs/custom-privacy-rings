@@ -144,7 +144,9 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingWalletSync<'a, K> {
                 runtime
                     .block_on(crate::origin::verify_finalized_event(sources.origin, row))
                     .map(|kind| kind.is_some())
-                    .map_err(|error| ClientError::Rpc(error.to_string()))
+                    .map_err(|error| {
+                        ClientError::Rpc(zolana_ring_indexer::redact::redacted(&error))
+                    })
             },
         };
         let core = UtxoScan::new(self.keys, self.assets.registry())
@@ -236,7 +238,7 @@ impl<
 {
     /// A mint registered after the registry read opens its notes under the chain's assets.
     async fn synced(&mut self, rail: Rail<'_>) -> Result<BTreeSet<Address>, AnonymousError> {
-        let unknown_mints = self.absorb(rail, self.sync.assets).await?;
+        let unknown_mints = self.apply_scan(rail, self.sync.assets).await?;
         let Some(chain_assets) = self.sync.chain_assets else {
             return Ok(unknown_mints);
         };
@@ -249,10 +251,10 @@ impl<
         if unknown_mints.is_empty() {
             return Ok(unknown_mints);
         }
-        self.absorb(rail, &chain).await
+        self.apply_scan(rail, &chain).await
     }
 
-    async fn absorb(
+    async fn apply_scan(
         &mut self,
         rail: Rail<'_>,
         assets: &RingAssets,
@@ -265,7 +267,7 @@ impl<
                     .sync_finalized(&self.sources, self.wallet, transactions)
                     .await?;
                 let unknown_mints = scan.decrypted().unknown_mints.clone();
-                self.wallet.absorb(scan)?;
+                self.wallet.apply_scan(scan)?;
                 unknown_mints
             }
             Rail::History => {
@@ -274,7 +276,7 @@ impl<
                     .recover_wallet(&self.sources, self.wallet)
                     .await?;
                 let unknown_mints = scan.decrypted().unknown_mints.clone();
-                self.wallet.absorb(scan)?;
+                self.wallet.apply_scan(scan)?;
                 unknown_mints
             }
         };

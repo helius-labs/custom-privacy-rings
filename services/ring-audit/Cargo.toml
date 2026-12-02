@@ -18,7 +18,7 @@ hkdf = { workspace = true }
 jsonrpsee = { workspace = true }
 log = { workspace = true }
 rand = { workspace = true }
-ring-service-core = { workspace = true }
+ring-service-core = { workspace = true, features = ["rpc-service"] }
 ring-writer = { workspace = true }
 sea-orm = { workspace = true }
 serde = { workspace = true }
@@ -37,6 +37,7 @@ tokio = { workspace = true, features = ["sync", "time"] }
 zeroize = { workspace = true }
 zolana-ring-client = { workspace = true, features = ["operations", "solana-rpc"] }
 zolana-ring-indexer = { workspace = true }
+zolana-ring-keys = { workspace = true }
 zolana-ring-member-registry = { workspace = true }
 zolana-ring-policy = { workspace = true }
 zolana-ring-transaction = { workspace = true }

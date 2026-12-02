@@ -79,14 +79,12 @@ describe("viewing key rotation through the tracking row", () => {
     const request = await update();
     if (request === undefined) throw new Error("a rotation");
     expect(request.registry).toBe(REGISTRY);
-    expect(request.write).toEqual({
-      owner,
-      change: {
-        kind: "rotate",
-        viewingU: current,
-        priorViewingU: holder.viewingPublicKey().u(),
-        priorSeq: 0n,
-      },
+    expect(request.owner).toBe(owner);
+    expect(request.change).toEqual({
+      kind: "rotate",
+      viewingU: current,
+      priorViewingU: holder.viewingPublicKey().u(),
+      priorSeq: 0n,
     });
 
     // 2. A rotation Ring RPC holds confirms nothing until an apply moves the leaf.
@@ -135,6 +133,21 @@ describe("viewing key rotation through the tracking row", () => {
     await expect(currentOnly.decrypt([request])).rejects.toThrow();
   });
 
+  it("repairs a registered low-order key without its secret", async () => {
+    const holder = wallet(6);
+    const { owner, client, apply } = await enrolled(holder);
+    const priorViewingU = new Uint8Array(32) as Bytes32;
+    priorViewingU[0] = 1;
+    apply(priorViewingU);
+    const rotated = rotation(holder, ViewingKey.generate());
+    const result = await updateViewingKey({ ...rotated, client, owner, ringProgramId: RING });
+    expect(result?.change).toMatchObject({
+      kind: "rotate",
+      viewingU: rotated.keys.address().viewingPublicKey.u(),
+      priorViewingU,
+    });
+  });
+
   it("refuses to move a leaf another wallet copy rotated to a key it never held", async () => {
     const holder = wallet(6);
     const { owner, client, apply } = await enrolled(holder);
@@ -161,5 +174,43 @@ describe("viewing key rotation through the tracking row", () => {
         history: ViewingHistory.create(holder.viewingPublicKey(), 0n),
       }),
     ).rejects.toMatchObject({ code: "RING_VIEWING_HISTORY_NOT_CURRENT" });
+  });
+
+  it("refuses a holder with a retired viewing key absent from history before reading chain state", async () => {
+    const holder = wallet(7);
+    const next = ViewingKey.generate();
+    const keys = LocalRingKeys.fromKeypair(holder).rotate(next);
+    const currentOnlyHistory = ViewingHistory.create(next.publicKey(), 1n);
+    let rpcReads = 0;
+    const countingClient = {
+      getAccount: async () => {
+        rpcReads += 1;
+        return undefined;
+      },
+      getTrackingOpenings: async () => {
+        rpcReads += 1;
+        throw new Error("unexpected RPC call");
+      },
+    };
+    await expect(
+      updateViewingKey({
+        client: countingClient,
+        owner: holder.shieldedAddress().solanaAddress(),
+        ringProgramId: RING,
+        keys,
+        history: currentOnlyHistory,
+      }),
+    ).rejects.toMatchObject({ code: "RING_HELD_KEY_NOT_IN_HISTORY" });
+    expect(rpcReads).toBe(0);
+    const another = ViewingKey.generate();
+    try {
+      expect(() =>
+        rotateViewingKey({ keys, history: currentOnlyHistory, next: another, rotatedAt: 2n }),
+      ).toThrow(expect.objectContaining({ code: "RING_HELD_KEY_NOT_IN_HISTORY" }));
+    } finally {
+      another.destroy();
+      keys.destroy();
+      next.destroy();
+    }
   });
 });

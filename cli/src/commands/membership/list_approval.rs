@@ -11,7 +11,7 @@ use zolana_ring_policy::{ListChange, ListSet};
 
 use crate::{line, Context, ListApprovalCommand};
 
-pub fn run(ctx: &Context, command: ListApprovalCommand) -> Result<()> {
+pub(crate) fn run(ctx: &Context, command: ListApprovalCommand) -> Result<()> {
     match command {
         ListApprovalCommand::Pending => pending(ctx),
         ListApprovalCommand::Approve { wallet } => approve(ctx, wallet),
@@ -57,7 +57,7 @@ fn approve(ctx: &Context, wallet: Address) -> Result<()> {
     .check()?;
     let member = owner_record_key(wallet.as_array())?;
     let revision =
-        ctx.apply_authority_update(target, &[], |update| Ok(update.with_write(member, write)?))?;
+        ctx.apply_authority_update(target, |update| Ok(update.with_write(member, write)?))?;
     line(
         "approved",
         format_args!("{wallet} {} at revision {revision}", list_names(lists)),

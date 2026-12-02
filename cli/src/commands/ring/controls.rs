@@ -34,7 +34,7 @@ enum Setup {
     PolicyPinned,
 }
 
-pub fn cosigner(ctx: &Context, command: CoSignerCommand) -> Result<()> {
+pub(crate) fn cosigner(ctx: &Context, command: CoSignerCommand) -> Result<()> {
     match command {
         CoSignerCommand::Set {
             signer,
@@ -189,7 +189,7 @@ pub(crate) fn print_cosigner(cosigner: &CustomRingCoSigner) {
 }
 
 /// A grant of a granted reader and a revoke of an absent one send nothing.
-pub fn reader(ctx: &Context, command: ReaderCommand) -> Result<()> {
+pub(crate) fn reader(ctx: &Context, command: ReaderCommand) -> Result<()> {
     let (change, reader) = match command {
         ReaderCommand::Grant { reader } => (ListChange::Set, reader),
         ReaderCommand::Revoke { reader } => (ListChange::Clear, reader),
@@ -197,7 +197,6 @@ pub fn reader(ctx: &Context, command: ReaderCommand) -> Result<()> {
     let subject = Subject {
         member: reader.record_key()?,
         label: format!("reader {reader}"),
-        unregistered: None,
     };
     let outcomes = ListUpdate {
         list_id: ListId::Reader,
@@ -210,7 +209,7 @@ pub fn reader(ctx: &Context, command: ReaderCommand) -> Result<()> {
     Ok(())
 }
 
-pub fn pause(ctx: &Context, paused: bool) -> Result<()> {
+pub(crate) fn pause(ctx: &Context, paused: bool) -> Result<()> {
     let registration = require_initialized(ctx)?;
     let outcome = match (registration.paused == paused, paused) {
         (true, true) => "already paused",
@@ -246,19 +245,28 @@ pub fn pause(ctx: &Context, paused: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn delegate(ctx: &Context, command: DelegateCommand) -> Result<()> {
+pub(crate) fn delegate(ctx: &Context, command: DelegateCommand) -> Result<()> {
     match command {
         DelegateCommand::Set => {
             let delegate = ctx.delegate_signer()?;
             let config = ctx.ring_config()?;
             if let Some(current) = config.delegate {
-                bail!("the ring's delegate {current} is permanent");
+                bail!("the ring already pins delegate {current}, revoke it first");
             }
             DualControl {
                 cosigner: ctx.config.cosigner.as_ref().map(|spec| spec.key.0),
                 delegate: Some(delegate.address()),
             }
             .check()?;
+            if ctx
+                .block(ctx.ring.co_signer(ctx.chain(), &delegate.address()))?
+                .is_some()
+            {
+                bail!(
+                    "{} holds a co-signer record on chain and cannot be the delegate",
+                    delegate.address()
+                );
+            }
             ring_auditor_key(ctx)?;
             let payer = ctx.funded_authority()?;
             let admin = ctx.role_signer(RingRole::Admin)?;
@@ -276,6 +284,7 @@ pub fn delegate(ctx: &Context, command: DelegateCommand) -> Result<()> {
             )?;
             line("delegate", format_args!("{} set", delegate.address()));
         }
+        DelegateCommand::Revoke => crate::delegate::revoke(ctx)?,
         DelegateCommand::Show => {}
         DelegateCommand::Move(args) => return crate::delegate::run_move(ctx, *args),
     }
@@ -396,5 +405,173 @@ mod tests {
             ..spec
         };
         assert_eq!(empty.scope(), None);
+    }
+
+    #[test]
+    fn delegate_set_refuses_an_on_chain_co_signer_absent_from_ring_toml() {
+        use std::{
+            collections::HashMap,
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            sync::Arc,
+            thread,
+            time::Duration,
+        };
+
+        use bytemuck::Zeroable;
+        use custom_ring_interface::{CoSigner, NewRing, RingAccount, RingMode, RingPolicy};
+        use serde_json::{json, Value};
+        use solana_keypair::Keypair;
+        use spr_indexer_api::Base64String;
+        use spr_keypair::ViewingKey;
+        use zolana_operator_custody::{KeyArn, SignerRef, SigningIdentity};
+
+        use crate::{config::OperatorManifest, context::tests::open_with_urls};
+
+        fn account_value(owner: Address, data: &[u8]) -> Value {
+            json!({
+                "lamports": 1,
+                "data": [Base64String(data.to_vec()), "base64"],
+                "owner": owner.to_string(),
+                "executable": false,
+                "rentEpoch": 0,
+            })
+        }
+
+        fn serve_accounts(
+            accounts: HashMap<String, Value>,
+            requests: usize,
+        ) -> (String, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let server = thread::spawn(move || {
+                for _ in 0..requests {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .expect("timeout");
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("request line");
+                    let mut content_length = 0usize;
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).expect("header");
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().expect("length");
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    reader.read_exact(&mut body).expect("body");
+                    let request: Value = serde_json::from_slice(&body).expect("json");
+                    let id = request["id"].clone();
+                    let address = request["params"][0].as_str().unwrap_or_default();
+                    let value = accounts.get(address).cloned().unwrap_or(Value::Null);
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "context": { "slot": 1 }, "value": value },
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .expect("write");
+                }
+            });
+            (url, server)
+        }
+
+        let delegate_key: SigningIdentity = Arc::new(Keypair::new());
+        let delegate_address = delegate_key.address();
+        let key_arn: KeyArn = "arn:aws:kms:us-east-1:123456789012:key/delegate"
+            .parse()
+            .expect("arn");
+        let pin = |address| SignerRef {
+            key_arn: key_arn.clone(),
+            address,
+        };
+        let ring_id = Address::default();
+        let manifest = || OperatorManifest {
+            region: "us-east-1".to_owned(),
+            deployment: "test".to_owned(),
+            localnet_kms: None,
+            program: pin(ring_id),
+            upgrade_authority: pin(ring_id),
+            admin: pin(ring_id),
+            policy: pin(ring_id),
+            pauser: pin(ring_id),
+            cosign_admin: pin(ring_id),
+            enrollment_writer: pin(ring_id),
+            delegate: Some(pin(delegate_address)),
+            auditor: None,
+            rpc_custody: None,
+        };
+
+        let (policy_pda, policy_bump) =
+            Address::find_program_address(&[RingPolicy::SEED], &ring_id);
+        let policy = NewRing {
+            bump: policy_bump,
+            mode: RingMode::Confidential,
+            roles: Zeroable::zeroed(),
+            auditor_pubkey: *ViewingKey::new().pubkey().as_bytes(),
+            created_slot: 0,
+            records: Address::default(),
+            tracking: Address::default(),
+        }
+        .account();
+        let (cosigner_pda, cosigner_bump) =
+            Address::find_program_address(&[CoSigner::SEED, delegate_address.as_ref()], &ring_id);
+        let cosigner = CoSigner {
+            discriminator: CoSigner::DISCRIMINATOR,
+            signer: delegate_address,
+            scope: CoSignScope::TRANSFERS.bits(),
+            bump: cosigner_bump,
+        };
+
+        let mut with_cosigner = HashMap::new();
+        with_cosigner.insert(
+            policy_pda.to_string(),
+            account_value(ring_id, bytemuck::bytes_of(&*policy)),
+        );
+        with_cosigner.insert(
+            cosigner_pda.to_string(),
+            account_value(ring_id, bytemuck::bytes_of(&cosigner)),
+        );
+        let (rpc, server) = serve_accounts(with_cosigner, 2);
+        let ctx = open_with_urls(&rpc, "http://127.0.0.1:8786", "http://127.0.0.1:3001").unwrap();
+        assert!(ctx.config.cosigner.is_none());
+        ctx.custody
+            .seed_manifest(manifest(), [(pin(delegate_address), delegate_key.clone())]);
+        let refused = delegate(&ctx, DelegateCommand::Set)
+            .expect_err("on-chain co-signer cannot become delegate")
+            .to_string();
+        assert!(
+            refused.contains("holds a co-signer record on chain"),
+            "{refused}"
+        );
+        server.join().expect("server");
+
+        let mut without_cosigner = HashMap::new();
+        without_cosigner.insert(
+            policy_pda.to_string(),
+            account_value(ring_id, bytemuck::bytes_of(&*policy)),
+        );
+        let (rpc, server) = serve_accounts(without_cosigner, 3);
+        let ctx = open_with_urls(&rpc, "http://127.0.0.1:8786", "http://127.0.0.1:3001").unwrap();
+        ctx.custody
+            .seed_manifest(manifest(), [(pin(delegate_address), delegate_key)]);
+        let next = delegate(&ctx, DelegateCommand::Set)
+            .expect_err("reaches auditor check when no co-signer exists")
+            .to_string();
+        assert!(next.contains("wrapped ring auditor"), "{next}");
+        server.join().expect("server");
     }
 }

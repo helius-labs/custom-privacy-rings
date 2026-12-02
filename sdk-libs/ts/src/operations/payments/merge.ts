@@ -63,7 +63,7 @@ import {
   mergeRequestDigest,
 } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import type { RelayIntent, RelayQuote } from "../../protocol/ring-rpc/ring-rpc-types.js";
-import { PreparedRelay } from "../../rpc/relay.js";
+import { createPreparedRelay, type PreparedRelay } from "../../rpc/relay.js";
 import type { RingMergeClient, TrackingReader } from "../../rpc/ports.js";
 import { relayRequestAttestation, type RingServiceTarget } from "../../rpc/ring-rpc.js";
 import { ringAuthAddress, ringPolicyAddress } from "../../protocol/pda/index.js";
@@ -79,21 +79,23 @@ import {
   checkHiddenParties,
   type AnonymousSpendSigner,
 } from "./anonymous.js";
-import { fetchRingPolicy } from "../../protocol/membership/config.js";
+import { fetchRingPolicy, requireActiveRing } from "../../protocol/membership/config.js";
 import { isZeroKeyNote } from "../../state/exposed-notes.js";
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
+import { ringComputeUnitLimit } from "../management/admin.js";
 import {
   compactMergeBody,
   encodeRingMergeRequest,
   type RingMergeDisclosureRequest,
-  type RingMergeSealer,
+  type RingMergeEncryptor,
   type SealedMergeRecord,
 } from "../../crypto/audit/merge-disclosure.js";
-import { newestTrackingRoot } from "../../rpc/tracking-resolver.js";
+import { trackingRootForPolicy } from "../../rpc/tracking-resolver.js";
 import type { TrackingOpening } from "../../protocol/membership/tracking.js";
 import {
-  RingTransactionSubmission,
+  createSubmissionFromBuilder,
+  type RingTransactionSubmission,
   checkRetainedEntries,
   type RingSubmissionAttempt,
   type RingSubmissionBuildState,
@@ -113,8 +115,6 @@ const base64 = getBase64Decoder();
 
 /** Rust `MAX_RING_MERGE_INPUTS`, one ring merge key serves every SPP width. */
 export const MAX_RING_MERGE_INPUTS = MAX_MERGE_INPUTS;
-/** Rust `compute_unit_limit(Merge)`. */
-export const RING_MERGE_COMPUTE_UNIT_LIMIT = 1_400_000;
 /** `expiry_unix_ts u64 ‖ proof.a` ahead of `proof.b` in the SPP merge body. */
 const MERGE_B_OFFSET = 8 + 32;
 
@@ -124,8 +124,8 @@ export interface RingMergeTransactionParams {
     Pick<TrackingReader, "getTrackingOpenings">;
   readonly ringProgramId: Address;
   readonly wallet: Wallet;
-  /** The seed reaches the record only through `sealRingMerge`. */
-  readonly keys: WalletKeys & Partial<RingMergeSealer>;
+  /** The seed reaches the record only through `encryptRingMerge`. */
+  readonly keys: WalletKeys & Partial<RingMergeEncryptor>;
   readonly feePayer: Address;
   readonly asset?: Address;
   /** The most notes merged, smallest first, from 2 through `MAX_RING_MERGE_INPUTS`, default `MERGE_INPUT_COUNT`. */
@@ -202,7 +202,7 @@ export async function prepareRingMergeRelay(params: RingMergeRelayParams): Promi
         details: { length: signature instanceof Uint8Array ? signature.length : -1 },
       });
     const ownerSignature = getBase58Decoder().decode(signature) as Signature;
-    return new PreparedRelay({
+    return createPreparedRelay({
       ring: params.ringProgramId,
       quote: params.quote,
       intent: {
@@ -231,7 +231,7 @@ export function createRingMergeSubmission(
   params: RingMergeTransactionParams,
   context?: RequestContext,
 ): Promise<RingTransactionSubmission> {
-  return RingTransactionSubmission.fromBuilder(
+  return createSubmissionFromBuilder(
     {
       wallet: params.wallet,
       build: (retry, context) => buildRingMerge(params, retry, context),
@@ -304,6 +304,7 @@ async function buildRingMerge(
     const [config, outputTree] = await Promise.all([
       fetchRingPolicy(params.client, params.ringProgramId, context),
       resolveRingOutputTree(params.client, params.outputTree, context),
+      requireActiveRing(params.client, params.ringProgramId, context),
     ]);
     // A hidden owner stays off the payer.
     const ownerKey = owner.signingPublicKey.confidentialViewTag() as Bytes32;
@@ -327,12 +328,9 @@ async function buildRingMerge(
     retry.entries = entries;
     retry.reservation ??= reserveEntries(params.wallet, entries, retry.lifetime);
     const ownerPkHash = owner.signingPublicKey.ownerProofInputHash();
-    const trackingRoot = await newestTrackingRoot(
-      {
-        client: params.client,
-        trackingRegistry: config.tracking,
-        ring: params.ringProgramId,
-      },
+    const trackingRoot = await trackingRootForPolicy(
+      params.client,
+      { policy: config, ringProgramId: params.ringProgramId },
       context,
     );
     const [registry] = ringRegistrySlots(config, MERGE_ROOT_READ);
@@ -361,7 +359,7 @@ async function buildRingMerge(
         feePayer: params.feePayer,
         lifetime,
         instructions: [await mergeInstruction(data, sealed)],
-        computeUnitLimit: RING_MERGE_COMPUTE_UNIT_LIMIT,
+        computeUnitLimit: ringComputeUnitLimit(RingInstructionTag.merge),
       });
     const selected = entries.map((entry) => ringProofInput(entry, owner, params.client));
     const prepareCount = (count: number): Promise<PreparedMerge> =>
@@ -390,7 +388,7 @@ async function buildRingMerge(
                 EMPTY_SEALED_RECORD,
               ),
             ],
-            computeUnitLimit: RING_MERGE_COMPUTE_UNIT_LIMIT,
+            computeUnitLimit: ringComputeUnitLimit(RingInstructionTag.merge),
           }),
         ),
     });
@@ -548,11 +546,11 @@ function mergeDisclosureRequest(
 }
 
 async function sealUnderHolder(
-  keys: Partial<RingMergeSealer>,
+  keys: Partial<RingMergeEncryptor>,
   request: RingMergeDisclosureRequest,
   context: RequestContext | undefined,
 ): Promise<SealedMergeRecord> {
-  const seal = keys.sealRingMerge?.bind(keys);
+  const seal = keys.encryptRingMerge?.bind(keys);
   if (seal === undefined) throw new RingError("RING_KEYS_REQUIRED");
   return seal(request, context);
 }

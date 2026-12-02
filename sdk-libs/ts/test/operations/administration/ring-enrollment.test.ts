@@ -7,32 +7,50 @@ import { initializePoseidon } from "@heliuslabs/spr";
 import {
   BN254_SCALAR_ORDER,
   Reader,
+  SYSTEM_PROGRAM,
+  Writer,
   ZERO_32,
   ZERO_NULLIFIER_PK,
   addressBytes,
   bigIntBytes,
-  encodeBase58,
   hashBytes,
 } from "@heliuslabs/spr/internal";
 import type { Bytes32, Bytes33, Bytes64 } from "@heliuslabs/spr/interface";
 import { ShieldedKeypair, SigningKey, X25519Keypair } from "@heliuslabs/spr/keypair";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
+import { ownedAccount, ringPolicyData } from "../../helpers/ring-accounts.js";
+import { ringIdField } from "../../../src/crypto/derivation/ring-stream.js";
 import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
 import {
+  APPLY_ENROLLMENTS_TAG,
+  CANCEL_ENROLLMENT_INTENT_TAG,
+  SUBMIT_ENROLLMENT_INTENT_TAG,
+  applyEnrollmentsInstruction,
+  cancelEnrollmentIntentInstruction,
   checkEnrollment,
+  enrollBatchInstruction,
   enrollmentRequest,
   enrollmentState,
+  fetchEnrollmentIntent,
   ownerGrantInstruction,
   proveEnrollment,
+  submitEnrollmentIntentInstruction,
   type EnrollmentSeal,
   type EnrollmentState,
 } from "../../../src/operations/management/enrollment.js";
 import {
-  encodeEnrollmentWrite,
-  signedWrite,
-  enrollmentWriteEntry,
+  APPLY_ENROLLMENTS_IX_DATA_SIZE,
+  ENROLLMENT_INTENT_DISCRIMINATOR,
+  ENROLLMENT_INTENT_PAYLOAD_LEN,
+} from "../../../src/protocol/codec/storage-writes.js";
+import {
+  ENROLLMENT_BATCH,
+  EnrollmentKind,
+  encodeEnrollmentChange,
+  encodeEnrollmentRecord,
 } from "../../../src/protocol/ring-rpc/enrollment-write.js";
+import { RingInstructionTag } from "../../../src/protocol/transaction/instruction-tag.js";
 import {
   TRACKING_CAPACITY,
   TRACKING_QUAD_HEIGHT,
@@ -47,12 +65,20 @@ import {
   decodeTrackingRegistry,
   trackingEntryHash,
   trackingEntryOf,
+  trackingRotationOf,
   trackingRecordHash,
   verifyTrackingOpening,
   viewingKeyHash,
   type TrackingRecord,
 } from "../../../src/protocol/membership/tracking.js";
-import { ownerGrantPda, STORAGE_PROGRAM_ID } from "../../../src/protocol/pda/index.js";
+import {
+  enrollmentIntentAddress,
+  ownerGrantPda,
+  ringAuthAddress,
+  ringPolicyAddress,
+  ringPolicyPda,
+  STORAGE_PROGRAM_ID,
+} from "../../../src/protocol/pda/index.js";
 import { registerKeyStatementHash } from "../../../src/protocol/proof/statement.js";
 import type { RegisterKeyProofRequest } from "../../../src/protocol/proof/ring-proof-requests.js";
 import { poseidon } from "@heliuslabs/spr/internal";
@@ -127,7 +153,7 @@ describe("tracking accounts", () => {
     data[0] = 3;
     data.set(addressBytes(OWNER, "authority"), 1);
     data.set(field(0x21), 33);
-    data[65] = 4;
+    data.set(X25519Keypair.generate().publicKey().toBytes(), 65);
     const nextIndex = (value: bigint) => new DataView(data.buffer).setBigUint64(98, value, true);
     nextIndex(1n);
     data.set(TRACKING_EMPTY_ROOT, 106);
@@ -245,16 +271,15 @@ describe("tracking openings", () => {
 });
 
 describe("enrollment requests", () => {
-  it("lays out an Enroll write as owner, kind 0, record and proof under the ring's registry", async () => {
+  it("lays out an Enroll change as kind 0, record and proof under the ring's registry", async () => {
     const first = await enrollmentRequest(
       { ringProgramId: RING, owner: OWNER, seal: SEAL, viewingU: VIEWING_U, proof: PROOF },
       await ringClient(),
     );
-    expect(first).toMatchObject({ ring: RING, registry: REGISTRY });
-    const write = encodeEnrollmentWrite(first.write);
-    expect(write).toHaveLength(417);
-    const data = new Reader(write);
-    expect(data.bytes(32, "owner")).toEqual(addressBytes(OWNER, "owner"));
+    expect(first).toMatchObject({ ring: RING, registry: REGISTRY, owner: OWNER });
+    const change = encodeEnrollmentChange(first.change);
+    expect(change).toHaveLength(385);
+    const data = new Reader(change);
     expect(data.u8("kind")).toBe(0);
     expect(data.bytes(32, "nullifierPk")).toEqual(SEAL.nullifierPk);
     expect(data.bytes(32, "listTag")).toEqual(SEAL.listTag);
@@ -265,33 +290,56 @@ describe("enrollment requests", () => {
     data.done();
   });
 
-  it("signs text naming the registry, the proven entry hash and the action", () => {
-    const enroll = {
-      owner: OWNER,
-      change: { kind: "enroll", record: { ...SEAL, viewingU: VIEWING_U }, proof: PROOF },
+  it("builds SubmitEnrollmentIntent, CancelEnrollmentIntent, ApplyEnrollments, and EnrollBatch instructions", async () => {
+    const payer = address("29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2");
+    const writer = address("4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T");
+    const intent = await enrollmentIntentAddress(REGISTRY, OWNER);
+    const member = memberOfTag(addressBytes(OWNER, "owner"));
+    const enrollChange = {
+      kind: "enroll",
+      record: { ...SEAL, viewingU: VIEWING_U },
+      proof: PROOF,
     } as const;
-    const entry = enrollmentWriteEntry(enroll);
-    expect(entry).toMatchObject({ proven: true, ctHash: hashBytes(SEAL.ciphertext) });
-    const signed = signedWrite(enroll, REGISTRY);
-    expect(signed.entryHash).toEqual(trackingEntryHash(entry));
-    const { message } = signed;
-    expect(new TextDecoder().decode(message)).toBe(
-      `zolana/ring-enrollment\nregistry: ${REGISTRY}\nentry: ${encodeBase58(signed.entryHash)}\naction: enroll`,
-    );
-    // A write signed for one registry applies to no other.
-    expect(signedWrite(enroll, RING).message).not.toEqual(message);
-    expect(entry.priorViewingHash).toEqual(ZERO_32);
-    expect(entry.viewingHash).toEqual(viewingKeyHash(VIEWING_U, 0n));
+    const entry = trackingEntryOf({ member, ...enrollChange.record });
+    expect(entry).toMatchObject({
+      proven: true,
+      ctHash: hashBytes(SEAL.ciphertext),
+      priorViewingHash: ZERO_32,
+      viewingHash: viewingKeyHash(VIEWING_U, 0n),
+    });
+
+    const submitEnroll = await submitEnrollmentIntentInstruction({
+      payer,
+      owner: OWNER,
+      trackingRegistry: REGISTRY,
+      change: enrollChange,
+    });
+    expect(submitEnroll.programAddress).toBe(STORAGE_PROGRAM_ID);
+    expect(submitEnroll.data).toHaveLength(386);
+    expect(submitEnroll.data?.[0]).toBe(SUBMIT_ENROLLMENT_INTENT_TAG);
+    expect(submitEnroll.data?.[1]).toBe(EnrollmentKind.enroll);
+    expect(submitEnroll.accounts?.map(({ address: a, role }) => [a, role])).toEqual([
+      [payer, 3],
+      [OWNER, 2],
+      [REGISTRY, 0],
+      [intent, 1],
+      [SYSTEM_PROGRAM, 0],
+    ]);
+
     const priorU = field(0x16);
-    const rotate = {
-      owner: OWNER,
-      change: { kind: "rotate", viewingU: VIEWING_U, priorViewingU: priorU, priorSeq: 2n },
+    const rotateChange = {
+      kind: "rotate",
+      viewingU: VIEWING_U,
+      priorViewingU: priorU,
+      priorSeq: 2n,
     } as const;
-    const encoded = encodeEnrollmentWrite(rotate);
-    expect(encoded).toHaveLength(105);
-    expect(encoded.subarray(65, 97)).toEqual(priorU);
-    expect(encoded.subarray(97)).toEqual(Uint8Array.of(2, 0, 0, 0, 0, 0, 0, 0));
-    expect(enrollmentWriteEntry(rotate)).toMatchObject({
+    const encoded = encodeEnrollmentChange(rotateChange);
+    expect(encoded).toHaveLength(73);
+    expect(encoded.subarray(33, 65)).toEqual(priorU);
+    expect(encoded.subarray(65)).toEqual(Uint8Array.of(2, 0, 0, 0, 0, 0, 0, 0));
+    expect(
+      trackingRotationOf({ member, viewingU: VIEWING_U, priorViewingU: priorU, priorSeq: 2n }),
+    ).toMatchObject({
       nullifierPk: ZERO_32,
       ctHash: ZERO_32,
       listTag: ZERO_32,
@@ -299,18 +347,139 @@ describe("enrollment requests", () => {
       priorViewingHash: viewingKeyHash(priorU, 2n),
       proven: false,
     });
-    expect(new TextDecoder().decode(signedWrite(rotate, REGISTRY).message)).toMatch(
-      /\naction: rotate$/,
-    );
-    // A key that returns takes a new hash, so a saved rotation names a hash the leaf left.
-    expect(viewingKeyHash(priorU, 0n)).not.toEqual(viewingKeyHash(priorU, 2n));
-    const replay = { ...rotate, change: { ...rotate.change, priorSeq: 0n } };
-    expect(signedWrite(replay, REGISTRY).message).not.toEqual(
-      signedWrite(rotate, REGISTRY).message,
-    );
     expect(() =>
-      enrollmentWriteEntry({ ...rotate, change: { ...rotate.change, priorSeq: (1n << 64n) - 1n } }),
+      trackingRotationOf({
+        member,
+        viewingU: VIEWING_U,
+        priorViewingU: priorU,
+        priorSeq: (1n << 64n) - 1n,
+      }),
     ).toThrow("RING_TRACKING_INVALID");
+
+    const submitRotate = await submitEnrollmentIntentInstruction({
+      payer,
+      owner: OWNER,
+      trackingRegistry: REGISTRY,
+      change: rotateChange,
+    });
+    expect(submitRotate.data).toHaveLength(74);
+    expect(submitRotate.data?.[0]).toBe(SUBMIT_ENROLLMENT_INTENT_TAG);
+    expect(submitRotate.data?.[1]).toBe(EnrollmentKind.rotate);
+
+    const cancel = await cancelEnrollmentIntentInstruction({
+      owner: OWNER,
+      payer,
+      trackingRegistry: REGISTRY,
+    });
+    expect(cancel.programAddress).toBe(STORAGE_PROGRAM_ID);
+    expect(cancel.data).toEqual(Uint8Array.of(CANCEL_ENROLLMENT_INTENT_TAG));
+    expect(cancel.accounts?.map(({ address: a, role }) => [a, role])).toEqual([
+      [OWNER, 2],
+      [payer, 1],
+      [REGISTRY, 0],
+      [intent, 1],
+    ]);
+
+    expect(ENROLLMENT_BATCH).toBe(8);
+    const applyData = {
+      revision: 1n,
+      newRoot: field(0x31),
+      newNextIndex: 2n,
+      count: 1,
+      proof: PROOF,
+    };
+    const applyIx = applyEnrollmentsInstruction({
+      authority: writer,
+      trackingRegistry: REGISTRY,
+      data: applyData,
+      intents: [{ intent, payer }],
+    });
+    expect(applyIx.programAddress).toBe(STORAGE_PROGRAM_ID);
+    expect(applyIx.data).toHaveLength(1 + APPLY_ENROLLMENTS_IX_DATA_SIZE);
+    expect(applyIx.data?.[0]).toBe(APPLY_ENROLLMENTS_TAG);
+    expect(applyIx.accounts?.map(({ address: a, role }) => [a, role])).toEqual([
+      [writer, 2],
+      [REGISTRY, 1],
+      [STORAGE_PROGRAM_ID, 0],
+      [intent, 1],
+      [payer, 1],
+    ]);
+
+    const batchIx = await enrollBatchInstruction({
+      ringProgramId: RING,
+      writer,
+      trackingRegistry: REGISTRY,
+      data: applyData,
+      intents: [{ intent, payer }],
+    });
+    expect(batchIx.programAddress).toBe(RING);
+    expect(batchIx.data).toHaveLength(1 + APPLY_ENROLLMENTS_IX_DATA_SIZE);
+    expect(batchIx.data?.[0]).toBe(RingInstructionTag.enrollBatch);
+    expect(batchIx.accounts?.map(({ address: a, role }) => [a, role])).toEqual([
+      [writer, 2],
+      [await ringPolicyAddress(RING), 0],
+      [await ringAuthAddress(RING), 0],
+      [REGISTRY, 1],
+      [STORAGE_PROGRAM_ID, 0],
+      [intent, 1],
+      [payer, 1],
+    ]);
+
+    const intentBytes = new Writer()
+      .u8(ENROLLMENT_INTENT_DISCRIMINATOR, "discriminator")
+      .u8(EnrollmentKind.enroll, "kind")
+      .bytes(addressBytes(OWNER, "owner"), 32, "owner")
+      .bytes(addressBytes(payer, "payer"), 32, "payer")
+      .bytes(
+        encodeEnrollmentRecord({ ...SEAL, viewingU: VIEWING_U }),
+        ENROLLMENT_INTENT_PAYLOAD_LEN,
+        "payload",
+      )
+      .finish();
+    const fetched = await fetchEnrollmentIntent(
+      {
+        getAccount: async (account) =>
+          account === intent
+            ? { owner: STORAGE_PROGRAM_ID, lamports: 1n, data: intentBytes }
+            : undefined,
+      },
+      { trackingRegistry: REGISTRY, owner: OWNER },
+    );
+    expect(fetched).toMatchObject({ kind: "enroll", owner: OWNER, payer });
+
+    const dusted = await fetchEnrollmentIntent(
+      {
+        getAccount: async (account) =>
+          account === intent
+            ? { owner: SYSTEM_PROGRAM, lamports: 1n, data: new Uint8Array(0) }
+            : undefined,
+      },
+      { trackingRegistry: REGISTRY, owner: OWNER },
+    );
+    expect(dusted).toBeUndefined();
+
+    const wrongOwnerBytes = new Writer()
+      .u8(ENROLLMENT_INTENT_DISCRIMINATOR, "discriminator")
+      .u8(EnrollmentKind.enroll, "kind")
+      .bytes(addressBytes(payer, "owner"), 32, "owner")
+      .bytes(addressBytes(payer, "payer"), 32, "payer")
+      .bytes(
+        encodeEnrollmentRecord({ ...SEAL, viewingU: VIEWING_U }),
+        ENROLLMENT_INTENT_PAYLOAD_LEN,
+        "payload",
+      )
+      .finish();
+    await expect(
+      fetchEnrollmentIntent(
+        {
+          getAccount: async (account) =>
+            account === intent
+              ? { owner: STORAGE_PROGRAM_ID, lamports: 1n, data: wrongOwnerBytes }
+              : undefined,
+        },
+        { trackingRegistry: REGISTRY, owner: OWNER },
+      ),
+    ).rejects.toMatchObject({ code: "RING_STORAGE_WRITE_INVALID" });
   });
 
   it("checks the owner's leaf under the newest root before the owner signs", async () => {
@@ -339,18 +508,28 @@ describe("enrollment requests", () => {
 
   it("refuses a noncanonical viewing key and a proof off its length", async () => {
     const client = await ringClient();
-    await expect(
-      enrollmentRequest(
-        {
-          ringProgramId: RING,
-          owner: OWNER,
-          seal: SEAL,
-          viewingU: new Uint8Array(32).fill(0xff) as Bytes32,
-          proof: PROOF,
-        },
-        client,
-      ),
-    ).rejects.toMatchObject({ code: "RING_NONCANONICAL_VIEWING_KEY" });
+    const order8 = Uint8Array.from(
+      Buffer.from("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", "hex"),
+    ) as Bytes32;
+    for (const badViewingU of [
+      new Uint8Array(32).fill(0xff) as Bytes32,
+      new Uint8Array(32) as Bytes32,
+      Uint8Array.of(1, ...new Uint8Array(31)) as Bytes32,
+      order8,
+    ]) {
+      await expect(
+        enrollmentRequest(
+          {
+            ringProgramId: RING,
+            owner: OWNER,
+            seal: SEAL,
+            viewingU: badViewingU,
+            proof: PROOF,
+          },
+          client,
+        ),
+      ).rejects.toMatchObject({ code: "RING_NONCANONICAL_VIEWING_KEY" });
+    }
     await expect(
       enrollmentRequest(
         {
@@ -389,35 +568,27 @@ const SALT = Uint8Array.of(0, ...new Uint8Array(31).fill(9)) as Bytes32;
 describe("proveEnrollment", () => {
   const auditor = X25519Keypair.generate();
 
-  function registryAccount(
-    ringId: Bytes32,
-    owner: Address = STORAGE_PROGRAM_ID,
-  ): {
-    owner: Address;
-    data: Uint8Array;
-  } {
-    const data = new Uint8Array(6250);
-    data[0] = 3;
-    data.set(ringId, 33);
-    data.set(auditor.publicKey().toBytes(), 65);
-    new DataView(data.buffer).setBigUint64(98, 1n, true);
-    return { owner, data };
-  }
-
-  it("seals the ring key to the registry's auditor and states ring, member and list tag", async () => {
+  it("seals the holder key to the ring auditor and states ring, member and list tag", async () => {
     const holder = ShieldedKeypair.fromKeypair(
       SigningKey.fromEd25519Bytes(new Uint8Array(32).fill(7) as Bytes32),
     );
-    const ringId = field(0x1e);
+    const ringId = ringIdField(RING);
+    const [policy, bump] = await ringPolicyPda(RING);
     const seen: RegisterKeyProofRequest[] = [];
     const { seal, proof } = await proveEnrollment({
       holder,
       owner: OWNER,
-      trackingRegistry: REGISTRY,
+      ringProgramId: RING,
       listSalt: SALT,
       client: {
-        getAccount: vi.fn(async () => registryAccount(ringId)),
-      } as never,
+        getAccount: async (key) =>
+          key === policy
+            ? ownedAccount(
+                RING,
+                ringPolicyData({ bump, auditorPublicKey: auditor.publicKey().toBytes() }),
+              )
+            : undefined,
+      },
       prover: {
         proveRing: async (request: RegisterKeyProofRequest) => {
           seen.push({ ...request });
@@ -448,44 +619,46 @@ describe("proveEnrollment", () => {
     expect(request.ephSk.every((byte) => byte === 0)).toBe(true);
   });
 
-  it("refuses a registry account it cannot read before any proof", async () => {
+  it("refuses a missing or foreign ring policy before loading the holder key", async () => {
     const holder = ShieldedKeypair.fromKeypair(
       SigningKey.fromEd25519Bytes(new Uint8Array(32).fill(7) as Bytes32),
     );
+    const nullifierKey = vi.spyOn(holder, "nullifierKey");
     const proveRing = vi.fn();
     await expect(
       proveEnrollment({
         holder,
         owner: OWNER,
-        trackingRegistry: REGISTRY,
+        ringProgramId: RING,
         listSalt: SALT,
         client: { getAccount: async () => undefined } as never,
         prover: { proveRing } as never,
       }),
-    ).rejects.toMatchObject({ code: "RING_TRACKING_INVALID" });
+    ).rejects.toMatchObject({ code: "RING_POLICY_MISSING" });
     await expect(
       proveEnrollment({
         holder,
         owner: OWNER,
-        trackingRegistry: REGISTRY,
+        ringProgramId: RING,
         listSalt: SALT,
-        client: { getAccount: async () => registryAccount(field(0x1e), OWNER) } as never,
+        client: { getAccount: async () => ownedAccount(OWNER, new Uint8Array()) } as never,
         prover: { proveRing } as never,
       }),
-    ).rejects.toMatchObject({ code: "RING_TRACKING_INVALID", details: { reason: "owner" } });
+    ).rejects.toMatchObject({ code: "RING_POLICY_INVALID", details: { owner: OWNER } });
     expect(proveRing).not.toHaveBeenCalled();
+    expect(nullifierKey).not.toHaveBeenCalled();
   });
 
   it("reads the applied leaf and nothing for an owner no root holds", async () => {
     const applied = await enrollmentState(
       { trackingRegistry: REGISTRY, owner: OWNER },
-      trackingClient(REGISTRY, [sealedEntry(OWNER)]),
+      trackingClient(RING, REGISTRY, [sealedEntry(OWNER)]),
     );
     expect(applied).toMatchObject({ seal: SEAL, viewingU: VIEWING_U });
     expect(
       await enrollmentState(
         { trackingRegistry: REGISTRY, owner: OWNER },
-        trackingClient(REGISTRY, []),
+        trackingClient(RING, REGISTRY, []),
       ),
     ).toBeUndefined();
   });
@@ -493,7 +666,7 @@ describe("proveEnrollment", () => {
   it("rereads the root and the openings while the indexer lags an apply, Rust `is_projection_lag`", async () => {
     // An apply between the account read and the openings moves the root the indexer serves.
     const applied = [sealedEntry(OWNER)];
-    const client = trackingClient(REGISTRY, applied);
+    const client = trackingClient(RING, REGISTRY, applied);
     const getTrackingOpenings = vi
       .fn(client.getTrackingOpenings)
       .mockRejectedValueOnce(new RingError("RING_REGISTRY_ROOT_CHANGED"))
@@ -523,7 +696,7 @@ describe("proveEnrollment", () => {
     await expect(
       enrollmentState(
         { trackingRegistry: REGISTRY, owner: OWNER },
-        trackingClient(REGISTRY, [forged]),
+        trackingClient(RING, REGISTRY, [forged]),
       ),
     ).rejects.toMatchObject({ code: "RING_VIEWING_KEY_MISMATCH" });
   });

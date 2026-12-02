@@ -6,7 +6,7 @@
 use custom_ring_interface::{CustomRingError, RingAccount};
 use pinocchio::{
     address::address_eq,
-    cpi::{invoke_signed_with_slice, Seed, Signer, MAX_CPI_ACCOUNTS},
+    cpi::{invoke_signed_with_bounds, invoke_signed_with_slice, Seed, Signer, MAX_CPI_ACCOUNTS},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
     AccountView, Address, ProgramResult,
@@ -181,5 +181,37 @@ impl PlacedRingAuth {
             data,
         };
         invoke_signed_with_slice(&instruction, accounts, &[Signer::from(seeds.as_slice())])
+    }
+
+    #[inline(never)]
+    pub fn invoke_program_bounded<const MAX: usize, A: AsRef<AccountView>>(
+        &self,
+        program_id: &Address,
+        accounts: &[A],
+        data: &[u8],
+    ) -> ProgramResult {
+        if accounts.len() > MAX {
+            return Err(CustomRingError::TooManyAccounts.into());
+        }
+        let RingAuth { address, bump } = &self.0;
+        let mut metas: [InstructionAccount; MAX] =
+            core::array::from_fn(|_| InstructionAccount::readonly(address));
+        for (slot, account) in metas.iter_mut().zip(accounts) {
+            let account = account.as_ref();
+            let is_signer = account.is_signer() || address_eq(account.address(), address);
+            *slot = InstructionAccount::new(account.address(), account.is_writable(), is_signer);
+        }
+        let bump = [*bump];
+        let seeds = [Seed::from(RING_AUTH_PDA_SEED), Seed::from(&bump)];
+        let instruction = InstructionView {
+            program_id,
+            accounts: &metas[..accounts.len()],
+            data,
+        };
+        invoke_signed_with_bounds::<MAX, _>(
+            &instruction,
+            accounts,
+            &[Signer::from(seeds.as_slice())],
+        )
     }
 }

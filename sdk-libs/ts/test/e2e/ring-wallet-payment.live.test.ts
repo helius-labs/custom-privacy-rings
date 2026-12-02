@@ -2,7 +2,6 @@ import { generateKeyPairSigner } from "@solana/kit";
 import { describe, expect, it } from "vitest";
 
 import { buildDepositTransaction, buildRingPaymentTransaction, SOL_MINT } from "@heliuslabs/spr";
-import type { Bytes32 } from "@heliuslabs/spr/interface";
 
 import { anonymousRingTransfers, syncRingWallet } from "../../src/ring/index.js";
 import { RingAddress, RingPaymentRequest } from "../../src/crypto/keys/ring-address.js";
@@ -61,7 +60,6 @@ describe("core wallet payment into an anonymous ring", () => {
     const to = new RingAddress({
       recipient: recipient.keypair.shieldedAddress(),
       ringProgramId: ring.ringProgramId,
-      listSalt: new Uint8Array(32).fill(1) as Bytes32,
     });
     // A core sync that reads the entry's spend first leaves only the sender tag to find its change.
     const tags = await senderDocument.takeTransferTags(ringKeys(sender));

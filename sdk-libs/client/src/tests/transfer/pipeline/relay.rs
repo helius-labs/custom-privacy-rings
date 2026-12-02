@@ -23,8 +23,8 @@ use crate::{
         pipeline_rules,
         support::{fresh_wallet_tags, keypair, ring, ring_utxo, Chain, Registry, RingSettings},
     },
-    AnonymousPayment, AnonymousTransfer, CustomRingTransfer, CustomRingTransferInput, FrameEncode,
-    RelayedTransferInput, RingError, RingRelay, RingTransfer, SealRow, SppExpansion,
+    AnonymousPayment, AnonymousTransfer, AuditRow, CustomRingTransfer, CustomRingTransferInput,
+    FrameEncode, RelayedTransferInput, RingError, RingRelay, RingTransfer, SppExpansion,
 };
 
 #[derive(Default)]
@@ -118,12 +118,11 @@ fn anonymous_payment<'a>(
         to: RingAddress {
             recipient: recipient.shielded_address().unwrap(),
             ring_program_id: ring().program_id(),
-            list_salt: [7; 32],
         },
         asset: Mint::SOL,
         amount: 4,
         reply: None,
-        data: crate::NoteData::default(),
+        data: crate::UtxoData::default(),
         request_tag: None,
     })
     .unwrap()
@@ -281,7 +280,7 @@ async fn relay_attempt(
     let relay = StubRelay::default();
     transfer
         .prepare_relay(
-            client.zolana(),
+            client.spr(),
             RelayQuote {
                 fee_payer: SerializablePubkey(fee_payer),
                 valid_until_slot: u64::MAX,
@@ -329,9 +328,11 @@ async fn relay_attempt(
 /// A frame at its shape's limit, one ring data hash on every slot, every leg paying its own owner.
 struct FullLoad {
     sender: ShieldedKeypair,
+    co_owners: Vec<ShieldedKeypair>,
     recipients: Vec<ShieldedKeypair>,
     destinations: Vec<ShieldedKeypair>,
     notes: u64,
+    distinct_assets: bool,
 }
 
 const FULL_LOAD_PAYER: Address = Address::new_from_array([0x44; 32]);
@@ -340,14 +341,25 @@ impl FullLoad {
     fn new(notes: u64, outputs: u8, legs: u8) -> Self {
         Self {
             sender: keypair(1),
+            co_owners: Vec::new(),
             recipients: (0..outputs).map(|slot| keypair(10 + slot)).collect(),
             destinations: (0..legs).map(|leg| keypair(40 + leg)).collect(),
             notes,
+            distinct_assets: false,
+        }
+    }
+
+    fn salted_overflow(notes: u64, outputs: u8, legs: u8, co_owners: u8) -> Self {
+        Self {
+            co_owners: (0..co_owners).map(|index| keypair(70 + index)).collect(),
+            distinct_assets: true,
+            ..Self::new(notes, outputs, legs)
         }
     }
 
     fn everyone(&self) -> impl Iterator<Item = &ShieldedKeypair> {
         core::iter::once(&self.sender)
+            .chain(&self.co_owners)
             .chain(&self.recipients)
             .chain(&self.destinations)
     }
@@ -359,9 +371,22 @@ impl FullLoad {
     }
 
     fn transfer(&self) -> CustomRingTransfer<'_> {
-        let utxos = (0..self.notes)
-            .map(|leaf| ring_utxo(&self.sender, Mint::SOL, 100, leaf))
-            .collect();
+        let utxos: Vec<_> = if self.distinct_assets {
+            let mut notes = vec![ring_utxo(&self.sender, Mint::SOL, self.notes * 100, 0)];
+            for leaf in 1..self.notes {
+                let owner = self
+                    .co_owners
+                    .get((leaf - 1) as usize)
+                    .unwrap_or(&self.sender);
+                let asset = Mint::new(Address::new_from_array([leaf as u8; 32]), 100 + leaf);
+                notes.push(ring_utxo(owner, asset, 0, leaf));
+            }
+            notes
+        } else {
+            (0..self.notes)
+                .map(|leaf| ring_utxo(&self.sender, Mint::SOL, 100, leaf))
+                .collect()
+        };
         let mut transaction =
             ConfidentialTransaction::new_with_ring(utxos, FULL_LOAD_PAYER, ring().program_id())
                 .unwrap();
@@ -394,14 +419,20 @@ impl FullLoad {
                 TransactInterfaceTransferAccounts::Sol(TransactSolTransferAccounts { recipient })
             })
             .collect();
-        CustomRingTransfer::new(CustomRingTransferInput {
+        let transfer = CustomRingTransfer::new(CustomRingTransferInput {
             ring: ring(),
             sender: &self.sender,
             nullifier_key: Some(&self.sender.nullifier_key),
             transaction,
         })
         .with_interface_transfer_accounts(accounts)
-        .with_in_proof_owner(&self.sender.signing_key)
+        .with_in_proof_owner(&self.sender.signing_key);
+        self.co_owners.iter().fold(transfer, |transfer, owner| {
+            transfer.with_co_owner(crate::CoOwner {
+                owner: owner.shielded_address().unwrap().solana_address().unwrap(),
+                nullifier_key: &owner.nullifier_key,
+            })
+        })
     }
 }
 
@@ -438,7 +469,7 @@ async fn a_salted_read_raises_the_flag_on_a_frame_of_one_stream() {
     use zolana_ring_policy::{ListId, Member, Rule, RuleTable, Subject};
 
     let salt = [7; 32];
-    let load = FullLoad::new(5, 8, 4);
+    let load = FullLoad::salted_overflow(16, 8, 4, 2);
     let rules = RuleTable::builder()
         .rule(Rule::forbid(Subject::Sender, ListId::PrivateBlock))
         .build();
@@ -478,7 +509,7 @@ async fn a_salted_read_of_another_stream_refuses_until_the_owner_reseals() {
     use zolana_ring_policy::{ListId, Member, Rule, RuleTable, Subject};
 
     let salt = [7; 32];
-    let load = FullLoad::new(24, 2, 4);
+    let load = FullLoad::salted_overflow(24, 2, 4, 1);
     let rules = RuleTable::builder()
         .rule(Rule::forbid(Subject::Sender, ListId::PrivateBlock))
         .build();
@@ -504,9 +535,9 @@ async fn a_salted_read_of_another_stream_refuses_until_the_owner_reseals() {
     let Err(RingError::ResealRequired { row }) = refused else {
         panic!("the relay refuses a seal its read moves");
     };
-    assert_eq!(row, SealRow::Wide);
+    assert_eq!(row, AuditRow::Wide);
 
-    let resealed = transfer.with_seal_row(row);
+    let resealed = transfer.with_audit_row(row);
     let (inputs, relayed) = relay_round_trip(&client, &resealed, FULL_LOAD_PAYER).await;
     let submitted = resealed.frame(&client).await.unwrap();
     assert!(inputs.wide_owners);
@@ -566,7 +597,7 @@ async fn an_unread_entry_takes_its_capacity_from_its_outputs() {
                     .unwrap()
             },
         );
-        let sealed = transfer.seal_unread(client.zolana()).await.unwrap();
+        let sealed = transfer.encrypt_unread(client.spr()).await.unwrap();
         assert!(!sealed.policy.key.wide, "{notes}x{outputs}");
         let submitted = transfer.frame(&client).await.unwrap();
         assert!(!submitted.frame.parts.wide_owners, "{notes}x{outputs}");
@@ -641,11 +672,11 @@ async fn a_relayed_spend_proves_on_the_key_its_owner_sealed() {
     let (wide, circuit, _) = relayed(2, None).await;
     assert_eq!((wide, shape(circuit)), (false, (2, 24, false)));
     let (wide, circuit, _) = relayed(25, None).await;
-    assert_eq!((wide, shape(circuit)), (true, (2, 40, true)));
+    assert_eq!((wide, shape(circuit)), (false, (2, 32, false)));
     let (wide, circuit, _) = relayed(2, Some([3; 32])).await;
     assert_eq!((wide, shape(circuit)), (false, (2, 24, false)));
     let (wide, circuit, built) = relayed(25, Some([3; 32])).await;
-    assert_eq!((wide, shape(circuit)), (true, (2, 40, true)));
+    assert_eq!((wide, shape(circuit)), (false, (2, 32, false)));
 
     crate::tests::support::pinned_request(
         "tests/fixtures/custom-ring-transfer-relayed-wide-data.json",
@@ -656,7 +687,7 @@ async fn a_relayed_spend_proves_on_the_key_its_owner_sealed() {
 /// Each published slot's record, opened under the transaction key and the key it seals to.
 fn opened_records(
     data: &custom_ring_interface::RingTransactData<'_>,
-    opened: &crate::OpenedAudit,
+    opened: &crate::disclosure::DecryptedAudit,
 ) -> Vec<zolana_ring_keys::OutputRecord> {
     let tx_key = &opened.tx_viewing_key;
     let keys = opened.recipient_keys(data.recipient_keys).unwrap();
@@ -676,9 +707,13 @@ fn opened_records(
             }
             .secret()
             .unwrap();
-            zolana_ring_transaction::open_recipient_body(output.record, &secret, data.record_form())
-                .unwrap()
-                .record
+            zolana_ring_transaction::decrypt_recipient_output(
+                output.record,
+                &secret,
+                data.record_form(),
+            )
+            .unwrap()
+            .record
         })
         .collect()
 }
@@ -948,7 +983,7 @@ mod delegate_message {
             }
             .select(&self.client)
             .await?
-            .relay_proof_inputs(self.client.zolana())
+            .relay_proof_inputs(self.client.spr())
             .await
         }
 
@@ -1179,7 +1214,7 @@ mod delegate_message {
     async fn relayed_signature(answer: Answer) -> (DelegateRelay, Result<RelayStatus, RingError>) {
         let delegate = keypair(7);
         let relay = DelegateRelay::new(answer, delegate.pubkey());
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let asked = request(delegate.pubkey());
         let prepared = RequestedAuthorityTransfer {
             requester: DelegateRequester::Ring(relay.allowed(&asked.transfer).await),
@@ -1229,7 +1264,7 @@ mod delegate_message {
         let delegate = keypair(7);
         let foreign = keypair(8);
         let relay = DelegateRelay::new(Answer::Honest, delegate.pubkey());
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let asked = request(delegate.pubkey());
         let prepared = RequestedAuthorityTransfer {
             requester: DelegateRequester::Ring(relay.allowed(&asked.transfer).await),
@@ -1260,7 +1295,7 @@ mod delegate_message {
         let delegate = keypair(7);
         let relay = DelegateRelay::new(Answer::Honest, delegate.pubkey());
         let asked = request(delegate.pubkey());
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let expected = relay.expected(&asked, &config).await;
         let honest = relay
             .build(&asked.transfer, &asked.tx_viewing_key)
@@ -1335,12 +1370,12 @@ mod delegate_message {
     ) -> Vec<[u8; 32]> {
         let parsed = RingTransactData::parse(&frame.data[1..], rail).unwrap();
         let data = parsed.data();
-        let opened = crate::AuditEnvelope {
+        let opened = crate::disclosure::AuditStreamCiphertext {
             eph_u: *data.tx_viewing_u,
             salt: data.salt,
             ciphertext: data.envelope,
         }
-        .open_sealed(
+        .decrypt_stream(
             &expected.tx_viewing_key.key().unwrap(),
             &expected.auditor,
             parsed.audit_stream(),
@@ -1359,7 +1394,7 @@ mod delegate_message {
             let delegate = keypair(7);
             let relay = DelegateRelay::on_mode(Answer::Honest, delegate.pubkey(), mode);
             let asked = request(delegate.pubkey());
-            let config = ring().require_config(relay.client.zolana()).await.unwrap();
+            let config = ring().require_config(relay.client.spr()).await.unwrap();
             let expected = relay.expected(&asked, &config).await;
             let verdict_of = |frame: Instruction| {
                 expected
@@ -1497,7 +1532,7 @@ mod delegate_message {
     async fn an_anonymous_delegate_holds_each_payment_to_a_published_tag() {
         let delegate = keypair(7);
         let relay = DelegateRelay::on_mode(Answer::Honest, delegate.pubkey(), RingMode::Anonymous);
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let message =
             |frame: &Instruction| relay_message(&FEE_PAYER, std::slice::from_ref(frame), UNITS).0;
         let bootstrap = request(delegate.pubkey());
@@ -1538,7 +1573,7 @@ mod delegate_message {
     async fn an_anonymous_delegate_refuses_a_payment_to_a_source_under_no_published_tag() {
         let delegate = keypair(7);
         let relay = DelegateRelay::on_mode(Answer::Honest, delegate.pubkey(), RingMode::Anonymous);
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let (member, other) = (keypair(1), keypair(3));
         let sources = [&member, &other]
             .map(|source| SerializableShieldedAddress(source.shielded_address().unwrap()));
@@ -1558,7 +1593,7 @@ mod delegate_message {
         let expected = relay.expected(&asked, &config).await;
         let honest = relay.build(&asked.transfer, key).await.unwrap();
         let parsed = RingTransactData::parse(&honest.data[1..], expected.rail).unwrap();
-        let spent = crate::relay_message::open_stream(&parsed, key, &expected.auditor)
+        let spent = crate::relay_message::decrypt_audit_stream(&parsed, key, &expected.auditor)
             .unwrap()
             .real_inputs;
         assert_eq!(
@@ -1637,7 +1672,7 @@ mod delegate_message {
                     .build(&asked.transfer, &asked.tx_viewing_key)
                     .await
                     .unwrap();
-                let config = ring().require_config(relay.client.zolana()).await.unwrap();
+                let config = ring().require_config(relay.client.spr()).await.unwrap();
                 let expected = relay.expected(&asked, &config).await;
                 expected
                     .check(&relay_message(&FEE_PAYER, std::slice::from_ref(&frame), UNITS).0)
@@ -1647,12 +1682,12 @@ mod delegate_message {
                 // The auditor's own key opens every published slot.
                 let parsed = RingTransactData::parse(&frame.data[1..], expected.rail).unwrap();
                 let data = parsed.data();
-                let opened = crate::AuditEnvelope {
+                let opened = crate::disclosure::AuditStreamCiphertext {
                     eph_u: *data.tx_viewing_u,
                     salt: data.salt,
                     ciphertext: data.envelope,
                 }
-                .open(&crate::tests::support::auditor(), parsed.audit_stream())
+                .decrypt(&crate::tests::support::auditor(), parsed.audit_stream())
                 .unwrap();
                 let records = super::opened_records(data, &opened);
                 let spent = u64::try_from(sources.len()).unwrap() * 10;
@@ -1704,7 +1739,7 @@ mod delegate_message {
                 .build(&asked.transfer, &asked.tx_viewing_key)
                 .await
                 .unwrap();
-            let config = ring().require_config(relay.client.zolana()).await.unwrap();
+            let config = ring().require_config(relay.client.spr()).await.unwrap();
             let expected = relay.expected(&asked, &config).await;
             expected
                 .check(&relay_message(&FEE_PAYER, std::slice::from_ref(&frame), UNITS).0)
@@ -1712,12 +1747,12 @@ mod delegate_message {
                 .unwrap();
             let parsed = RingTransactData::parse(&frame.data[1..], expected.rail).unwrap();
             let data = parsed.data();
-            let opened = crate::AuditEnvelope {
+            let opened = crate::disclosure::AuditStreamCiphertext {
                 eph_u: *data.tx_viewing_u,
                 salt: data.salt,
                 ciphertext: data.envelope,
             }
-            .open(&crate::tests::support::auditor(), parsed.audit_stream())
+            .decrypt(&crate::tests::support::auditor(), parsed.audit_stream())
             .unwrap();
             let moved: Vec<([u8; 32], [u8; 32], u64)> = super::opened_records(data, &opened)
                 .into_iter()
@@ -1769,7 +1804,7 @@ mod delegate_message {
         for mode in [RingMode::Confidential, RingMode::Anonymous] {
             let relay = DelegateRelay::on_mode(Answer::Honest, delegate.pubkey(), mode);
             let asked = request(delegate.pubkey());
-            let config = ring().require_config(relay.client.zolana()).await.unwrap();
+            let config = ring().require_config(relay.client.spr()).await.unwrap();
             let expected = relay.expected(&asked, &config).await;
             let stolen = relay.victim_funded(&asked, &member, &victim).await;
 
@@ -1809,7 +1844,7 @@ mod delegate_message {
         let (member, other) = (keypair(1), keypair(3));
         for mode in [RingMode::Confidential, RingMode::Anonymous] {
             let relay = DelegateRelay::on_mode(Answer::Honest, delegate.pubkey(), mode);
-            let config = ring().require_config(relay.client.zolana()).await.unwrap();
+            let config = ring().require_config(relay.client.spr()).await.unwrap();
             let mut asked = request(delegate.pubkey());
             asked.transfer.sources = [&member, &other]
                 .map(|source| SerializableShieldedAddress(source.shielded_address().unwrap()))
@@ -1840,7 +1875,7 @@ mod delegate_message {
         signed.unwrap();
         let honest = relay.honest.lock().unwrap().clone().unwrap();
         let message = Answer::Honest.message(&honest, relay.delegate);
-        let mut config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let mut config = ring().require_config(relay.client.spr()).await.unwrap();
         let asked = request(relay.delegate);
         let allowed = relay.allowed(&asked.transfer).await;
         let expected = |config: &CustomRingConfig, requester| {
@@ -1929,7 +1964,7 @@ mod delegate_message {
         ));
         asked.transfer.payments[0].mint = USDC.asset.into();
         asked.transfer.payments[0].amount = 6;
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let proof_inputs = relay
             .seal(&asked.transfer, &asked.tx_viewing_key)
             .await
@@ -1937,7 +1972,7 @@ mod delegate_message {
         let openings: Vec<_> = proof_inputs
             .inputs
             .iter()
-            .filter(|input| input.is_note())
+            .filter(|input| input.is_utxo())
             .map(|input| {
                 let note = notes
                     .iter()
@@ -2038,7 +2073,7 @@ mod delegate_message {
     async fn the_rings_own_delegate_is_refused_as_a_mint_requester() {
         let delegate = keypair(7);
         let relay = DelegateRelay::new(Answer::Honest, delegate.pubkey());
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let refused = ExpectedDelegate::new(&RequestedAuthorityTransfer {
             requester: DelegateRequester::Mint(Mint::SOL.asset),
             request: request(delegate.pubkey()),
@@ -2056,7 +2091,7 @@ mod delegate_message {
     async fn an_allowed_set_for_other_sources_is_refused() {
         let delegate = keypair(7);
         let relay = DelegateRelay::new(Answer::Honest, delegate.pubkey());
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let asked = request(delegate.pubkey());
         let mut other = asked.transfer.clone();
         other.sources = vec![SerializableShieldedAddress(
@@ -2096,7 +2131,7 @@ mod delegate_message {
             })
             .unwrap();
         let parsed = RingTransactData::parse(data, RingRail::Delegate).unwrap();
-        let spent = crate::relay_message::open_stream(&parsed, tx_viewing_key, auditor)
+        let spent = crate::relay_message::decrypt_audit_stream(&parsed, tx_viewing_key, auditor)
             .unwrap()
             .real_inputs;
         parsed.data().nullifiers[..usize::from(spent)].to_vec()
@@ -2152,7 +2187,7 @@ mod delegate_message {
                     .settlement_frame(&asked.transfer, &asked.tx_viewing_key)
                     .await
                     .unwrap();
-                let config = ring().require_config(relay.client.zolana()).await.unwrap();
+                let config = ring().require_config(relay.client.spr()).await.unwrap();
                 let expected = relay.expected(&asked, &config).await;
                 let bytes = relay_message(&FEE_PAYER, std::slice::from_ref(&frame), UNITS);
                 assert_eq!(
@@ -2224,7 +2259,7 @@ mod delegate_message {
         let mut relay = DelegateRelay::new(Answer::Honest, delegate.pubkey());
         relay.members[0].1 = vec![ring_utxo(&keypair(1), USDC, 10, 0)];
         let asked = settlement_request(delegate.pubkey(), USDC);
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let honest = relay
             .settlement_frame(&asked.transfer, &asked.tx_viewing_key)
             .await
@@ -2342,7 +2377,7 @@ mod delegate_message {
         let (relay, signed) = relayed_signature(Answer::Honest).await;
         signed.unwrap();
         let honest = relay.honest.lock().unwrap().clone().unwrap();
-        let config = ring().require_config(relay.client.zolana()).await.unwrap();
+        let config = ring().require_config(relay.client.spr()).await.unwrap();
         let asked = request(relay.delegate);
         let stolen = thief_under_payee_tag(&relay, &asked, RingRail::Delegate).await;
         let fresh = MessageVector {
@@ -2449,8 +2484,8 @@ mod public_signers {
     use crate::{
         tests::support::relay_message, ApplicationData, ApprovalLimit, ApprovalOpening, CoOwner,
         CoSignerApproval, CoSignerRule, CustomRingConfig, ExactApproval, FunderApproval,
-        MessageMismatch, NoteData, OwnerApproval, PendingSignature, PreparedRelay,
-        RelayFunderTerms, RelaySent, RelayTransferTerms, RingTransfer, SlotOpening,
+        MessageMismatch, OwnerApproval, PendingSignature, PreparedRelay, RelayFunderTerms,
+        RelaySent, RelayTransferTerms, RingTransfer, SlotOpening, UtxoData,
     };
 
     pub(super) const FEE_PAYER: Address = Address::new_from_array([0x44; 32]);
@@ -2496,12 +2531,11 @@ mod public_signers {
             to: RingAddress {
                 recipient: to.shielded_address().unwrap(),
                 ring_program_id: ring().program_id(),
-                list_salt: [7; 32],
             },
             asset: Mint::SOL,
             amount,
             reply: None,
-            data: NoteData::default(),
+            data: UtxoData::default(),
             request_tag: None,
         }
     }
@@ -2643,7 +2677,7 @@ mod public_signers {
     }
 
     fn data_payment(to: &ShieldedKeypair) -> AnonymousPayment {
-        pay(to, 4).with_data(NoteData {
+        pay(to, 4).with_data(UtxoData {
             ring_data_hash: None,
             application: Some(ApplicationData {
                 hash: [4; 32],
@@ -2656,9 +2690,9 @@ mod public_signers {
     async fn a_reply_that_claims_another_sender_moves_no_verdict() {
         let (sender, payee, thief) = (keypair(1), keypair(2), keypair(3));
         let client = chain(RingMode::Anonymous, None, &[&sender, &payee, &thief]).client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let claimed = thief.shielded_address().unwrap();
-        let forged = zolana_ring_transaction::ReplyMetadata {
+        let forged = zolana_ring_transaction::SenderMemo {
             viewing_key: claimed.viewing_pubkey,
             owner_key: claimed.signing_pubkey.as_ed25519().unwrap(),
             nullifier_pk: claimed.nullifier_pubkey,
@@ -2674,7 +2708,7 @@ mod public_signers {
                         ..data_payment(&payee)
                     })
                     .unwrap()
-                    .prepare_relay(client.zolana(), quote())
+                    .prepare_relay(client.spr(), quote())
                     .await
                     .unwrap()
                     .sign()
@@ -2700,7 +2734,7 @@ mod public_signers {
     async fn a_data_recipient_reads_every_slot_and_signs() {
         let (sender, payee, thief) = (keypair(1), keypair(2), keypair(3));
         let client = chain(RingMode::Anonymous, None, &[&sender, &payee, &thief]).client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let paying = |to: &ShieldedKeypair| {
             transfer(&sender, vec![ring_utxo(&sender, Mint::SOL, 10, 0)])
                 .with_anonymous_signer(&sender.signing_key)
@@ -2710,7 +2744,7 @@ mod public_signers {
         let honest = paying(&payee);
         let asked = sent(
             honest
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -2749,7 +2783,7 @@ mod public_signers {
         let stolen = paying(&thief);
         let forged = sent(
             stolen
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -2773,13 +2807,13 @@ mod public_signers {
     async fn a_public_owner_signs_only_the_slot_tags_its_terms_name() {
         let (sender, payee) = (keypair(1), keypair(2));
         let client = chain(RingMode::Anonymous, None, &[&sender, &payee]).client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let asked = sent(
             transfer(&sender, vec![ring_utxo(&sender, Mint::SOL, 10, 0)])
                 .with_anonymous_signer(&sender.signing_key)
                 .with_payment(data_payment(&payee))
                 .unwrap()
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -2851,7 +2885,7 @@ mod public_signers {
                 .with_co_owner(held(&spending))
                 .with_payment(pay(&payee, 4))
                 .unwrap()
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -2872,7 +2906,7 @@ mod public_signers {
                 .with_in_proof_owner(&sender.signing_key)
                 .with_co_owner(held(&idle))
                 .with_co_owner(held(&spending))
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -2903,7 +2937,7 @@ mod public_signers {
     async fn a_public_co_owner_crosses_the_wire_with_its_key_and_signs_for_its_notes() {
         let (sender, payee, co_owner) = (keypair(1), keypair(2), keypair(3));
         let client = chain(RingMode::Anonymous, None, &[&sender, &payee, &co_owner]).client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let spent = ring_utxo(&co_owner, Mint::SOL, 10, 1);
         let kept = ring_utxo(&co_owner, Mint::SOL, 10, 2);
         let transaction = transfer(
@@ -2919,7 +2953,7 @@ mod public_signers {
         .unwrap();
         let asked = sent(
             transaction
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -2987,7 +3021,7 @@ mod public_signers {
     async fn a_data_recipient_of_a_relayed_in_proof_transfer_signs() {
         let (sender, payee) = (keypair(1), keypair(2));
         let client = chain(RingMode::Confidential, None, &[&sender, &payee]).client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let mut transaction = ConfidentialTransaction::new_with_ring(
             vec![ring_utxo(&sender, Mint::SOL, 10, 0)],
             FEE_PAYER,
@@ -3015,7 +3049,7 @@ mod public_signers {
         .with_in_proof_owner(&sender.signing_key);
         let asked = sent(
             in_proof
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3105,7 +3139,7 @@ mod public_signers {
         // 1. The wallet refuses before any secret leaves it.
         assert!(matches!(
             paying(FEE_PAYER)
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .map(drop),
             Err(RingError::RelayFeePayerFundsDeposit)
@@ -3113,7 +3147,7 @@ mod public_signers {
         // 2. A third party funder passes the wallet, the relay refuses it as its quote's fee payer.
         let asked = sent(
             paying(FUNDER)
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3170,7 +3204,7 @@ mod public_signers {
         };
         assert!(matches!(
             exiting()
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .map(drop),
             Err(RingError::AnonymousExitLinksOwner(exit)) if exit == hidden
@@ -3178,7 +3212,7 @@ mod public_signers {
         let asked = sent(
             exiting()
                 .with_owner_exposure(crate::OwnerExposure::Accepted)
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3275,7 +3309,7 @@ mod public_signers {
             ),
         )
         .client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let paying = |to: &ShieldedKeypair| {
             transfer(&sender, vec![ring_utxo(&sender, Mint::SOL, 10, 0)])
                 .with_anonymous_signer(&sender.signing_key)
@@ -3285,7 +3319,7 @@ mod public_signers {
         let honest = paying(&payee);
         let asked = sent(
             honest
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3363,7 +3397,7 @@ mod public_signers {
         let stolen = paying(&thief);
         let forged = sent(
             stolen
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3390,7 +3424,7 @@ mod public_signers {
         .unwrap();
         let co_asked = sent(
             shared
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3442,7 +3476,7 @@ mod public_signers {
         .unwrap();
         let repeat_asked = sent(
             repeating
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3495,7 +3529,7 @@ mod public_signers {
         .unwrap();
         let exit_asked = sent(
             exit_transfer
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3542,7 +3576,7 @@ mod public_signers {
             .with_anonymous_signer(&sender.signing_key)
             .with_payment(requested(data_payment(&payee)))
             .unwrap()
-            .prepare_relay(client.zolana(), quote())
+            .prepare_relay(client.spr(), quote())
             .await
             .unwrap()
             .sign()
@@ -3603,7 +3637,7 @@ mod public_signers {
             .with_anonymous_signer(&sender.signing_key)
             .with_payment(data_payment(&payee))
             .unwrap()
-            .prepare_relay(client.zolana(), quote())
+            .prepare_relay(client.spr(), quote())
             .await
             .unwrap()
             .sign()
@@ -3870,7 +3904,7 @@ mod public_signers {
             .with_payment(data_payment(&payee))
             .unwrap();
         assert!(matches!(
-            transaction.prepare_relay(client.zolana(), quote()).await,
+            transaction.prepare_relay(client.spr(), quote()).await,
             Err(RingError::TokenAccountSetup(_))
         ));
     }
@@ -3892,7 +3926,7 @@ mod public_signers {
             .unwrap();
         let asked = sent(
             transaction
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -3994,7 +4028,7 @@ mod public_signers {
     async fn a_signer_signs_only_once_every_published_output_opens() {
         let (sender, payee) = (keypair(1), keypair(2));
         let client = chain(RingMode::Anonymous, None, &[&sender, &payee]).client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let paying = transfer(&sender, vec![ring_utxo(&sender, Mint::SOL, 20, 0)])
             .with_anonymous_signer(&sender.signing_key)
             .with_payment(data_payment(&payee))
@@ -4005,7 +4039,7 @@ mod public_signers {
             .unwrap();
         let asked = sent(
             paying
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4078,7 +4112,7 @@ mod public_signers {
             &[&sender, &payee],
         )
         .client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let mut transaction = ConfidentialTransaction::new_with_ring(
             vec![ring_utxo(&sender, Mint::SOL, 10, 0)],
             FEE_PAYER,
@@ -4104,7 +4138,7 @@ mod public_signers {
         .with_in_proof_owner(&sender.signing_key);
         let asked = sent(
             attempt
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4150,10 +4184,8 @@ mod public_signers {
             &co_signer,
             MessageMismatch::ApprovalOpeningLayout,
         );
-        let zero_blinder = ApprovalOpening {
-            blinder: spr_indexer_api::Hash([0; 32]),
-            ..opening.clone()
-        };
+        let mut zero_blinder = opening.clone();
+        zero_blinder.blinder = spr_indexer_api::Hash([0; 32]);
         refused(
             &pending(zero_blinder),
             &co_signer,
@@ -4169,7 +4201,7 @@ mod public_signers {
         };
         let (sender, payee, funder) = (keypair(1), keypair(2), keypair(4));
         let client = chain(RingMode::Anonymous, None, &[&sender, &payee, &funder]).client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let mut transaction = ConfidentialTransaction::new_with_ring(
             vec![ring_utxo(&sender, Mint::SOL, 10, 0)],
             FEE_PAYER,
@@ -4193,7 +4225,7 @@ mod public_signers {
         .unwrap();
         let asked = sent(
             paying
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4358,7 +4390,7 @@ mod public_signers {
             &pipeline_rules(),
         )
         .client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
 
         let mut spl_only_tx = ConfidentialTransaction::new_with_ring(
             vec![ring_utxo(&sender, Mint::SOL, 10, 0)],
@@ -4389,7 +4421,7 @@ mod public_signers {
         .unwrap();
         let asked = sent(
             spl_transfer
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4454,7 +4486,7 @@ mod public_signers {
         .unwrap();
         let mixed_asked = sent(
             mixed_transfer
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4525,7 +4557,7 @@ mod public_signers {
             &[&sender, &payee, &thief, &funder],
         )
         .client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let funded = Funded {
             sender: &sender,
             funder: address(&funder),
@@ -4534,7 +4566,7 @@ mod public_signers {
         let asked = sent(
             funded
                 .paying(&payee)
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4544,7 +4576,7 @@ mod public_signers {
         let forged = sent(
             funded
                 .paying(&thief)
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4582,7 +4614,7 @@ mod public_signers {
             &[&sender, &payee, &funder, &drain],
         )
         .client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let asked = sent(
             Funded {
                 sender: &sender,
@@ -4590,7 +4622,7 @@ mod public_signers {
                 withdrawals: &[address(&drain)],
             }
             .paying(&payee)
-            .prepare_relay(client.zolana(), quote())
+            .prepare_relay(client.spr(), quote())
             .await
             .unwrap()
             .sign()
@@ -4635,7 +4667,7 @@ mod public_signers {
             &[&sender, &payee],
         )
         .client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let paying = transfer(&sender, vec![ring_utxo(&sender, Mint::SOL, 10, 0)])
             .with_co_signer(address(&co_signer))
             .with_anonymous_signer(&sender.signing_key)
@@ -4643,7 +4675,7 @@ mod public_signers {
             .unwrap();
         let asked = sent(
             paying
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4709,7 +4741,7 @@ mod public_signers {
             &[&sender, &payee],
         )
         .client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let build = || {
             transfer(&sender, vec![ring_utxo(&sender, Mint::SOL, 10, 0)])
                 .with_co_signer(address(&co_signer))
@@ -4720,7 +4752,7 @@ mod public_signers {
         let exact = build().with_exact_approval();
         let disclosed = sent(
             exact
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4733,7 +4765,7 @@ mod public_signers {
         let plain_transfer = build();
         let plain = sent(
             plain_transfer
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4858,7 +4890,7 @@ mod public_signers {
         .with_exact_approval();
         let through_asked = sent(
             through
-                .prepare_relay(through_client.zolana(), quote())
+                .prepare_relay(through_client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4910,7 +4942,7 @@ mod public_signers {
         .unwrap();
         let funded_asked = sent(
             funded
-                .prepare_relay(approval_client.zolana(), quote())
+                .prepare_relay(approval_client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -4929,7 +4961,7 @@ mod public_signers {
             .unwrap();
         let owning_asked = sent(
             owning
-                .prepare_relay(approval_client.zolana(), quote())
+                .prepare_relay(approval_client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -5112,7 +5144,7 @@ mod public_signers {
             &[&sender, &payee],
         )
         .client();
-        let config = ring().require_config(client.zolana()).await.unwrap();
+        let config = ring().require_config(client.spr()).await.unwrap();
         let attempt = || {
             let mut transaction = ConfidentialTransaction::new_with_ring(
                 vec![ring_utxo(&sender, Mint::SOL, 10, 0)],
@@ -5141,7 +5173,7 @@ mod public_signers {
         let first = attempt();
         let asked = sent(
             first
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -5152,7 +5184,7 @@ mod public_signers {
         let again = attempt();
         let retried = sent(
             again
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -5235,7 +5267,7 @@ mod public_signers {
         let asked = sent(
             transaction
                 .with_exact_approval()
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -5266,6 +5298,378 @@ mod public_signers {
                 .commitment(&[7; 32])
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_public_owner_and_funder_refuse_in_ring_to_exit_confusion() {
+        use spr_program::instruction::{
+            TransactInterfaceTransferAccounts, TransactSolTransferAccounts,
+        };
+
+        let (sender, co_owner, payee, funder) = (keypair(1), keypair(2), keypair(3), keypair(4));
+        let client = chain(
+            RingMode::Anonymous,
+            None,
+            &[&sender, &co_owner, &payee, &funder],
+        )
+        .client();
+        let config = ring().require_config(client.spr()).await.unwrap();
+        let co_note = ring_utxo(&co_owner, Mint::SOL, 10, 5);
+        let mut tx = ConfidentialTransaction::new_with_ring(
+            vec![ring_utxo(&sender, Mint::SOL, 10, 0), co_note.clone()],
+            FEE_PAYER,
+            ring().program_id(),
+        )
+        .unwrap();
+        tx.deposit_sol(5, address(&funder)).unwrap();
+        tx.transfer_with_ring(&co_owner.shielded_address().unwrap(), Mint::SOL, 3, None)
+            .unwrap();
+        let asked = sent(
+            CustomRingTransfer::new(CustomRingTransferInput {
+                ring: ring(),
+                sender: &sender,
+                nullifier_key: Some(&sender.nullifier_key),
+                transaction: tx,
+            })
+            .with_interface_transfer_accounts(vec![TransactInterfaceTransferAccounts::Sol(
+                TransactSolTransferAccounts {
+                    recipient: address(&funder),
+                },
+            )])
+            .with_anonymous_signer(&sender.signing_key)
+            .with_co_owner(CoOwner {
+                owner: address(&co_owner),
+                nullifier_key: &co_owner.nullifier_key,
+            })
+            .with_payment(AnonymousPayment {
+                request_tag: Some([0x77; 32]),
+                ..pay(&payee, 4)
+            })
+            .unwrap()
+            .prepare_relay(client.spr(), quote())
+            .await
+            .unwrap()
+            .sign()
+            .unwrap(),
+        )
+        .await;
+        let owner_terms = asked
+            .pending
+            .transfer_terms(address(&co_owner))
+            .unwrap()
+            .clone();
+        let funder_terms = asked
+            .pending
+            .funder_terms(address(&funder))
+            .unwrap()
+            .clone();
+        let built = frame(&client, &asked.request).await;
+        let message = relay_message(&FEE_PAYER, core::slice::from_ref(&built), UNITS).0;
+        let parsed = RingTransactData::parse(&built.data[1..], RingRail::Anonymous).unwrap();
+        let exit_slot = parsed
+            .data()
+            .outputs
+            .iter()
+            .position(|output| output.is_exit())
+            .expect("exit slot");
+        let ring_slot = parsed
+            .data()
+            .outputs
+            .iter()
+            .position(|output| !output.is_exit())
+            .expect("ring slot");
+        assert!(owner_terms.slots[exit_slot].tag.is_none());
+        assert!(funder_terms.slots[exit_slot].tag.is_none());
+        assert!(owner_terms.slots[ring_slot].tag.is_some());
+        assert!(funder_terms.slots[ring_slot].tag.is_some());
+
+        let owner_pending = |terms: RelayTransferTerms| {
+            OwnerApproval {
+                relay_id: asked.relay_id.clone(),
+                message: message.clone(),
+                terms,
+                config: &config,
+                known_notes: std::slice::from_ref(&co_note),
+            }
+            .pending()
+        };
+        let funder_pending = |terms: RelayFunderTerms| {
+            FunderApproval {
+                relay_id: asked.relay_id.clone(),
+                message: message.clone(),
+                terms,
+                config: &config,
+            }
+            .pending()
+        };
+
+        signs(&owner_pending(owner_terms.clone()), &co_owner).await;
+        signs(&funder_pending(funder_terms.clone()), &funder).await;
+
+        let fake_tag = spr_indexer_api::Hash(custom_ring_interface::stream::slot_tag([0x5a; 32]));
+        let owner_tag = spr_indexer_api::Hash(address(&co_owner).to_bytes());
+        for spoofed_tag in [fake_tag, owner_tag] {
+            let mut tagged_owner = owner_terms.clone();
+            tagged_owner.slots[exit_slot].tag = Some(spoofed_tag.clone());
+            refused(
+                &owner_pending(tagged_owner),
+                &co_owner,
+                MessageMismatch::Recipients,
+            );
+            let mut tagged_funder = funder_terms.clone();
+            tagged_funder.slots[exit_slot].tag = Some(spoofed_tag);
+            refused(
+                &funder_pending(tagged_funder),
+                &funder,
+                MessageMismatch::Recipients,
+            );
+        }
+
+        let mut untagged_owner = owner_terms;
+        untagged_owner.slots[ring_slot].tag = None;
+        refused(
+            &owner_pending(untagged_owner),
+            &co_owner,
+            MessageMismatch::Recipients,
+        );
+        let mut untagged_funder = funder_terms;
+        untagged_funder.slots[ring_slot].tag = None;
+        refused(
+            &funder_pending(untagged_funder),
+            &funder,
+            MessageMismatch::Recipients,
+        );
+    }
+
+    #[tokio::test]
+    async fn decrypt_audit_stream_and_recipient_keys_reject_clamped_twin_scalar() {
+        use custom_ring_interface::AuditorMessage;
+        use num_bigint::BigUint;
+        use spr_event::MessageData;
+        use spr_keypair::ViewingKey;
+        use spr_transaction::ShieldedTransaction;
+        use zolana_ring_keys::AuditEvidence;
+
+        let mut expected_bytes = [0u8; 32];
+        expected_bytes[0] = 0x08;
+        expected_bytes[31] = 0x40;
+        let l = (BigUint::from(1u8) << 252usize)
+            + BigUint::parse_bytes(b"27742317777372353535851937790883648493", 10).unwrap();
+        let s = BigUint::from_bytes_le(&expected_bytes);
+        let twin = BigUint::from(8u8) * l - s;
+        let twin_le = twin.to_bytes_le();
+        let mut twin_bytes = [0u8; 32];
+        twin_bytes[..twin_le.len()].copy_from_slice(&twin_le);
+
+        let expected_key = ViewingKey::from_canonical_bytes(&expected_bytes).unwrap();
+        let twin_key = ViewingKey::from_canonical_bytes(&twin_bytes).unwrap();
+        assert_ne!(expected_bytes, twin_bytes);
+        assert_eq!(expected_key.pubkey().u(), twin_key.pubkey().u());
+        let auditor_pk = crate::tests::support::auditor().pubkey();
+        assert_eq!(
+            expected_key.ecdh(&auditor_pk).unwrap(),
+            twin_key.ecdh(&auditor_pk).unwrap()
+        );
+
+        let (sender, payee) = (keypair(1), keypair(2));
+        let client = chain(RingMode::Anonymous, None, &[&sender, &payee]).client();
+        let asked = sent(
+            transfer(&sender, vec![ring_utxo(&sender, Mint::SOL, 10, 0)])
+                .with_anonymous_signer(&sender.signing_key)
+                .with_payment(pay(&payee, 4))
+                .unwrap()
+                .prepare_relay(client.spr(), quote())
+                .await
+                .unwrap()
+                .sign()
+                .unwrap(),
+        )
+        .await;
+        let built = frame(&client, &asked.request).await;
+        let parsed = RingTransactData::parse(&built.data[1..], RingRail::Anonymous).unwrap();
+        let layout = parsed.audit_stream();
+        let salt = *parsed.data().salt;
+        let sealed = crate::AuditStreamEncryptor {
+            layout,
+            tx_viewing_key: &twin_key,
+            salt: &salt,
+            real_inputs: 1,
+            evidence: AuditEvidence::None,
+            recipient_keys: vec![payee.viewing_pubkey().u(); layout.outputs],
+            voucher: None,
+        }
+        .encrypt(&auditor_pk)
+        .unwrap();
+
+        let tx_u = expected_key.pubkey().u();
+        let mut data = parsed.into_data();
+        data.tx_viewing_u = &tx_u;
+        data.envelope = &sealed.envelope;
+        data.recipient_keys = &sealed.keys;
+        let encoded = data.encode().unwrap();
+        let forged = RingTransactData::parse(&encoded, RingRail::Anonymous).unwrap();
+
+        let expected_secret = crate::rpc::TxViewingSecret::from(&expected_key);
+        assert_eq!(
+            crate::relay_message::decrypt_audit_stream(&forged, &expected_secret, &auditor_pk)
+                .err(),
+            Some(MessageMismatch::TransactionKey)
+        );
+
+        let auditor_msg = AuditorMessage::data(
+            &sealed.eph_u,
+            [&sealed.envelope[..], &sealed.keys[..]].into_iter(),
+        );
+        let slot = spr_transaction::OutputSlot {
+            output_context: spr_transaction::OutputContext {
+                leaf_index: 0,
+                tree_id: crate::tests::support::TREE_ID,
+                hash: [1; 32],
+            },
+            view_tag: [0; 32],
+            payload: zolana_ring_keys::encode_ring_body_output(&[0; 105], &[]).unwrap(),
+        };
+        let tx = ShieldedTransaction {
+            tx_signature: Default::default(),
+            slot: 1,
+            event_index: Some(0),
+            tx_viewing_pk: Some(expected_key.pubkey()),
+            salt: Some(salt),
+            ring_program_id: Some(ring().program_id()),
+            nullifiers: vec![[9; 32]; layout.inputs],
+            output_slots: vec![slot; layout.outputs],
+            messages: vec![MessageData {
+                view_tag: crate::auditor_view_tag(&auditor_pk),
+                data: auditor_msg,
+            }],
+            proofless: false,
+            ring_config: None,
+        };
+        assert!(matches!(
+            crate::decrypt::EncryptedRecipientKeys {
+                transaction: &tx,
+                layout,
+                auditor_pk: &auditor_pk,
+            }
+            .decrypt(&expected_key),
+            Err(crate::AuditError::TxViewingKeyMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_relayed_funder_verifies_withdrawal_token_account_setup_without_public_owners() {
+        use spr_interface::pda;
+        use spr_program::instruction::{
+            CreateAssociatedTokenAccount, TransactInterfaceTransferAccounts,
+            TransactSolTransferAccounts, TransactSplWithdrawalAccounts,
+        };
+
+        let (sender, payee, funder, token_owner) = (keypair(1), keypair(2), keypair(4), keypair(5));
+        let spl = Mint::new(Address::new_from_array([0x33; 32]), 2);
+        let token_program = pda::spl_token_program_id();
+        let ata = pda::associated_token_address_with_program(
+            &address(&token_owner),
+            &spl.asset,
+            &token_program,
+        );
+        let mint_account = solana_account::Account {
+            lamports: 1,
+            owner: token_program,
+            ..Default::default()
+        };
+        let client = chain(
+            RingMode::Anonymous,
+            None,
+            &[&sender, &payee, &funder, &token_owner],
+        )
+        .with(spl.asset, mint_account)
+        .client();
+        let config = ring().require_config(client.spr()).await.unwrap();
+
+        let build = |setup: Vec<TokenAccountSetup>| {
+            let mut tx = ConfidentialTransaction::new_with_ring(
+                vec![ring_utxo(&sender, spl, 10, 0)],
+                FEE_PAYER,
+                ring().program_id(),
+            )
+            .unwrap();
+            tx.deposit_sol(5, address(&funder)).unwrap();
+            tx.withdraw(spl.asset, 4, ata).unwrap();
+            CustomRingTransfer::new(CustomRingTransferInput {
+                ring: ring(),
+                sender: &sender,
+                nullifier_key: Some(&sender.nullifier_key),
+                transaction: tx,
+            })
+            .with_interface_transfer_accounts(vec![
+                TransactInterfaceTransferAccounts::Sol(TransactSolTransferAccounts {
+                    recipient: address(&funder),
+                }),
+                TransactInterfaceTransferAccounts::SplWithdrawal(TransactSplWithdrawalAccounts {
+                    mint: spl.asset,
+                    spl_interface: pda::spl_interface(&spl.asset),
+                    user_token_account: ata,
+                    token_program,
+                }),
+            ])
+            .with_token_account_setup(setup)
+            .with_anonymous_signer(&sender.signing_key)
+            .with_exit_token_owner(address(&token_owner))
+            .with_payment(AnonymousPayment {
+                request_tag: Some([0x77; 32]),
+                ..pay(&payee, 5)
+            })
+            .unwrap()
+        };
+
+        let bad_setup = vec![TokenAccountSetup {
+            owner: SerializablePubkey(Address::new_from_array([0x99; 32])),
+            mint: SerializablePubkey(spl.asset),
+        }];
+        assert!(matches!(
+            build(bad_setup).prepare_relay(client.spr(), quote()).await,
+            Err(RingError::TokenAccountSetup(_))
+        ));
+
+        let setup = vec![TokenAccountSetup {
+            owner: SerializablePubkey(address(&token_owner)),
+            mint: SerializablePubkey(spl.asset),
+        }];
+        let asked = sent(
+            build(setup)
+                .prepare_relay(client.spr(), quote())
+                .await
+                .unwrap()
+                .sign()
+                .unwrap(),
+        )
+        .await;
+        let funder_terms = asked
+            .pending
+            .funder_terms(address(&funder))
+            .unwrap()
+            .clone();
+        assert_eq!(funder_terms.setup.len(), 1);
+        assert_eq!(funder_terms.setup[0].owner.0, address(&token_owner));
+        assert_eq!(funder_terms.setup[0].mint.0, spl.asset);
+
+        let create = CreateAssociatedTokenAccount {
+            payer: FEE_PAYER,
+            owner: address(&token_owner),
+            mint: spl.asset,
+            token_program,
+        }
+        .instruction();
+        let built = frame(&client, &asked.request).await;
+        let message = relay_message(&FEE_PAYER, &[create, built], UNITS).0;
+        let pending = FunderApproval {
+            relay_id: asked.relay_id,
+            message,
+            terms: funder_terms,
+            config: &config,
+        }
+        .pending();
+        signs(&pending, &funder).await;
     }
 }
 
@@ -5328,7 +5732,7 @@ mod request_fixtures {
         let relay = build();
         let asked = sent(
             relay
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -5397,7 +5801,7 @@ mod request_fixtures {
         let relay = build();
         let asked = sent(
             relay
-                .prepare_relay(client.zolana(), quote())
+                .prepare_relay(client.spr(), quote())
                 .await
                 .unwrap()
                 .sign()
@@ -5407,5 +5811,99 @@ mod request_fixtures {
         let relayed = assembled(&client, &asked.request).await;
         let (_, circuit) = pinned("relayed-anonymous-entry", &relayed);
         check(&relayed, circuit);
+    }
+
+    #[tokio::test]
+    async fn relayed_delegate_refuses_delivery_plan_mismatching_ring_mode() {
+        use crate::rpc::RelayRail;
+
+        let (source, payee) = (keypair(1), keypair(2));
+        let delegate = Address::new_from_array([0x5a; 32]);
+        let fee_payer = Address::new_from_array([0x44; 32]);
+        let note = ring_utxo(&source, Mint::SOL, 10, 0);
+        let assets = spr_transaction::AssetRegistry::default();
+        let make_inputs = |mode: RingMode| {
+            let client = Chain::ring(RingSettings {
+                delegate: Some(delegate),
+                ..RingSettings::new(mode)
+            })
+            .with_records(Registry::new(&[(&source, 0), (&payee, 0)]))
+            .client();
+            let (source, payee) = (&source, &payee);
+            let note = note.clone();
+            let assets = assets.clone();
+            async move {
+                let transfer = crate::DelegateTransfer::new(crate::DelegateTransferInput {
+                    ring: ring(),
+                    delegate,
+                    payer: fee_payer,
+                    source: source.shielded_address().unwrap(),
+                    source_nullifier_key: &source.nullifier_key,
+                    inputs: vec![note],
+                    outputs: vec![crate::DelegateOutput {
+                        recipient: payee.shielded_address().unwrap(),
+                        asset: Mint::SOL.asset,
+                        amount: 4,
+                        tag: None,
+                    }],
+                })
+                .with_assets(&assets)
+                .with_shape(spr_interface::shape::Shape::new(2, 2))
+                .unwrap();
+                let inputs = transfer.relay_proof_inputs(client.spr()).await.unwrap();
+                (client, inputs)
+            }
+        };
+
+        let (confidential_client, mut confidential_inputs) =
+            make_inputs(RingMode::Confidential).await;
+        let (anonymous_client, mut anonymous_inputs) = make_inputs(RingMode::Anonymous).await;
+
+        assert!(RingTransfer::relayed(RelayedTransferInput {
+            ring: ring(),
+            proof_inputs: &confidential_inputs,
+            fee_payer,
+        })
+        .assemble(&confidential_client)
+        .await
+        .is_ok());
+        assert!(RingTransfer::relayed(RelayedTransferInput {
+            ring: ring(),
+            proof_inputs: &anonymous_inputs,
+            fee_payer,
+        })
+        .assemble(&anonymous_client)
+        .await
+        .is_ok());
+
+        confidential_inputs.rail = RelayRail::Delegate {
+            delegate,
+            plan: Some(Box::default()),
+        };
+        assert!(matches!(
+            RingTransfer::relayed(RelayedTransferInput {
+                ring: ring(),
+                proof_inputs: &confidential_inputs,
+                fee_payer,
+            })
+            .assemble(&confidential_client)
+            .await,
+            Err(RingError::NotAnonymousRing)
+        ));
+
+        anonymous_inputs.rail = RelayRail::Delegate {
+            delegate,
+            plan: None,
+        };
+        assert!(matches!(
+            RingTransfer::relayed(RelayedTransferInput {
+                ring: ring(),
+                proof_inputs: &anonymous_inputs,
+                fee_payer,
+            })
+            .assemble(&anonymous_client)
+            .await,
+            Err(RingError::AnonymousDelegateUntagged)
+        ));
     }
 }

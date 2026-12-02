@@ -33,7 +33,8 @@ def main():
             binary = temp/(name+'.vkbin')
             module = verifier_module(name)+'.rs'
             subprocess.run([str(ROOT/'target/prover-server'),'export-vk','--keys-file',str(path),'--output',str(binary)],check=True,stdout=subprocess.DEVNULL)
-            subprocess.run([str(ROOT/'zolana/target/debug/xtask'),'bsb22-vk',str(binary),str(path),str(temp),module],check=True,stdout=subprocess.DEVNULL)
+            vk_cmd = [str(ROOT/'zolana/target/debug/xtask'),'bsb22-vk',str(binary),str(path),str(temp),module,'--insecure-test-setup']
+            subprocess.run(vk_cmd,check=True,stdout=subprocess.DEVNULL)
             subprocess.run(['rustfmt','--config-path',str(ROOT/'rustfmt.toml'),str(temp/module)],check=True)
             return module
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

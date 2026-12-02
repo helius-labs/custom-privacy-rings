@@ -57,6 +57,7 @@ instruction_tags! {
     UpdatePolicy = UPDATE_POLICY: 54,
     /// Signed by the enrollment writer, one storage CPI checks every owner signature and proof.
     EnrollBatch = ENROLL_BATCH: 66,
+    RevokeDelegate = REVOKE_DELEGATE: 67,
 }
 
 /// Fixed for the ring's life.
@@ -174,9 +175,6 @@ pub enum UpdatePolicyIxData {
     /// One trailing records registry under any authority.
     #[wincode(tag = 2)]
     Records,
-    /// `list_tag` of the ring salt, zero commits none.
-    #[wincode(tag = 3)]
-    RingListTag([u8; 32]),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -214,24 +212,9 @@ pub struct ApplyRecordsIxData {
     pub restrictive: u8,
 }
 
-macro_rules! fixed_ix_data {
-    ($($ty:ident),*) => {$(
-        impl $ty {
-            pub const SIZE: usize = core::mem::size_of::<Self>();
-
-            /// The data of exactly one instance.
-            pub fn parse(data: &[u8]) -> Result<&Self, CustomRingError> {
-                bytemuck::try_from_bytes(data).map_err(|_| CustomRingError::InvalidInstructionData)
-            }
-        }
-
-        const _: () = assert!(core::mem::align_of::<$ty>() == 1);
-    )*};
-}
-
-fixed_ix_data!(WriteRecordsIxData, ApplyRecordsIxData);
-
 impl WriteRecordsIxData {
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
+
     pub const fn mask(&self) -> u64 {
         u64::from_le_bytes(self.mask)
     }
@@ -266,7 +249,7 @@ impl RecordWriteData {
     pub const SIZE: usize = core::mem::size_of::<Self>();
 }
 
-pub type MintPolicyWrite = [u8; 1 + MintPolicy::LEN];
+type MintPolicyWrite = [u8; 1 + MintPolicy::LEN];
 
 /// `1 || MintPolicy::bytes` replaces the settings, all zero keeps them.
 pub fn mint_policy_write(policy: Option<MintPolicy>) -> MintPolicyWrite {
@@ -308,6 +291,13 @@ pub fn list_and_mint_entry(
 }
 
 impl ApplyRecordsIxData {
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
+
+    /// The data of exactly one instance.
+    pub(crate) fn parse(data: &[u8]) -> Result<&Self, CustomRingError> {
+        bytemuck::try_from_bytes(data).map_err(|_| CustomRingError::InvalidInstructionData)
+    }
+
     pub const fn new_next_index(&self) -> u64 {
         u64::from_le_bytes(self.new_next_index)
     }
@@ -327,9 +317,11 @@ pub(crate) fn write_count(count: usize) -> Result<u8, CustomRingError> {
     }
 }
 
+const _: () = assert!(core::mem::align_of::<WriteRecordsIxData>() == 1);
 const _: () = assert!(WriteRecordsIxData::SIZE == 16);
 const _: () = assert!(core::mem::align_of::<RecordWriteData>() == 1);
 const _: () = assert!(RecordWriteData::SIZE == 145);
+const _: () = assert!(core::mem::align_of::<ApplyRecordsIxData>() == 1);
 const _: () = assert!(ApplyRecordsIxData::SIZE == 233);
 const _: () = assert!(APPLY_BATCH <= u8::MAX as usize);
 

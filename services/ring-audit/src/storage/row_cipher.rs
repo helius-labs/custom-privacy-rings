@@ -13,20 +13,21 @@ impl RowCipher {
         Self(Aes256Gcm::new(key.into()))
     }
 
-    pub(crate) fn seal(&self, aad: &[u8], body: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let sealed = self.0.encrypt(&nonce, Payload { msg: body, aad })?;
-        Ok([nonce.as_slice(), &sealed].concat())
-    }
-
-    pub(crate) fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
-        let (nonce, ciphertext) = sealed.split_at_checked(NONCE_LEN).ok_or(Error)?;
-        self.0.decrypt(
-            Nonce::from_slice(nonce),
+        let ciphertext = self.0.encrypt(
+            &nonce,
             Payload {
-                msg: ciphertext,
+                msg: plaintext,
                 aad,
             },
-        )
+        )?;
+        Ok([nonce.as_slice(), &ciphertext].concat())
+    }
+
+    pub(crate) fn decrypt(&self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
+        let (nonce, body) = ciphertext.split_at_checked(NONCE_LEN).ok_or(Error)?;
+        self.0
+            .decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad })
     }
 }

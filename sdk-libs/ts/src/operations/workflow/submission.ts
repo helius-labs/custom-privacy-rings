@@ -39,7 +39,7 @@ import type {
 import { fetchRingPolicy, fetchStorageRegistry } from "../../protocol/membership/config.js";
 import { RingError, RingProgramError } from "../../protocol/error.js";
 import { signsLast } from "../../rpc/ring-rpc-co-signer.js";
-import { fetchTrackingRegistry } from "../../rpc/tracking-resolver.js";
+import { readTrackingRegistry } from "../../rpc/tracking-resolver.js";
 import { ringComputeUnitLimit } from "../management/admin.js";
 import type { OwnerDebit } from "../../protocol/membership/owner-debits.js";
 import { checkSpendCoverage } from "./selection.js";
@@ -54,8 +54,9 @@ import {
   type RingTransactionFrame,
 } from "./pipeline.js";
 import { defined } from "../../protocol/defined.js";
+import { randomBytes } from "../../crypto/random.js";
 
-/** Keeps the signed intent and validity bounds of one transaction attempt. */
+/** @internal Keeps the signed intent and validity bounds of one transaction attempt. */
 export interface RingSubmissionAttempt extends RingBoundState {
   readonly transaction: Transaction;
   readonly lastValidBlockHeight: bigint;
@@ -89,12 +90,13 @@ export interface RingSubmissionBuildState {
   intent?: Bytes32;
 }
 
-/** Keeps selected notes unavailable until submission resolves. */
+/** @internal Keeps selected notes unavailable until submission resolves. */
 export interface ReservationHold {
   release(): void;
   extend(): void;
 }
 
+/** @internal */
 export type RingSubmissionBuild = (context?: RequestContext) => Promise<RingSubmissionAttempt>;
 
 const MAX_ATTEMPTS = 3;
@@ -108,11 +110,12 @@ export const REPROOF: ReadonlyMap<number, "fixes" | "ifMoved"> = new Map([
 ]);
 const NO_RESERVATION: ReservationHold = Object.freeze({ release() {}, extend() {} });
 
+/** @internal */
 export function provenComputeUnitLimit(proven: ProvenRingTransfer): number {
   return ringComputeUnitLimit(transactTag(proven.data.rail));
 }
 
-/** One proven transfer as an attempt, the fit refuses it over the complete transaction, setup included. */
+/** @internal One proven transfer as an attempt, the fit refuses it over the complete transaction, setup included. */
 export async function provenRingAttempt(
   input: Readonly<{
     proven: ProvenRingTransfer;
@@ -149,9 +152,34 @@ export async function provenRingAttempt(
   });
 }
 
-interface HeldTransaction extends RingSubmissionPending {
+interface PendingRecord extends RingSubmissionPending {
+  /** Cleared ahead of broadcast to avoid duplicate sends. */
   unsent: Transaction | undefined;
+  saved: boolean;
+  /** Cleared by `reconcileRingSubmissions` outside the submission. */
+  held: boolean;
 }
+
+type SubmissionState =
+  | Readonly<{ kind: "unreviewed"; attempt: RingSubmissionAttempt }>
+  | Readonly<{ kind: "ready"; attempt: RingSubmissionAttempt }>
+  | Readonly<{ kind: "pending"; attempt: RingSubmissionAttempt; pending: PendingRecord }>
+  | Readonly<{ kind: "sending"; attempt: RingSubmissionAttempt; pending?: PendingRecord }>
+  | Readonly<{ kind: "terminal"; attempt: RingSubmissionAttempt }>;
+
+/** @internal */
+export interface RingSubmissionParams {
+  readonly first: RingSubmissionAttempt;
+  readonly build: RingSubmissionBuild;
+  readonly reservation?: ReservationHold;
+  readonly registry?: Pick<ChainReader, "getAccount">;
+  readonly wallet?: Wallet;
+  readonly reservationId?: string;
+  readonly utxoHashes?: readonly Bytes32[];
+}
+
+const RING_TRANSACTION_SUBMISSION_TOKEN = Symbol("RingTransactionSubmission");
+let buildRingTransactionSubmission!: (input: RingSubmissionParams) => RingTransactionSubmission;
 
 /** Resolves each broadcast before retrying an unchanged payment intent. */
 export class RingTransactionSubmission {
@@ -163,82 +191,25 @@ export class RingTransactionSubmission {
   readonly #id: string;
   readonly #utxoHashes: readonly Bytes32[];
   #persistence: WalletPersistence | undefined;
-  #attempt: RingSubmissionAttempt;
-  /** `undefined` until the attempt signs and its record saves. */
-  #signed: HeldTransaction | undefined;
-  #record: (RingSubmissionPending & { saved: boolean }) | undefined;
-  /** A record the wallet held and no longer lists was settled by `reconcileRingSubmissions`. */
-  #held = false;
+  #state: SubmissionState;
   #attempts = 0;
-  #proved = false;
-  #terminal = false;
-  #busy = false;
 
-  constructor(
-    input: Readonly<{
-      first: RingSubmissionAttempt;
-      build: RingSubmissionBuild;
-      reservation?: ReservationHold;
-      /** Reads the bound registries when a proof fails. */
-      registry?: Pick<ChainReader, "getAccount">;
-      wallet?: Wallet;
-      reservationId?: string;
-      utxoHashes?: readonly Bytes32[];
-    }>,
-  ) {
-    this.#attempt = input.first;
+  private constructor(token: symbol, input: RingSubmissionParams) {
+    if (token !== RING_TRANSACTION_SUBMISSION_TOKEN)
+      throw new TypeError("RingTransactionSubmission constructor is internal");
+    this.#state = { kind: "unreviewed", attempt: input.first };
     this.#intent = new Uint8Array(input.first.intentHash) as Bytes32;
     this.#build = input.build;
     this.#reservation = input.reservation ?? NO_RESERVATION;
     this.#registry = input.registry;
     this.#wallet = input.wallet;
-    this.#id = input.reservationId ?? bytesKey(crypto.getRandomValues(new Uint8Array(16)));
+    this.#id = input.reservationId ?? bytesKey(randomBytes(16));
     this.#utxoHashes = (input.utxoHashes ?? []).map((hash) => new Uint8Array(hash) as Bytes32);
   }
 
-  /** @internal The reservation `build` records outlives every attempt. */
-  static async fromBuilder(
-    input: Readonly<{
-      wallet: Wallet;
-      build: (
-        retry: RingSubmissionBuildState,
-        context?: RequestContext,
-      ) => Promise<RingSubmissionAttempt>;
-      registry?: Pick<ChainReader, "getAccount">;
-    }>,
-    context?: RequestContext,
-  ): Promise<RingTransactionSubmission> {
-    const retry: RingSubmissionBuildState = { lifetime: "submission" };
-    const build: RingSubmissionBuild = (context) => input.build(retry, context);
-    let first: RingSubmissionAttempt;
-    try {
-      first = await build(context);
-    } catch (cause) {
-      if (retry.reservation !== undefined) input.wallet._releaseReservation(retry.reservation.id);
-      throw cause;
-    }
-    return new RingTransactionSubmission({
-      first,
-      build,
-      wallet: input.wallet,
-      ...defined({ registry: input.registry }),
-      ...(retry.reservation === undefined
-        ? {}
-        : {
-            reservationId: retry.reservation.id,
-            utxoHashes: retry.reservation.utxoHashes,
-          }),
-      reservation: {
-        release: () => {
-          if (retry.reservation !== undefined) {
-            input.wallet._releaseReservation(retry.reservation.id);
-          }
-        },
-        extend: () => {
-          if (retry.entries !== undefined) checkRetainedEntries(input.wallet, retry.entries);
-        },
-      },
-    });
+  static {
+    buildRingTransactionSubmission = (input) =>
+      new RingTransactionSubmission(RING_TRANSACTION_SUBMISSION_TOKEN, input);
   }
 
   async sendPersisted(
@@ -246,7 +217,7 @@ export class RingTransactionSubmission {
     context?: RequestContext,
   ): Promise<RingSubmissionResult> {
     if (
-      this.#busy ||
+      this.#state.kind === "sending" ||
       (this.#wallet !== undefined && this.#wallet !== input.wallet) ||
       (this.#persistence !== undefined &&
         (this.#persistence.wallet !== input.wallet ||
@@ -258,15 +229,22 @@ export class RingTransactionSubmission {
     return this.send(input.transport, context);
   }
 
+  chargedOutflows(): readonly OwnerDebit[] {
+    if (this.#state.kind === "unreviewed") {
+      this.#state = { kind: "ready", attempt: this.#state.attempt };
+    }
+    return this.#state.attempt.chargedOutflows ?? [];
+  }
+
   /** Rust `RingSubmission::prove`, `send` signs only after the charges were read here. */
   prove(): readonly OwnerDebit[] {
-    this.#proved = true;
-    return this.#attempt.chargedOutflows ?? [];
+    return this.chargedOutflows();
   }
 
   cancel(): void {
-    if (this.#busy || this.#signed !== undefined) throw new RingError("RING_SUBMISSION_PENDING");
-    this.#terminal = true;
+    if (this.#state.kind === "sending" || this.#state.kind === "pending")
+      throw new RingError("RING_SUBMISSION_PENDING");
+    this.#state = { kind: "terminal", attempt: this.#state.attempt };
     this.#reservation.release();
   }
 
@@ -275,89 +253,94 @@ export class RingTransactionSubmission {
     transport: RingSubmissionTransport,
     context?: RequestContext,
   ): Promise<RingSubmissionResult> {
-    if (this.#busy || this.#terminal) throw new RingError("RING_SUBMISSION_PENDING");
+    if (this.#state.kind === "sending" || this.#state.kind === "terminal")
+      throw new RingError("RING_SUBMISSION_PENDING");
     // A reproof keeps the operation's amounts, so its charges are the ones `prove` showed.
-    if (!this.#proved) throw new RingError("RING_SUBMISSION_UNPROVED");
-    this.#busy = true;
+    if (this.#state.kind === "unreviewed") throw new RingError("RING_SUBMISSION_UNPROVED");
+    let attempt = this.#state.attempt;
+    let pending: PendingRecord | undefined =
+      this.#state.kind === "pending" ? this.#state.pending : undefined;
+    this.#state = { kind: "sending", attempt, ...defined({ pending }) };
     try {
-      await this.#save();
+      if (pending !== undefined) await this.#savePending(pending, attempt);
       for (;;) {
         // 1. The transaction signs and its record saves ahead of the broadcast. The record holds the notes until the
         // signature resolves.
-        const signed = this.#signed ?? (await this.#sign(transport, context));
+        if (pending === undefined) {
+          pending = await this.#signAndSave(attempt, transport, context);
+          this.#state = { kind: "sending", attempt, pending };
+        }
         // 2. One broadcast per signature, a later call only reads its status.
-        const { signature } = signed;
-        const status: RingSubmissionStatus = this.#withheld(signed)
+        const { signature } = pending;
+        const status: RingSubmissionStatus = this.#withheld(pending)
           ? { kind: "expired" }
-          : await land(signed, transport, context);
-        if (status.kind === "unknown") return this.#unknown(signature);
+          : await land(pending, transport, context);
+        if (status.kind === "unknown") {
+          this.#state = { kind: "pending", attempt, pending };
+          return { kind: "unknown", signature, attempts: this.#attempts };
+        }
         if (status.kind === "confirmed") {
-          this.#terminal = true;
+          this.#state = { kind: "terminal", attempt };
           return { kind: "confirmed", signature, slot: status.slot, attempts: this.#attempts };
         }
         // 3. The retry decision reads the bound registries, a failed read throws with the signature held to read again.
-        const retry = await this.#retries(status, context);
+        const retry = await this.#retries(attempt, status, context);
         // 4. The record leaves before any rebuild. A record reconcile already settled released its notes, so no
         // rebuild follows.
-        const reconciled = this.#reconciled();
-        this.#signed = undefined;
+        const reconciled = this.#reconciled(pending);
+        pending = undefined;
+        this.#state = { kind: "sending", attempt };
         await this.#dropRecord();
         if (reconciled || !retry || this.#attempts >= MAX_ATTEMPTS) {
-          this.#terminal = true;
+          this.#state = { kind: "terminal", attempt };
           this.#reservation.release();
           return failedSubmission({ signature, attempts: this.#attempts }, status);
         }
-        this.#attempt = await this.#build(context);
+        attempt = await this.#build(context);
+        this.#state = { kind: "sending", attempt };
       }
     } catch (cause) {
-      if (this.#signed === undefined) {
+      if (pending === undefined) {
         this.#holder()?._removePendingSubmission(this.#id);
-        this.#record = undefined;
-        this.#held = false;
-        this.#terminal = true;
+        this.#state = { kind: "terminal", attempt };
         this.#reservation.release();
+      } else if (this.#state.kind !== "terminal") {
+        this.#state = { kind: "pending", attempt, pending };
       }
       throw cause;
-    } finally {
-      this.#busy = false;
     }
   }
 
-  async #sign(
+  async #signAndSave(
+    attempt: RingSubmissionAttempt,
     transport: RingSubmissionTransport,
     context: RequestContext | undefined,
-  ): Promise<HeldTransaction> {
-    if (!equalBytes(this.#intent, this.#attempt.intentHash))
-      throw new RingError("RING_INTENT_MISMATCH");
+  ): Promise<PendingRecord> {
+    if (!equalBytes(this.#intent, attempt.intentHash)) throw new RingError("RING_INTENT_MISMATCH");
     this.#reservation.extend();
-    const { signed, signature } = await signUnchanged(
-      transport,
-      this.#attempt.transaction,
-      context,
-    );
+    const { signed, signature } = await signUnchanged(transport, attempt.transaction, context);
     this.#attempts += 1;
-    const { lastValidBlockHeight } = this.#attempt;
-    this.#record = { signature, lastValidBlockHeight, saved: false };
-    await this.#save();
-    this.#signed = { signature, lastValidBlockHeight, unsent: signed };
-    return this.#signed;
+    const candidate: PendingRecord = {
+      signature,
+      lastValidBlockHeight: attempt.lastValidBlockHeight,
+      unsent: signed,
+      saved: false,
+      held: false,
+    };
+    await this.#savePending(candidate, attempt);
+    return candidate;
   }
 
   async #retries(
+    attempt: RingSubmissionAttempt,
     status: Extract<RingSubmissionStatus, { kind: "failed" | "expired" }>,
     context: RequestContext | undefined,
   ): Promise<boolean> {
     if (status.kind === "expired") return true;
     const ringCode =
-      status.instructionIndex === this.#attempt.ringInstructionIndex
-        ? status.customCode
-        : undefined;
+      status.instructionIndex === attempt.ringInstructionIndex ? status.customCode : undefined;
     const reproof = ringCode === undefined ? undefined : REPROOF.get(ringCode);
-    return reproof === "fixes" || (reproof === "ifMoved" && (await this.#moved(context)));
-  }
-
-  #unknown(signature: Signature): RingSubmissionResult {
-    return { kind: "unknown", signature, attempts: this.#attempts };
+    return reproof === "fixes" || (reproof === "ifMoved" && (await this.#moved(attempt, context)));
   }
 
   #holder(): Wallet | undefined {
@@ -365,27 +348,26 @@ export class RingTransactionSubmission {
   }
 
   /** A transaction never sent stays unsent once reconcile freed its notes. */
-  #withheld(signed: HeldTransaction): boolean {
-    if (signed.unsent === undefined || !this.#reconciled()) return false;
-    signed.unsent = undefined;
+  #withheld(pending: PendingRecord): boolean {
+    if (pending.unsent === undefined || !this.#reconciled(pending)) return false;
+    pending.unsent = undefined;
     return true;
   }
 
-  #reconciled(): boolean {
+  #reconciled(pending: PendingRecord): boolean {
     const holder = this.#holder();
     return (
-      this.#held &&
+      pending.held &&
       holder !== undefined &&
-      !holder.pendingSubmissions().some((pending) => pending.id === this.#id)
+      !holder.pendingSubmissions().some((entry) => entry.id === this.#id)
     );
   }
 
-  async #save(): Promise<void> {
-    const record = this.#record;
-    if (record === undefined || record.saved) return;
+  async #savePending(pending: PendingRecord, attempt: RingSubmissionAttempt): Promise<void> {
+    if (pending.saved) return;
     // A record written back after its reservation was released leaves a snapshot that no longer loads.
-    if (this.#reconciled()) {
-      this.#terminal = true;
+    if (this.#reconciled(pending)) {
+      this.#state = { kind: "terminal", attempt };
       throw new RingError("RING_SUBMISSION_PENDING", { details: { reason: "reconciled" } });
     }
     const holder = this.#holder();
@@ -395,30 +377,28 @@ export class RingTransactionSubmission {
         intentHash: this.#intent,
         utxoHashes: this.#utxoHashes,
         attempts: this.#attempts,
-        signature: record.signature,
-        lastValidBlockHeight: record.lastValidBlockHeight,
+        signature: pending.signature,
+        lastValidBlockHeight: pending.lastValidBlockHeight,
       });
-      this.#held = true;
+      pending.held = true;
     }
     if (this.#persistence === undefined) return;
     await savePersistedWallet(this.#persistence);
-    record.saved = true;
+    pending.saved = true;
   }
 
   async #dropRecord(): Promise<void> {
-    this.#record = undefined;
-    this.#held = false;
     this.#holder()?._removePendingSubmission(this.#id);
     if (this.#persistence !== undefined) await savePersistedWallet(this.#persistence);
   }
 
   /** Rust `BoundState::moved`. */
-  async #moved(context?: RequestContext): Promise<boolean> {
-    const { roots = [], trackingRoot, policy } = this.#attempt;
+  async #moved(attempt: RingSubmissionAttempt, context?: RequestContext): Promise<boolean> {
+    const { roots = [], trackingRoot, policy } = attempt;
     const chain = this.#registry;
     if (chain === undefined) return false;
     if (trackingRoot !== undefined) {
-      const tracking = await fetchTrackingRegistry(chain, trackingRoot.registry, context);
+      const { account: tracking } = await readTrackingRegistry(chain, trackingRoot, context);
       const held = tracking.roots.some(
         (root) =>
           root?.revision === trackingRoot.revision && equalBytes(root.hash, trackingRoot.root),
@@ -480,6 +460,58 @@ export async function reconcileRingSubmissions(
   return results;
 }
 
+/** @internal */
+export function createRingTransactionSubmission(
+  input: RingSubmissionParams,
+): RingTransactionSubmission {
+  return buildRingTransactionSubmission(input);
+}
+
+/** @internal */
+export async function createSubmissionFromBuilder(
+  input: Readonly<{
+    wallet: Wallet;
+    build: (
+      retry: RingSubmissionBuildState,
+      context?: RequestContext,
+    ) => Promise<RingSubmissionAttempt>;
+    registry?: Pick<ChainReader, "getAccount">;
+  }>,
+  context?: RequestContext,
+): Promise<RingTransactionSubmission> {
+  const retry: RingSubmissionBuildState = { lifetime: "submission" };
+  const build: RingSubmissionBuild = (context) => input.build(retry, context);
+  let first: RingSubmissionAttempt;
+  try {
+    first = await build(context);
+  } catch (cause) {
+    if (retry.reservation !== undefined) input.wallet._releaseReservation(retry.reservation.id);
+    throw cause;
+  }
+  return buildRingTransactionSubmission({
+    first,
+    build,
+    wallet: input.wallet,
+    ...defined({ registry: input.registry }),
+    ...(retry.reservation === undefined
+      ? {}
+      : {
+          reservationId: retry.reservation.id,
+          utxoHashes: retry.reservation.utxoHashes,
+        }),
+    reservation: {
+      release: () => {
+        if (retry.reservation !== undefined) {
+          input.wallet._releaseReservation(retry.reservation.id);
+        }
+      },
+      extend: () => {
+        if (retry.entries !== undefined) checkRetainedEntries(input.wallet, retry.entries);
+      },
+    },
+  });
+}
+
 /** A signer that changes the message would sign a transaction the wallet never approved. */
 async function signUnchanged(
   transport: RingSubmissionTransport,
@@ -509,7 +541,7 @@ async function broadcast(
 }
 
 async function land(
-  held: HeldTransaction,
+  held: PendingRecord,
   transport: RingSubmissionTransport,
   context: RequestContext | undefined,
 ): Promise<RingSubmissionStatus> {

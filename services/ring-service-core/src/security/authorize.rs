@@ -9,7 +9,7 @@ use zolana_ring_client::{
     ReaderKey,
 };
 
-use crate::{origins::Origins, replay::ReplayCheck, webauthn};
+use crate::{origins::CorsOrigins, replay::ReplayCheck, webauthn};
 
 pub const AUTH_SKEW: Duration = Duration::from_secs(60);
 
@@ -61,7 +61,7 @@ pub struct ReadCheck<'a, A> {
     pub auth: &'a ReadAuth,
     pub attestation: &'a A,
     pub now: u64,
-    pub origins: &'a Origins,
+    pub origins: &'a CorsOrigins,
 }
 
 #[must_use]
@@ -252,7 +252,7 @@ impl<'a> Proof<'a> {
         }
     }
 
-    fn verify(self, attestation: &[u8], origins: &Origins) -> Result<ReaderKey, Unauthorized> {
+    fn verify(self, attestation: &[u8], origins: &CorsOrigins) -> Result<ReaderKey, Unauthorized> {
         match self {
             Self::Ed25519 { reader, signature } => {
                 let ReaderKey::Ed25519(key) = reader else {
@@ -360,7 +360,7 @@ mod tests {
             auth,
             attestation: &attestation,
             now,
-            origins: &Origins::default(),
+            origins: &CorsOrigins::default(),
         }
         .decide()
         .map(|claim| claim.reader)

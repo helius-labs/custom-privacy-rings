@@ -17,7 +17,7 @@ import { defined } from "../../protocol/defined.js";
 
 export type RingPolicyAdminClient = BlockhashProvider & Pick<ChainReader, "getAccount">;
 
-interface RingPolicyAdminParams {
+export interface RingPolicyAdminParams {
   readonly client: RingPolicyAdminClient;
   readonly ringProgramId: Address;
   /** The policy authority, also the fee payer. */

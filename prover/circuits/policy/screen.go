@@ -59,9 +59,9 @@ func (p *Policy) screenPayments(api frontend.API, cmp comparator, g Gates, spend
 	assertRowsAscending(api, g.Rows, spend.Senders, resolved.liveSenders)
 	assertSenderRules(api, active, table, resolved)
 	// 4. Every live payment's owner and asset meet their rules within the guard totals, the only section where amounts decide a rule.
-	assertPaymentRules(api, cmp, active, table, resolved, payments, spend.Inputs)
+	assertPaymentRules(api, cmp, active, table, resolved, payments, spend.Inputs, g.DelistWithdrawalOnly)
 	// 5. Every live input's asset meets the unconditional asset rules, list bits alone decide and no amount enters a total.
-	assertInputAssetRules(api, active, table, resolved)
+	assertInputAssetRules(api, active, table, resolved, spend.Inputs, g.DelistWithdrawalOnly)
 	return resolved
 }
 

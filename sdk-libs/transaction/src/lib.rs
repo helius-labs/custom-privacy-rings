@@ -16,7 +16,6 @@ mod recipient_delivery;
 use custom_ring_interface::{
     RecordForm, RecordKind, RingOutput, SlotBody, RECIPIENT_PAYLOAD_LENGTH_LEN,
 };
-use rand::{rngs::OsRng, RngCore};
 use spr_event::MessageData;
 use spr_interface::instruction::instruction_data::transact::{OwnerTag, TransactOutput};
 use spr_keypair::{random_salt, viewing_key::Salt, ShieldedAddress, ViewingKey, X25519Pubkey};
@@ -25,7 +24,7 @@ use spr_transaction::{
         ConfidentialTransaction, ExternalData, FinalizedTransaction, Shape, SppProofInputs,
     },
     serialization::confidential::{Confidential, ConfidentialEncode, ConfidentialOutputPlaintext},
-    SppProofOutputUtxo, TransactionError, UtxoSerialization,
+    Mint, SppProofOutputUtxo, TransactionError, UtxoSerialization,
 };
 use zolana_ring_keys::bootstrap_slot_tag;
 use zolana_ring_keys::dummy_recipient_key;
@@ -34,19 +33,19 @@ use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::OutputRecord;
 use zolana_ring_keys::SlotSecret;
 
-pub use anonymous_rail::published_outputs;
-use anonymous_rail::{is_change, ordered_outputs, AnonymousSeal, SealedBody};
-pub use anonymous_rail::{AnonymousPlan, AnonymousSlot};
+use anonymous_rail::{is_change, ordered_outputs, AnonymousEncryptor, EncryptedOutput};
+pub use anonymous_rail::{published_outputs, AnonymousPlan};
 pub use assets::RingAssets;
 pub use error::RingRailError;
-pub use input_map::{address_chain, note_count, ClassifiedInput, InputClass};
+pub use input_map::{address_chain, utxo_count, ClassifiedInput};
 pub use merge_seed::MergeSeed;
 pub use published::PublishedSlot;
+use recipient_delivery::recipient_app_data;
 pub use recipient_delivery::{
-    carried_key, is_contributory, open_recipient_body, open_reply, published_nullifier_pk,
-    recipient_payload, record_key, seal_no_reply, seal_reply, AnonymousOutput, OpenedBody,
-    OpenedNote, OpenedRecipientBody, OutputBlindings, PayloadRead, RecipientBody, ReplyClaim,
-    ReplyMetadata,
+    carried_key, decrypt_recipient_output, decrypt_sender_memo, encrypt_sender_memo,
+    is_contributory, published_nullifier_pk, record_key, AnonymousOutput, AppDataRead,
+    DecryptedOutput, DecryptedRecipientOutput, DecryptedUtxo, RecipientOutput, SenderMemo,
+    SenderMemoClaim,
 };
 
 #[derive(Clone, Debug)]
@@ -55,13 +54,6 @@ pub enum RingDelivery {
     Delivered,
     /// Ring body under a view tag at each recipient output.
     Anonymous(Box<AnonymousPlan>),
-}
-
-/// 31 random bytes, below the field for every draw.
-pub fn random_field_element() -> [u8; 32] {
-    let mut element = [0; 32];
-    OsRng.fill_bytes(&mut element[1..]);
-    element
 }
 
 #[must_use]
@@ -76,13 +68,13 @@ pub struct RingOutputRail {
 
 /// The rail pads, a padded transaction no longer tells the added change from a declared output.
 #[must_use]
-pub struct ShapedSeal<'a> {
+pub struct OutputEncryptor<'a> {
     pub rail: &'a RingOutputRail,
     pub shape: Shape,
     pub sender: &'a ShieldedAddress,
 }
 
-impl ShapedSeal<'_> {
+impl OutputEncryptor<'_> {
     /// Each ciphertext binds the output position after change moves to the front.
     pub fn encrypt(
         self,
@@ -93,9 +85,9 @@ impl ShapedSeal<'_> {
             shape,
             sender,
         } = self;
-        let mut transaction = transaction.with_blinding_seed(rail.blinding_seed()?)?;
+        let mut transaction = transaction.with_blinding_seed(*rail.blinding_seed()?)?;
         let declared = transaction.outputs().to_vec();
-        if let RingDelivery::Anonymous(plan) = &rail.delivery {
+        if matches!(rail.delivery, RingDelivery::Anonymous(_)) {
             let mut padded = transaction.clone();
             padded.pad_utxos(shape, sender)?;
             // A declared dataless output to the sender is the change, a second one would add a note no program proved.
@@ -103,17 +95,22 @@ impl ShapedSeal<'_> {
                 .outputs()
                 .iter()
                 .any(|output| is_change(output, sender));
-            // The last slot is padding whenever one is spare, it names the transaction's ring.
-            let ring = padded
+            let spends_note = transaction.inputs().iter().any(ClassifiedInput::is_utxo);
+            let change_payment = padded
                 .outputs()
                 .last()
-                .filter(|_| !returns && declared.len() < shape.n_outputs())
-                .and_then(|padding| padding.ring_program_id);
-            if let Some(ring) = ring {
+                .filter(|_| !returns && spends_note && declared.len() < shape.n_outputs())
+                .and_then(|padding| padding.ring_program_id)
+                .and_then(|ring| {
+                    declared
+                        .iter()
+                        .find(|output| !output.is_dummy() && output.ring_program_id == Some(ring))
+                });
+            if let Some(payment) = change_payment {
                 transaction.add_output_utxo(SppProofOutputUtxo {
                     owner_address: Some(*sender),
-                    asset: plan.change_asset(),
-                    ring_program_id: Some(ring),
+                    asset: payment.asset,
+                    ring_program_id: payment.ring_program_id,
                     ..Default::default()
                 })?;
             }
@@ -121,8 +118,9 @@ impl ShapedSeal<'_> {
         transaction.pad_utxos(shape, sender)?;
         let finalized = transaction.finalize(sender)?;
         check_compact_suffix(finalized.output_utxos())?;
-        let output_utxos = ordered_outputs(&finalized, &declared)?;
-        let external_data = rail.seal_outputs(&finalized, &output_utxos)?;
+        let mut output_utxos = ordered_outputs(&finalized, &declared)?;
+        strip_synthesized_tag_change(&declared, &mut output_utxos, sender);
+        let external_data = rail.encrypt_outputs(&finalized, &output_utxos)?;
         Ok(SppProofInputs {
             input_utxos: finalized.input_utxos().to_vec(),
             output_utxos,
@@ -157,11 +155,10 @@ enum Slot {
 impl RingOutputRail {
     /// A fresh salt per rail, a resent attempt under the same first nullifier repeats no keystream.
     pub fn new(tx_viewing_key: ViewingKey, auditor: X25519Pubkey, delivery: RingDelivery) -> Self {
-        Self::sealed(tx_viewing_key, random_salt(), auditor, delivery)
+        Self::encrypted(tx_viewing_key, random_salt(), auditor, delivery)
     }
 
-    /// The rail a wallet sealed under `salt`, proven again away from the wallet.
-    pub fn sealed(
+    pub fn encrypted(
         tx_viewing_key: ViewingKey,
         salt: Salt,
         auditor: X25519Pubkey,
@@ -175,13 +172,13 @@ impl RingOutputRail {
         }
     }
 
-    /// Seals in SPP's own shape, [`ShapedSeal`] takes another.
+    /// Encrypts in SPP's own shape, [`OutputEncryptor`] takes another.
     pub fn encrypt(
         &self,
         transaction: ConfidentialTransaction,
         sender: &ShieldedAddress,
     ) -> Result<SppProofInputs, RingRailError> {
-        ShapedSeal {
+        OutputEncryptor {
             rail: self,
             shape: canonical_shape(&transaction, sender)?,
             sender,
@@ -189,7 +186,7 @@ impl RingOutputRail {
         .encrypt(transaction)
     }
 
-    pub fn blinding_seed(&self) -> Result<[u8; 32], RingRailError> {
+    pub fn blinding_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, RingRailError> {
         Ok(ring_blinding_seed(
             &self.tx_viewing_key.secret_bytes(),
             &self.salt,
@@ -204,15 +201,11 @@ impl RingOutputRail {
         self.salt
     }
 
-    pub fn auditor(&self) -> &X25519Pubkey {
-        &self.auditor
-    }
-
     pub fn delivery(&self) -> &RingDelivery {
         &self.delivery
     }
 
-    pub fn slot_secret(
+    pub(crate) fn slot_secret(
         &self,
         recipient: &X25519Pubkey,
         first_nullifier: &[u8; 32],
@@ -249,7 +242,7 @@ impl RingOutputRail {
     /// `V_i`, the owner's viewing key on a ring output, the auditor's on an exit, a derived key on a dummy.
     /// On an exit any contributory key serves, its owner reads SPP's body and every record reader
     /// takes `V_i` from the auditor stream.
-    pub fn recipient_key(
+    fn recipient_key(
         &self,
         output: &SppProofOutputUtxo,
         slot_index: usize,
@@ -294,16 +287,16 @@ impl RingOutputRail {
     ) -> Result<Vec<u8>, RingRailError> {
         let position = u32::try_from(slot.index).map_err(|_| TransactionError::TooManyOutputs)?;
         let secret = self.slot_secret(&self.auditor, first_nullifier, position)?;
-        RecipientBody {
+        RecipientOutput {
             record: &Self::output_record(output)?,
             form: slot.form,
             payload: None,
         }
-        .seal(&secret)
+        .encrypt(&secret)
     }
 
     /// The record then, on a data frame, the payload, sealed to the slot's recipient key.
-    pub(crate) fn seal_body(
+    pub(crate) fn encrypt_output(
         &self,
         output: &SppProofOutputUtxo,
         first_nullifier: &[u8; 32],
@@ -313,16 +306,16 @@ impl RingOutputRail {
         let position = u32::try_from(slot_index).map_err(|_| TransactionError::TooManyOutputs)?;
         let recipient = self.recipient_key(output, slot_index)?;
         let secret = self.slot_secret(&recipient, first_nullifier, position)?;
-        let payload = recipient_payload(output);
-        RecipientBody {
+        let app_data = recipient_app_data(output);
+        RecipientOutput {
             record: &Self::output_record(output)?,
             form: form.records,
-            payload: form.payload_width.map(|width| (&payload, width)),
+            payload: form.payload_width.map(|width| (&app_data, width)),
         }
-        .seal(&secret)
+        .encrypt(&secret)
     }
 
-    fn seal_outputs(
+    fn encrypt_outputs(
         &self,
         finalized: &FinalizedTransaction,
         outputs: &[SppProofOutputUtxo],
@@ -330,13 +323,13 @@ impl RingOutputRail {
         let published = published_outputs(outputs);
         check_carried(published)?;
         let first_nullifier = finalized.first_nullifier()?;
-        let form = BodyForm::of(published)?;
+        let form = BodyForm::from_outputs(published)?;
         let slots;
         let anonymous = match &self.delivery {
             RingDelivery::Delivered => None,
             RingDelivery::Anonymous(plan) => {
                 slots = plan.slots(outputs, finalized.sender())?;
-                let seal = AnonymousSeal {
+                let encryptor = AnonymousEncryptor {
                     rail: self,
                     first_nullifier,
                     outputs: published,
@@ -344,11 +337,11 @@ impl RingOutputRail {
                     plan,
                     form,
                 };
-                Some((seal, plan.tags(&slots)))
+                Some((encryptor, plan.tags(&slots)))
             }
         };
 
-        let mut sealed = Vec::with_capacity(published.len());
+        let mut encrypted = Vec::with_capacity(published.len());
         let mut resolved = Vec::with_capacity(published.len());
         for (index, output) in published.iter().enumerate() {
             let hash = output.hash(finalized.output_tree_id())?;
@@ -365,17 +358,19 @@ impl RingOutputRail {
                     (wire, message.view_tag)
                 }
                 Slot::Ring { .. } | Slot::Dummy => {
-                    let (body, tag) = match &anonymous {
-                        Some((seal, tags)) => {
+                    let (output_bytes, tag) = match &anonymous {
+                        Some((encryptor, tags)) => {
                             let tag = tags[index]
                                 .ok_or(RingRailError::RingOutputFraming { slot_index: index })?;
-                            (seal.body(index)?, tag)
+                            (encryptor.encrypt_output(index)?, tag)
                         }
                         None => {
-                            let body = self.seal_body(output, &first_nullifier, index, form)?;
+                            let body =
+                                self.encrypt_output(output, &first_nullifier, index, form)?;
+                            // Static bootstrap tags are intentional, payment requests supply a fresh tag to hide recipient discovery.
                             let tag = bootstrap_slot_tag(self.recipient_key(output, index)?.u());
                             (
-                                SealedBody {
+                                EncryptedOutput {
                                     body,
                                     reply: Vec::new(),
                                 },
@@ -386,19 +381,19 @@ impl RingOutputRail {
                     let wire = RingOutput {
                         hash: &hash,
                         owner_tag: tag,
-                        body: SlotBody::Recipient(&body.body),
-                        record: record_of(&body.body, form.records, index)?,
+                        body: SlotBody::Recipient(&output_bytes.body),
+                        record: record_prefix(&output_bytes.body, form.records, index)?,
                     };
-                    (wire.transact_output(&body.reply)?, tag)
+                    (wire.transact_output(&output_bytes.reply)?, tag)
                 }
             };
-            sealed.push(wire);
+            encrypted.push(wire);
             resolved.push(tag);
         }
         let mut external = ExternalData::new(
             *self.tx_viewing_key.pubkey().as_bytes(),
             self.salt,
-            sealed,
+            encrypted,
             resolved,
             Vec::new(),
         )
@@ -447,13 +442,45 @@ impl RingOutputRail {
 }
 
 /// A recipient body leads with its record ciphertext at the form's length.
-pub(crate) fn record_of(
+pub(crate) fn record_prefix(
     body: &[u8],
     form: RecordForm,
     slot_index: usize,
 ) -> Result<&[u8], RingRailError> {
     body.get(..form.published_len(RecordKind::Ring))
         .ok_or(RingRailError::RingOutputFraming { slot_index })
+}
+
+/// Custom ring circuits allow zero dummy tags without a synthetic change output.
+fn strip_synthesized_tag_change(
+    declared: &[SppProofOutputUtxo],
+    outputs: &mut [SppProofOutputUtxo],
+    sender: &ShieldedAddress,
+) {
+    if !declared.iter().all(SppProofOutputUtxo::is_dummy) {
+        return;
+    }
+    let mut live = outputs
+        .iter()
+        .filter(|output| !output.is_dummy())
+        .peekable();
+    if live.peek().is_none()
+        || !live.all(|output| {
+            output.amount == 0 && output.asset == Mint::SOL && is_change(output, sender)
+        })
+    {
+        return;
+    }
+    for output in outputs {
+        if !output.is_compact() {
+            *output = SppProofOutputUtxo {
+                ring_program_id: output.ring_program_id,
+                blinding: output.blinding,
+                owner_tag: Some([0; 32]),
+                ..Default::default()
+            };
+        }
+    }
 }
 
 fn check_compact_suffix(outputs: &[SppProofOutputUtxo]) -> Result<(), RingRailError> {
@@ -500,7 +527,7 @@ pub struct BodyForm {
 impl BodyForm {
     /// `data` under a nonzero `data_hash` or application data, `ring_data` under a nonzero
     /// `ring_data_hash`, an exit under a ring data hash refused.
-    pub fn of(outputs: &[SppProofOutputUtxo]) -> Result<Self, RingRailError> {
+    pub fn from_outputs(outputs: &[SppProofOutputUtxo]) -> Result<Self, RingRailError> {
         let published = published_outputs(outputs);
         let nonzero = |hash: Option<[u8; 32]>| hash.is_some_and(|hash| hash != [0; 32]);
         let exit_ring_data = published.iter().position(|output| {
@@ -519,7 +546,7 @@ impl BodyForm {
             published
                 .iter()
                 .filter(|output| output.ring_program_id.is_some() || output.is_dummy())
-                .map(|output| recipient_payload(output).encoded_len())
+                .map(|output| recipient_app_data(output).encoded_len())
                 .max()
                 .unwrap_or(RECIPIENT_PAYLOAD_LENGTH_LEN)
         });

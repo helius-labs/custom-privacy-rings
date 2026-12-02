@@ -1,20 +1,13 @@
 import type { Address } from "@solana/kit";
 
 import { initializePoseidon } from "@heliuslabs/spr";
-import type { IndexerReader } from "@heliuslabs/spr/client";
 import { PAGE_LIMIT, ZERO_NULLIFIER_PK, bytesKey, equalBytes } from "@heliuslabs/spr/internal";
 import type { Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 import { ownerHash } from "@heliuslabs/spr/keypair";
 import type { NullifierKey, ShieldedAddress, X25519Keypair } from "@heliuslabs/spr/keypair";
-import type {
-  AssetRegistry,
-  IndexedShieldedTransaction,
-  OutputContext,
-  WalletUtxo,
-} from "@heliuslabs/spr/transaction";
+import type { AssetRegistry, OutputContext, WalletUtxo } from "@heliuslabs/spr/transaction";
 import { Utxo } from "@heliuslabs/spr/transaction";
 
-import { nextHistoryToken } from "../../rpc/history.js";
 import {
   KnownUtxoIndex,
   auditConfirmedRingHistory,
@@ -25,7 +18,7 @@ import {
   type RingAuditReader,
 } from "../audit/audit.js";
 import { RingError } from "../../protocol/error.js";
-import { RingModeOrigin, RowOrigins } from "../audit/row-origins.js";
+import { EventOrigins, RingModeOrigin } from "../audit/row-origins.js";
 import { readRingPages, scanLimits } from "../../rpc/history.js";
 import type { SkippedRingTransaction } from "../../rpc/ring-rpc.js";
 import {
@@ -35,7 +28,7 @@ import {
 } from "../../protocol/transaction/origin.js";
 import { outputTreeId } from "../../protocol/membership/trees.js";
 import { ringIdField } from "../../crypto/derivation/ring-stream.js";
-import { zeroKeyNullifier } from "../../state/exposed-notes.js";
+import { resolveUtxoNullifier } from "../../state/exposed-notes.js";
 import { defined } from "../../protocol/defined.js";
 
 export type RingRecoveryClient = RingAuditReader;
@@ -64,6 +57,7 @@ export type RingRecoveryStep =
   | Readonly<{ kind: "paused"; progress: RingRecoveryProgress }>;
 
 // Set in the static block of `RingRecoveryProgress`, no other code reads its state.
+const RING_RECOVERY_PROGRESS_TOKEN = Symbol("RingRecoveryProgress");
 let pausedAt: (cursor: string, member: Bytes32, state: RecoveryState) => RingRecoveryProgress;
 let resumedState: (progress: RingRecoveryProgress, member: Bytes32) => RecoveryState;
 
@@ -74,17 +68,21 @@ export class RingRecoveryProgress {
   readonly #state: RecoveryState;
 
   private constructor(
+    token: symbol,
     readonly cursor: string,
     member: Bytes32,
     state: RecoveryState,
   ) {
+    if (token !== RING_RECOVERY_PROGRESS_TOKEN)
+      throw new TypeError("RingRecoveryProgress constructor is internal");
     this.member = Uint8Array.from(member) as Bytes32;
     this.#state = state;
     Object.freeze(this);
   }
 
   static {
-    pausedAt = (cursor, member, state) => new RingRecoveryProgress(cursor, member, state);
+    pausedAt = (cursor, member, state) =>
+      new RingRecoveryProgress(RING_RECOVERY_PROGRESS_TOKEN, cursor, member, state);
     resumedState = (progress, member) => {
       if (!equalBytes(progress.member, member))
         throw new RingError("RING_RECOVERY_PROGRESS_MISMATCH");
@@ -119,7 +117,7 @@ export async function recoverRingMemberNotes(
     input.origin ?? new RpcTransactionOrigin(input.client.solanaRpc),
     input.client,
   );
-  const rows = new RowOrigins(origin, input.ringProgramId, context);
+  const rows = new EventOrigins(origin, input.ringProgramId, context);
   // 1. One page at a time, the cursor names the last row read and the next call starts after it.
   const reach = await readRingPages(
     {
@@ -160,7 +158,7 @@ export async function recoverRingMemberNotes(
   });
 }
 
-/** Sizes a paused recovery holds, kept out of the package index. */
+/** @internal Sizes a paused recovery holds. */
 export function retainedRecovery(progress: RingRecoveryProgress) {
   const state = resumedState(progress, progress.member);
   return Object.freeze({
@@ -235,7 +233,7 @@ function applyRows(
   input: RingRecoveryParams,
   before: RecoveryState,
   batch: readonly ConfirmedRingTransaction[],
-  rows: RowOrigins,
+  rows: EventOrigins,
 ): BatchNotes {
   const found = new BatchNotes(before);
   // 1. Every row is a transfer or a merge, a deposit lands as a transfer output.
@@ -374,11 +372,17 @@ function keepSourceNote(
   if (opening === undefined) {
     found.unresolve(
       outputContext.hash,
-      sourceNullifier(input, nullifierPk, outputContext.hash, audited.blinding),
+      resolveUtxoNullifier(
+        { nullifierPk, utxoHash: outputContext.hash, blinding: audited.blinding },
+        input.nullifierKey,
+      ),
     );
     return;
   }
-  const nullifier = sourceNullifier(input, nullifierPk, outputContext.hash, opening.blinding);
+  const nullifier = resolveUtxoNullifier(
+    { nullifierPk, utxoHash: outputContext.hash, blinding: opening.blinding },
+    input.nullifierKey,
+  );
   const mint = registeredMint(input.assets, opening.mint);
   if (mint === undefined) {
     // Ownership and spentness stay known, without a registered mint the note stays unspendable.
@@ -428,18 +432,6 @@ function sourceNullifierPk(source: ShieldedAddress, owner: Bytes32): Bytes32 | u
   return equalBytes(owner, zeroKeyOwner) ? (ZERO_NULLIFIER_PK as Bytes32) : undefined;
 }
 
-/** A zero-key note's nullifier needs no secret, anyone with the opening derives it. */
-function sourceNullifier(
-  input: Pick<RingRecoveryParams, "nullifierKey">,
-  nullifierPk: Bytes32,
-  commitment: Bytes32,
-  blinding: Bytes32,
-): Bytes32 {
-  return equalBytes(nullifierPk, ZERO_NULLIFIER_PK)
-    ? zeroKeyNullifier(commitment, blinding)
-    : input.nullifierKey.nullifier(commitment, blinding);
-}
-
 /** Rust `SourceMember::wallet_utxo`, the UTXO at `outputContext` and whether it reproduces the leaf. */
 function sourceWalletUtxo(
   input: Pick<RingRecoveryParams, "nullifierKey">,
@@ -456,7 +448,10 @@ function sourceWalletUtxo(
   const walletUtxo: WalletUtxo = Object.freeze({
     utxo,
     outputContext,
-    nullifier: sourceNullifier(input, nullifierPk, outputContext.hash, utxo.blinding),
+    nullifier: resolveUtxoNullifier(
+      { nullifierPk, utxoHash: outputContext.hash, blinding: utxo.blinding },
+      input.nullifierKey,
+    ),
     ...defined({ dataHash, ringDataHash }),
     spent: false,
   });
@@ -465,37 +460,6 @@ function sourceWalletUtxo(
     utxo: walletUtxo,
     opens: equalBytes(commitment, outputContext.hash),
   });
-}
-
-/** Every transaction spending one of `nullifiers`, `budget` bounds the queries. */
-export async function spendingTransactions(
-  client: Pick<IndexerReader, "getShieldedTransactionsByNullifiers">,
-  nullifiers: readonly Bytes32[],
-  budget: { remaining: number },
-  context: RequestContext | undefined,
-): Promise<readonly IndexedShieldedTransaction[]> {
-  const transactions: IndexedShieldedTransaction[] = [];
-  for (let start = 0; start < nullifiers.length; start += Number(PAGE_LIMIT)) {
-    const batch = nullifiers.slice(start, start + Number(PAGE_LIMIT));
-    let token: string | undefined;
-    for (;;) {
-      if (budget.remaining <= 0) throw new RingError("RING_RECOVERY_INCOMPLETE");
-      budget.remaining--;
-      const page = await client.getShieldedTransactionsByNullifiers(
-        {
-          nullifiers: batch,
-          ...(token === undefined ? {} : { paginationToken: token }),
-        },
-        undefined,
-        context,
-      );
-      transactions.push(...page.data.flatMap((item) => item.events));
-      const next = nextHistoryToken(token, page);
-      if (next === undefined) break;
-      token = next;
-    }
-  }
-  return transactions;
 }
 
 /** The mint the registry knows, `undefined` for an absent or unregistered one. */

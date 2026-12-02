@@ -3,12 +3,14 @@
 use std::{sync::Mutex, time::Duration};
 
 use ring_cosigner::cosign::{
-    CoSignDecision, CoSignPolicy, CoSignRequest, CoSignSettlement, Ticket,
+    CoSignDecision, CoSignPolicy, CoSignRequest, CoSignSettlement, RequestDigest,
 };
 use ring_cosigner::RingCosignerError;
 use ring_service_core::landing::{ChainOutcome, ChainSubmit, FinalizedTip, LatestBlockhash};
 use tokio::sync::Notify;
 use zolana_ring_client::rpc::RelayId;
+
+use solana_account::Account;
 
 use super::*;
 
@@ -93,8 +95,8 @@ impl ChainSubmit for WorkerChain {
         }
     }
 
-    async fn account_data(&self, address: Address) -> Result<Option<Vec<u8>>, ServiceError> {
-        self.chain.account_data(address).await
+    async fn get_account(&self, address: Address) -> Result<Option<Account>, ServiceError> {
+        self.chain.get_account(address).await
     }
 
     async fn rent_exempt_lamports(&self, data_len: usize) -> Result<u64, ServiceError> {
@@ -268,7 +270,7 @@ async fn duplicate_submissions_send_once_and_keep_the_co_sign_allowance() {
     assert_eq!(overtaken, landed);
     assert_eq!(
         co_signer.settled(),
-        [CoSignSettlement::Confirmed(Ticket::of(
+        [CoSignSettlement::Confirmed(RequestDigest::compute(
             &co_signer.keypair.pubkey(),
             &sent.message
         ))]
@@ -318,7 +320,7 @@ async fn a_stale_worker_does_not_overwrite_a_settled_relay() {
     assert_eq!(stored_status(&fixture, &relay_id).await, "confirmed");
     assert_eq!(
         co_signer.settled(),
-        [CoSignSettlement::Confirmed(Ticket::of(
+        [CoSignSettlement::Confirmed(RequestDigest::compute(
             &co_signer.keypair.pubkey(),
             &sent.message
         ))]
@@ -410,7 +412,7 @@ async fn a_refused_first_send_keeps_a_pending_tracker_copy_open() {
     assert_eq!(status(&tracker, &relay_id).await, confirmed(&sent));
     assert_eq!(
         co_signer.settled(),
-        [CoSignSettlement::Confirmed(Ticket::of(
+        [CoSignSettlement::Confirmed(RequestDigest::compute(
             &co_signer.keypair.pubkey(),
             &sent.message
         ))]

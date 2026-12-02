@@ -91,14 +91,14 @@ func TestDecodeRejectsMalformedRequests(t *testing.T) {
 	if _, err := decode("custom-ring-transfer-4-in24-w4-s4", honest); err == nil {
 		t.Fatal("a request for the 2-output key decoded on the 4-output key")
 	}
-	oversized := append(append([]byte(nil), honest...), make([]byte, MaxBodyBytes)...)
+	oversized := append(append([]byte(nil), honest...), make([]byte, maxBodyBytes)...)
 	for i := len(honest); i < len(oversized); i++ {
 		oversized[i] = ' '
 	}
-	if err := Unmarshal(oversized, new(TransferParams)); err == nil || !strings.Contains(err.Error(), "request body exceeds") {
+	if err := unmarshal(oversized, new(TransferParams)); err == nil || !strings.Contains(err.Error(), "request body exceeds") {
 		t.Fatalf("an oversized body decoded: %v", err)
 	}
-	padded := append([]byte(`{"firstNullifier":"`+strings.Repeat("0", MaxBodyBytes)+`"}`), []byte{}...)
+	padded := append([]byte(`{"firstNullifier":"`+strings.Repeat("0", maxBodyBytes)+`"}`), []byte{}...)
 	if _, err := decode(transferKey, padded); err == nil || !strings.Contains(err.Error(), "request body exceeds") {
 		t.Fatalf("an oversized json request decoded: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestApplyRequestRequiresActiveWrites(t *testing.T) {
 	}
 }
 
-func TestAssignNilSlotsAndAbsentPrivateOwnerRoundTrip(t *testing.T) {
+func TestAssignNilSlotsRoundTrip(t *testing.T) {
 	records := applyRequest(t, "custom-ring-apply-records-2", 2)
 	records.Count = 1
 	records.Writes[1] = nil
@@ -238,13 +238,7 @@ func TestAssignNilSlotsAndAbsentPrivateOwnerRoundTrip(t *testing.T) {
 	assertAllZeroVariables(t, reflect.ValueOf(assigned.(*registry.ApplyRecordsCircuit).Writes[1]), "Writes[1]")
 
 	batch := ringregistry.PrivateBatch(t, 2, ringregistry.PrivateBlockBit)
-	batch.Owners[0].Present = 0
-	batch.Owners[0].Ring = 1
-	batch.Owners[0].Owner = 42
 	private := requestOf[PrivateApplyRecordsParams](t, "custom-ring-apply-records-private-2", batch)
-	if private.Owners[0].Absent == nil || !private.Owners[0].Ring {
-		t.Fatalf("absent ring owner dropped in requestOf: %+v", private.Owners[0])
-	}
 	private.Writes[1] = nil
 	private.Owners[1] = nil
 	assigned, err = decode("custom-ring-apply-records-private-2", mustMarshal(t, private))
@@ -257,7 +251,306 @@ func TestAssignNilSlotsAndAbsentPrivateOwnerRoundTrip(t *testing.T) {
 	pc := assigned.(*registry.PrivateApplyRecordsCircuit)
 	assertAllZeroVariables(t, reflect.ValueOf(pc.Writes[1]), "Private.Writes[1]")
 	assertAllZeroVariables(t, reflect.ValueOf(pc.Owners[1]), "Private.Owners[1]")
-	if pc.Owners[0].Present != frontend.Variable(0) || pc.Owners[0].Ring != frontend.Variable(1) || fmt.Sprint(pc.Owners[0].Owner) != "42" {
-		t.Fatalf("unexpected absent owner assignment: %+v", pc.Owners[0])
+	if pc.Owners[0].Present != frontend.Variable(1) || fmt.Sprint(pc.Owners[0].Owner) != "101" {
+		t.Fatalf("unexpected enrolled owner assignment: %+v", pc.Owners[0])
 	}
+}
+
+func TestUnmarshalRejectsInvalidShapeBeforeAssignment(t *testing.T) {
+	cloneMap := func(t *testing.T, v any) map[string]any {
+		t.Helper()
+		var raw map[string]any
+		if err := json.Unmarshal(mustMarshal(t, v), &raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	assertRejected := func(t *testing.T, circuit common.CircuitType, payload []byte, want string) {
+		t.Helper()
+		req := extensionOf(t, circuit).Request()
+		err := json.Unmarshal(payload, req)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("UnmarshalJSON got %v, want substring %q", err, want)
+		}
+		if _, err := req.Assignment(); err == nil {
+			t.Fatal("Assignment succeeded after UnmarshalJSON failed")
+		}
+	}
+
+	transferReq := hostRequest(t, keyOf(t, transferKey))
+	entryReq := hostRequest(t, keyOf(t, entryKey))
+	applyReq := hostRequest(t, keyOf(t, applyKey))
+	privateReq := hostRequest(t, keyOf(t, privateKey))
+	enrollReq := hostRequest(t, keyOf(t, enrollKey))
+	registerReq := hostRequest(t, keyOf(t, registerKey))
+	mergeReq := hostRequest(t, keyOf(t, mergeKey))
+
+	t.Run("minimal malformed payloads across every family", func(t *testing.T) {
+		zeroField := "0x" + strings.Repeat("00", 32)
+		for _, tc := range []struct {
+			name    string
+			circuit common.CircuitType
+			base    any
+			shrink  func(map[string]any)
+			want    string
+		}{
+			{
+				name: "transfer", circuit: transferKey, base: transferReq,
+				shrink: func(m map[string]any) {
+					m["outputs"] = []any{}
+					m["inputs"] = []any{}
+					m["signers"] = []any{}
+					m["rows"] = []any{}
+					m["partyIdentities"] = []any{}
+					m["withdrawals"] = []any{}
+					m["publicAssets"] = []any{}
+					m["publicAmounts"] = []any{}
+					m["publicGross"] = []any{}
+					m["ownRecords"] = []any{}
+					m["curatorRecords"] = []any{}
+					m["ownSubjects"] = []any{}
+					m["curatorSubjects"] = []any{}
+					m["senderEntries"] = []any{}
+					m["ownerEntries"] = []any{}
+					m["assetEntries"] = []any{}
+					m["publicAssetEntries"] = []any{}
+					m["trackingRecords"] = []any{}
+					m["trackingSubjects"] = []any{}
+					m["rowEntries"] = []any{}
+					m["outputEntries"] = []any{}
+					m["ownProof"] = map[string]any{"canopy": []any{}, "paths": []any{}}
+					m["curatorProof"] = map[string]any{"canopy": []any{}, "paths": []any{}}
+					m["trackingProof"] = map[string]any{"canopy": []any{}, "paths": []any{}}
+					m["voucher"] = map[string]any{"publicKey": "0x00", "signature": "0x00"}
+					m["sources"] = []any{}
+					m["rules"] = []any{}
+					m["txViewingSk"] = "0x00"
+					m["auditorPk"] = "0x00"
+					m["salt"] = "0x00"
+				},
+				want: "expected",
+			},
+			{
+				name: "apply records", circuit: applyKey, base: applyReq,
+				shrink: func(m map[string]any) {
+					w := m["writes"].([]any)[0].(map[string]any)
+					w["path"] = []any{}
+					w["lowPath"] = []any{}
+					w["oldAssetLimits"] = []any{}
+					w["lowAssetLimits"] = []any{}
+					w["entry"].(map[string]any)["assetLimits"] = []any{}
+				},
+				want: "expected",
+			},
+			{
+				name: "private apply records", circuit: privateKey, base: privateReq,
+				shrink: func(m map[string]any) {
+					w := m["writes"].([]any)[0].(map[string]any)
+					w["path"] = []any{}
+					w["lowPath"] = []any{}
+					w["oldAssetLimits"] = []any{}
+					w["lowAssetLimits"] = []any{}
+					w["entry"].(map[string]any)["assetLimits"] = []any{}
+					o := m["owners"].([]any)[0].(map[string]any)
+					o["path"] = []any{}
+				},
+				want: "expected",
+			},
+			{
+				name: "apply enrollments", circuit: enrollKey, base: enrollReq,
+				shrink: func(m map[string]any) {
+					m["count"] = 1
+					writes := m["writes"].([]any)
+					w := writes[0].(map[string]any)
+					w["path"] = []any{}
+					w["lowPath"] = []any{}
+					writes[1] = nil
+				},
+				want: "expected",
+			},
+			{
+				name: "register key", circuit: registerKey, base: registerReq,
+				shrink: func(m map[string]any) {
+					m["nullifierSecret"] = "0x00"
+					m["listSalt"] = "0x00"
+					m["ephSk"] = "0x00"
+					m["auditorPk"] = "0x00"
+				},
+				want: "NullifierSecret: expected 32 values",
+			},
+			{
+				name: "merge", circuit: mergeKey, base: mergeReq,
+				shrink: func(m map[string]any) {
+					m["auditorPk"] = "0x00"
+					m["ephSk"] = "0x00"
+					m["recipientKey"] = "0x00"
+					m["ownerKey"] = "0x00"
+					m["mintChunks"] = []any{zeroField}
+					m["tracking"].(map[string]any)["path"].(map[string]any)["siblings"] = []any{}
+				},
+				want: "expected",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := cloneMap(t, tc.base)
+				tc.shrink(raw)
+				payload := mustMarshal(t, raw)
+				if len(payload) > 2500 {
+					t.Fatalf("shrunk payload is %d bytes, want at most 2500", len(payload))
+				}
+				assertRejected(t, tc.circuit, payload, tc.want)
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		circuit common.CircuitType
+		base    any
+		tamper  func(map[string]any)
+		want    string
+	}{
+		{
+			"transfer truncated txViewingSk", transferKey, transferReq,
+			func(m map[string]any) { m["txViewingSk"] = m["txViewingSk"].(string)[:64] },
+			"TxViewingSk: expected 32 values",
+		},
+		{
+			"transfer oversized auditorPk", transferKey, transferReq,
+			func(m map[string]any) { m["auditorPk"] = m["auditorPk"].(string) + "00" },
+			"AuditorPk: expected 32 values",
+		},
+		{
+			"transfer truncated salt", transferKey, transferReq,
+			func(m map[string]any) { m["salt"] = m["salt"].(string)[:32] },
+			"Salt: expected 16 values",
+		},
+		{
+			"transfer truncated voucher signature", transferKey, transferReq,
+			func(m map[string]any) {
+				v := m["voucher"].(map[string]any)
+				v["signature"] = v["signature"].(string)[:128]
+			},
+			"Voucher.Signature: expected 64 values",
+		},
+		{
+			"transfer oversized outputs", transferKey, transferReq,
+			func(m map[string]any) { m["outputs"] = append(m["outputs"].([]any), m["outputs"].([]any)[0]) },
+			"Outputs: expected 2 values",
+		},
+		{
+			"transfer empty ownRecords", transferKey, transferReq,
+			func(m map[string]any) { m["ownRecords"] = []any{} },
+			"OwnRecords: expected",
+		},
+		{
+			"transfer unexpected entries on non-entry key", transferKey, transferReq,
+			func(m map[string]any) {
+				m["entries"] = []any{map[string]any{
+					"ownerKey":   "0x" + strings.Repeat("00", 32),
+					"mintChunks": []any{"0x" + strings.Repeat("00", 32), "0x" + strings.Repeat("00", 32)},
+				}}
+			},
+			"Entries: expected 0 values",
+		},
+		{
+			"entry transfer missing entries", entryKey, entryReq,
+			func(m map[string]any) { delete(m, "entries") },
+			"Entries: expected 8 values",
+		},
+		{
+			"entry transfer short entries", entryKey, entryReq,
+			func(m map[string]any) { m["entries"] = m["entries"].([]any)[1:] },
+			"Entries: expected 8 values",
+		},
+		{
+			"apply records short asset limits", applyKey, applyReq,
+			func(m map[string]any) {
+				e := m["writes"].([]any)[0].(map[string]any)["entry"].(map[string]any)
+				e["assetLimits"] = e["assetLimits"].([]any)[1:]
+			},
+			"Writes[0].Entry.AssetLimits: expected 3 values",
+		},
+		{
+			"apply records truncated path", applyKey, applyReq,
+			func(m map[string]any) {
+				w := m["writes"].([]any)[0].(map[string]any)
+				w["path"] = w["path"].([]any)[1:]
+			},
+			"Writes[0].Slot.Siblings[12]: expected 3 values",
+		},
+		{
+			"private apply short owner path", privateKey, privateReq,
+			func(m map[string]any) {
+				o := m["owners"].([]any)[0].(map[string]any)
+				o["path"] = o["path"].([]any)[1:]
+			},
+			"Owners[0].Path.Siblings[15]: expected 3 values",
+		},
+		{
+			"apply enrollments oversized lowPath", enrollKey, enrollReq,
+			func(m map[string]any) {
+				w := m["writes"].([]any)[0].(map[string]any)
+				w["lowPath"] = append(w["lowPath"].([]any), m["oldRoot"])
+			},
+			"Writes[0].LowSlot.Siblings: expected 16 values",
+		},
+		{
+			"register key oversized auditorPk", registerKey, registerReq,
+			func(m map[string]any) { m["auditorPk"] = m["auditorPk"].(string) + "00" },
+			"AuditorPk: expected 32 values",
+		},
+		{
+			"register key missing field", registerKey, registerReq,
+			func(m map[string]any) { delete(m, "ringId") },
+			`missing field "ringId"`,
+		},
+		{
+			"merge truncated ownerKey", mergeKey, mergeReq,
+			func(m map[string]any) { m["ownerKey"] = m["ownerKey"].(string)[:64] },
+			"OwnerKey: expected 32 values",
+		},
+		{
+			"merge wrong mintChunks length", mergeKey, mergeReq,
+			func(m map[string]any) { m["mintChunks"] = m["mintChunks"].([]any)[:1] },
+			"MintChunks: expected 2 values",
+		},
+		{
+			"merge truncated tracking siblings", mergeKey, mergeReq,
+			func(m map[string]any) {
+				p := m["tracking"].(map[string]any)["path"].(map[string]any)
+				p["siblings"] = p["siblings"].([]any)[1:]
+			},
+			"Tracking.Path.Siblings: expected 16 values",
+		},
+		{
+			"merge missing field", mergeKey, mergeReq,
+			func(m map[string]any) { delete(m, "trackingRoot") },
+			`missing field "trackingRoot"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := cloneMap(t, tc.base)
+			tc.tamper(raw)
+			assertRejected(t, tc.circuit, mustMarshal(t, raw), tc.want)
+		})
+	}
+
+	t.Run("failed reuse clears prior assignment", func(t *testing.T) {
+		req := extensionOf(t, registerKey).Request()
+		if err := json.Unmarshal(mustMarshal(t, registerReq), req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := req.Assignment(); err != nil {
+			t.Fatal(err)
+		}
+		raw := cloneMap(t, registerReq)
+		raw["ephSk"] = "0x00"
+		if err := json.Unmarshal(mustMarshal(t, raw), req); err == nil {
+			t.Fatal("accepted truncated ephSk on reused request")
+		}
+		if _, err := req.Assignment(); err == nil {
+			t.Fatal("reused request kept stale assignment after UnmarshalJSON failed")
+		}
+	})
 }

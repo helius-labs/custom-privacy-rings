@@ -26,6 +26,9 @@ export interface ProgramCommitment {
   readonly transactionHash: Bytes32;
 }
 
+const PROGRAM_PLAN_TOKEN = Symbol("ProgramPlan");
+let buildProgramPlan!: (sealed: SppProofInputs) => ProgramPlan;
+
 /** The sealed transfer's values, staging under its salt reproduces each one, Rust `ProgramPlan`. */
 export class ProgramPlan {
   readonly salt: Bytes16;
@@ -39,8 +42,8 @@ export class ProgramPlan {
   /** `privateTxHash` chained with the public transfers in leg order. */
   readonly transactionHash: Bytes32;
 
-  /** @internal */
-  constructor(sealed: SppProofInputs) {
+  private constructor(token: symbol, sealed: SppProofInputs) {
+    if (token !== PROGRAM_PLAN_TOKEN) throw new TypeError("ProgramPlan constructor is internal");
     const hashes = committedHashes(sealed);
     this.salt = sealed.externalData.salt;
     this.blindingSeed = sealed.blindingSeed;
@@ -53,6 +56,10 @@ export class ProgramPlan {
     Object.freeze(this);
   }
 
+  static {
+    buildProgramPlan = (sealed) => new ProgramPlan(PROGRAM_PLAN_TOKEN, sealed);
+  }
+
   commitment(): ProgramCommitment {
     return Object.freeze({
       salt: this.salt,
@@ -60,6 +67,11 @@ export class ProgramPlan {
       transactionHash: this.transactionHash,
     });
   }
+}
+
+/** @internal */
+export function createProgramPlan(sealed: SppProofInputs): ProgramPlan {
+  return buildProgramPlan(sealed);
 }
 
 /** Refuses a staged transfer whose hashes differ from the ones the program's proof holds, the details name both in base58. */

@@ -130,6 +130,44 @@ fn stack_height_without_a_parent_is_an_error() {
     ));
 }
 
+#[test]
+fn cpi_parent_walker_pairs_nested_calls_and_refuses_orphan_heights() {
+    let nested = group(OTHER, &[(RING, 2), (POOL, 3), (OTHER, 2), (POOL, 3)]);
+    let mut pairs = Vec::new();
+    walk_cpi_parents(
+        &nested.outer,
+        &nested.inner,
+        |ix| ix.stack_height,
+        |parent, child| pairs.push((parent.program_id, child.program_id)),
+    )
+    .expect("valid stack");
+    assert_eq!(
+        pairs,
+        vec![(OTHER, RING), (RING, POOL), (OTHER, OTHER), (OTHER, POOL)]
+    );
+    assert_eq!(
+        cpi_parent(&nested.outer, &nested.inner, 1, |ix| ix.stack_height)
+            .map(|parent| parent.program_id),
+        Some(RING)
+    );
+    assert_eq!(
+        cpi_parent(&nested.outer, &nested.inner, 3, |ix| ix.stack_height)
+            .map(|parent| parent.program_id),
+        Some(OTHER)
+    );
+    let orphan = group(OTHER, &[(RING, 2), (POOL, 3), (OTHER, 2), (POOL, 4)]);
+    assert_eq!(
+        walk_cpi_parents(
+            &orphan.outer,
+            &orphan.inner,
+            |ix| ix.stack_height,
+            |_, _| {}
+        ),
+        Err(4)
+    );
+    assert!(cpi_parent(&orphan.outer, &orphan.inner, 3, |ix| ix.stack_height).is_none());
+}
+
 /// Only version 1 is read, a table or a loaded address would move every account index.
 #[test]
 fn a_lookup_table_transaction_is_refused() {
@@ -1322,6 +1360,278 @@ fn an_in_proof_withdrawal_reads_under_the_confidential_rail() {
     assert!(in_proof.audit_frame(RingMode::Confidential).is_ok());
 }
 
+struct AuthorizedFrame {
+    authorization: RailAuthorization,
+    named_roots: NamedRoots,
+    with_replies: bool,
+    spl_owner: [u8; 32],
+}
+
+impl AuthorizedFrame {
+    fn origin(self, corrupt: impl FnOnce(&mut [u8])) -> Result<RingOrigin, AuditError> {
+        let Self {
+            authorization,
+            named_roots,
+            with_replies,
+            spl_owner,
+        } = self;
+        use custom_ring_interface::{
+            CustomRingProof, FrameExtensions, InputTrees, PlainGroth16Proof, Replies, RingOutput,
+            SlotBody, MIN_REPLY_LEN,
+        };
+
+        let zero = [0u8; 32];
+        let groth16 = PlainGroth16Proof {
+            proof_a: zero,
+            proof_b: [0; 64],
+            proof_c: zero,
+        };
+        let proof = CustomRingProof {
+            groth16,
+            commitment: zero,
+            commitment_pok: zero,
+        };
+        let (hash, u) = ([1u8; 32], [2u8; 32]);
+        let record = [4u8; custom_ring_interface::RING_RECORD_LEN];
+        let nullifiers = [[7u8; 32], [8u8; 32]];
+        let envelope = [0u8; 2048];
+        let keys = [0u8; 64];
+        let reply_bytes = [0x22u8; MIN_REPLY_LEN * 2];
+        let output = RingOutput {
+            hash: &hash,
+            owner_tag: custom_ring_interface::stream::slot_tag(u),
+            body: SlotBody::Recipient(&record),
+            record: &record,
+        };
+        let context = TreeContext {
+            utxo_tree_root_index: 0,
+            nullifier_tree_root_index: 0,
+        };
+        let interface_transfers = vec![
+            InterfaceTransfer::SolWithdrawal { amount: 4_200 },
+            InterfaceTransfer::SplWithdrawal {
+                amount: 9_000,
+                spl_interface_bump: 0,
+            },
+        ];
+        let owners = [spl_owner];
+        let spl_withdrawal_owners: &[[u8; 32]] = if named_roots.own().is_some() {
+            &owners
+        } else {
+            &[]
+        };
+        let mut data = RingTransactData {
+            authorization,
+            n_in: 2,
+            n_out: 2,
+            proof: &proof,
+            tracking_revision: Default::default(),
+            named_roots,
+            spl_withdrawal_owners,
+            approval: Default::default(),
+            no_spend: false,
+            expiry_unix_ts: 0,
+            tx_viewing_u: &zero,
+            salt: &[0; 16],
+            extensions: FrameExtensions::default(),
+            interface_transfers: interface_transfers.clone(),
+            has_data: false,
+            entry: false,
+            wide_owners: false,
+            outputs: vec![output, output],
+            replies: with_replies
+                .then(|| Replies::new(MIN_REPLY_LEN as u16, &reply_bytes).unwrap()),
+            envelope: &[],
+            recipient_keys: &keys,
+            vouched: false,
+            private_tx_hash: &zero,
+            spp_proof: &groth16,
+            nullifiers: &nullifiers,
+            input_trees: InputTrees::One(context),
+            ring_data: false,
+        };
+        data.envelope = &envelope[..data.audit_stream().unwrap().envelope().len];
+        let outer_tag = if data.rail().is_delegate() {
+            ring_tag::AUTHORITY_TRANSFER
+        } else {
+            ring_tag::TRANSFER
+        };
+        let mut frame = [vec![outer_tag], data.encode().unwrap()].concat();
+        corrupt(&mut frame);
+        let spp = TransactIxData {
+            expiry_unix_ts: u64::MAX,
+            private_tx_hash: zero,
+            circuit: data.circuit(),
+            tx_viewing_pk: [0u8; 33],
+            salt: [0u8; 16],
+            proof: TransactProof::zeroed(),
+            inputs: Vec::new(),
+            interface_transfers,
+            data_hash: None,
+            ring_data_hash: None,
+            outputs: Vec::new(),
+            messages: Vec::new(),
+            tree_contexts: vec![context],
+        };
+        let mut source = instruction(POOL, 2);
+        source.data = [vec![data.rail().spp_tag()], spp.serialize().unwrap()].concat();
+        source.accounts = vec![
+            OTHER,
+            OTHER,
+            SOL,
+            RECIPIENT,
+            CPI_AUTHORITY,
+            MINT,
+            OTHER,
+            TOKEN_ACCOUNT,
+            OTHER,
+        ];
+        let mut event = instruction(POOL, 3);
+        event.data = bs58::decode(event_data()).into_vec().unwrap();
+        let mut outer = instruction(RING, 1);
+        outer.data = frame;
+        ring_event_origin_in(
+            &[InstructionGroup {
+                outer,
+                inner: vec![source, event],
+            }],
+            0,
+            RING,
+        )
+    }
+}
+
+#[test]
+fn every_valid_ring_authorization_decodes_and_binds_withdrawal_owners() {
+    use custom_ring_interface::{AnonymousProofData, InProofOwner};
+
+    let policy = NamedRoots::Policy {
+        own: Default::default(),
+        curator: None,
+    };
+    let spl_owner = [0x61; 32];
+    let expected_spl_owner = Address::new_from_array(spl_owner);
+    let cases = [
+        (
+            "confidential signer",
+            RailAuthorization::ConfidentialSigner,
+            RingMode::Confidential,
+            policy,
+            false,
+        ),
+        (
+            "confidential in proof",
+            RailAuthorization::ConfidentialInProof(InProofOwner {
+                owner: [0x11; 32],
+                commitment: [0x12; 32],
+                commitment_pok: [0x13; 32],
+            }),
+            RingMode::Confidential,
+            policy,
+            false,
+        ),
+        (
+            "anonymous hidden",
+            RailAuthorization::AnonymousHidden(AnonymousProofData {
+                commitment: [0x14; 32],
+                commitment_pok: [0x15; 32],
+                default_owner_tag: Some([0x16; 32]),
+            }),
+            RingMode::Anonymous,
+            policy,
+            true,
+        ),
+        (
+            "anonymous public without replies",
+            RailAuthorization::AnonymousPublic,
+            RingMode::Anonymous,
+            policy,
+            false,
+        ),
+        (
+            "anonymous public with replies",
+            RailAuthorization::AnonymousPublic,
+            RingMode::Anonymous,
+            policy,
+            true,
+        ),
+        (
+            "delegate",
+            RailAuthorization::Delegate,
+            RingMode::Confidential,
+            NamedRoots::TrackingOnly,
+            false,
+        ),
+        (
+            "anonymous delegate without replies",
+            RailAuthorization::AnonymousDelegate,
+            RingMode::Anonymous,
+            NamedRoots::TrackingOnly,
+            false,
+        ),
+        (
+            "anonymous delegate with replies",
+            RailAuthorization::AnonymousDelegate,
+            RingMode::Anonymous,
+            NamedRoots::TrackingOnly,
+            true,
+        ),
+    ];
+
+    for (label, authorization, mode, named_roots, with_replies) in cases {
+        let origin = AuthorizedFrame {
+            authorization,
+            named_roots,
+            with_replies,
+            spl_owner,
+        }
+        .origin(|_| {})
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(origin.audit_frame(mode).is_ok(), "{label}");
+        assert_eq!(origin.withdrawals.len(), 2, "{label}");
+        let expected_owners = if matches!(named_roots, NamedRoots::Policy { .. }) {
+            [Some(RECIPIENT), Some(expected_spl_owner)]
+        } else {
+            [None, None]
+        };
+        assert_eq!(
+            [
+                origin.withdrawals[0].screened_owner,
+                origin.withdrawals[1].screened_owner,
+            ],
+            expected_owners,
+            "{label}"
+        );
+    }
+
+    for (label, flip) in [
+        (
+            "in proof with public owners",
+            (|frame: &mut [u8]| frame[1 + shape_flag::BYTE] |= shape_flag::PUBLIC_OWNERS)
+                as fn(&mut [u8]),
+        ),
+        ("in proof with reply metadata", |frame: &mut [u8]| {
+            frame[1 + transact_flag::BYTE] |= transact_flag::REPLY_METADATA;
+        }),
+    ] {
+        let refused = AuthorizedFrame {
+            authorization: RailAuthorization::ConfidentialInProof(InProofOwner {
+                owner: [0x11; 32],
+                commitment: [0x12; 32],
+                commitment_pok: [0x13; 32],
+            }),
+            named_roots: policy,
+            with_replies: false,
+            spl_owner,
+        }
+        .origin(flip);
+        assert!(
+            matches!(refused, Err(AuditError::InvalidTransactData(_))),
+            "{label}: {refused:?}"
+        );
+    }
+}
+
 fn tagged_frames(committed: &str, tag_byte: u8) -> Vec<Vec<u8>> {
     committed
         .lines()
@@ -1682,5 +1992,109 @@ mod finalized_candidates {
             let error = verified(chain, unreadable).await.unwrap_err();
             assert_eq!(error.disposition(), crate::RowDisposition::Retry);
         }
+    }
+
+    #[tokio::test]
+    async fn finalized_rpc_origin_caches_multiple_transactions_across_calls() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let first_sig = Signature::from([11; 64]);
+        let second_sig = Signature::from([12; 64]);
+        let make_tx = |sig: Signature| {
+            transaction_with(|tx| {
+                tx["transaction"]["signatures"] = json!([sig.to_string()]);
+            })
+        };
+        let first_tx = make_tx(first_sig);
+        let second_tx = make_tx(second_sig);
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fetches);
+        let rpc = RpcClient::new_sender(
+            Chain(move |request: RpcRequest, params: &Value| match request {
+                RpcRequest::GetTransaction => {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let requested = params[0].as_str().unwrap();
+                    if requested == first_sig.to_string() {
+                        Ok(first_tx.clone())
+                    } else if requested == second_sig.to_string() {
+                        Ok(second_tx.clone())
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+                other => panic!("unexpected {other}"),
+            }),
+            Default::default(),
+        );
+        let origin = FinalizedRpcOrigin::new(&rpc);
+        let first_loc = RingEventLocation {
+            signature: first_sig,
+            slot: 7,
+            event_index: 0,
+            ring: RING,
+        };
+        let second_loc = RingEventLocation {
+            signature: second_sig,
+            slot: 7,
+            event_index: 0,
+            ring: RING,
+        };
+        assert!(
+            origin
+                .finalized_event(first_loc)
+                .await
+                .unwrap()
+                .ring_invoked
+        );
+        assert!(
+            origin
+                .finalized_event(second_loc)
+                .await
+                .unwrap()
+                .ring_invoked
+        );
+        assert!(
+            origin
+                .finalized_event(first_loc)
+                .await
+                .unwrap()
+                .ring_invoked
+        );
+        assert!(
+            origin
+                .finalized_event(second_loc)
+                .await
+                .unwrap()
+                .ring_invoked
+        );
+        assert_eq!(fetches.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn finalized_origin_redacts_url_credentials_in_errors() {
+        let rpc =
+            RpcClient::new("http://rpcuser:rpcpass@127.0.0.1:1/?api-key=secret_rpc_key".to_owned());
+        let origin = FinalizedRpcOrigin::new(&rpc);
+
+        let slot_err = origin.finalized_slot().await.unwrap_err();
+        let slot_text = slot_err.to_string();
+        assert!(!slot_text.contains("rpcpass"), "{slot_text}");
+        assert!(!slot_text.contains("secret_rpc_key"), "{slot_text}");
+
+        let event_err = origin
+            .finalized_event(RingEventLocation {
+                signature: Signature::from([1u8; 64]),
+                slot: 1,
+                event_index: 0,
+                ring: RING,
+            })
+            .await
+            .unwrap_err();
+        let event_text = event_err.to_string();
+        assert!(!event_text.contains("rpcpass"), "{event_text}");
+        assert!(!event_text.contains("secret_rpc_key"), "{event_text}");
     }
 }

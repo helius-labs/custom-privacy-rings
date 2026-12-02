@@ -11,9 +11,9 @@ macro_rules! named_enum {
         }
 
         impl $name {
-            pub const ALL: [Self; [$($text),+].len()] = [$(Self::$variant),+];
+            $vis const ALL: [Self; [$($text),+].len()] = [$(Self::$variant),+];
 
-            pub const fn as_str(self) -> &'static str {
+            $vis const fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $text),+
                 }
@@ -30,13 +30,13 @@ macro_rules! named_enum {
             type Err = $crate::macros::UnknownName;
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::ALL
-                    .into_iter()
-                    .find(|named| named.as_str() == text)
-                    .ok_or_else(|| $crate::macros::UnknownName {
+                match text {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err($crate::macros::UnknownName {
                         kind: $kind,
                         name: text.to_owned(),
-                    })
+                    }),
+                }
             }
         }
 
@@ -46,7 +46,9 @@ macro_rules! named_enum {
             }
 
             fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-                Some(clap::builder::PossibleValue::new(self.as_str()))
+                match self {
+                    $(Self::$variant => Some(clap::builder::PossibleValue::new($text)),)+
+                }
             }
         }
 

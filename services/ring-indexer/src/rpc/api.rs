@@ -6,14 +6,12 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
-use zolana_ring_client::AuthorityWriteEntry;
-use zolana_ring_client::KeyWidths;
 
 use custom_ring_interface::{
     check_member,
-    key_catalog::RecordPools,
+    key_catalog::{RecordPools, TRANSFER_SHAPES},
     mint_policy_write,
-    storage::{chain_start, Revision, StorageRegistry},
+    storage::{chain_start, Revision, StorageError, StorageRegistry},
     tracking::TrackingRegistry,
     CustomRingError, RecordWrite, RecordWriteData, WriteRecordsIxData, APPLY_BATCH, QUAD_ARITY,
     STORAGE_PROGRAM_ID,
@@ -24,19 +22,22 @@ use solana_clock::DEFAULT_MS_PER_SLOT;
 use solana_transaction_status_client_types::TransactionDetails;
 use spr_indexer_api::{Context as ApiContext, Hash, SerializablePubkey};
 use tokio::sync::Mutex as AsyncMutex;
-use zolana_ring_client::RING_KEYS;
+use zolana_ring_client::AuthorityWriteEntry;
 use zolana_ring_indexer::{
     rpc::{
         GetStorageApplyProofInputsRequest, GetStorageApplyProofInputsResponse,
         GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse,
         GetStorageMemberRecordsRequest, GetStorageMemberRecordsResponse,
-        GetStorageRecordPoolRequest, GetStorageRecordPoolResponse, RingIndexedMemberRecordView,
-        RingMemberOpening, RingMemberRecordView, RingRecordPathView, RingRecordWriteView,
-        StorageRootView, StorageWriteView, MAX_RING_MEMBER_PAGE_LIMIT,
+        GetStorageRecordPoolRequest, GetStorageRecordPoolResponse,
+        RegistryApplyProofInputsResponse, RegistryOpeningsRequest, RegistryOpeningsResponse,
+        RegistryRecordPoolRequest, RegistryRecordPoolResponse, RegistryRecordsRequest,
+        RegistryRecordsResponse, RingIndexedRecordView, RingMemberRecordView, RingRecordOpening,
+        RingRecordPathView, RingRecordWriteView, StorageRootView, StorageWriteView,
+        MAX_RING_MEMBER_PAGE_LIMIT,
     },
     tree::{
-        Canopy, IndexedLeaf, MemberRecord, OpeningCheck, RecordOpening, RecordPoolOf, RecordTree,
-        RecordWriteProofInput, TreePath,
+        Canopy, IndexedLeaf, LoadedTreeError, MemberRecord, OpeningCheck, RecordOpening,
+        RecordPoolOf, RecordTree, RecordTreeError, RecordWriteProofInput, TreePath, WritableLeaf,
     },
 };
 
@@ -47,7 +48,7 @@ use crate::{
     rpc::SolanaRpc,
     storage::{
         self, ProjectedAccount, ProjectedStore, RegistryState, RegistryStore, RingCursor,
-        StorageRoot, StorageState, StoredLeaf, TreeVersion,
+        StorageRoot, StoredLeaf, TreeVersion,
     },
 };
 
@@ -120,7 +121,7 @@ impl<T> Clone for Confirmation<T> {
 }
 
 impl CachedChain {
-    pub fn new(rpc: Arc<SolanaRpc>) -> Self {
+    pub(crate) fn new(rpc: Arc<SolanaRpc>) -> Self {
         Self {
             rpc,
             storage: ReadCache::default(),
@@ -199,36 +200,63 @@ impl ChainSource for SolanaRpc {
     }
 }
 
+pub(crate) trait ServedRegistry: CachedAccount {
+    type RecordView: Send;
+    type WriteView: Send;
+    const KIND: &'static str;
+
+    fn pool_width(pools: RecordPools) -> usize;
+    fn canopy(openings: usize) -> Result<Canopy, RecordTreeError>;
+    fn chain_start(registry: &Address, revision: Revision) -> Result<[u8; 32], StorageError>;
+    fn apply_error(error: LoadedTreeError) -> RingApiError;
+    fn write_view(write: &<Self::Leaf as WritableLeaf>::WriteProof) -> Self::WriteView;
+    fn record_view<C: ConnectionTrait>(
+        store: &ProjectedStore<'_, C, Self>,
+        record: &Self::Leaf,
+        version: u64,
+    ) -> impl Future<Output = Result<Self::RecordView, RingApiError>> + Send;
+}
+
+impl ServedRegistry for StorageRegistry {
+    type RecordView = RingMemberRecordView;
+    type WriteView = RingRecordWriteView;
+    const KIND: &'static str = "storage";
+
+    fn pool_width(pools: RecordPools) -> usize {
+        pools.own.max(pools.curator)
+    }
+
+    fn canopy(openings: usize) -> Result<Canopy, RecordTreeError> {
+        Canopy::covering(openings)
+    }
+
+    fn chain_start(registry: &Address, revision: Revision) -> Result<[u8; 32], StorageError> {
+        chain_start(registry, revision)
+    }
+
+    fn apply_error(error: LoadedTreeError) -> RingApiError {
+        internal(error)
+    }
+
+    fn write_view(write: &RecordWriteProofInput) -> Self::WriteView {
+        write_view(write)
+    }
+
+    async fn record_view<C: ConnectionTrait>(
+        _store: &ProjectedStore<'_, C, Self>,
+        record: &MemberRecord,
+        _version: u64,
+    ) -> Result<Self::RecordView, RingApiError> {
+        Ok(member_view(record))
+    }
+}
+
 pub(crate) async fn storage_member_openings(
     db: &DatabaseConnection,
     chain: &impl ChainSource,
     request: GetStorageMemberOpeningsRequest,
 ) -> Result<GetStorageMemberOpeningsResponse, RingApiError> {
-    check_members(&request.members)?;
-    let read = Snapshot::<StorageState>::registry(db, &request.registry)
-        .await?
-        .at_root(&request.expected_root.0)
-        .await?;
-    let loaded: LoadedRegistry = read.load(&request.members, None).await?;
-    let openings = request
-        .members
-        .iter()
-        .map(|member| {
-            let opened = loaded.opening(&read.root.root, &member.0)?;
-            Ok(RingMemberOpening {
-                present: opened.present,
-                record: member_view(&opened.record),
-                path: opened.path,
-            })
-        })
-        .collect::<Result<Vec<_>, RingApiError>>()?;
-    let root = read.root;
-    let context = read.snapshot.confirm(chain, Served::Root(&root)).await?;
-    Ok(GetStorageMemberOpeningsResponse {
-        context,
-        root: storage_root_view(&root),
-        openings,
-    })
+    registry_openings::<StorageRegistry>(db, chain, request).await
 }
 
 /// Contiguous, authenticated leaves under a root the registry history holds.
@@ -237,37 +265,7 @@ pub(crate) async fn storage_member_records(
     chain: &impl ChainSource,
     request: GetStorageMemberRecordsRequest,
 ) -> Result<GetStorageMemberRecordsResponse, RingApiError> {
-    check_page_limit(request.limit)?;
-    let read = Snapshot::<StorageState>::registry(db, &request.registry)
-        .await?
-        .at_root(&request.expected_root.0)
-        .await?;
-    let root = read.root;
-    if request.start_index == 0 || request.start_index > root.next_index {
-        return Err(validation("invalid storage page start"));
-    }
-    let end = request
-        .start_index
-        .saturating_add(request.limit)
-        .min(root.next_index);
-    let records = LeafPage {
-        store: read.snapshot.store().tree(),
-        root: &root.root,
-        at: root.tree(),
-        leaves: request.start_index..end,
-    }
-    .read()
-    .await?
-    .iter()
-    .map(indexed_member_view)
-    .collect();
-    let context = read.snapshot.confirm(chain, Served::Root(&root)).await?;
-    Ok(GetStorageMemberRecordsResponse {
-        context,
-        root: storage_root_view(&root),
-        records,
-        next_leaf_index: (end < root.next_index).then_some(end),
-    })
+    registry_records::<StorageRegistry>(db, chain, request).await
 }
 
 pub(crate) async fn storage_record_pool(
@@ -275,26 +273,7 @@ pub(crate) async fn storage_record_pool(
     chain: &impl ChainSource,
     request: GetStorageRecordPoolRequest,
 ) -> Result<GetStorageRecordPoolResponse, RingApiError> {
-    check_members(&request.members)?;
-    check_openings(&request.members, request.openings, |pools| {
-        pools.own.max(pools.curator)
-    })?;
-    let canopy = Canopy::covering(request.openings as usize).map_err(validation)?;
-    let read = Snapshot::<StorageState>::registry(db, &request.registry)
-        .await?
-        .at_root(&request.expected_root.0)
-        .await?;
-    let loaded: LoadedRegistry = read.load(&request.members, Some(canopy)).await?;
-    let pool = loaded.pool(&read.root.root, &request.members, canopy)?;
-    let root = read.root;
-    let context = read.snapshot.confirm(chain, Served::Root(&root)).await?;
-    Ok(GetStorageRecordPoolResponse {
-        context,
-        root: storage_root_view(&root),
-        records: pool.records.iter().map(indexed_member_view).collect(),
-        canopy: pool.canopy,
-        subjects: pool.subjects,
-    })
+    registry_record_pool::<StorageRegistry>(db, chain, request).await
 }
 
 /// The writes apply from the current root, as the next `Update` names it.
@@ -312,23 +291,133 @@ pub(crate) async fn storage_apply_proof_inputs(
         .map(storage_entry)
         .collect::<Result<Vec<_>, _>>()
         .map_err(validation)?;
-    let snapshot = Snapshot::<StorageState>::registry(db, &request.registry).await?;
+    registry_apply_proof_inputs::<StorageRegistry>(db, chain, &request.registry, entries).await
+}
+
+async fn registry_openings<A: ServedRegistry>(
+    db: &DatabaseConnection,
+    chain: &impl ChainSource,
+    request: RegistryOpeningsRequest,
+) -> Result<RegistryOpeningsResponse<A::RecordView>, RingApiError> {
+    check_members(&request.members)?;
+    let read = Snapshot::<RegistryState<A>>::registry(db, &request.registry)
+        .await?
+        .at_root(&request.expected_root.0)
+        .await?;
+    let loaded = read.load(&request.members, None).await?;
+    let root = read.root;
+    let openings = {
+        let store = read.snapshot.store();
+        let mut openings = Vec::with_capacity(request.members.len());
+        for member in &request.members {
+            let opened = loaded.opening(&root.root, &member.0)?;
+            openings.push(RingRecordOpening {
+                present: opened.present,
+                record: A::record_view(&store, &opened.record, root.revision).await?,
+                path: opened.path,
+            });
+        }
+        openings
+    };
+    let context = read.snapshot.confirm(chain, Served::Root(&root)).await?;
+    Ok(RegistryOpeningsResponse {
+        context,
+        root: storage_root_view(&root),
+        openings,
+    })
+}
+
+async fn registry_records<A: ServedRegistry>(
+    db: &DatabaseConnection,
+    chain: &impl ChainSource,
+    request: RegistryRecordsRequest,
+) -> Result<RegistryRecordsResponse<A::RecordView>, RingApiError> {
+    check_page_limit(request.limit)?;
+    let read = Snapshot::<RegistryState<A>>::registry(db, &request.registry)
+        .await?
+        .at_root(&request.expected_root.0)
+        .await?;
+    let root = read.root;
+    if !request.starts_within(root.next_index) {
+        return Err(validation(format!("invalid {} page start", A::KIND)));
+    }
+    let end = request
+        .start_index
+        .saturating_add(request.limit)
+        .min(root.next_index);
+    let records = {
+        let store = read.snapshot.store();
+        let opened = LeafPage {
+            store: store.tree(),
+            root: &root.root,
+            at: root.tree(),
+            leaves: request.start_index..end,
+        }
+        .read()
+        .await?;
+        indexed_record_views::<A, _>(&store, opened, root.revision).await?
+    };
+    let context = read.snapshot.confirm(chain, Served::Root(&root)).await?;
+    Ok(RegistryRecordsResponse {
+        context,
+        root: storage_root_view(&root),
+        records,
+        next_leaf_index: (end < root.next_index).then_some(end),
+    })
+}
+
+async fn registry_record_pool<A: ServedRegistry>(
+    db: &DatabaseConnection,
+    chain: &impl ChainSource,
+    request: RegistryRecordPoolRequest,
+) -> Result<RegistryRecordPoolResponse<A::RecordView>, RingApiError> {
+    check_members(&request.members)?;
+    check_openings(&request.members, request.openings, A::pool_width)?;
+    let canopy = A::canopy(request.openings as usize).map_err(validation)?;
+    let read = Snapshot::<RegistryState<A>>::registry(db, &request.registry)
+        .await?
+        .at_root(&request.expected_root.0)
+        .await?;
+    let loaded = read.load(&request.members, Some(canopy)).await?;
+    let root = read.root;
+    let pool = loaded.pool(&root.root, &request.members, canopy)?;
+    let records = {
+        let store = read.snapshot.store();
+        indexed_record_views::<A, _>(&store, pool.records, root.revision).await?
+    };
+    let context = read.snapshot.confirm(chain, Served::Root(&root)).await?;
+    Ok(RegistryRecordPoolResponse {
+        context,
+        root: storage_root_view(&root),
+        records,
+        canopy: pool.canopy,
+        subjects: pool.subjects,
+    })
+}
+
+async fn registry_apply_proof_inputs<A: ServedRegistry>(
+    db: &DatabaseConnection,
+    chain: &impl ChainSource,
+    registry: &SerializablePubkey,
+    entries: Vec<<A::Leaf as WritableLeaf>::Entry>,
+) -> Result<RegistryApplyProofInputsResponse<A::WriteView>, RingApiError> {
+    let snapshot = Snapshot::<RegistryState<A>>::registry(db, registry).await?;
     let root = StorageRoot::current(&*snapshot.state.account);
-    let chain_start = chain_start(&request.registry.0, root.revision.into()).map_err(internal)?;
-    let loaded: LoadedRegistry = TreeRead::batch(root.tree(), &entries)
+    let chain_start = A::chain_start(&registry.0, root.revision.into()).map_err(internal)?;
+    let loaded: LoadedRegistry<A::Leaf> = TreeRead::batch(root.tree(), &entries)
         .load(snapshot.store().tree())
         .await
         .map_err(internal)?;
     let inputs = loaded
         .tree
         .apply_batch(chain_start, &entries)
-        .map_err(internal)?
+        .map_err(A::apply_error)?
         .inputs;
     if inputs.old_root != root.root {
         return Err(internal("the loaded tree does not reach the current root"));
     }
     let context = snapshot.confirm(chain, Served::Current(&root)).await?;
-    Ok(GetStorageApplyProofInputsResponse {
+    Ok(RegistryApplyProofInputsResponse {
         context,
         revision: root.revision,
         old_root: Hash(inputs.old_root),
@@ -337,8 +426,23 @@ pub(crate) async fn storage_apply_proof_inputs(
         new_next_index: inputs.new_next_index,
         chain_start: Hash(inputs.chain_start),
         chain_end: Hash(inputs.chain_end),
-        writes: inputs.writes.iter().map(write_view).collect(),
+        writes: inputs.writes.iter().map(A::write_view).collect(),
     })
+}
+
+async fn indexed_record_views<A: ServedRegistry, C: ConnectionTrait>(
+    store: &ProjectedStore<'_, C, A>,
+    leaves: Vec<OpenedLeaf<A::Leaf>>,
+    version: u64,
+) -> Result<Vec<RingIndexedRecordView<A::RecordView>>, RingApiError> {
+    let mut views = Vec::with_capacity(leaves.len());
+    for leaf in leaves {
+        views.push(RingIndexedRecordView {
+            record: A::record_view(store, &leaf.record, version).await?,
+            path: leaf.path,
+        });
+    }
+    Ok(views)
 }
 
 fn check_page_limit(limit: u64) -> Result<(), RingApiError> {
@@ -354,10 +458,9 @@ fn check_openings(
     openings: u64,
     width: impl Fn(RecordPools) -> usize,
 ) -> Result<(), RingApiError> {
-    let widest = RING_KEYS
+    let widest = TRANSFER_SHAPES
         .iter()
-        .filter_map(|key| key.circuit.record_pools())
-        .map(width)
+        .map(|shape| width(shape.pools))
         .max()
         .unwrap_or(0);
     if openings < members.len() as u64 || openings > widest as u64 {
@@ -628,13 +731,6 @@ fn member_view(record: &MemberRecord) -> RingMemberRecordView {
     }
 }
 
-fn indexed_member_view(leaf: &OpenedLeaf<MemberRecord>) -> RingIndexedMemberRecordView {
-    RingIndexedMemberRecordView {
-        record: member_view(&leaf.record),
-        path: leaf.path.clone(),
-    }
-}
-
 fn write_view(write: &RecordWriteProofInput) -> RingRecordWriteView {
     RingRecordWriteView {
         member: Hash(write.entry.member),
@@ -700,4 +796,91 @@ fn validation(reason: impl Display) -> RingApiError {
 
 fn internal(error: impl Display) -> RingApiError {
     RingApiError::Internal(format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::field;
+
+    #[test]
+    fn member_and_opening_limits_agree_on_widest_pool() {
+        let member = Hash(field(1));
+        let storage_widest = TRANSFER_SHAPES
+            .iter()
+            .map(|shape| StorageRegistry::pool_width(shape.pools))
+            .max()
+            .unwrap();
+        let tracking_widest = TRANSFER_SHAPES
+            .iter()
+            .map(|shape| TrackingRegistry::pool_width(shape.pools))
+            .max()
+            .unwrap();
+        assert_eq!(MAX_RING_MEMBER_PAGE_LIMIT, storage_widest as u64);
+        assert!(matches!(
+            check_members(&[]),
+            Err(RingApiError::InvalidRequest(_))
+        ));
+        for count in [
+            1usize,
+            storage_widest / 2,
+            storage_widest - 1,
+            storage_widest,
+        ] {
+            let members = vec![member.clone(); count];
+            assert_eq!(check_members(&members), Ok(()));
+            assert_eq!(
+                check_openings(&members, storage_widest as u64, StorageRegistry::pool_width),
+                Ok(())
+            );
+        }
+        let too_many = vec![member.clone(); storage_widest + 1];
+        assert!(matches!(
+            check_members(&too_many),
+            Err(RingApiError::InvalidRequest(_))
+        ));
+        let storage_max = vec![member.clone(); storage_widest];
+        assert!(matches!(
+            check_openings(
+                &storage_max,
+                storage_widest as u64 + 1,
+                StorageRegistry::pool_width,
+            ),
+            Err(RingApiError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            check_openings(
+                &storage_max,
+                storage_widest as u64 - 1,
+                StorageRegistry::pool_width,
+            ),
+            Err(RingApiError::InvalidRequest(_))
+        ));
+        let tracking_max = vec![member; tracking_widest];
+        assert_eq!(
+            check_openings(
+                &tracking_max,
+                tracking_widest as u64,
+                TrackingRegistry::pool_width,
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            check_openings(
+                &tracking_max,
+                tracking_widest as u64 + 1,
+                TrackingRegistry::pool_width,
+            ),
+            Err(RingApiError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            check_page_limit(0),
+            Err(RingApiError::InvalidRequest(_))
+        ));
+        assert_eq!(check_page_limit(MAX_RING_MEMBER_PAGE_LIMIT), Ok(()));
+        assert!(matches!(
+            check_page_limit(MAX_RING_MEMBER_PAGE_LIMIT + 1),
+            Err(RingApiError::InvalidRequest(_))
+        ));
+    }
 }

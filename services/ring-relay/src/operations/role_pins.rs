@@ -198,6 +198,7 @@ mod tests {
     fn chain(initialized: Initialized) -> RingAccounts {
         let mut policy = RingPolicy::zeroed();
         policy.discriminator = RING_POLICY;
+        policy.bump = Address::find_program_address(&[RingPolicy::SEED], &RING).1;
         policy.records = RECORDS;
         policy.roles.enrollment_writer = WRITER;
         let registry = StorageRegistry::new(

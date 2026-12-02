@@ -6,7 +6,7 @@ use zolana_ring_client::P256ReaderKey;
 
 use zolana_ring_client::rpc::WebAuthnAssertion;
 
-use crate::{authorize::Unauthorized, origins::Origins};
+use crate::{authorize::Unauthorized, origins::CorsOrigins};
 
 const FLAG_USER_PRESENT: u8 = 0x01;
 const FLAG_USER_VERIFIED: u8 = 0x04;
@@ -19,7 +19,7 @@ pub(crate) struct Verification<'a> {
     pub signature_der: &'a [u8],
     pub pubkey: &'a P256ReaderKey,
     pub attestation: &'a [u8],
-    pub origins: &'a Origins,
+    pub origins: &'a CorsOrigins,
 }
 
 impl Verification<'_> {
@@ -88,7 +88,7 @@ mod tests {
     const RELYING_PARTY: &str = "localhost";
     const ATTESTATION: &[u8] = b"zolana/ring-rpc-read attestation";
 
-    fn origins() -> Origins {
+    fn origins() -> CorsOrigins {
         OriginPolicy::new(vec![ORIGIN.to_owned()])
             .with_relying_party_id(RELYING_PARTY.to_owned())
             .build()

@@ -4,7 +4,7 @@ use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, Value};
 use solana_address::Address;
 
 use crate::{
-    cosign::{AssetFlow, CoSignError, CoSignSettlement, OwnerFlow, Ticket},
+    cosign::{AssetFlow, CoSignError, CoSignSettlement, OwnerFlow, RequestDigest},
     error::RingCosignerError,
 };
 use ring_service_core::sql::{self, placeholders, read_address, read_bytes, read_integer};
@@ -65,7 +65,7 @@ pub(crate) struct WindowSum<'a> {
 }
 
 pub(crate) struct Reserve<'a> {
-    pub ticket: &'a Ticket,
+    pub request_digest: &'a RequestDigest,
     pub ring: &'a Address,
     pub slot: u64,
     pub flows: &'a [OwnerFlow],
@@ -78,7 +78,7 @@ pub(crate) struct UsageLedger<'a, C> {
 /// A reservation whose message the wallet sends, the sweep learns its end from the ring history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WalletSend {
-    pub ticket: Ticket,
+    pub request_digest: RequestDigest,
     pub ring: Address,
     /// No block past it lands a message of the reservation.
     pub last_valid_block_height: u64,
@@ -93,7 +93,7 @@ pub(crate) struct WalletInputs {
 }
 
 pub(crate) struct TrackSend<'a> {
-    pub ticket: &'a Ticket,
+    pub request_digest: &'a RequestDigest,
     pub ring: &'a Address,
     pub last_valid_block_height: u64,
     pub inputs: &'a WalletInputs,
@@ -108,15 +108,35 @@ struct Reservation {
     amounts: Amounts,
 }
 
+struct ReservationGroup {
+    ring: Address,
+    state: ReservationState,
+    rows: Vec<Reservation>,
+}
+
 struct AssetFilter {
     sql: String,
     values: Vec<Value>,
 }
 
 impl Measure {
-    pub fn of(self, flow: &AssetFlow) -> Option<u128> {
+    pub(crate) fn amount_in(self, flow: &AssetFlow) -> Option<u128> {
         Amounts::from(flow).measure(self)
     }
+}
+
+impl ReservationGroup {
+    fn assets(&self) -> Vec<Address> {
+        unique_assets(&self.rows)
+    }
+}
+
+fn unique_assets(rows: &[Reservation]) -> Vec<Address> {
+    rows.iter()
+        .map(|row| row.asset)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 impl ReservationState {
@@ -164,11 +184,11 @@ impl SettlementScope {
 impl<C: ConnectionTrait> UsageLedger<'_, C> {
     pub(crate) async fn reservation_state(
         &self,
-        ticket: &Ticket,
+        request_digest: &RequestDigest,
     ) -> Result<Option<ReservationState>, DbErr> {
         let row = sql::Query::new(
             "SELECT state FROM cosign_usage WHERE signature=$1 LIMIT 1",
-            vec![ticket_value(ticket)],
+            vec![digest_value(request_digest)],
         )
         .one(self.conn)
         .await?;
@@ -178,27 +198,15 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
 
     pub(crate) async fn settlement_scope(
         &self,
-        ticket: &Ticket,
+        request_digest: &RequestDigest,
     ) -> Result<Option<SettlementScope>, DbErr> {
-        let rows = self.reservations(ticket).await?;
-        let Some(first) = rows.first() else {
-            return Ok(None);
-        };
-        if rows
-            .iter()
-            .any(|row| row.ring != first.ring || row.state != first.state)
-        {
-            return Err(DbErr::Custom("inconsistent usage reservation".into()));
-        }
-        Ok(Some(SettlementScope {
-            ring: first.ring,
-            assets: rows
-                .iter()
-                .map(|row| row.asset)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-        }))
+        Ok(self
+            .reservation_group(request_digest)
+            .await?
+            .map(|group| SettlementScope {
+                ring: group.ring,
+                assets: group.assets(),
+            }))
     }
 
     /// The newest slot a reservation of the scope holds, zero before the first.
@@ -212,9 +220,13 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
     }
 
     /// Whether the reservation holds exactly what `flows` moves.
-    pub async fn holds(&self, ticket: &Ticket, flows: &[OwnerFlow]) -> Result<bool, DbErr> {
+    pub(crate) async fn holds(
+        &self,
+        request_digest: &RequestDigest,
+        flows: &[OwnerFlow],
+    ) -> Result<bool, DbErr> {
         let mut held: Vec<_> = self
-            .reservations(ticket)
+            .reservations(request_digest)
             .await?
             .iter()
             .map(|row| (row.owner, row.asset, row.amounts))
@@ -263,14 +275,14 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
             .collect()
     }
 
-    /// Ticket order past `after`, one bounded page of the sweep.
+    /// Digest order past `after`, one bounded page of the sweep.
     pub(crate) async fn wallet_sends(
         &self,
-        after: Option<&Ticket>,
+        after: Option<&RequestDigest>,
         limit: u64,
     ) -> Result<Vec<WalletSend>, DbErr> {
         let (filter, mut values) = match after {
-            Some(ticket) => ("WHERE ticket>$1", vec![ticket_value(ticket)]),
+            Some(digest) => ("WHERE ticket>$1", vec![digest_value(digest)]),
             None => ("", Vec::new()),
         };
         values.push(sql::integer(limit)?);
@@ -288,11 +300,11 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
 
     pub(crate) async fn send_nullifiers(
         &self,
-        ticket: &Ticket,
+        request_digest: &RequestDigest,
     ) -> Result<BTreeSet<[u8; 32]>, DbErr> {
         sql::Query::new(
             "SELECT nullifier FROM cosign_wallet_inputs WHERE ticket=$1",
-            vec![ticket_value(ticket)],
+            vec![digest_value(request_digest)],
         )
         .all(self.conn)
         .await?
@@ -303,11 +315,11 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
 
     pub(crate) async fn funding_accounts(
         &self,
-        ticket: &Ticket,
+        request_digest: &RequestDigest,
     ) -> Result<BTreeSet<Address>, DbErr> {
         sql::Query::new(
             "SELECT account FROM cosign_wallet_funding_accounts WHERE ticket=$1",
-            vec![ticket_value(ticket)],
+            vec![digest_value(request_digest)],
         )
         .all(self.conn)
         .await?
@@ -317,13 +329,21 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
     }
 
     /// Keeps the first slot it reads, a later tick never moves the proof of expiry.
-    pub(crate) async fn mark_expired(&self, ticket: &Ticket, slot: u64) -> Result<(), DbErr> {
-        sql::Query::new("UPDATE cosign_wallet_sends SET expired_slot=$2 WHERE ticket=$1 AND expired_slot IS NULL", vec![ticket_value(ticket), sql::integer(slot)?]).execute(self.conn)
-            .await?;
+    pub(crate) async fn mark_expired(
+        &self,
+        request_digest: &RequestDigest,
+        slot: u64,
+    ) -> Result<(), DbErr> {
+        sql::Query::new(
+            "UPDATE cosign_wallet_sends SET expired_slot=$2 WHERE ticket=$1 AND expired_slot IS NULL",
+            vec![digest_value(request_digest), sql::integer(slot)?],
+        )
+        .execute(self.conn)
+        .await?;
         Ok(())
     }
 
-    pub async fn ring_total(&self, sum: WindowSum<'_>) -> Result<u128, DbErr> {
+    pub(crate) async fn ring_total(&self, sum: WindowSum<'_>) -> Result<u128, DbErr> {
         let ranges = [sum.range(None)];
         let totals = range_totals(self.conn, &ranges).await?;
         totals
@@ -373,12 +393,36 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
         Ok(slots)
     }
 
-    async fn reservations(&self, ticket: &Ticket) -> Result<Vec<Reservation>, DbErr> {
+    async fn reservation_group(
+        &self,
+        request_digest: &RequestDigest,
+    ) -> Result<Option<ReservationGroup>, DbErr> {
+        let rows = self.reservations(request_digest).await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        if rows
+            .iter()
+            .any(|row| row.ring != first.ring || row.state != first.state)
+        {
+            return Err(DbErr::Custom("inconsistent usage reservation".into()));
+        }
+        Ok(Some(ReservationGroup {
+            ring: first.ring,
+            state: first.state,
+            rows,
+        }))
+    }
+
+    async fn reservations(
+        &self,
+        request_digest: &RequestDigest,
+    ) -> Result<Vec<Reservation>, DbErr> {
         let sql = format!(
             "SELECT ring,owner,asset,slot,state,outflow_hi,outflow_lo,deposited_hi,deposited_lo,withdrawn_hi,withdrawn_lo,exiting_hi,exiting_lo FROM cosign_usage WHERE signature=$1 LIMIT {}",
             MAX_USAGE_FLOWS + 1
         );
-        let rows = sql::Query::new(&sql, vec![ticket_value(ticket)])
+        let rows = sql::Query::new(&sql, vec![digest_value(request_digest)])
             .all(self.conn)
             .await?;
         if rows.len() > MAX_USAGE_FLOWS {
@@ -391,7 +435,7 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
 }
 
 impl UsageLedger<'_, DatabaseTransaction> {
-    pub async fn admit(&self, scope: AssetScope<'_>) -> Result<(), DbErr> {
+    pub(crate) async fn lock_admission(&self, scope: AssetScope<'_>) -> Result<(), DbErr> {
         let sql = "INSERT INTO cosign_admission(ring,asset) VALUES($1,$2) ON CONFLICT(ring,asset) DO UPDATE SET asset=excluded.asset";
         for asset in scope.assets.iter().collect::<BTreeSet<_>>() {
             sql::Query::new(sql, vec![address_value(scope.ring), address_value(asset)])
@@ -401,11 +445,11 @@ impl UsageLedger<'_, DatabaseTransaction> {
         Ok(())
     }
 
-    pub async fn track(&self, send: TrackSend<'_>) -> Result<(), RingCosignerError> {
+    pub(crate) async fn track(&self, send: TrackSend<'_>) -> Result<(), RingCosignerError> {
         sql::Query::new(
             "INSERT INTO cosign_wallet_sends(ticket,ring,last_valid_block_height) VALUES($1,$2,$3)",
             vec![
-                ticket_value(send.ticket),
+                digest_value(send.request_digest),
                 address_value(send.ring),
                 sql::integer(send.last_valid_block_height)?,
             ],
@@ -434,7 +478,11 @@ impl UsageLedger<'_, DatabaseTransaction> {
         for (columns, key) in claims {
             let claimed = sql::Query::new(
                 format!("INSERT INTO {columns} VALUES($1,$2,$3) ON CONFLICT DO NOTHING"),
-                vec![address_value(send.ring), key, ticket_value(send.ticket)],
+                vec![
+                    address_value(send.ring),
+                    key,
+                    digest_value(send.request_digest),
+                ],
             )
             .execute(self.conn)
             .await?;
@@ -446,23 +494,23 @@ impl UsageLedger<'_, DatabaseTransaction> {
     }
 
     /// False once a newer message of the transfer or another sweep took the row.
-    pub(crate) async fn untrack(&self, ticket: &Ticket) -> Result<bool, DbErr> {
+    pub(crate) async fn untrack(&self, request_digest: &RequestDigest) -> Result<bool, DbErr> {
         let removed = sql::Query::new(
             "DELETE FROM cosign_wallet_sends WHERE ticket=$1",
-            vec![ticket_value(ticket)],
+            vec![digest_value(request_digest)],
         )
         .execute(self.conn)
         .await?;
         sql::Query::new(
             "DELETE FROM cosign_wallet_inputs WHERE ticket=$1",
-            vec![ticket_value(ticket)],
+            vec![digest_value(request_digest)],
         )
         .execute(self.conn)
         .await?;
         Ok(removed != 0)
     }
 
-    pub async fn reserve(&self, reserve: Reserve<'_>) -> Result<(), DbErr> {
+    pub(crate) async fn reserve(&self, reserve: Reserve<'_>) -> Result<(), DbErr> {
         if reserve.flows.len() > MAX_USAGE_FLOWS {
             return Err(DbErr::Custom(
                 "usage reservation exceeds its flow bound".into(),
@@ -480,12 +528,7 @@ impl UsageLedger<'_, DatabaseTransaction> {
                 amounts: Amounts::from(&flow.flow).clipped(),
             })
             .collect();
-        let assets: Vec<_> = rows
-            .iter()
-            .map(|row| row.asset)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let assets = unique_assets(&rows);
         let admission = AdmissionSlot {
             scope: AssetScope {
                 ring: reserve.ring,
@@ -494,35 +537,38 @@ impl UsageLedger<'_, DatabaseTransaction> {
             slot: reserve.slot,
         };
         self.advance(admission).await?;
-        for batch in rows.chunks(RESERVATION_BATCH) {
-            let mut values = Vec::new();
-            let mut slots = Vec::new();
-            for row in batch {
-                let start = values.len() + 1;
-                slots.push(format!("({})", placeholders(start, 14)));
-                values.extend([
-                    ticket_value(reserve.ticket),
-                    address_value(&row.asset),
-                    address_value(&row.ring),
-                    sql::bytes(&row.owner),
-                    sql::integer(row.slot)?,
-                ]);
-                for amount in [
-                    row.amounts.outflow,
-                    row.amounts.deposited,
-                    row.amounts.withdrawn,
-                    row.amounts.exiting,
-                ] {
-                    values.extend(halves(amount)?);
+        sql::Chunks::new(&rows)
+            .with_size(RESERVATION_BATCH)
+            .execute_all(self.conn, |batch| {
+                let mut values = Vec::new();
+                let mut slots = Vec::new();
+                for row in batch {
+                    let start = values.len() + 1;
+                    slots.push(format!("({})", placeholders(start, 14)));
+                    values.extend([
+                        digest_value(reserve.request_digest),
+                        address_value(&row.asset),
+                        address_value(&row.ring),
+                        sql::bytes(&row.owner),
+                        sql::integer(row.slot)?,
+                    ]);
+                    for amount in [
+                        row.amounts.outflow,
+                        row.amounts.deposited,
+                        row.amounts.withdrawn,
+                        row.amounts.exiting,
+                    ] {
+                        values.extend(halves(amount)?);
+                    }
+                    values.push(Value::from(ReservationState::Held.stored()));
                 }
-                values.push(Value::from(ReservationState::Held.stored()));
-            }
-            let sql = format!(
-                "INSERT INTO cosign_usage(signature,asset,ring,owner,slot,outflow_hi,outflow_lo,deposited_hi,deposited_lo,withdrawn_hi,withdrawn_lo,exiting_hi,exiting_lo,state) VALUES {}",
-                slots.join(",")
-            );
-            sql::Query::new(&sql, values).execute(self.conn).await?;
-        }
+                let sql = format!(
+                    "INSERT INTO cosign_usage(signature,asset,ring,owner,slot,outflow_hi,outflow_lo,deposited_hi,deposited_lo,withdrawn_hi,withdrawn_lo,exiting_hi,exiting_lo,state) VALUES {}",
+                    slots.join(",")
+                );
+                Ok(sql::Query::new(sql, values))
+            })
+            .await?;
         PointChange {
             points: rows.iter().flat_map(Reservation::points).collect(),
             kind: ChangeKind::Add,
@@ -532,22 +578,16 @@ impl UsageLedger<'_, DatabaseTransaction> {
         self.prune(admission.scope, admission.slot).await
     }
 
-    pub async fn settle(&self, settlement: CoSignSettlement) -> Result<(), DbErr> {
-        let (ticket, next) = match settlement {
-            CoSignSettlement::Confirmed(ticket) => (ticket, ReservationState::Confirmed),
-            CoSignSettlement::Failed(ticket) => (ticket, ReservationState::Released),
+    pub(crate) async fn settle(&self, settlement: CoSignSettlement) -> Result<(), DbErr> {
+        let request_digest = settlement.request_digest();
+        let next = match settlement {
+            CoSignSettlement::Confirmed(_) => ReservationState::Confirmed,
+            CoSignSettlement::Failed(_) => ReservationState::Released,
         };
-        let rows = self.reservations(&ticket).await?;
-        let Some(first) = rows.first() else {
+        let Some(group) = self.reservation_group(&request_digest).await? else {
             return Ok(());
         };
-        if rows
-            .iter()
-            .any(|row| row.ring != first.ring || row.state != first.state)
-        {
-            return Err(DbErr::Custom("inconsistent usage reservation".into()));
-        }
-        match first.state {
+        match group.state {
             ReservationState::Confirmed => return Ok(()),
             ReservationState::Released => {
                 return if next == ReservationState::Released {
@@ -561,20 +601,15 @@ impl UsageLedger<'_, DatabaseTransaction> {
             ReservationState::Held => {}
         }
         if next == ReservationState::Released {
-            let assets: Vec<_> = rows
-                .iter()
-                .map(|row| row.asset)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+            let assets = group.assets();
             let watermarks = self
                 .watermarks(AssetScope {
-                    ring: &first.ring,
+                    ring: &group.ring,
                     assets: &assets,
                 })
                 .await?;
             let mut points = Vec::new();
-            for row in &rows {
+            for row in &group.rows {
                 let watermark = watermarks
                     .get(&row.asset)
                     .ok_or_else(|| DbErr::Custom("missing usage admission lock".into()))?;
@@ -593,14 +628,14 @@ impl UsageLedger<'_, DatabaseTransaction> {
         let changed = sql::Query::new(
             sql,
             vec![
-                ticket_value(&ticket),
+                digest_value(&request_digest),
                 Value::from(next.stored()),
                 Value::from(ReservationState::Held.stored()),
             ],
         )
         .execute(self.conn)
         .await?;
-        if changed != rows.len() as u64 {
+        if changed != group.rows.len() as u64 {
             return Err(DbErr::Custom(
                 "usage reservation changed during settlement".into(),
             ));
@@ -722,7 +757,7 @@ fn halves(amount: u128) -> Result<[Value; 2], DbErr> {
 impl WalletSend {
     fn read(row: &QueryResult) -> Result<Self, DbErr> {
         Ok(Self {
-            ticket: Ticket::from_bytes(read_bytes(row, "ticket")?),
+            request_digest: RequestDigest::from_bytes(read_bytes(row, "ticket")?),
             ring: read_address(row, "ring")?,
             last_valid_block_height: read_integer(row, "last_valid_block_height")?,
             expired_slot: sql::read_optional_integer(row, "expired_slot")?,
@@ -732,8 +767,8 @@ impl WalletSend {
 
 const SEND_COLUMNS: &str = "ticket,ring,last_valid_block_height,expired_slot";
 
-fn ticket_value(ticket: &Ticket) -> Value {
-    sql::bytes(ticket.as_bytes())
+fn digest_value(request_digest: &RequestDigest) -> Value {
+    sql::bytes(request_digest.as_bytes())
 }
 
 fn address_value(address: &Address) -> Value {

@@ -35,7 +35,7 @@ use crate::instructions::{
 
 /// SPP proves that owner, asset and sum stay unchanged, the ring proves the auditor opens the result.
 #[inline(never)]
-pub fn process_merge_ix(
+pub(crate) fn process_merge_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

@@ -1,9 +1,12 @@
 use core::ops::Range;
+use std::borrow::Cow;
 
 use crate::DeliveredSlot;
 use crate::SlotSecret;
 use custom_ring_interface::stream::slot_tag;
+use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{
+    constants::BLINDING_LEN,
     shielded::{ShieldedAddress, ShieldedKeypair},
     viewing_key::{Salt, ViewTag},
     KeypairError, NullifierKey, ViewingKey, X25519Pubkey,
@@ -15,6 +18,29 @@ use spr_transaction::{
 use zeroize::Zeroizing;
 
 use crate::RingKeyError;
+
+pub fn checked_viewing_key(key: X25519Pubkey) -> Result<X25519Pubkey, KeypairError> {
+    custom_ring_interface::is_contributory_viewing_u(&key.u())
+        .then_some(key)
+        .ok_or(KeypairError::NonContributoryKey)
+}
+
+pub fn zero_nullifier_key() -> NullifierKey {
+    NullifierKey::from_secret([0u8; BLINDING_LEN])
+}
+
+pub fn resolve_nullifier_key<'a>(
+    nullifier_pubkey: Option<&[u8; 32]>,
+    enrolled: Option<&'a NullifierKey>,
+) -> Option<Cow<'a, NullifierKey>> {
+    match nullifier_pubkey {
+        Some(pubkey) if *pubkey == ZERO_NULLIFIER_PUBKEY => Some(Cow::Owned(zero_nullifier_key())),
+        Some(pubkey) => enrolled
+            .filter(|key| key.pubkey().ok().as_ref() == Some(pubkey))
+            .map(Cow::Borrowed),
+        None => enrolled.map(Cow::Borrowed),
+    }
+}
 
 /// The public context of one delivered ring output slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +73,7 @@ pub trait RingKeys {
     fn ring_delivery_secrets(
         &self,
         requests: &[RingDeliveryRequest],
-    ) -> Result<Vec<[u8; 32]>, RingKeyError>;
+    ) -> Result<Vec<Zeroizing<[u8; 32]>>, RingKeyError>;
 
     /// Per request one tag per index, at the width a ring slot publishes.
     fn view_tags(&self, requests: &[ViewTagRequest]) -> Result<Vec<Vec<ViewTag>>, RingKeyError>;
@@ -172,7 +198,7 @@ impl RingKeys for ShieldedKeypair {
     fn ring_delivery_secrets(
         &self,
         requests: &[RingDeliveryRequest],
-    ) -> Result<Vec<[u8; 32]>, RingKeyError> {
+    ) -> Result<Vec<Zeroizing<[u8; 32]>>, RingKeyError> {
         delivery_secrets(self, requests)
     }
 
@@ -185,7 +211,7 @@ impl RingKeys for RotatingRingKeys {
     fn ring_delivery_secrets(
         &self,
         requests: &[RingDeliveryRequest],
-    ) -> Result<Vec<[u8; 32]>, RingKeyError> {
+    ) -> Result<Vec<Zeroizing<[u8; 32]>>, RingKeyError> {
         delivery_secrets(self, requests)
     }
 
@@ -197,21 +223,23 @@ impl RingKeys for RotatingRingKeys {
 fn delivery_secrets<H: HeldKeys>(
     holder: &H,
     requests: &[RingDeliveryRequest],
-) -> Result<Vec<[u8; 32]>, RingKeyError> {
+) -> Result<Vec<Zeroizing<[u8; 32]>>, RingKeyError> {
     let mut agreements = Agreements::new(holder);
     requests
         .iter()
         .map(|request| {
-            let agreement = agreements.of(&request.viewing_pubkey, &request.tx_viewing_pk)?;
-            Ok(*slot_secret(
-                agreement,
-                &request.tx_viewing_pk,
-                &request.viewing_pubkey,
-                &request.salt,
-                request.output_index,
-                &request.first_nullifier,
-            )?
-            .as_bytes())
+            let agreement = agreements.resolve(&request.viewing_pubkey, &request.tx_viewing_pk)?;
+            Ok(Zeroizing::new(
+                *slot_secret(
+                    agreement,
+                    &request.tx_viewing_pk,
+                    &request.viewing_pubkey,
+                    &request.salt,
+                    request.output_index,
+                    &request.first_nullifier,
+                )?
+                .as_bytes(),
+            ))
         })
         .collect()
 }
@@ -256,7 +284,7 @@ impl<'a, H: HeldKeys> Agreements<'a, H> {
         }
     }
 
-    fn of(
+    fn resolve(
         &mut self,
         viewing_pubkey: &X25519Pubkey,
         tx_viewing_pk: &X25519Pubkey,
@@ -361,9 +389,46 @@ mod tests {
         let (first, second) = (ViewingKey::new().pubkey(), ViewingKey::new().pubkey());
         let mut agreements = Agreements::new(&holder);
         for tx in [first, first, first, second, second] {
-            agreements.of(&viewing_pubkey, &tx).unwrap();
+            agreements.resolve(&viewing_pubkey, &tx).unwrap();
         }
         assert_eq!(agreements.computed, 2);
+    }
+
+    #[test]
+    fn zero_and_enrolled_nullifier_key_resolution() {
+        let zero = zero_nullifier_key();
+        assert_eq!(zero.pubkey().unwrap(), ZERO_NULLIFIER_PUBKEY);
+
+        let enrolled = NullifierKey::from_secret([7u8; BLINDING_LEN]);
+        let enrolled_pk = enrolled.pubkey().unwrap();
+        let other_pk = NullifierKey::from_secret([9u8; BLINDING_LEN])
+            .pubkey()
+            .unwrap();
+        let utxo_hash = [1u8; 32];
+        let blinding = [2u8; 32];
+
+        for supplied in [None, Some(&enrolled)] {
+            let resolved = resolve_nullifier_key(Some(&ZERO_NULLIFIER_PUBKEY), supplied).unwrap();
+            assert_eq!(
+                resolved.nullifier(&utxo_hash, &blinding).unwrap(),
+                zero.nullifier(&utxo_hash, &blinding).unwrap()
+            );
+        }
+
+        let matched = resolve_nullifier_key(Some(&enrolled_pk), Some(&enrolled)).unwrap();
+        assert_eq!(
+            matched.nullifier(&utxo_hash, &blinding).unwrap(),
+            enrolled.nullifier(&utxo_hash, &blinding).unwrap()
+        );
+        assert!(resolve_nullifier_key(Some(&other_pk), Some(&enrolled)).is_none());
+        assert!(resolve_nullifier_key(Some(&enrolled_pk), None).is_none());
+
+        let fallback = resolve_nullifier_key(None, Some(&enrolled)).unwrap();
+        assert_eq!(
+            fallback.nullifier(&utxo_hash, &blinding).unwrap(),
+            enrolled.nullifier(&utxo_hash, &blinding).unwrap()
+        );
+        assert!(resolve_nullifier_key(None, None).is_none());
     }
 
     #[test]

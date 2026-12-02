@@ -199,7 +199,7 @@ func (s SpentInputs) evidence(api frontend.API, rc frontend.Rangechecker, ranges
 		realInputs = api.Add(realInputs, slot.Utxo)
 		defaults[i] = slot.Exit
 	}
-	head := ringgadget.UintBytesBE(api, realInputs, RealInputCountLen)
+	head := ringgadget.UintBytesBE(api, realInputs, realInputCountLen)
 	// 2. A default ring note can lack an earlier ring record, so the entry key must supply its record.
 	if !ranges.Entry {
 		for _, slot := range s.Slots {

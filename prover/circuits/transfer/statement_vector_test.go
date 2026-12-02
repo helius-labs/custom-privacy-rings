@@ -35,6 +35,7 @@ type transferStatementVector struct {
 	InProof         bool                    `json:"in_proof"`
 	PublicOwners    bool                    `json:"public_owners"`
 	Delegate        bool                    `json:"delegate"`
+	HasDelegate     bool                    `json:"has_delegate"`
 	ApprovalMask    uint64                  `json:"approval_mask"`
 	ApprovalTotals  string                  `json:"approval_totals"`
 	NoSpend         bool                    `json:"no_spend"`
@@ -81,7 +82,7 @@ func hexes(values []*big.Int) []string {
 func vectorOf(t *testing.T, name, family string, s ringtransfer.Statement, run []*big.Int, slots int, p *policy.Policy, elements []*big.Int) transferStatementVector {
 	t.Helper()
 	v := transferStatementVector{
-		Name: name, Family: family, ApprovalMask: s.ApprovalMask.Uint64(), ApprovalTotals: ringtest.FieldHex(s.ApprovalTotals), NoSpend: s.NoSpend,
+		Name: name, Family: family, HasDelegate: s.HasDelegate, ApprovalMask: s.ApprovalMask.Uint64(), ApprovalTotals: ringtest.FieldHex(s.ApprovalTotals), NoSpend: s.NoSpend,
 		FirstNullifier: ringtest.FieldHex(s.Head.FirstNullifier), RingID: ringtest.FieldHex(s.Head.RingProgramID),
 		TxViewingU: hex.EncodeToString(s.Head.TxViewingU[:]), AuditorPubkey: hex.EncodeToString(s.Head.AuditorPubkey[:]),
 		Envelope: hex.EncodeToString(s.Head.Envelope), RecipientKeys: hex.EncodeToString(s.Head.Keys), Salt: hex.EncodeToString(s.Head.Salt[:]), Layout: s.Head.Layout,
@@ -106,7 +107,7 @@ func vectorOf(t *testing.T, name, family string, s ringtransfer.Statement, run [
 }
 
 // fixedStatementElements is TRANSFER_FIXED_ELEMENTS less the sender and delegate asset cells, those, the party cells, the public slots and the close add to it.
-const fixedStatementElements = 10 + 3 + 3 + 2 + 2 + 2 + 4 + 1
+const fixedStatementElements = 10 + 4 + 3 + 2 + 2 + 2 + 4 + 1
 
 func confidentialCase(t *testing.T, name string, w ringtransfer.Confidential) transferStatementVector {
 	t.Helper()
@@ -165,7 +166,7 @@ func TestTransferStatementVector(t *testing.T) {
 	anonData := ringtransfer.Hidden(anonData2)
 	anonData.HasData = true
 	ringtest.PinVector(t, "audit/transfer_statement.json", map[string]any{
-		"description": "Honest statements of the Go transfer fixtures, each solves its key, with every preimage of a chain or digest position. Every rail: head(10), in_proof, hidden, delegate, approval_mask, approval_totals, no_spend, output_count, record_chain, input_count, private_tx_hash, sender, delegate_asset, parties, signer_count, signer_chain, policy_hash, own_root, curator_root, tracking_root, (asset, net, gross) * 3, withdrawal_hash, length. outputs lists the published records, record_chain zero fills to output_capacity. signer_chain is HashChain4(signers, zeros up to signer_slots), zero on an empty run. withdrawal_hash is HashChain4(CRPW, count, owner, asset, amount per leg). envelope_digest is Poseidon(ciphertext_digest(envelope), ciphertext_digest(recipient_keys)), ciphertext_digest(bytes) = Poseidon(u32 len, HashChain4(pack_left31(bytes))). public_input_hash = HashChain4(elements). Produced by prover/circuits/transfer/statement_vector_test.go with WRITE_AUDIT_VECTORS=1.",
+		"description": "Honest statements of the Go transfer fixtures, each solves its key, with every preimage of a chain or digest position. Every rail: head(10), in_proof, hidden, delegate, has_delegate, approval_mask, approval_totals, no_spend, output_count, record_chain, input_count, private_tx_hash, sender, delegate_asset, parties, signer_count, signer_chain, policy_hash, own_root, curator_root, tracking_root, (asset, net, gross) * 3, withdrawal_hash, length. outputs lists the published records, record_chain zero fills to output_capacity. signer_chain is HashChain4(signers, zeros up to signer_slots), zero on an empty run. withdrawal_hash is HashChain4(CRPW, count, owner, asset, amount per leg). envelope_digest is Poseidon(ciphertext_digest(envelope), ciphertext_digest(recipient_keys)), ciphertext_digest(bytes) = Poseidon(u32 len, HashChain4(pack_left31(bytes))). public_input_hash = HashChain4(elements). Produced by prover/circuits/transfer/statement_vector_test.go with WRITE_AUDIT_VECTORS=1.",
 		"cases": []transferStatementVector{
 			confidentialCase(t, "signer", ringtransfer.Signed(confidential2)),
 			confidentialCase(t, "signer_two_owners", coOwned),

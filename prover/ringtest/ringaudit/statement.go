@@ -47,7 +47,7 @@ type StatementOutput struct {
 	Exit bool
 }
 
-// SignerChain mirrors transfer.OpenSigners over a run of the key's slots, zero at a count of zero.
+// SignerChain mirrors transfer.openSigners over a run of the key's slots, zero at a count of zero.
 func SignerChain(t testing.TB, signers []*big.Int, slots int) *big.Int {
 	t.Helper()
 	if len(signers) == 0 {

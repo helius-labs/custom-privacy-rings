@@ -25,7 +25,7 @@ import {
   sealReply,
 } from "../../../src/protocol/codec/anonymous-delivery.js";
 import { ownerDebits } from "../../../src/protocol/membership/owner-debits.js";
-import { signerBinding } from "../../../src/protocol/proof/statement.js";
+import { signerCommitment } from "../../../src/protocol/proof/statement.js";
 import { LocalRingKeys } from "../../../src/state/ring-keys.js";
 
 function bytes<T extends Uint8Array>(value: string, length: number): T {
@@ -42,14 +42,14 @@ describe("signer_set.json", () => {
   it.each(signerSet.cases.map((vector) => [vector.name, vector] as const))(
     "chains %s",
     (_, vector) => {
-      const binding = signerBinding(vector.signers.map(field), vector.slots);
+      const binding = signerCommitment(vector.signers.map(field), vector.slots);
       expect(binding.count).toBe(vector.signers.length);
       expect(bytesToHex(binding.chain)).toBe(vector.signer_chain);
     },
   );
 
   it("refuses a run past the key's slots", () => {
-    expect(() => signerBinding([field(signerSet.cases[2]?.signers[0] ?? "")], 0)).toThrow(
+    expect(() => signerCommitment([field(signerSet.cases[2]?.signers[0] ?? "")], 0)).toThrow(
       expect.objectContaining({ code: "RING_INVALID_LENGTH" }),
     );
   });

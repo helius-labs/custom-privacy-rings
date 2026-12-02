@@ -3,10 +3,10 @@ use spr_transaction::TransactionError;
 use thiserror::Error;
 
 use ring_audit::tracking::TrackingRefusal;
-pub use ring_audit::RingAuditError;
-pub use ring_cosigner::cosign::CoSignError;
-pub use ring_cosigner::RingCosignerError;
-pub use ring_service_core::ServiceError;
+pub(crate) use ring_audit::RingAuditError;
+pub(crate) use ring_cosigner::cosign::CoSignError;
+pub(crate) use ring_cosigner::RingCosignerError;
+pub(crate) use ring_service_core::ServiceError;
 use ring_service_core::{service_faults, upstream::ScopeUnreadable};
 use ring_writer::{
     enrollment_applier::EnrollmentRefusal, record_update::RecordUpdateRefusal, WriterError,

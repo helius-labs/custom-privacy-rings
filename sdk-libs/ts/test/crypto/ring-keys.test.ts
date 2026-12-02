@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { initializePoseidon } from "@heliuslabs/spr";
 
-import type { Bytes16, Bytes32 } from "@heliuslabs/spr/interface";
+import type { Bytes32 } from "@heliuslabs/spr/interface";
 import {
   ShieldedKeypair,
   SigningKey,
@@ -60,18 +60,10 @@ describe("LocalRingKeys.destroy", () => {
   it("derives the list salt while held and refuses every secret derivation after destroy", async () => {
     const keypair = ShieldedKeypair.generate();
     const keys = LocalRingKeys.fromKeypair(keypair);
-    const viewingPublicKey = keypair.shieldedAddress().viewingPublicKey;
     try {
       const salt = await keys.listSalt(RING);
       keys.destroy();
       const destroyed = { code: "KEYPAIR_INVALID_SECRET_KEY", details: { reason: "destroyed" } };
-      const delivery = {
-        viewingPublicKey,
-        txViewingPublicKey: viewingPublicKey,
-        salt: new Uint8Array(16) as Bytes16,
-        outputIndex: 0,
-        firstNullifier: seed(0),
-      };
       for (const call of [
         () => keys.listSalt(RING),
         () => keys.viewTags([]),
@@ -81,7 +73,6 @@ describe("LocalRingKeys.destroy", () => {
         () => keys.transactionKeys([]),
       ])
         await expect(call()).rejects.toMatchObject(destroyed);
-      expect(() => keys.ringDeliverySecret(delivery)).toThrow(expect.objectContaining(destroyed));
       // The caller's keypair keeps its own copy.
       const identity = keypair.viewingKey();
       expect(listSaltOf(identity, RING)).toEqual(salt);

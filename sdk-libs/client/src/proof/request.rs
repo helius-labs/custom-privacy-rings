@@ -23,7 +23,7 @@ use crate::{prover::fe, RingError};
 mod tests;
 
 /// One transaction slot as SPP hashes it, its owner split into the identity and the nullifier key.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Opening {
     #[serde(with = "fe")]
@@ -38,8 +38,8 @@ pub(crate) struct Opening {
     pub asset: [u8; 32],
     #[serde(with = "fe")]
     pub amount: [u8; 32],
-    #[serde(with = "fe")]
-    pub blinding: [u8; 32],
+    #[serde(serialize_with = "fe::zeroizing")]
+    pub blinding: Zeroizing<[u8; 32]>,
     #[serde(with = "fe")]
     pub data_hash: [u8; 32],
     #[serde(with = "fe")]
@@ -64,7 +64,7 @@ zolana_ring_keys::redacted_debug!(Opening {
 });
 
 impl Opening {
-    pub fn output(output: &SppProofOutputUtxo, tree_id: u16) -> Result<Self, RingError> {
+    pub(crate) fn output(output: &SppProofOutputUtxo, tree_id: u16) -> Result<Self, RingError> {
         let owner = output.owner_address;
         Ok(Self::with_owner(
             ProofInputUtxo::try_from((output, tree_id))?,
@@ -78,8 +78,8 @@ impl Opening {
         ))
     }
 
-    pub fn input(input: &SppProofInputUtxo) -> Result<Self, RingError> {
-        let real = input.is_note();
+    pub(crate) fn input(input: &SppProofInputUtxo) -> Result<Self, RingError> {
+        let real = input.is_utxo();
         Ok(Self::with_owner(
             ProofInputUtxo::try_from(input)?,
             if real {
@@ -96,7 +96,7 @@ impl Opening {
     }
 
     /// A slot past the published count, the circuit admits a dummy domain alone.
-    pub fn padding() -> Self {
+    pub(crate) fn padding() -> Self {
         let mut domain = [0; 32];
         domain[30..].copy_from_slice(&spr_interface::DUMMY_DOMAIN.to_be_bytes());
         Self {
@@ -106,7 +106,7 @@ impl Opening {
             nullifier_pk: [0; 32],
             asset: [0; 32],
             amount: [0; 32],
-            blinding: [0; 32],
+            blinding: Zeroizing::new([0; 32]),
             data_hash: [0; 32],
             ring_data_hash: [0; 32],
             ring_program_id: [0; 32],
@@ -121,7 +121,7 @@ impl Opening {
             nullifier_pk,
             asset: fields.asset,
             amount: fields.amount,
-            blinding: fields.blinding,
+            blinding: Zeroizing::new(fields.blinding),
             data_hash: fields.data_hash,
             ring_data_hash: fields.ring_data_hash,
             ring_program_id: fields.ring_program_id,
@@ -182,12 +182,10 @@ pub(crate) struct OwnerEntry {
     pub entry: PoolEntry,
     pub tracking: u32,
     /// Zero with no tracking row.
-    #[serde(with = "fe")]
-    pub list_salt: [u8; 32],
+    #[serde(serialize_with = "fe::zeroizing")]
+    pub list_salt: Zeroizing<[u8; 32]>,
     pub own_salted: u32,
     pub curator_salted: [u32; 1],
-    pub own_ring: u32,
-    pub curator_ring: [u32; 1],
 }
 
 #[derive(Serialize)]
@@ -423,8 +421,6 @@ impl Serialize for PolicyTable<'_> {
             policy_len: u8,
             #[serde(serialize_with = "fe::seq")]
             rules: &'a [[u8; 32]],
-            #[serde(with = "fe")]
-            ring_list_tag: [u8; 32],
         }
         let rules = self.rules;
         let slots = self.sources.slots();
@@ -436,7 +432,6 @@ impl Serialize for PolicyTable<'_> {
             salted: self.sources.salted().bits(),
             policy_len: rules.rule_count,
             rules: &rules.rules,
-            ring_list_tag: *self.sources.ring_list_tag(),
         }
         .serialize(serializer)
     }
@@ -472,9 +467,6 @@ pub(crate) struct PolicyParams<'a> {
     pub sender_entries: Vec<OwnerEntry>,
     /// Zero off a screened vouched frame.
     pub voucher_entry: OwnerEntry,
-    /// Zero unless a salted list reads under a ring salt the policy commits.
-    #[serde(with = "fe")]
-    pub ring_salt: [u8; 32],
     pub owner_entries: Vec<OwnerEntry>,
     pub asset_entries: Vec<PoolEntry>,
     pub public_asset_entries: Vec<u32>,
@@ -532,6 +524,7 @@ pub(crate) struct TransferParams<'a> {
     pub in_proof: bool,
     pub hidden: bool,
     pub delegate: bool,
+    pub has_delegate: bool,
     /// The in-proof owner, zero on every other rail.
     #[serde(with = "fe")]
     pub sender: [u8; 32],
@@ -676,18 +669,12 @@ pub(crate) struct PrivateApplyRecords {
     pub owners: Vec<Option<PrivateOwnerRequest>>,
 }
 
-/// Go `PrivateOwnerParams`, the owner's enrolled row or the row bracketing an unregistered owner.
+/// Go `PrivateOwnerParams` for an enrolled owner row.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PrivateOwnerRequest {
-    #[serde(with = "fe")]
-    pub list_salt: [u8; 32],
-    /// Keys the write under the ring salt.
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
-    pub ring: bool,
-    /// The unregistered owner `record` brackets.
-    #[serde(skip_serializing_if = "Option::is_none", with = "fe::option")]
-    pub absent: Option<[u8; 32]>,
+    #[serde(serialize_with = "fe::zeroizing")]
+    pub list_salt: Zeroizing<[u8; 32]>,
     pub record: TrackingLeafRequest,
     pub index: u64,
     #[serde(serialize_with = "fe::seq")]
@@ -705,8 +692,8 @@ pub(crate) struct KeyRegister {
     pub member: [u8; 32],
     #[serde(serialize_with = "fe::zeroizing")]
     pub nullifier_secret: Zeroizing<[u8; 32]>,
-    #[serde(with = "fe")]
-    pub list_salt: [u8; 32],
+    #[serde(serialize_with = "fe::zeroizing")]
+    pub list_salt: Zeroizing<[u8; 32]>,
     #[serde(serialize_with = "fe::zeroizing")]
     pub eph_sk: Zeroizing<[u8; 32]>,
     #[serde(serialize_with = "coordinate")]

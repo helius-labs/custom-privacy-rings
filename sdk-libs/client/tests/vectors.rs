@@ -178,7 +178,7 @@ impl Scenario {
     }
 
     fn blinding_seed(&self) -> [u8; 32] {
-        ring_blinding_seed(&self.tx_viewing_secret, &self.salt).expect("blinding seed")
+        *ring_blinding_seed(&self.tx_viewing_secret, &self.salt).expect("blinding seed")
     }
 }
 

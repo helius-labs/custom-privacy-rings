@@ -40,15 +40,50 @@ pub fn is_auditor_key(key: &[u8; TAGGED_X25519_KEY_LEN]) -> bool {
     let Some((&tag, u)) = key.split_first() else {
         return false;
     };
-    tag == VIEWING_PUBKEY_TAG
-        && <&[u8; 32]>::try_from(u).is_ok_and(is_canonical_x25519_public_key)
-        && !LOW_ORDER_U.iter().any(|low_order| u == low_order)
+    tag == VIEWING_PUBKEY_TAG && <&[u8; 32]>::try_from(u).is_ok_and(is_contributory_viewing_u)
+}
+
+pub fn is_contributory_viewing_u(u: &[u8; 32]) -> bool {
+    is_canonical_x25519_public_key(u) && !LOW_ORDER_U.contains(u)
+}
+
+pub fn is_nonzero_low_order_viewing_u(u: &[u8; 32]) -> bool {
+    *u != [0; 32] && LOW_ORDER_U.contains(u)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tagged_x25519;
+
+    #[test]
+    fn enrollment_replaces_historical_low_order_keys() {
+        use crate::storage::StorageError;
+        use crate::storage_instruction::{EnrollIxData, SubmitEnrollmentIntentRequest};
+
+        let valid = [9; 32];
+        let prior_seq = 1u64.to_le_bytes();
+        for low in LOW_ORDER_U {
+            let ix = EnrollIxData {
+                viewing_u: low,
+                eph_u: valid,
+                nullifier_pk: [1; 32],
+                list_tag: [2; 32],
+                ciphertext: [0; 64],
+            };
+            assert_eq!(ix.check(), Err(StorageError::NonCanonicalViewingKey));
+            let rotate = |new, prior| SubmitEnrollmentIntentRequest::Rotate {
+                viewing_u: new,
+                prior_viewing_u: prior,
+                prior_seq: &prior_seq,
+            };
+            assert_eq!(
+                rotate(&low, &valid).check(),
+                Err(StorageError::NonCanonicalViewingKey)
+            );
+            assert_eq!(rotate(&valid, &low).check().is_ok(), low != [0; 32]);
+        }
+    }
 
     #[test]
     fn auditor_keys_must_be_tagged_canonical_and_of_large_order() {

@@ -2,7 +2,7 @@ import { addressBytes, hashChain4, bigIntBytes } from "@heliuslabs/spr/internal"
 import { solanaOwnerIdentity } from "@heliuslabs/spr/keypair";
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 import type { ChainReader } from "@heliuslabs/spr/client";
-import { assetField, type SettlementTransfer } from "@heliuslabs/spr/transaction";
+import { SOL_MINT, assetField, type SettlementTransfer } from "@heliuslabs/spr/transaction";
 import { splDestination } from "../operations/payments/anonymous.js";
 import { RingError } from "../protocol/error.js";
 import { domainField, RingDomain } from "../crypto/derivation/ring-domain.js";
@@ -43,9 +43,7 @@ export async function readPolicyWithdrawals(
     }
     withdrawals.push({
       owner: solanaOwnerIdentity(addressBytes(owner)) as Bytes32,
-      asset: assetField(
-        transfer.kind === "sol" ? ("11111111111111111111111111111111" as Address) : transfer.mint,
-      ),
+      asset: assetField(transfer.kind === "sol" ? SOL_MINT : transfer.mint),
       amount: transfer.amount,
     });
   }

@@ -14,28 +14,29 @@ use zolana_ring_client::rpc::{
 use zolana_ring_transaction::RingAssets;
 
 use ring_service_core::{
-    authorize::{PendingNonce, WalletCheck},
     keyed_tasks::{KeyedTasks, MAX_CONCURRENT_KEYED_TASKS},
     upstream::TransactionSource,
 };
 use zolana_ring_indexer::redact::redacted;
 
-use ring_audit::{merge_selection::MergeTarget, shared::Shared};
+use ring_audit::{
+    audit::AuditService, merge_selection::MergeTarget, shared::Shared, utxos::SpendableUtxos,
+};
 
 use crate::{
+    authority_transfer::WalletAuthorization,
     error::RingRelayError,
     merge_inputs::HeldInput,
-    merge_settings::{MergeSettingsBook, SignedMergeSettings},
+    merge_settings::{MergeSettingsStore, SignedMergeSettings},
     relay::Relay,
     relays::RelayPhase,
 };
-pub use ring_audit::{audit::AuditService, utxos::SpendableNotes};
 
 pub const MANAGED_MERGE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The owner's nullifier secret lives only for the build.
 #[must_use]
-pub struct OwnerMerge<'a> {
+pub(crate) struct OwnerMerge<'a> {
     pub(crate) ring: Address,
     pub(crate) owner: Address,
     pub(crate) nullifier_key: &'a NullifierKey,
@@ -77,24 +78,27 @@ impl<S: TransactionSource + 'static> ManagedMerge<S> {
     /// Every `interval`, the first at once, merges each wallet above its signed target.
     pub async fn run(self, interval: Duration) {
         let merge = Arc::new(self);
-        let rings = KeyedTasks::new(MAX_CONCURRENT_KEYED_TASKS);
-        let mut ticks = tokio::time::interval(interval);
-        loop {
-            ticks.tick().await;
-            let due = match merge.due_rings().await {
-                Ok(due) => due,
-                Err(error) => {
-                    log::warn!("managed merge failed because {}", redacted(&error));
-                    continue;
-                }
-            };
-            rings.spawn_idle(due, |ring| {
-                let merge = merge.clone();
-                async move {
-                    merge.merge_ring_logged(ring).await;
-                }
-            });
-        }
+        let lookup = merge.clone();
+        KeyedTasks::new(MAX_CONCURRENT_KEYED_TASKS)
+            .run_periodic(
+                interval,
+                move || {
+                    let merge = lookup.clone();
+                    async move {
+                        merge.due_rings().await.unwrap_or_else(|error| {
+                            log::warn!("managed merge failed because {}", redacted(&error));
+                            Vec::new()
+                        })
+                    }
+                },
+                move |ring| {
+                    let merge = merge.clone();
+                    async move {
+                        merge.merge_ring_logged(ring).await;
+                    }
+                },
+            )
+            .await;
     }
 }
 
@@ -109,14 +113,14 @@ impl<S: TransactionSource> ManagedMerge<S> {
     }
 
     async fn due_rings(&self) -> Result<Vec<Address>, RingRelayError> {
-        MergeSettingsBook::open(self.shared.database.durable())?
+        MergeSettingsStore::from_store(self.shared.database.durable())?
             .rings()
             .await
     }
 
     async fn merge_ring_logged(&self, ring: Address) -> Vec<RelayId> {
-        let merged = match MergeSettingsBook::open(self.shared.database.durable()) {
-            Ok(book) => self.merge_ring(&book, ring).await,
+        let merged = match MergeSettingsStore::from_store(self.shared.database.durable()) {
+            Ok(store) => self.merge_ring(&store, ring).await,
             Err(error) => Err(error),
         };
         merged.unwrap_or_else(|error| {
@@ -131,7 +135,7 @@ impl<S: TransactionSource> ManagedMerge<S> {
     /// An enrolled wallet's secret opens from its tracking row on every ring.
     async fn merge_ring(
         &self,
-        book: &MergeSettingsBook<'_>,
+        store: &MergeSettingsStore<'_>,
         ring: Address,
     ) -> Result<Vec<RelayId>, RingRelayError> {
         let service = self.shared.service(Some(ring))?;
@@ -145,7 +149,7 @@ impl<S: TransactionSource> ManagedMerge<S> {
             held: self.held_inputs(ring).await?,
         };
         let mut owners: BTreeMap<Address, Vec<MergeSettings>> = BTreeMap::new();
-        for wallet in book.next_page(ring).await? {
+        for wallet in store.next_page(ring).await? {
             owners
                 .entry(wallet.owner)
                 .or_default()
@@ -177,13 +181,13 @@ impl<S: TransactionSource> ManagedMerge<S> {
             .filter(|input| input.phase == RelayPhase::Confirmed)
             .map(|input| input.nullifier)
             .collect();
-        let spent = synced.spend_rows(&confirmed).await?;
+        let spent = synced.spent_nullifiers(&confirmed).await?;
         let (settled, held): (Vec<HeldInput>, Vec<HeldInput>) =
             held_inputs
                 .into_iter()
                 .partition(|input| match input.phase {
                     RelayPhase::Pending => false,
-                    RelayPhase::Confirmed => spent.contains_key(&input.nullifier),
+                    RelayPhase::Confirmed => spent.contains(&input.nullifier),
                     RelayPhase::Failed => true,
                 });
         let settled: Vec<[u8; 32]> = settled.iter().map(|input| input.nullifier).collect();
@@ -200,7 +204,7 @@ impl<S: TransactionSource> ManagedMerge<S> {
         // 1. A mint the registry does not know skips its own setting, the owner's other mints merge.
         let mut targets: Vec<(Mint, MergeTarget)> = Vec::new();
         for settings in &settings {
-            let Some(target) = MergeTarget::of(settings) else {
+            let Some(target) = MergeTarget::from_settings(settings) else {
                 continue;
             };
             match pass.assets.registry().mint(&settings.mint.0) {
@@ -230,7 +234,7 @@ impl<S: TransactionSource> ManagedMerge<S> {
             .shared
             .store(ring)
             .merge_plans(
-                SpendableNotes {
+                SpendableUtxos {
                     ring,
                     owner_key,
                     nullifier_key: &nullifier_key,
@@ -269,7 +273,7 @@ pub async fn set_merge_settings<S: TransactionSource>(
     shared: &Arc<Shared<S>>,
     request: &SetMergeSettingsRequest,
 ) -> Result<SetMergeSettingsResponse, RingRelayError> {
-    let book = MergeSettingsBook::open(shared.database.durable())?;
+    let store = MergeSettingsStore::from_store(shared.database.durable())?;
     let ring = request.ring.0;
     let owner = request.owner.0;
     let service = shared.service(Some(ring))?;
@@ -278,34 +282,25 @@ pub async fn set_merge_settings<S: TransactionSource>(
         owner,
         settings: request.settings,
     };
-    let now = shared.clock.now()?;
-    let nonce = WalletCheck {
+    WalletAuthorization {
+        ring,
         wallet: owner,
         signature: &request.signature,
         timestamp: request.timestamp,
         nonce: &request.nonce,
         attestation: &attestation,
-        now,
     }
-    .decide()?;
-    let pending = PendingNonce {
-        ring,
-        nonce,
-        timestamp: request.timestamp,
-    };
-    shared
-        .replay
-        .authorize_once(pending, async {
-            service.require_served_config().await?;
-            if request.settings.target_note_count != 0
-                && !shared.is_registered_mint(&request.settings.mint.0).await?
-            {
-                return Err(RingRelayError::UnknownMergeMint);
-            }
-            Ok::<_, RingRelayError>(())
-        })
-        .await?;
-    let saved = book
+    .authorize_once(shared, async {
+        service.require_served_config().await?;
+        if request.settings.target_note_count != 0
+            && !shared.is_registered_mint(&request.settings.mint.0).await?
+        {
+            return Err(RingRelayError::UnknownMergeMint);
+        }
+        Ok(())
+    })
+    .await?;
+    let saved = store
         .save(SignedMergeSettings {
             ring,
             owner,
@@ -355,7 +350,9 @@ pub(crate) mod tests {
     use crate::{
         error::ServiceError,
         relay::{RelayParts, RelayPayload, SharedRings},
-        relay_prover::{DelegateSeal, ProvenRelay, RelayParties, RelayProofRequest, RelayProver},
+        relay_prover::{
+            EncryptedDelegate, ProvenRelay, RelayParties, RelayProofRequest, RelayProver,
+        },
         relay_reservations::{RelayBudget, RelayReservations},
     };
     pub use ring_cosigner::{
@@ -367,7 +364,7 @@ pub(crate) mod tests {
         database::{ServiceStore, Store},
         keys::KeySource,
         landing::{signature_fees, ChainOutcome, ChainSubmit, LatestBlockhash},
-        origins::Origins,
+        origins::CorsOrigins,
         upstream::{
             Finality, MergeAuditRequest, RecordsTip, RingConfiguration, RingFrame, RingHistoryPage,
             TrackingRoot, TransactionPage,
@@ -377,7 +374,7 @@ pub(crate) mod tests {
     use zolana_ring_client::{rpc::ServiceTarget, MERGE_DEFAULT_INPUT_COUNT};
 
     use ring_audit::{
-        owner_notes::OPENED_ROWS,
+        owner_notes::DECRYPTED_ROWS,
         shared::SharedInit,
         tracking::fixture::{Enrollment, TrackingLedger},
         tracking::HeldEnrollment,
@@ -407,8 +404,6 @@ pub(crate) mod tests {
         registry_offline: AtomicBool,
         registry_stalled: AtomicBool,
         pub(crate) mint_delegate: Mutex<Option<Address>>,
-        /// Zero until a test commits one.
-        pub(crate) ring_list_tag: Mutex<[u8; 32]>,
         pub(crate) origins: Mutex<HashMap<Signature, RingOrigin>>,
         pub(crate) tracking: TrackingLedger,
     }
@@ -493,9 +488,7 @@ pub(crate) mod tests {
             &self,
             _ring: Address,
         ) -> Result<Option<RingConfiguration>, ClientError> {
-            let mut config = self.config;
-            config.policy.ring_list_tag = *self.ring_list_tag.lock().unwrap();
-            Ok(Some(config))
+            Ok(Some(self.config))
         }
 
         async fn ring_chain_status(&self, _ring: Address) -> Result<RingChainStatus, ClientError> {
@@ -586,9 +579,9 @@ pub(crate) mod tests {
             })
         }
 
-        async fn seal_delegate(
+        async fn encrypt_delegate(
             &self,
-            _seal: DelegateSeal<'_>,
+            _delegate: EncryptedDelegate<'_>,
             _parties: RelayParties,
         ) -> Result<zolana_ring_client::rpc::RelayProofInputs, RingRelayError> {
             Err(RingRelayError::Service(ServiceError::StateUnavailable))
@@ -621,13 +614,6 @@ pub(crate) mod tests {
             _message: &solana_message::VersionedMessage,
         ) -> Result<ring_service_core::landing::Simulation, ServiceError> {
             Ok(ring_service_core::landing::Simulation::Passed { calls: Vec::new() })
-        }
-
-        async fn account_data(
-            &self,
-            _address: solana_address::Address,
-        ) -> Result<Option<Vec<u8>>, ServiceError> {
-            Ok(None)
         }
 
         async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {
@@ -708,8 +694,7 @@ pub(crate) mod tests {
                 auditor,
             },
             clock: Clock::System,
-            assets: None,
-            origins: Origins::default(),
+            origins: CorsOrigins::default(),
             store: ServiceStore::Durable(store),
             snapshot_limits: WalletSnapshotLimits::default(),
             reader_grants: ReaderGrantStore::Tree,
@@ -777,7 +762,6 @@ pub(crate) mod tests {
                     },
                 },
                 mint_delegate: Mutex::new(Some(mint_delegate().pubkey())),
-                ring_list_tag: Mutex::default(),
                 origins: Mutex::default(),
                 tracking: TrackingLedger::default(),
             };
@@ -791,7 +775,7 @@ pub(crate) mod tests {
                 shared: shared.clone(),
                 store: Some(store),
                 approval: CoSignerApproval::new([ApproveClass::Transfers]),
-                exit_caps: Vec::new(),
+                outflow_caps: Vec::new(),
             }
             .build()
             .expect("co-signer");
@@ -832,15 +816,15 @@ pub(crate) mod tests {
             })
         }
 
-        pub(crate) async fn escrow_notes(&self, wallet: &Keypair, notes: u8) -> NullifierKey {
-            self.escrow_wallets(&[(wallet, notes)]).await.remove(0)
+        pub(crate) async fn escrow_utxos(&self, wallet: &Keypair, utxo_count: u8) -> NullifierKey {
+            self.escrow_wallets(&[(wallet, utxo_count)]).await.remove(0)
         }
 
         /// Held before any scan, a merge pass opens only held enrollments.
         pub(crate) async fn escrow_wallets(&self, wallets: &[(&Keypair, u8)]) -> Vec<NullifierKey> {
             let store = self.shared.store(RING);
             let mut keys = Vec::with_capacity(wallets.len());
-            for (wallet, notes) in wallets {
+            for (wallet, utxo_count) in wallets {
                 let key = NullifierKey::from_secret([wallet.pubkey().to_bytes()[0]; 31]);
                 let held = self.enroll(wallet, &key);
                 let admission = store
@@ -848,12 +832,12 @@ pub(crate) mod tests {
                     .await
                     .expect("held enrollment");
                 store.admit_enrollments(admission);
-                self.record_notes(
+                self.record_utxos(
                     wallet,
                     Holding {
                         key: &key,
                         mint: Mint::new(MINT, 7),
-                        count: *notes,
+                        count: *utxo_count,
                     },
                 )
                 .await;
@@ -862,7 +846,7 @@ pub(crate) mod tests {
             keys
         }
 
-        async fn record_notes(&self, wallet: &Keypair, holding: Holding<'_>) {
+        async fn record_utxos(&self, wallet: &Keypair, holding: Holding<'_>) {
             let Holding { key, mint, count } = holding;
             let store = self.shared.store(RING);
             let owner_key = wallet.pubkey().to_bytes();
@@ -979,7 +963,7 @@ pub(crate) mod tests {
     async fn a_wallet_above_its_target_count_is_merged() {
         let fixture = Fixture::new().await;
         let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_notes(&wallet, 3).await;
+        fixture.escrow_utxos(&wallet, 3).await;
         fixture.settle(&wallet, 1).await;
 
         assert_eq!(fixture.merge_due().await.len(), 1);
@@ -995,8 +979,8 @@ pub(crate) mod tests {
         let fixture = Fixture::new().await;
         let settled = Keypair::new_from_array([11; 32]);
         let unsettled = Keypair::new_from_array([12; 32]);
-        fixture.escrow_notes(&settled, 1).await;
-        fixture.escrow_notes(&unsettled, 3).await;
+        fixture.escrow_utxos(&settled, 1).await;
+        fixture.escrow_utxos(&unsettled, 3).await;
         fixture.settle(&settled, 1).await;
 
         assert!(fixture.merge_due().await.is_empty());
@@ -1007,7 +991,7 @@ pub(crate) mod tests {
     async fn a_dropped_merge_frees_its_notes_after_expiry() {
         let fixture = Fixture::new().await;
         let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_notes(&wallet, 3).await;
+        fixture.escrow_utxos(&wallet, 3).await;
         fixture.settle(&wallet, 1).await;
         assert_eq!(fixture.merge_due().await.len(), 1);
         assert!(fixture.merge_due().await.is_empty());
@@ -1023,7 +1007,7 @@ pub(crate) mod tests {
     async fn a_confirmed_merge_holds_nothing_once_its_spend_syncs() {
         let fixture = Fixture::new().await;
         let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_notes(&wallet, 3).await;
+        fixture.escrow_utxos(&wallet, 3).await;
         fixture.settle(&wallet, 1).await;
         assert_eq!(fixture.merge_due().await.len(), 1);
         *fixture.chain.outcome.lock().expect("outcome") = Some(ChainOutcome::Confirmed { slot: 5 });
@@ -1049,13 +1033,13 @@ pub(crate) mod tests {
         let store = Store::in_memory().await.expect("store");
         let before = Fixture::on(store.clone()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        before.escrow_notes(&wallet, 3).await;
+        before.escrow_utxos(&wallet, 3).await;
         before.settle(&wallet, 1).await;
         *before.chain.down.lock().expect("down") = true;
         assert!(before.merge_due().await.is_empty());
 
         let after = Fixture::on(store).await;
-        after.escrow_notes(&wallet, 3).await;
+        after.escrow_utxos(&wallet, 3).await;
         assert!(after.merge_due().await.is_empty());
         after.track().await;
 
@@ -1068,7 +1052,7 @@ pub(crate) mod tests {
         let store = Store::in_memory().await.expect("store");
         let before = Fixture::on(store.clone()).await;
         let wallet = Keypair::new_from_array([11; 32]);
-        before.escrow_notes(&wallet, 3).await;
+        before.escrow_utxos(&wallet, 3).await;
         before.settle(&wallet, 1).await;
         assert_eq!(before.merge_due().await.len(), 1);
         drop(before);
@@ -1099,9 +1083,9 @@ pub(crate) mod tests {
     async fn all_mint_settings_share_two_owner_passes() {
         let fixture = Fixture::new().await;
         let wallet = Keypair::new_from_array([11; 32]);
-        let key = fixture.escrow_notes(&wallet, 3).await;
+        let key = fixture.escrow_utxos(&wallet, 3).await;
         fixture
-            .record_notes(
+            .record_utxos(
                 &wallet,
                 Holding {
                     key: &key,
@@ -1113,9 +1097,9 @@ pub(crate) mod tests {
         fixture.settle(&wallet, 1).await;
         fixture.settle_mint(&wallet, SECOND_MINT, 1).await;
 
-        OPENED_ROWS.with(|opened| opened.set(0));
+        DECRYPTED_ROWS.with(|decrypted| decrypted.set(0));
         assert_eq!(fixture.merge_due().await.len(), 2);
-        assert_eq!(OPENED_ROWS.with(std::cell::Cell::get), 12);
+        assert_eq!(DECRYPTED_ROWS.with(std::cell::Cell::get), 12);
         assert_eq!(
             *fixture.prover.owners.lock().expect("owners"),
             vec![(wallet.pubkey(), 3), (wallet.pubkey(), 3)]
@@ -1127,7 +1111,7 @@ pub(crate) mod tests {
     async fn a_sixty_note_tree_merges_the_default_width_and_lands() {
         let fixture = Fixture::new().await;
         let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_notes(&wallet, 60).await;
+        fixture.escrow_utxos(&wallet, 60).await;
         fixture.settle(&wallet, 1).await;
 
         assert_eq!(fixture.merge_due().await.len(), 1);
@@ -1149,8 +1133,8 @@ pub(crate) mod tests {
     async fn an_unknown_mint_setting_skips_itself_and_the_valid_mint_merges() {
         let fixture = Fixture::new().await;
         let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_notes(&wallet, 3).await;
-        MergeSettingsBook::open(fixture.shared.database.durable())
+        fixture.escrow_utxos(&wallet, 3).await;
+        MergeSettingsStore::from_store(fixture.shared.database.durable())
             .expect("store")
             .save(SignedMergeSettings {
                 ring: RING,
@@ -1309,7 +1293,6 @@ pub(crate) mod tests {
                 },
             },
             mint_delegate: Mutex::new(Some(mint_delegate().pubkey())),
-            ring_list_tag: Mutex::new([0; 32]),
             origins: Mutex::new(HashMap::new()),
             tracking: TrackingLedger::default(),
         };
@@ -1364,7 +1347,7 @@ pub(crate) mod tests {
         let fixture = Fixture::on(store.clone()).await;
         *fixture.prover.tree_fees.lock().expect("tree fees") = 1_000_001;
         let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_notes(&wallet, 3).await;
+        fixture.escrow_utxos(&wallet, 3).await;
         fixture.settle(&wallet, 1).await;
 
         assert!(fixture.merge_due().await.is_empty());
@@ -1384,14 +1367,27 @@ pub(crate) mod tests {
     /// A merge with no tree fee still spends the fee payer's signature fee.
     #[tokio::test]
     async fn a_managed_merge_sends_nothing_at_a_zero_budget() {
-        let store = Store::in_memory().await.expect("store");
-        let fixture = Fixture::budgeted(store, RelayBudget::default()).await;
-        let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_notes(&wallet, 3).await;
-        fixture.settle(&wallet, 1).await;
+        for budget in [
+            RelayBudget::default(),
+            RelayBudget {
+                total_lamports: 1_000_000,
+                signer_lamports: 0,
+            },
+            RelayBudget {
+                total_lamports: 0,
+                signer_lamports: 1_000_000,
+            },
+        ] {
+            let store = Store::in_memory().await.expect("store");
+            let fixture = Fixture::budgeted(store, budget).await;
+            let wallet = Keypair::new_from_array([11; 32]);
+            fixture.escrow_utxos(&wallet, 3).await;
+            fixture.settle(&wallet, 1).await;
 
-        assert!(fixture.merge_due().await.is_empty());
-        assert_eq!(*fixture.chain.sent.lock().expect("sent"), 0);
-        assert!(fixture.held().await.is_empty());
+            assert!(fixture.merge_due().await.is_empty());
+            assert!(fixture.prover.owners.lock().expect("owners").is_empty());
+            assert_eq!(*fixture.chain.sent.lock().expect("sent"), 0);
+            assert!(fixture.held().await.is_empty());
+        }
     }
 }

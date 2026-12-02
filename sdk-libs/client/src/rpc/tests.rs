@@ -602,7 +602,7 @@ fn public_key_files_round_trip_and_reject_other_lengths() {
         Err(KeyFileError::PubkeyEncoding)
     ));
     let oversized = dir.join("oversized.pub");
-    std::fs::write(&oversized, "a".repeat(256)).expect("oversized");
+    std::fs::write(&oversized, "a".repeat(PUBKEY_FILE_MAX_BYTES as usize + 1)).expect("oversized");
     assert!(matches!(
         read_auditor_pubkey(&oversized),
         Err(KeyFileError::File(SecretFileError::TooLong { .. }))
@@ -713,6 +713,38 @@ fn audited_utxos_are_used_only_when_they_rebuild_their_hashes() {
         full.known_utxos(ring, &[hash(0), hash(1)]),
         Err(AuditError::AuditedUtxosCount { got: 3, want: 2 })
     ));
+
+    let sol = KnownUtxo {
+        asset: spr_interface::SOL_ASSET_FIELD,
+        mint: Some(spr_transaction::SOL_MINT),
+        ..keyed
+    };
+    let sol_hash = Hash(sol.commitment(Some(ring)).unwrap().unwrap());
+    let sol_known = answer(vec![Some(view(sol, sol_hash.clone()))])
+        .known_utxos(ring, &[sol_hash])
+        .unwrap();
+    assert_eq!(
+        sol_known.get(&sol.commitment(Some(ring)).unwrap().unwrap()),
+        Some(&sol)
+    );
+
+    let usdc = Address::new_from_array([9; 32]);
+    for spoofed_mint in [usdc, spr_transaction::SOL_MINT] {
+        let spoofed = KnownUtxo {
+            mint: Some(spoofed_mint),
+            ..keyed
+        };
+        let wire: DecryptedKnownUtxo = spoofed.into();
+        assert!(matches!(
+            KnownUtxo::try_from(&wire),
+            Err(AuditError::DisclosureField)
+        ));
+        let response = answer(vec![Some(view(spoofed, hash(0)))]);
+        assert!(matches!(
+            response.known_utxos(ring, &[hash(0)]),
+            Err(AuditError::DisclosureField)
+        ));
+    }
 }
 
 /// The TypeScript encoder writes the same bytes.
@@ -1130,6 +1162,17 @@ fn relay_proof_inputs_refuse_forged_bytes() {
             .expect("refused"),
         RelayProofInputsError::Decode(_)
     ));
+    let canonical = inputs.tx_viewing_key.secret_bytes();
+    for (byte, bit) in [(0, 1), (31, 0x40), (31, 0x80)] {
+        let mut alias = canonical.clone();
+        alias[byte] ^= bit;
+        assert!(matches!(
+            RelayProofInputs::decode(&swapped(&canonical[..], &alias[..])),
+            Err(RelayProofInputsError::Keypair(
+                spr_keypair::KeypairError::InvalidSecretKey
+            ))
+        ));
+    }
     let other_key = swapped(
         &inputs.nullifier_key.secret()[..],
         &co_owner_keys().nullifier_key.secret()[..],
@@ -1926,4 +1969,24 @@ fn write_decrypted_page_vectors() {
         serde_json::to_string(&activity).expect("json") + "\n",
     )
     .expect("vector");
+}
+
+#[test]
+fn auditor_pubkey_decoders_refuse_low_order_keys() {
+    let mut low_order = [0u8; 33];
+    low_order[0] = 4;
+    assert!(matches!(
+        AuditorPubkey::try_from(Base64String(low_order.to_vec())),
+        Err(AuditorPubkeyError::InvalidKey)
+    ));
+    let dir = std::env::temp_dir().join(format!("ring-low-order-auditor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("auditor.pub");
+    std::fs::write(&path, hex::encode(low_order)).expect("write key");
+    assert!(matches!(
+        read_auditor_pubkey(&path),
+        Err(KeyFileError::PubkeyEncoding)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -36,13 +36,14 @@ import {
 
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import {
-  DelegateTransfer,
+  RingTransfer,
+  ringTransferInternal,
   type DelegateOutput,
   type DelegateTransferClient,
   type DelegateWithdrawal,
   type RingTransferApproval,
 } from "../payments/transfer-rails.js";
-import { standIn } from "../payments/ring-spend.js";
+import { placeholderInput } from "../payments/ring-spend.js";
 import { type CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import {
   ringIntentMismatch,
@@ -52,7 +53,8 @@ import {
   type Cover,
 } from "../workflow/selection.js";
 import {
-  RingTransactionSubmission,
+  createSubmissionFromBuilder,
+  type RingTransactionSubmission,
   checkRetainedEntries,
   provenRingAttempt,
   type RingSubmissionAttempt,
@@ -115,7 +117,7 @@ export function createRingDelegateSubmission(
   context?: RequestContext,
 ): Promise<RingTransactionSubmission> {
   const source = keysSource(input);
-  return RingTransactionSubmission.fromBuilder(
+  return createSubmissionFromBuilder(
     {
       wallet: input.wallet,
       registry: input.client,
@@ -147,7 +149,7 @@ export function createRingDelegateRecoveredSubmission(
 ): Promise<RingTransactionSubmission> {
   const wallet = recoveredWallet(input);
   const source = recoveredSource(input);
-  return RingTransactionSubmission.fromBuilder(
+  return createSubmissionFromBuilder(
     {
       wallet,
       registry: input.client,
@@ -324,7 +326,7 @@ async function buildDelegateTransaction(
       throw ringIntentMismatch("retryIntent");
     retry.intent = planned;
     spender = delegateProofs(source, owner);
-    const transfer = DelegateTransfer.new({
+    const transfer = RingTransfer.delegate({
       ringProgramId: move.ringProgramId,
       delegate: intent.delegate,
       payer: move.feePayer,
@@ -356,14 +358,19 @@ async function buildDelegateTransaction(
           checkPreparedTransfer(
             {
               ...prepared,
-              inputs: prepared.inputs.map((spent) => standIn(spent, owner)),
+              inputs: prepared.inputs.map((spent) => placeholderInput(spent, owner)),
             },
             intent,
             ringIntentMismatch,
           );
       },
     };
-    const proven = await transfer.proveApproved(move.client, approval, context);
+    const proven = await ringTransferInternal.proveApproved(
+      transfer,
+      move.client,
+      approval,
+      context,
+    );
     return await provenRingAttempt(
       {
         proven,

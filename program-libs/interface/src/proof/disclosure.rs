@@ -4,7 +4,7 @@ use spr_hasher::primitives::PACK_BE_CHUNK_BYTES;
 
 use crate::audit_stream::{RecordForm, SEALED_KEY_LEN};
 
-pub const TRANSFER_OUTPUT_CAPACITIES: [usize; 4] = [2, 4, 8, 16];
+pub const TRANSFER_OUTPUT_CAPACITIES: [usize; 3] = [2, 4, 8];
 
 /// The transfer statement's layout element, mirror `prover/circuits/audit/layout.go`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub struct SealedKeys<'a> {
 }
 
 /// Zero pads the plaintext at its end to whole 31-byte chunks, one chunk per field.
-pub fn pack_disclosure(plaintext: &[u8]) -> Vec<[u8; 32]> {
+pub(crate) fn pack_disclosure(plaintext: &[u8]) -> Vec<[u8; 32]> {
     plaintext
         .chunks(PACK_BE_CHUNK_BYTES)
         .map(|chunk| {

@@ -6,23 +6,22 @@
 import { X25519Keypair, type Bytes32, type X25519PublicKey } from "@heliuslabs/spr/keypair";
 
 import { u32Field } from "../error.js";
-import { packBytesBe } from "./hasher.js";
+import { packedSecret } from "./ring-stream.js";
 import { RingDomain, domainHash } from "./ring-domain.js";
 
 /** `clamp(Poseidon(CRDK, pack_be(tx_viewing_sk), i))` as an X25519 secret, the public key of dummy slot `slot`. */
 export function dummyRecipientKey(txViewingSecret: Bytes32, slot: number): X25519PublicKey {
+  const index = u32Field(slot, "slot");
   const secret = domainHash(RingDomain.dummyKey, [
-    ...packBytesBe(txViewingSecret),
-    u32Field(slot, "slot"),
+    ...packedSecret(txViewingSecret, "transaction viewing secret"),
+    index,
   ]);
-  // RFC 7748 clamping of the scalar bytes the multiplication reads.
-  secret[0] = (secret[0] ?? 0) & 248;
-  secret[31] = ((secret[31] ?? 0) & 127) | 64;
-  const keypair = X25519Keypair.fromBytes(secret);
+  let keypair: X25519Keypair | undefined;
   try {
+    keypair = X25519Keypair.fromBytes(secret);
     return keypair.publicKey();
   } finally {
-    keypair.destroy();
+    keypair?.destroy();
     secret.fill(0);
   }
 }

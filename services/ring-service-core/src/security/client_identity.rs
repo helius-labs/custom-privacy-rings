@@ -35,10 +35,108 @@ pub struct ApiKeyDigestError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnknownApiKey;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TrustedProxy(TrustedProxyNet);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TrustedProxyNet {
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+#[derive(Debug, Error)]
+pub enum TrustedProxyError {
+    #[error("trusted proxy address is invalid")]
+    Address,
+    #[error("trusted proxy prefix length is invalid")]
+    Prefix,
+    #[error("trusted proxy network contains host bits")]
+    HostBits,
+}
+
+impl From<IpAddr> for TrustedProxy {
+    fn from(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => Self(TrustedProxyNet::V4 {
+                network: u32::from(v4),
+                prefix: 32,
+            }),
+            IpAddr::V6(v6) => Self(TrustedProxyNet::V6 {
+                network: u128::from(v6),
+                prefix: 128,
+            }),
+        }
+    }
+}
+
+impl FromStr for TrustedProxy {
+    type Err = TrustedProxyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let Some((address, prefix)) = text.split_once('/') else {
+            let ip: IpAddr = text.parse().map_err(|_| TrustedProxyError::Address)?;
+            return Ok(Self::from(ip));
+        };
+        let ip: IpAddr = address.parse().map_err(|_| TrustedProxyError::Address)?;
+        let prefix: u8 = prefix.parse().map_err(|_| TrustedProxyError::Prefix)?;
+        match ip {
+            IpAddr::V4(v4) => Self::v4_cidr(u32::from(v4), prefix),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => {
+                    let v4_prefix = prefix.checked_sub(96).ok_or(TrustedProxyError::Prefix)?;
+                    Self::v4_cidr(u32::from(v4), v4_prefix)
+                }
+                None => {
+                    if prefix == 0 || prefix > 128 {
+                        return Err(TrustedProxyError::Prefix);
+                    }
+                    let raw = u128::from(v6);
+                    let mask = u128::MAX << (128 - prefix);
+                    if raw & mask != raw {
+                        return Err(TrustedProxyError::HostBits);
+                    }
+                    Ok(Self(TrustedProxyNet::V6 {
+                        network: raw,
+                        prefix,
+                    }))
+                }
+            },
+        }
+    }
+}
+
+impl TrustedProxy {
+    fn v4_cidr(raw: u32, prefix: u8) -> Result<Self, TrustedProxyError> {
+        if prefix == 0 || prefix > 32 {
+            return Err(TrustedProxyError::Prefix);
+        }
+        let mask = u32::MAX << (32 - prefix);
+        if raw & mask != raw {
+            return Err(TrustedProxyError::HostBits);
+        }
+        Ok(Self(TrustedProxyNet::V4 {
+            network: raw,
+            prefix,
+        }))
+    }
+
+    fn contains(self, ip: IpAddr) -> bool {
+        match (self.0, ip.to_canonical()) {
+            (TrustedProxyNet::V4 { network, prefix }, IpAddr::V4(v4)) => {
+                (u32::from(v4) & (u32::MAX << (32 - prefix))) == network
+            }
+            (TrustedProxyNet::V6 { network, prefix }, IpAddr::V6(v6)) => {
+                (u128::from(v6) & (u128::MAX << (128 - prefix))) == network
+            }
+            _ => false,
+        }
+    }
+}
+
 #[must_use]
 #[derive(Clone, Debug, Default)]
 pub struct ClientIdentityPolicy {
-    trusted_proxies: HashSet<IpAddr>,
+    trusted_proxies: HashSet<TrustedProxy>,
     api_keys: HashSet<ApiKeyDigest>,
 }
 
@@ -56,7 +154,7 @@ impl FromStr for ApiKeyDigest {
 }
 
 impl ApiKeyDigest {
-    fn of(key: &[u8]) -> Self {
+    fn from_key(key: &[u8]) -> Self {
         Self(Sha256::digest(key).into())
     }
 }
@@ -75,8 +173,11 @@ impl ClientIdentity {
 
 impl ClientIdentityPolicy {
     /// Only these peers may name the client in `x-forwarded-for`.
-    pub fn with_trusted_proxies(mut self, proxies: impl IntoIterator<Item = IpAddr>) -> Self {
-        self.trusted_proxies = proxies.into_iter().map(|ip| ip.to_canonical()).collect();
+    pub fn with_trusted_proxies(
+        mut self,
+        proxies: impl IntoIterator<Item = impl Into<TrustedProxy>>,
+    ) -> Self {
+        self.trusted_proxies = proxies.into_iter().map(Into::into).collect();
         self
     }
 
@@ -92,7 +193,7 @@ impl ClientIdentityPolicy {
         request: &Request<B>,
     ) -> Result<ClientIdentity, UnknownApiKey> {
         if let Some(key) = api_key(request).filter(|_| !self.api_keys.is_empty()) {
-            let digest = ApiKeyDigest::of(key);
+            let digest = ApiKeyDigest::from_key(key);
             if !self.api_keys.contains(&digest) {
                 return Err(UnknownApiKey);
             }
@@ -107,7 +208,7 @@ impl ClientIdentityPolicy {
     }
 
     fn trusts(&self, ip: IpAddr) -> bool {
-        self.trusted_proxies.contains(&ip.to_canonical())
+        self.trusted_proxies.iter().any(|proxy| proxy.contains(ip))
     }
 
     /// The nearest hop no trusted proxy holds, every hop past it is the client's own claim.
@@ -173,5 +274,60 @@ mod tests {
             assert_eq!(hop_address(hop), Some(address), "{hop}");
         }
         assert_eq!(hop_address("unknown"), None);
+    }
+
+    #[test]
+    fn trusted_proxy_cidr_matches_subnet_and_refuses_wildcard_or_host_bits() {
+        assert!(matches!(
+            "0.0.0.0/0".parse::<TrustedProxy>(),
+            Err(TrustedProxyError::Prefix)
+        ));
+        assert!(matches!(
+            "::/0".parse::<TrustedProxy>(),
+            Err(TrustedProxyError::Prefix)
+        ));
+        assert!(matches!(
+            "172.31.0.1/16".parse::<TrustedProxy>(),
+            Err(TrustedProxyError::HostBits)
+        ));
+        let vpc: TrustedProxy = "172.31.0.0/16".parse().expect("vpc cidr");
+        let policy = ClientIdentityPolicy::default().with_trusted_proxies([vpc]);
+        let req = Request::builder()
+            .header(FORWARDED_FOR_HEADER, "198.51.100.9, 203.0.113.5")
+            .body(())
+            .expect("request");
+        assert_eq!(
+            policy.identify(IpAddr::from([172, 31, 42, 9]), &req),
+            Ok(ClientIdentity::Address(IpAddr::from([203, 0, 113, 5])))
+        );
+        assert_eq!(
+            policy.identify(IpAddr::from([198, 51, 100, 1]), &req),
+            Ok(ClientIdentity::Address(IpAddr::from([198, 51, 100, 1])))
+        );
+        assert!(matches!(
+            "::ffff:0:0/96".parse::<TrustedProxy>(),
+            Err(TrustedProxyError::Prefix)
+        ));
+        assert!(matches!(
+            "::ffff:172.31.0.0/80".parse::<TrustedProxy>(),
+            Err(TrustedProxyError::Prefix)
+        ));
+        assert!(matches!(
+            "::ffff:172.31.0.1/112".parse::<TrustedProxy>(),
+            Err(TrustedProxyError::HostBits)
+        ));
+        let mapped: TrustedProxy = "::ffff:172.31.0.0/112".parse().expect("mapped cidr");
+        assert!(mapped.contains(IpAddr::from([172, 31, 9, 8])));
+        assert!(mapped.contains("::ffff:172.31.9.8".parse().expect("v6 mapped")));
+        assert!(!mapped.contains(IpAddr::from([10, 0, 0, 1])));
+        let v6_net: TrustedProxy = "2001:db8::/32".parse().expect("v6 cidr");
+        assert!(v6_net.contains("2001:db8:abcd::1".parse().expect("v6 peer")));
+        assert!(!v6_net.contains("2001:db9::1".parse().expect("other v6")));
+        let host_v4: TrustedProxy = "10.0.0.5/32".parse().expect("host v4");
+        assert!(host_v4.contains(IpAddr::from([10, 0, 0, 5])));
+        assert!(!host_v4.contains(IpAddr::from([10, 0, 0, 6])));
+        let host_v6: TrustedProxy = "2001:db8::1/128".parse().expect("host v6");
+        assert!(host_v6.contains("2001:db8::1".parse().expect("exact v6")));
+        assert!(!host_v6.contains("2001:db8::2".parse().expect("other v6")));
     }
 }

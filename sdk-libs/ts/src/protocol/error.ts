@@ -186,7 +186,6 @@ export const RING_ERROR_CODES = [
   "RING_PROGRAM_TRANSACTION_HASH_MISMATCH",
   "RING_APPROVAL_OUTSIDE_PROGRAM",
   "RING_EXIT_RING_DATA",
-  "RING_TRANSFER_SUPERSEDED",
   "RING_SENDER_TAG_REQUIRED",
   "RING_DEPOSIT_BOOTSTRAP_TAG",
   "RING_REQUESTED_TAG_UNPUBLISHED",
@@ -355,7 +354,7 @@ export class RingError extends Error {
   }
 }
 
-/** Keeps the outer operation code, the wrapped code lands in `causeCode`. */
+/** @internal Keeps the outer operation code, the wrapped code lands in `causeCode`. */
 export function wrapRingError(
   code: RingErrorCode,
   cause: unknown,

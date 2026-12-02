@@ -29,16 +29,16 @@ use zolana_ring_client::{
 use crate::{config::redact_url, line, probe, wait_for, Context, Probe};
 
 /// More pages than a ring rpc returns for one transaction search.
-const MAX_PAGES: usize = 64;
+const MAX_PAGES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trust {
+pub(crate) enum Trust {
     Pinned(Address),
     Unpinned,
     Refuse,
 }
 
-pub struct AttestedAuditorKey {
+pub(crate) struct AttestedAuditorKey {
     pub auditor_pk: X25519Pubkey,
     pub service_pubkey: Address,
 }
@@ -88,7 +88,7 @@ struct JsonRpcResponse<T> {
     error: Option<serde_json::Value>,
 }
 
-pub fn check_service_url(url: &str) -> Result<()> {
+pub(crate) fn check_service_url(url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url).map_err(|_| anyhow!("invalid service URL"))?;
     match parsed.scheme() {
         "https" => ensure!(parsed.has_host(), "service URL names no host"),
@@ -106,7 +106,7 @@ pub fn check_service_url(url: &str) -> Result<()> {
 
 /// Answers before the ring has a config, so a pipeline stops before `init` pins an
 /// auditor the service does not hold.
-pub fn run_check(ctx: &Context) -> Result<()> {
+pub(crate) fn run_check(ctx: &Context) -> Result<()> {
     let client = ctx.ring_rpc()?;
     let held = match client.state(ctx.ring.program_id())? {
         RingState::Served => "serves this ring",
@@ -120,7 +120,7 @@ pub fn run_check(ctx: &Context) -> Result<()> {
 }
 
 impl AttestedAuditorKey {
-    pub fn require(self, trust: Trust) -> Result<X25519Pubkey> {
+    pub(crate) fn require(self, trust: Trust) -> Result<X25519Pubkey> {
         let actual = self.service_pubkey;
         match trust {
             Trust::Pinned(pinned) => ensure!(
@@ -652,14 +652,21 @@ mod tests {
         let repeated = find_decrypted(wanted, 0, |_| Ok(page(Some(9), Vec::new())));
         let error = repeated.err().expect("repeated cursor").to_string();
         assert_eq!(error, "the ring rpc repeated its cursor");
-        let next = Cell::new(0u8);
+        let next = Cell::new(0usize);
         let endless = find_decrypted(wanted, 0, |_| {
-            next.set(next.get().wrapping_add(1));
-            Ok(page(Some(next.get()), Vec::new()))
+            let index = next.get() + 1;
+            next.set(index);
+            Ok(DecryptedTransactionsPage {
+                cursor: Some(index.to_le_bytes().to_vec().into()),
+                ..page(None, Vec::new())
+            })
         });
         let error = endless.err().expect("endless walk").to_string();
-        assert!(error.contains("more than 64 pages"), "{error}");
-        assert_eq!(usize::from(next.get()), MAX_PAGES);
+        assert!(
+            error.contains(&format!("more than {MAX_PAGES} pages")),
+            "{error}"
+        );
+        assert_eq!(next.get(), MAX_PAGES);
     }
 
     #[test]
@@ -742,17 +749,15 @@ mod tests {
     }
 
     #[test]
-    fn list_salt_keeps_both_owner_and_ring_salt_when_present() {
+    fn list_salt_returns_owner_salt_when_present() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let owner_salt = [0x11; 32];
-        let ring_salt = [0x22; 32];
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "result": GetListSaltResponse {
                 list_salt: Some(Hash(owner_salt)),
-                ring_salt: Some(Hash(ring_salt)),
             }
         })
         .to_string();
@@ -772,7 +777,6 @@ mod tests {
             salt,
             OwnerListSalts {
                 list_salt: Some(owner_salt),
-                ring_salt: Some(ring_salt),
             }
         );
     }

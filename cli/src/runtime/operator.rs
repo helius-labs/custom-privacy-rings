@@ -27,6 +27,21 @@ pub(crate) struct Custody {
     local_rpc: OnceCell<Option<RpcCustody>>,
 }
 
+#[cfg(test)]
+impl Custody {
+    pub(crate) fn seed_manifest(
+        &self,
+        manifest: OperatorManifest,
+        signers: impl IntoIterator<Item = (SignerRef, SigningIdentity)>,
+    ) {
+        let _ = self.manifest.set(manifest);
+        let mut cache = self.signers.borrow_mut();
+        for (pin, signer) in signers {
+            cache.insert((pin.address, pin.key_arn), signer);
+        }
+    }
+}
+
 impl Context {
     pub(crate) fn operator_manifest_path(&self) -> Result<PathBuf> {
         self.config.operator_manifest_path(&self.root)
@@ -183,7 +198,7 @@ mod tests {
             config_path: PathBuf::from("ring.toml"),
             config,
             ask: Box::new(Defaults),
-            catalogue: None,
+            catalog: None,
             prover_tee_policy: None,
             fee_payer_keypair: None,
         }

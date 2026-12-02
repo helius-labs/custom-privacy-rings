@@ -19,7 +19,7 @@ use custom_ring_interface::{
     InProofOwner, InputTrees, NamedRoots, PlainGroth16Proof, RailAuthorization, RecordForm,
     RecordKind, Replies, RingOutput, RingPolicy, RingRail, RingTransactData, RootRead, SlotBody,
     TransferApproval, TransferLayout, MERGE_ENVELOPE_LEN, MERGE_RECORD_LEN, MIN_REPLY_LEN,
-    RECIPIENT_KEY_LEN, TAGGED_X25519_KEY_LEN, TRANSFER_RECORD_LEN,
+    TAGGED_X25519_KEY_LEN, TRANSFER_RECORD_LEN,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -44,9 +44,9 @@ use zolana_ring_client::CustomRingMergeIxData;
 use zolana_ring_client::KnownPrefix;
 use zolana_ring_client::SealedMergeRecord;
 use zolana_ring_client::MAX_CPI_DATA_LEN;
-use zolana_ring_keys::RecipientPayload;
+use zolana_ring_keys::RecipientAppData;
 
-pub mod inline_capacity;
+pub(crate) mod inline_capacity;
 
 /// The narrowest withdrawal capacity the catalog keys.
 const LEGS: usize = 4;
@@ -62,8 +62,6 @@ const DELEGATE: Address = address(0xa8);
 const COSIGNER_RECORD: Address = address(0xac);
 const COSIGNER: Address = address(0xad);
 const TOKEN_PROGRAM: Address = address(0xab);
-const INSTRUCTIONS_SYSVAR: Address =
-    Address::from_str_const("Sysvar1nstructions1111111111111111111111111");
 
 const fn address(seed: u8) -> Address {
     Address::new_from_array([seed; 32])
@@ -298,7 +296,11 @@ impl Fit {
         over.join(", ")
     }
 
-    fn of(instructions: &[Instruction], payer: &Address, priority_fee: bool) -> Result<Self> {
+    fn from_instructions(
+        instructions: &[Instruction],
+        payer: &Address,
+        priority_fee: bool,
+    ) -> Result<Self> {
         let budget = ComputeBudgetConfig::new(0);
         let budget = if priority_fee {
             budget.with_priority_fee(1)
@@ -408,12 +410,12 @@ impl Transfer {
         };
         let mut recipient_body = record[..form.published_len(RecordKind::Ring)].to_vec();
         if load.has_data {
-            let payload = RecipientPayload::default();
+            let payload = RecipientAppData::default();
             recipient_body.extend(payload.encode_padded(payload.encoded_len())?);
         }
         let exit_body = vec![
             11u8;
-            RECIPIENT_KEY_LEN
+            TAGGED_X25519_KEY_LEN
                 + ConfidentialOutputPlaintext {
                     asset_id: 1,
                     amount: 1,
@@ -682,7 +684,7 @@ impl Transfer {
             vec![instruction]
         };
         Ok(TransferFit::Measured(Measured {
-            fit: Fit::of(&instructions, &payer, load.priority_fee)?,
+            fit: Fit::from_instructions(&instructions, &payer, load.priority_fee)?,
             frame_len,
             spp_cpi_len,
         }))
@@ -813,7 +815,7 @@ impl RingPrefix<'_> {
         if self.co_signer {
             metas.push(AccountMeta::new_readonly(COSIGNER_RECORD, false));
             metas.push(if self.approved {
-                AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false)
+                AccountMeta::new_readonly(solana_sdk_ids::sysvar::instructions::ID, false)
             } else {
                 AccountMeta::new_readonly(COSIGNER, true)
             });
@@ -875,10 +877,10 @@ fn merge_fit(width: usize) -> Result<Fit> {
         accounts: metas,
         data: [&[tag::MERGE][..], &encoded].concat(),
     };
-    Fit::of(&[instruction], &PAYER, true)
+    Fit::from_instructions(&[instruction], &PAYER, true)
 }
 
-pub fn run() -> Result<()> {
+pub(crate) fn run() -> Result<()> {
     print!("{}", table()?);
     Ok(())
 }

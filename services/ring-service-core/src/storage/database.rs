@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use sea_orm::{
     sea_query::{Expr, Query},
@@ -15,10 +15,25 @@ use sha2::{Digest, Sha256};
 
 use crate::{error::ServiceError, migration::Migrator};
 
+pub const SQLITE_DEFAULT_CONNECTIONS: u32 = 4;
+pub const POSTGRES_DEFAULT_CONNECTIONS: u32 = 10;
 /// One flush at a time, the rest serve submits and status reads.
-pub const STORE_CONNECTIONS: u32 = 4;
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(test, feature = "test-fixtures"))]
+pub const STORE_CONNECTIONS: u32 = SQLITE_DEFAULT_CONNECTIONS;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn default_max_connections(url: &str) -> u32 {
+    match url.split_once("://").map(|(scheme, _)| scheme) {
+        Some(scheme)
+            if scheme.eq_ignore_ascii_case("postgres")
+                || scheme.eq_ignore_ascii_case("postgresql") =>
+        {
+            POSTGRES_DEFAULT_CONNECTIONS
+        }
+        _ => SQLITE_DEFAULT_CONNECTIONS,
+    }
+}
 
 /// `replica` survives a restart, `instance` is drawn per open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,22 +197,62 @@ async fn migrate<M: MigratorTrait>(db: &DatabaseConnection) -> Result<(), DbErr>
     transaction.commit().await
 }
 
-pub fn is_memory_url(url: &str) -> bool {
-    let Some(location) = url.strip_prefix("sqlite:") else {
-        return false;
-    };
-    let location = location.strip_prefix("//").unwrap_or(location);
-    let file = location.split_once('?').map_or(location, |(file, _)| file);
-    // sqlx percent-decodes the name it hands to SQLite.
-    let decodes_to_memory = url
-        .parse::<SqliteConnectOptions>()
-        .is_ok_and(|options| options.get_filename() == Path::new(":memory:"));
-    matches!(file, "" | ":memory:" | "file::memory:")
-        || decodes_to_memory
-        || reqwest::Url::parse(url).is_ok_and(|url| {
-            url.query_pairs()
-                .any(|(key, value)| key == "mode" && value == "memory")
+fn query_sets_memory_mode(query: &str) -> bool {
+    let has_memory = |raw: &str| {
+        reqwest::Url::parse(&format!("http://x/?{raw}")).is_ok_and(|parsed| {
+            parsed.query_pairs().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("mode") && v.eq_ignore_ascii_case("memory"))
+                    || (k.eq_ignore_ascii_case("vfs") && v.eq_ignore_ascii_case("memdb"))
+            })
         })
+    };
+    has_memory(query) || (query.contains('#') && has_memory(&query.replace('#', "%23")))
+}
+
+pub fn is_memory_url(url: &str) -> bool {
+    let mut rest = url;
+    let mut stripped = false;
+    loop {
+        if let Some(after) = rest
+            .get(..9)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("sqlite://"))
+            .map(|_| &rest[9..])
+        {
+            rest = after;
+            stripped = true;
+        } else if let Some(after) = rest
+            .get(..7)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("sqlite:"))
+            .map(|_| &rest[7..])
+        {
+            rest = after;
+            stripped = true;
+        } else {
+            break;
+        }
+    }
+    if !stripped {
+        return false;
+    }
+    let (file, query) = rest.split_once('?').unwrap_or((rest, ""));
+    if query_sets_memory_mode(query) {
+        return true;
+    }
+    let decoded_memory = format!("sqlite:{file}")
+        .parse::<SqliteConnectOptions>()
+        .is_ok_and(|options| {
+            let filename = options.get_filename().to_string_lossy();
+            filename.is_empty()
+                || filename.eq_ignore_ascii_case(":memory:")
+                || filename
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        });
+    matches!(file, "" | ":memory:")
+        || file
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        || decoded_memory
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -280,7 +335,30 @@ mod tests {
         ] {
             assert!(Store::open(url, 1).await.is_err(), "{url}");
         }
-        for url in ["sqlite://%3Amemory%3A", "sqlite::mem%6Fry:?mode=rwc"] {
+        for url in [
+            "sqlite://%3Amemory%3A",
+            "sqlite::mem%6Fry:?mode=rwc",
+            "SQLITE::memory:",
+            "SQLITE://%3Amemory%3A",
+            "Sqlite://named?MODE=MEMORY",
+            "sqlite://file:memdb?mode=memory",
+            "SQLITE://a:b?MODE=MEMORY",
+            "sqlite://sqlite://:memory:",
+            "sqlite:sqlite::memory:",
+            "sqlite://file:%3Amemory%3A",
+            "sqlite://file:db%3Fmode=memory",
+            "sqlite://file:db%3Fmode=mem%256fry",
+            "sqlite://file:db%3Fmode=memory#frag",
+            "sqlite://file::memory:#frag",
+            "sqlite://file:///:memory:",
+            "sqlite://file:?cache=shared",
+            "sqlite://%66ile:db%3Fmode=memory",
+            "sqlite://named?%6dode=mem%6fry",
+            "sqlite://named?vfs=memdb",
+            "sqlite://named?VFS=MEMDB",
+            "sqlite://named?vfs=x#&mode=memory",
+            "sqlite://named?#&mode=memory",
+        ] {
             assert!(is_memory_url(url), "{url}");
         }
         let directory = fixture::StoreDirectory::new("mode=memory");
@@ -359,5 +437,25 @@ mod tests {
                 .await
                 .expect("restart");
         }
+    }
+
+    #[test]
+    fn default_max_connections_matches_backend_scheme() {
+        assert_eq!(
+            default_max_connections("postgres://user:pass@localhost/ring"),
+            POSTGRES_DEFAULT_CONNECTIONS
+        );
+        assert_eq!(
+            default_max_connections("postgresql://localhost/ring"),
+            POSTGRES_DEFAULT_CONNECTIONS
+        );
+        assert_eq!(
+            default_max_connections("POSTGRES://localhost/ring"),
+            POSTGRES_DEFAULT_CONNECTIONS
+        );
+        assert_eq!(
+            default_max_connections("sqlite://ring.sqlite"),
+            SQLITE_DEFAULT_CONNECTIONS
+        );
     }
 }

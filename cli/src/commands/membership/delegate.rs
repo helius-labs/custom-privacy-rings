@@ -1,11 +1,12 @@
-//! `delegate move`, the permanent delegate spends a member's ring notes.
+//! Delegate controls and moves.
 
 use anyhow::{anyhow, ensure, Context as _, Result};
+use custom_ring_interface::RingRole;
 use spr_client::{IndexerRpcConfig, Rpc};
 use spr_transaction::SOL_MINT;
 use zolana_ring_client::{
     DelegateMove, DelegatePayment, DelegateSource, DelegateSourceError, RecoveryStep,
-    ResolvedSource, RingRecovery, SourceMember, TrackingEnrollment,
+    ResolvedSource, RevokeDelegate, RingRecovery, SourceMember, TrackingEnrollment,
 };
 
 use crate::{
@@ -17,8 +18,33 @@ use crate::{
     Context, DelegateMoveArgs,
 };
 
+const MAX_RECOVERY_PASSES: usize = 16;
+
+pub(crate) fn revoke(ctx: &Context) -> Result<()> {
+    let current = ctx
+        .ring_config()?
+        .delegate
+        .context("the ring has no delegate")?;
+    let payer = ctx.funded_authority()?;
+    let admin = ctx.role_signer(RingRole::Admin)?;
+    let revoke = RevokeDelegate {
+        ring: ctx.ring,
+        authority: admin.address(),
+    }
+    .instruction();
+    ctx.send_operator(
+        Operators {
+            payer: payer.as_ref(),
+            signers: &[admin.as_ref()],
+        },
+        &[revoke],
+    )?;
+    line("delegate", format_args!("{current} revoked"));
+    Ok(())
+}
+
 /// The source keeps note ownership until the delegate's signed move executes.
-pub fn run_move(ctx: &Context, args: DelegateMoveArgs) -> Result<()> {
+pub(crate) fn run_move(ctx: &Context, args: DelegateMoveArgs) -> Result<()> {
     let (source, amount) = (args.source, args.amount);
     ensure!(amount > 0, "the move amount must be greater than zero");
     let mint = args.mint.map_or(SOL_MINT, |mint| mint.0);
@@ -60,13 +86,20 @@ pub fn run_move(ctx: &Context, args: DelegateMoveArgs) -> Result<()> {
             })
     };
     let mut recovery = start();
-    let recovered = loop {
+    let mut recovered = None;
+    for _ in 0..MAX_RECOVERY_PASSES {
         match ctx.block(recovery.run(chain.indexer(), chain.rpc(), &assets))? {
-            RecoveryStep::Complete(notes) => break notes,
+            RecoveryStep::Complete(notes) => {
+                recovered = Some(notes);
+                break;
+            }
             RecoveryStep::Paused(progress) => recovery = start().with_progress(progress),
         }
-    };
-    resolved.check_notes(&recovered.utxos)?;
+    }
+    let recovered = recovered.ok_or_else(|| {
+        anyhow!("the indexer exceeded {MAX_RECOVERY_PASSES} delegate recovery passes")
+    })?;
+    resolved.check_utxos(&recovered.utxos)?;
     if !recovered.unopened.is_empty() {
         line("unopened notes", recovered.unopened.len());
     }

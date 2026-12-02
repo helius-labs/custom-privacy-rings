@@ -226,14 +226,13 @@ mod tests {
     }
 
     const TWO: RingCircuit = TRANSFER_SHAPES[0].circuit();
-    const FOUR: RingCircuit = TRANSFER_SHAPES[1].circuit();
-    const EIGHT: RingCircuit = TRANSFER_SHAPES[2].circuit();
-    const SIXTEEN: RingCircuit = TRANSFER_SHAPES[3].circuit();
+    const TWO_32: RingCircuit = TRANSFER_SHAPES[1].circuit();
+    const FOUR: RingCircuit = TRANSFER_SHAPES[2].circuit();
+    const EIGHT: RingCircuit = TRANSFER_SHAPES[3].circuit();
     const WIDE: RingCircuit = TRANSFER_SHAPES[4].circuit();
-    const WIDE_INPUTS: RingCircuit = TRANSFER_SHAPES[5].circuit();
-    const ENTRY_FOUR: RingCircuit = TRANSFER_SHAPES[6].circuit();
-    const ENTRY_EIGHT_TWO: RingCircuit = TRANSFER_SHAPES[7].circuit();
-    const ENTRY_EIGHT_FIVE: RingCircuit = TRANSFER_SHAPES[8].circuit();
+    const ENTRY_FOUR: RingCircuit = TRANSFER_SHAPES[5].circuit();
+    const ENTRY_EIGHT: RingCircuit = TRANSFER_SHAPES[6].circuit();
+    const WIDE_ENTRY: RingCircuit = TRANSFER_SHAPES[7].circuit();
 
     #[test]
     fn every_rail_shares_the_key_of_its_output_width() {
@@ -247,7 +246,7 @@ mod tests {
             assert_eq!(key(2), Some(TWO));
             assert_eq!(key(4), Some(FOUR));
             assert_eq!(key(8), Some(EIGHT));
-            assert_eq!(key(16), Some(SIXTEEN));
+            assert_eq!(key(16), None);
         }
     }
 
@@ -261,21 +260,21 @@ mod tests {
     }
 
     #[test]
-    fn the_published_inputs_route_a_two_output_wide_spend() {
-        let wide_spend = |inputs, legs, owners| {
+    fn the_published_inputs_route_a_two_output_narrow_spend() {
+        let narrow_spend = |inputs, legs, owners| {
             RingCircuit::transfer(TransferSpend {
                 inputs,
                 legs,
                 owners,
-                ..spend(RingRail::Confidential, 2, false, true)
+                ..spend(RingRail::Confidential, 2, false, false)
             })
         };
-        assert_eq!(wide_spend(24, 0, 1), Some(WIDE));
-        assert_eq!(wide_spend(25, 0, 1), Some(WIDE_INPUTS));
-        assert_eq!(wide_spend(40, 4, 9), Some(WIDE_INPUTS));
-        assert_eq!(wide_spend(41, 0, 1), None);
-        assert_eq!(wide_spend(25, 5, 1), None);
-        assert_eq!(wide_spend(25, 0, 10), None);
+        assert_eq!(narrow_spend(24, 4, 4), Some(TWO));
+        assert_eq!(narrow_spend(25, 0, 1), Some(TWO_32));
+        assert_eq!(narrow_spend(32, 4, 9), Some(TWO_32));
+        assert_eq!(narrow_spend(33, 0, 1), None);
+        assert_eq!(narrow_spend(25, 5, 1), None);
+        assert_eq!(narrow_spend(25, 0, 10), None);
     }
 
     #[test]
@@ -290,7 +289,7 @@ mod tests {
         };
         assert_eq!(past(24, 4, 4, false), Some(TWO));
         assert_eq!(past(0, 0, 1, false), None);
-        assert_eq!(past(25, 0, 1, false), None);
+        assert_eq!(past(33, 0, 1, false), None);
         assert_eq!(past(1, 5, 1, false), None);
         assert_eq!(past(1, 0, 5, false), None);
         assert_eq!(past(1, 5, 5, true), Some(WIDE));
@@ -300,36 +299,37 @@ mod tests {
 
     #[test]
     fn an_entry_takes_the_first_entry_key_holding_its_width() {
-        let entered = |rail, outputs, inputs, owners| {
+        let entered = |rail, outputs, inputs, owners, wide| {
             RingCircuit::transfer(TransferSpend {
                 inputs,
                 owners,
-                ..spend(rail, outputs, true, false)
+                ..spend(rail, outputs, true, wide)
             })
         };
-        assert_eq!(entered(RingRail::Confidential, 2, 8, 8), Some(ENTRY_FOUR));
-        assert_eq!(entered(RingRail::Anonymous, 4, 1, 1), Some(ENTRY_FOUR));
-        assert_eq!(entered(RingRail::Anonymous, 8, 2, 2), Some(ENTRY_EIGHT_TWO));
         assert_eq!(
-            entered(RingRail::Anonymous, 8, 3, 1),
-            Some(ENTRY_EIGHT_FIVE)
+            entered(RingRail::Confidential, 2, 8, 8, false),
+            Some(ENTRY_FOUR)
         );
         assert_eq!(
-            entered(RingRail::Confidential, 8, 4, 4),
-            Some(ENTRY_EIGHT_FIVE)
+            entered(RingRail::Anonymous, 4, 1, 1, false),
+            Some(ENTRY_FOUR)
         );
         assert_eq!(
-            entered(RingRail::Confidential, 8, 5, 3),
-            Some(ENTRY_EIGHT_FIVE)
+            entered(RingRail::Anonymous, 8, 4, 4, false),
+            Some(ENTRY_EIGHT)
         );
-        assert_eq!(entered(RingRail::Anonymous, 8, 6, 1), None);
-        assert_eq!(entered(RingRail::Anonymous, 8, 9, 1), None);
-        assert_eq!(entered(RingRail::Delegate, 2, 1, 1), None);
-        assert_eq!(entered(RingRail::AnonymousDelegate, 2, 1, 1), None);
+        assert_eq!(entered(RingRail::Anonymous, 8, 5, 1, false), None);
+        assert_eq!(
+            entered(RingRail::Anonymous, 8, 8, 8, true),
+            Some(WIDE_ENTRY)
+        );
+        assert_eq!(entered(RingRail::Anonymous, 8, 9, 1, true), None);
+        assert_eq!(entered(RingRail::Delegate, 2, 1, 1, false), None);
+        assert_eq!(entered(RingRail::AnonymousDelegate, 2, 1, 1, false), None);
     }
 
     #[test]
-    fn a_sixteen_output_payout_has_only_the_narrow_key() {
+    fn sixteen_outputs_have_no_transfer_key() {
         for spends_default_ring in [false, true] {
             for wide in [false, true] {
                 let key = FrameKey {
@@ -339,8 +339,7 @@ mod tests {
                     spends_default_ring,
                     wide,
                 };
-                let narrow = !spends_default_ring && !wide;
-                assert_eq!(key.shape(), narrow.then_some(TRANSFER_SHAPES[3]), "{key:?}");
+                assert_eq!(key.shape(), None, "{key:?}");
             }
         }
     }

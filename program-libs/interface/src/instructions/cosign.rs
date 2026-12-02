@@ -82,7 +82,8 @@ impl CoSignRequirement {
         Ok(pairs)
     }
 
-    pub const fn uncovered(self) -> CoSignScope {
+    #[cfg(test)]
+    const fn uncovered(self) -> CoSignScope {
         self.uncovered
     }
 

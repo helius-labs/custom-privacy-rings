@@ -202,11 +202,11 @@ fn viewing_key_rotation_survives_restart_and_a_wallet_wipe() -> Result<()> {
                     .await
                     .map_err(anyhow::Error::from)
             })?;
-            wallet.absorb(scan)?;
+            wallet.apply_scan(scan)?;
             ensure!(wallet.notes().len() == 1 && wallet.notes()[0].utxo.amount == 101);
         }
     }
-    let stored = wallet.to_json();
+    let stored = wallet.to_json()?;
     let mut restarted = AnonymousWallet::from_json(&stored)?;
     let restarted_keys =
         RotatingRingKeys::new(&rotated)?.with_retired(vec![recipient.viewing_key.clone()])?;
@@ -218,7 +218,7 @@ fn viewing_key_rotation_survives_restart_and_a_wallet_wipe() -> Result<()> {
             .await
             .map_err(anyhow::Error::from)
     })?;
-    restarted.absorb(scan)?;
+    restarted.apply_scan(scan)?;
     let mut amounts: Vec<_> = restarted
         .notes()
         .iter()

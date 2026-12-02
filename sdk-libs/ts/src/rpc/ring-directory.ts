@@ -8,6 +8,7 @@ import {
 } from "@heliuslabs/spr";
 import { runKitRpc } from "@heliuslabs/spr/internal";
 import { decodeRingConfig, StateDiscriminator } from "@heliuslabs/spr/interface";
+import { ringAuthAddress } from "../protocol/pda/index.js";
 
 const base64Decoder = getBase64Decoder();
 const base64Encoder = getBase64Encoder();
@@ -29,8 +30,6 @@ export interface RegisteredRing {
   /** Set at creation on a pool with permissionless activation, by governance on any other pool, an unactivated ring refuses every operational instruction. */
   readonly activated: boolean;
 }
-
-type RingRegistryReader = KitRpcAccess;
 
 /**
  * Every ring registered with the shielded pool.
@@ -60,7 +59,7 @@ type RingRegistryReader = KitRpcAccess;
  * written in the new layout stop being listed.
  */
 export async function listRegisteredRings(
-  rpc: RingRegistryReader,
+  rpc: KitRpcAccess,
   context?: RequestContext,
 ): Promise<readonly RegisteredRing[]> {
   const accounts = await runKitRpc("getProgramAccounts", context, (abortSignal) =>
@@ -87,8 +86,41 @@ export async function listRegisteredRings(
   );
 
   const rings: RegisteredRing[] = [];
+  const seen = new Set<Address>();
   for (const [index, { pubkey, account }] of accounts.entries()) {
-    const data = new Uint8Array(base64Encoder.encode(account.data[0]));
+    if (account.owner !== SHIELDED_POOL_PROGRAM_ID) {
+      throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+        details: {
+          method: "getProgramAccounts",
+          path: `$.result[${index}].account.owner`,
+        },
+      });
+    }
+    if (
+      !Array.isArray(account.data) ||
+      account.data.length !== 2 ||
+      account.data[1] !== "base64" ||
+      typeof account.data[0] !== "string"
+    ) {
+      throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+        details: {
+          method: "getProgramAccounts",
+          path: `$.result[${index}].account.data`,
+        },
+      });
+    }
+    let data: Uint8Array;
+    try {
+      data = new Uint8Array(base64Encoder.encode(account.data[0]));
+    } catch (cause) {
+      throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+        details: {
+          method: "getProgramAccounts",
+          path: `$.result[${index}].account.data[0]`,
+        },
+        cause,
+      });
+    }
     let config;
     try {
       config = decodeRingConfig(data);
@@ -105,6 +137,16 @@ export async function listRegisteredRings(
         cause,
       });
     }
+    const expectedAddress = await ringAuthAddress(config.programId);
+    if (pubkey !== expectedAddress || seen.has(config.programId)) {
+      throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+        details: {
+          method: "getProgramAccounts",
+          path: `$.result[${index}].pubkey`,
+        },
+      });
+    }
+    seen.add(config.programId);
     rings.push(
       Object.freeze({
         configAddress: pubkey,

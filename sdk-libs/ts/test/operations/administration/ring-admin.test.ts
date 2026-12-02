@@ -9,13 +9,16 @@ import {
   ringAuthAddress,
   ringCoSignerAddress,
   ringPolicyAddress,
+  ringPolicyPda,
   STORAGE_PROGRAM_ID,
   trackingRegistryPda,
 } from "../../../src/protocol/pda/index.js";
 import {
   RingInstructionTag,
+  buildRingRevokeDelegateTransaction,
   clearRingCoSignerInstruction,
   initializeRingInstruction,
+  revokeDelegateInstruction,
   ringComputeUnitLimit,
   setRingCoSignerInstruction,
   setRingDelegateInstruction,
@@ -285,6 +288,17 @@ describe("ring account", () => {
       );
     }
   });
+
+  it("refuses a low-order auditor key in a RingPolicy account", () => {
+    const data = account();
+    data.set(Uint8Array.of(4, ...new Uint8Array(32)), CREATED_SLOT_OFFSET - 33);
+    expect(() => decodeRingPolicy(data)).toThrow(
+      expect.objectContaining({
+        code: "RING_POLICY_INVALID",
+        details: { field: "auditorPubkey" },
+      }),
+    );
+  });
 });
 
 describe("role writes", () => {
@@ -379,7 +393,8 @@ describe("role writes", () => {
     ).rejects.toMatchObject({ code: "RING_CO_SIGNER_INVALID", details: { reason } });
   });
 
-  it("appoints the delegate under the admin with the delegate signing", async () => {
+  it("appoints and revokes the delegate under the admin", async () => {
+    const [ring, bump] = await ringPolicyPda(RING);
     const instruction = await setRingDelegateInstruction({
       ringProgramId: RING,
       authority: AUTHORITY,
@@ -388,9 +403,46 @@ describe("role writes", () => {
     expect(instruction.data).toEqual(Uint8Array.of(64));
     expect(metas(instruction)).toEqual([
       [AUTHORITY, SIGN],
-      [await ringPolicyAddress(RING), WRITE],
+      [ring, WRITE],
       [NEXT, SIGN],
     ]);
+    const revoke = await revokeDelegateInstruction({
+      ringProgramId: RING,
+      admin: AUTHORITY,
+      ring,
+    });
+    expect(revoke.data).toEqual(Uint8Array.of(RingInstructionTag.revokeDelegate));
+    expect(revoke.data).toEqual(Uint8Array.of(67));
+    expect(metas(revoke)).toEqual([
+      [AUTHORITY, SIGN],
+      [ring, WRITE],
+    ]);
+    const blockhash = { blockhash: ZERO as never, lastValidBlockHeight: 100n };
+    const tx = await buildRingRevokeDelegateTransaction({
+      client: {
+        getAccount: async (account) =>
+          account === ring
+            ? { owner: RING, lamports: 1n, data: ringPolicyData({ bump, delegate: NEXT }) }
+            : undefined,
+        getLatestBlockhash: async () => blockhash,
+      },
+      ringProgramId: RING,
+      admin: AUTHORITY,
+    });
+    expect(tx.messageBytes.length).toBeGreaterThan(0);
+    await expect(
+      buildRingRevokeDelegateTransaction({
+        client: {
+          getAccount: async (account) =>
+            account === ring
+              ? { owner: RING, lamports: 1n, data: ringPolicyData({ bump }) }
+              : undefined,
+          getLatestBlockhash: async () => blockhash,
+        },
+        ringProgramId: RING,
+        admin: AUTHORITY,
+      }),
+    ).rejects.toMatchObject({ code: "RING_BUILD_POLICY", causeCode: "RING_DELEGATE_INVALID" });
   });
 });
 

@@ -1,6 +1,6 @@
 import { getBase58Decoder, type Signature } from "@solana/kit";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import auditVector from "../../../../../test-vectors/audit/audit-stream.json" with { type: "json" };
 import mergeVector from "../../../../../test-vectors/merge/merge.json" with { type: "json" };
@@ -29,25 +29,25 @@ import type { IndexedShieldedTransaction } from "@heliuslabs/spr/transaction";
 
 import { readFileSync } from "node:fs";
 
-import { saltedAuditorSchedule } from "../../../src/crypto/audit/audit.js";
+import { AuditSchedule, saltedAuditorSchedule } from "../../../src/crypto/audit/audit.js";
 import {
   decodeRingMergeRequest,
+  decryptMergeRecord,
+  encryptMergeRecord,
   forwardedMergeData,
-  openMergeRecord,
-  sealMergeRecord,
   sppMergeBody,
 } from "../../../src/crypto/audit/merge-disclosure.js";
-import { sealOutputSlot } from "../../../src/crypto/audit/ring-disclosure.js";
+import { encryptOutputSlot } from "../../../src/crypto/audit/ring-disclosure.js";
 import { ringIdField, txKeySlotSecret } from "../../../src/crypto/derivation/ring-stream.js";
 import { x25519FromU } from "../../../src/crypto/keys/x25519.js";
 import {
   classifyMergeNullifier,
-  openRingMerge,
+  decryptRingMerge,
 } from "../../../src/operations/audit/audit-merge.js";
 import {
   KnownUtxoIndex,
   knownUtxoHash,
-  openRingTransfer,
+  decryptRingTransfer,
   type KnownUtxo,
   type TransactionAuditInput,
 } from "../../../src/operations/audit/audit.js";
@@ -117,6 +117,7 @@ function layoutOf(entry: Case): AuditStreamLayout {
 }
 
 interface StreamEdits {
+  readonly header?: Uint8Array;
   readonly envelope?: Uint8Array;
   /** Record plaintext by slot, resealed under the slot's own secret. */
   readonly records?: ReadonlyMap<number, Uint8Array>;
@@ -150,7 +151,7 @@ function audited(entry: Case, edits: StreamEdits = {}, rest: Partial<Transaction
     const edited = edits.records?.get(slot);
     const key = recipientKeys[slot];
     if (edited === undefined || key === undefined) return hex(record);
-    return sealOutputSlot(
+    return encryptOutputSlot(
       txKeySlotSecret({
         txViewingKey: txKey,
         recipientViewingKey: x25519FromU(key),
@@ -165,7 +166,7 @@ function audited(entry: Case, edits: StreamEdits = {}, rest: Partial<Transaction
     (record) => vectorRecord(hex(record), layout.records).record.kind === RecordKind.exit,
   );
   const message = concatBytes(
-    txViewingKey.toBytes(),
+    edits.header ?? txViewingKey.toBytes(),
     envelope,
     keys,
     ...records.filter((_, slot) => exit[slot]),
@@ -200,7 +201,7 @@ function audited(entry: Case, edits: StreamEdits = {}, rest: Partial<Transaction
     })),
   };
   txKey.destroy();
-  return openRingTransfer({
+  return decryptRingTransfer({
     auditor: auditor(),
     transaction,
     layout,
@@ -343,6 +344,57 @@ describe("the transfer reader", () => {
     );
   });
 
+  it("checks the message header against the transaction before opening the envelope", () => {
+    const key = ViewingKey.generate();
+    const apply = vi.spyOn(AuditSchedule.prototype, "apply");
+    try {
+      expect(() => audited(caseNamed("compact"), { header: key.publicKey().toBytes() })).toThrow(
+        expect.objectContaining({ code: "RING_AUDIT_KEY_MISMATCH" }),
+      );
+      expect(apply).not.toHaveBeenCalled();
+    } finally {
+      key.destroy();
+      apply.mockRestore();
+    }
+  });
+
+  it("destroys the disclosure schedule when the first read fails", () => {
+    const failed = new Error("read failed");
+    const apply = vi.spyOn(AuditSchedule.prototype, "apply").mockImplementationOnce(() => {
+      throw failed;
+    });
+    const destroy = vi.spyOn(AuditSchedule.prototype, "destroy");
+    try {
+      expect(() => audited(caseNamed("compact"))).toThrow(failed);
+      expect(destroy).toHaveBeenCalledOnce();
+    } finally {
+      apply.mockRestore();
+      destroy.mockRestore();
+    }
+  });
+
+  it("clears partial openings when a later recipient read fails", () => {
+    const failed = new Error("read failed");
+    const decrypt = AuditSchedule.prototype.apply;
+    const plaintexts: Uint8Array[] = [];
+    const apply = vi
+      .spyOn(AuditSchedule.prototype, "apply")
+      .mockImplementation(function (this: AuditSchedule, counter, bytes) {
+        if (plaintexts.length === 2) throw failed;
+        const result = decrypt.call(this, counter, bytes);
+        plaintexts.push(result);
+        return result;
+      });
+    try {
+      expect(() => audited(caseNamed("plain_with_exit_and_dummy"))).toThrow(failed);
+      expect(plaintexts).toHaveLength(2);
+      for (const plaintext of plaintexts)
+        expect(plaintext.every((value) => value === 0)).toBe(true);
+    } finally {
+      apply.mockRestore();
+    }
+  });
+
   it("names the key a forged envelope seals", () => {
     const entry = caseNamed("compact");
     const forged = envelopeOf(entry, (bytes) => {
@@ -458,7 +510,7 @@ describe("the merge reader", () => {
   for (const entry of mergeVector.cases) {
     it(`opens the ${entry.name} record and rebuilds its commitment`, () => {
       const { request } = entry;
-      const record = openMergeRecord(
+      const record = decryptMergeRecord(
         X25519Keypair.fromBytes(field(mergeVector.auditor_sk)),
         {
           ephemeralPublicKey: hex(mergeVector.eph_pk) as Bytes33,
@@ -495,7 +547,7 @@ describe("the merge reader", () => {
   const ringDataHash = field(`${"00".repeat(31)}d0`);
 
   function mergeRow(hash: Bytes32) {
-    const { sealed } = sealMergeRecord({
+    const { sealed } = encryptMergeRecord({
       merge: {
         record: {
           kind: RecordKind.ring,
@@ -566,7 +618,7 @@ describe("the merge reader", () => {
     );
 
   it("names the output and classifies padding from the seed", () => {
-    const opened = openRingMerge({
+    const opened = decryptRingMerge({
       confirmed: mergeRow(commitment()),
       eventIndex: 0,
       auditor: auditor(),
@@ -586,7 +638,7 @@ describe("the merge reader", () => {
 
   it("refuses a record off the published commitment", () => {
     expect(() =>
-      openRingMerge({
+      decryptRingMerge({
         confirmed: mergeRow(field(`${"00".repeat(31)}01`)),
         eventIndex: 0,
         auditor: auditor(),

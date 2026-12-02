@@ -10,19 +10,19 @@ use solana_address::Address;
 use spr_client::AsyncRpc;
 use spr_hasher::primitives::right_align;
 use spr_interface::{N_PUBLIC_SLOTS, ZERO_NULLIFIER_PUBKEY};
-use spr_transaction::instructions::transact::SppProofInputs;
+use spr_transaction::instructions::transact::{SppProofInputs, SppProofOutputUtxo};
 use zolana_ring_policy::{
-    ApprovalInputs, EncodedRuleTable, Member, MintPolicy, OutputSubjects, OwnerDebit,
-    PaymentSubjects, PublicGross, RecordLists, SourceMap,
+    ApprovalInputs, EncodedRuleTable, InputAsset, InputAssets, Member, MintPolicy, OutputSubjects,
+    OwnerDebit, PaymentSubjects, PublicGross, RecordLists, SourceMap,
 };
 use zolana_ring_transaction::ClassifiedInput;
 
 use super::{
+    anonymous::SplTokenAccount,
     audit::is_default_ring,
     plan::{PlannedTransfer, TransferPlanner},
-    pool_subjects::{
-        pool_at_width, KnownSalts, OwnerQuery, PoolSubjects, RecordPlan, SaltedKey, SourceGates,
-    },
+    pool_subjects::{pool_at_width, KnownSalts, OwnerQuery, PoolSubjects, RecordPlan, SourceGates},
+    ListSaltResolver,
 };
 use crate::{
     limits::Outflows,
@@ -32,6 +32,7 @@ use crate::{
         OwnerEntry, PolicyParams, PolicyTable, PolicyWithdrawalRequest, PoolEntry, RecordPools,
         TrackingParams,
     },
+    rpc::SubjectListSalt,
     submission::BoundRoot,
     AsyncRingIndexer, CustomRingConfig, KeyWidths, PinnedPolicy, RingError, WithdrawalLeg,
 };
@@ -63,8 +64,6 @@ pub(super) struct PolicyInputs {
     curator_pool: Option<RecordPoolRead>,
     sender_entries: Vec<OwnerEntry>,
     voucher_entry: OwnerEntry,
-    /// `None` unless a salted list reads under a ring salt the policy commits.
-    ring_salt: Option<[u8; 32]>,
     owner_entries: Vec<OwnerEntry>,
     asset_entries: Vec<PoolEntry>,
     /// One per input slot of the key, past every payment in the request.
@@ -80,7 +79,8 @@ pub(super) struct PolicyRead<'a> {
     pub config: &'a CustomRingConfig,
     pub inputs: &'a SppProofInputs,
     pub public: &'a PublicSlots,
-    pub salts: &'a KnownSalts,
+    pub salts: KnownSalts,
+    pub salt_resolver: Option<&'a dyn ListSaltResolver>,
     pub planner: TransferPlanner<'a>,
     /// The plan a relayed owner sealed under, `None` on a frame sealed after its read.
     pub sealed: Option<PlannedTransfer>,
@@ -113,8 +113,8 @@ impl PlannedEntries {
 }
 
 impl PolicyRead<'_> {
-    pub async fn read<R: AsyncRpc + AsyncRingIndexer + ?Sized>(
-        self,
+    pub(super) async fn read<R: AsyncRpc + AsyncRingIndexer + ?Sized>(
+        mut self,
         client: &R,
     ) -> Result<PolicyInputs, RingError> {
         let policy = self.config.account();
@@ -131,14 +131,14 @@ impl PolicyRead<'_> {
             }
         };
         let pinned = match read {
-            RootRead::Policy => Some(PinnedPolicy::of(policy)?),
+            RootRead::Policy => Some(PinnedPolicy::from_policy(policy)?),
             RootRead::Own | RootRead::None => None,
         };
         if self.voucher.is_some() && pinned.is_none() {
             return Err(RingError::VoucherUnscreened);
         }
         let gates = pinned.as_ref().map_or_else(SourceGates::default, |pinned| {
-            SourceGates::of(&pinned.sources)
+            SourceGates::from_sources(&pinned.sources)
         });
         let live_rows = self.owner_rows()?;
         let live_owners = self.output_owners()?;
@@ -153,10 +153,6 @@ impl PolicyRead<'_> {
             .iter()
             .map(|owner| tracked.index(*owner))
             .collect();
-        let ring_salt = match pinned.as_ref().filter(|_| gates.any_salted()) {
-            Some(pinned) => self.salts.ring_salt(pinned.sources.ring_list_tag())?,
-            None => None,
-        };
         // Every screened owner's row decides the key width.
         let rows_read = if gates.any_salted() {
             for owner in live_owners
@@ -177,6 +173,32 @@ impl PolicyRead<'_> {
         } else {
             None
         };
+        if let (Some(rows), Some(resolver)) = (&rows_read, self.salt_resolver) {
+            let mut queried = Vec::new();
+            for member in live_rows
+                .iter()
+                .copied()
+                .chain(live_owners.iter().flatten().copied())
+                .chain(withdrawals.iter().map(|w| w.owner))
+                .chain(self.voucher)
+            {
+                if queried.contains(&member) || self.salts.has_salt(&member) {
+                    continue;
+                }
+                queried.push(member);
+                if rows
+                    .record(&member)
+                    .is_some_and(|row| row.nullifier_pk != ZERO_NULLIFIER_PUBKEY)
+                {
+                    if let Some(list_salt) = resolver.list_salt(member).await? {
+                        self.salts.push(SubjectListSalt {
+                            member,
+                            list_salt: *list_salt,
+                        });
+                    }
+                }
+            }
+        }
         let live_assets = self.output_assets()?;
         let input_assets = self.input_assets()?;
         let public_assets = self.public.asset_fields()?;
@@ -192,8 +214,7 @@ impl PolicyRead<'_> {
             public_assets: &public_assets,
             tracked: &tracked,
             rows_read: rows_read.as_ref(),
-            salts: self.salts,
-            ring_salt,
+            salts: &self.salts,
         }
         .plan(&mut plan)?;
         // A direct frame and a relayed one select the same key from the same read. A relayed seal
@@ -258,7 +279,6 @@ impl PolicyRead<'_> {
             curator_pool: None,
             sender_entries,
             voucher_entry,
-            ring_salt,
             owner_entries,
             asset_entries,
             input_asset_entries,
@@ -290,14 +310,17 @@ impl PolicyRead<'_> {
         owner_rows(self.rail(), self.inputs)
     }
 
-    fn ring_owners(&self) -> Result<Vec<Option<[u8; 32]>>, RingError> {
+    fn collect_output_owners(
+        &self,
+        include: impl Fn(&SppProofOutputUtxo) -> bool,
+    ) -> Result<Vec<Option<[u8; 32]>>, RingError> {
         self.inputs
             .output_utxos
             .iter()
             .map(|output| {
                 output
                     .owner_address
-                    .filter(|_| output.ring_program_id.is_some() && !output.is_dummy())
+                    .filter(|_| !output.is_dummy() && include(output))
                     .map(|owner| owner.signing_pubkey.owner_proof_input_hash())
                     .transpose()
                     .map_err(RingError::from)
@@ -305,19 +328,12 @@ impl PolicyRead<'_> {
             .collect()
     }
 
+    fn ring_owners(&self) -> Result<Vec<Option<[u8; 32]>>, RingError> {
+        self.collect_output_owners(|output| output.ring_program_id.is_some())
+    }
+
     fn output_owners(&self) -> Result<Vec<Option<[u8; 32]>>, RingError> {
-        self.inputs
-            .output_utxos
-            .iter()
-            .map(|output| {
-                output
-                    .owner_address
-                    .filter(|_| !output.is_dummy())
-                    .map(|owner| owner.signing_pubkey.owner_proof_input_hash())
-                    .transpose()
-                    .map_err(RingError::from)
-            })
-            .collect()
+        self.collect_output_owners(|_| true)
     }
 
     fn output_assets(&self) -> Result<Vec<Option<[u8; 32]>>, RingError> {
@@ -340,7 +356,7 @@ impl PolicyRead<'_> {
             .iter()
             .filter(|input| !input.is_compact())
             .map(|input| {
-                if !input.is_note() {
+                if !input.is_utxo() {
                     return Ok(None);
                 }
                 Ok(Some(*Member::asset(&input.utxo.asset.asset)?.as_bytes()))
@@ -351,7 +367,7 @@ impl PolicyRead<'_> {
     /// A keyed ring note spends under its owner's enrolled key, a zero key waives the equality alone.
     fn check_input_keys(&self, pool: &TrackingPoolRead) -> Result<(), RingError> {
         for (index, input) in self.inputs.input_utxos.iter().enumerate() {
-            if !input.is_note()
+            if !input.is_utxo()
                 || is_default_ring(input)
                 || input.nullifier_pubkey == ZERO_NULLIFIER_PUBKEY
             {
@@ -391,7 +407,7 @@ impl PolicyRead<'_> {
                 .inputs
                 .input_utxos
                 .iter()
-                .any(|input| input.is_note() && input.utxo.owner == address.signing_pubkey);
+                .any(|input| input.is_utxo() && input.utxo.owner == address.signing_pubkey);
             // A rotation that lands after the frame's root leaves the payment sealed to the key read.
             if let Some(row) = row.filter(|_| !spends) {
                 let seq = pool
@@ -415,7 +431,7 @@ pub(super) fn owner_rows(
     let mut rows = inputs
         .input_utxos
         .iter()
-        .filter(|input| input.is_note())
+        .filter(|input| input.is_utxo())
         .filter(|input| !(delegate && input.nullifier_pubkey == ZERO_NULLIFIER_PUBKEY))
         .map(|input| Ok(input.utxo.owner.owner_proof_input_hash()?))
         .collect::<Result<Vec<_>, RingError>>()?;
@@ -438,7 +454,6 @@ struct EntryPlan<'a> {
     /// `None` off a table reading a salted list.
     rows_read: Option<&'a TrackingPoolRead>,
     salts: &'a KnownSalts,
-    ring_salt: Option<[u8; 32]>,
 }
 
 impl EntryPlan<'_> {
@@ -459,15 +474,10 @@ impl EntryPlan<'_> {
                 ),
                 None => (0, None),
             };
-            let ring = self
-                .ring_salt
-                .map(|salt| SaltedKey::ring(&member, salt))
-                .transpose()?;
             plan.owner(OwnerQuery {
                 member,
                 tracking,
                 salted,
-                ring,
             })
         };
         let senders = self
@@ -659,22 +669,36 @@ impl ScreenedRecords<'_> {
                 .filter(|sender| **sender != [0; 32])
                 .map(|sender| covered(*sender))
                 .collect();
+            let has_delegate = policy.delegate().is_some();
             pinned.table.evaluate_senders(&pinned.sources, &senders)?;
             pinned.table.evaluate_payments(
                 &pinned.sources,
                 PaymentSubjects {
                     ring_inputs: &ring_inputs,
                     outputs: &transfer_subjects,
+                    has_delegate,
                 },
             )?;
-            let input_lists: Vec<RecordLists> = input_assets
+            let input_assets: Vec<InputAsset> = spend
+                .inputs
+                .input_utxos
                 .iter()
-                .flatten()
-                .map(|asset| lists(*asset))
+                .filter(|input| !input.is_compact())
+                .zip(input_assets)
+                .filter_map(|(input, asset)| {
+                    asset.map(|asset| InputAsset {
+                        ring: !is_default_ring(input),
+                        lists: lists(asset),
+                    })
+                })
                 .collect();
-            pinned
-                .table
-                .evaluate_input_assets(&pinned.sources, &input_lists)?;
+            pinned.table.evaluate_input_assets(
+                &pinned.sources,
+                InputAssets {
+                    inputs: &input_assets,
+                    has_delegate,
+                },
+            )?;
             inputs.rules = policy.rules;
             inputs.sources = pinned.sources;
             inputs.policy_hash = pinned.policy_hash;
@@ -716,15 +740,15 @@ pub(super) struct PolicyProving<'a> {
 }
 
 impl PolicyInputs {
-    pub fn circuit(&self) -> RingCircuit {
+    pub(super) fn circuit(&self) -> RingCircuit {
         self.plan.key.circuit
     }
 
-    pub fn screened(&self) -> bool {
+    pub(super) fn screened(&self) -> bool {
         self.policy_hash != [0; 32]
     }
 
-    pub fn roots(&self) -> TransferRoots {
+    pub(super) fn roots(&self) -> TransferRoots {
         TransferRoots {
             policy_hash: self.policy_hash,
             own_root: self.own.map_or([0; 32], |own| own.root),
@@ -733,13 +757,13 @@ impl PolicyInputs {
         }
     }
 
-    pub fn withdrawal_hash(&self) -> Result<[u8; 32], RingError> {
+    pub(super) fn withdrawal_hash(&self) -> Result<[u8; 32], RingError> {
         Ok(custom_ring_interface::policy_withdrawal_hash(
             &self.withdrawals,
         )?)
     }
 
-    pub fn tracking_params(&self) -> Result<TrackingParams, RingError> {
+    pub(super) fn tracking_params(&self) -> Result<TrackingParams, RingError> {
         Ok(TrackingParams {
             tracking_root: self.tracking.root,
             pool: self
@@ -752,7 +776,10 @@ impl PolicyInputs {
         })
     }
 
-    pub fn params(&self, proving: &PolicyProving<'_>) -> Result<PolicyParams<'_>, RingError> {
+    pub(super) fn params(
+        &self,
+        proving: &PolicyProving<'_>,
+    ) -> Result<PolicyParams<'_>, RingError> {
         let capacity = usize::from(
             self.circuit()
                 .withdrawals()
@@ -795,7 +822,6 @@ impl PolicyInputs {
             },
             sender_entries: self.sender_entries.clone(),
             voucher_entry: self.voucher_entry.clone(),
-            ring_salt: self.ring_salt.unwrap_or_default(),
             owner_entries,
             asset_entries,
             public_asset_entries: self.public_asset_entries.clone(),
@@ -803,13 +829,12 @@ impl PolicyInputs {
     }
 }
 
-/// Resolve token owners once; the program checks the snapshot again at execution.
+/// Resolve token owners once, the program checks the snapshot again at execution.
 async fn read_withdrawals<R: AsyncRpc + ?Sized>(
     client: &R,
     transfers: &[spr_transaction::instructions::transact::SettlementTransfer],
     hint: Option<Address>,
 ) -> Result<(Vec<PolicyWithdrawal>, Vec<[u8; 32]>), RingError> {
-    use spr_interface::{SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID};
     use spr_transaction::instructions::transact::SettlementTransfer;
     let mut payments = Vec::new();
     let mut owners = Vec::new();
@@ -826,39 +851,14 @@ async fn read_withdrawals<R: AsyncRpc + ?Sized>(
                 amount,
                 ..
             } => {
-                let invalid = || RingError::AnonymousExitTokenAccountInvalid(user_spl_token);
-                let owner = match client.get_account(user_spl_token).await? {
-                    Some(account) => {
-                        if ![SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID]
-                            .contains(account.owner.as_array())
-                        {
-                            return Err(invalid());
-                        }
-                        let token =
-                            custom_ring_interface::TokenAccountState::unpack(&account.data)?;
-                        if token.mint != mint.to_bytes() {
-                            return Err(invalid());
-                        }
-                        *token.control.owner()
-                    }
-                    None => {
-                        let owner = hint.ok_or_else(invalid)?;
-                        let program = client
-                            .get_account(mint)
-                            .await?
-                            .map(|a| a.owner)
-                            .ok_or_else(invalid)?;
-                        if ![SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID]
-                            .contains(program.as_array())
-                            || spr_interface::pda::associated_token_address_with_program(
-                                &owner, &mint, &program,
-                            ) != user_spl_token
-                        {
-                            return Err(invalid());
-                        }
-                        owner.to_bytes()
-                    }
-                };
+                let resolved = SplTokenAccount {
+                    mint,
+                    token_account: user_spl_token,
+                    named_owner: hint,
+                }
+                .resolve(client)
+                .await?;
+                let owner = *resolved.control.owner();
                 owners.push(owner);
                 PolicyWithdrawal::new(&owner, Some(mint.as_array()), amount)?
             }

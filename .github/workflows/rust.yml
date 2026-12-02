@@ -236,6 +236,7 @@ jobs:
           rust-cache: lint
           token: ${{ secrets.PRIVATE_LIBS_TOKEN }}
       - run: just check-all
+      - run: bash tools/test-ring-deploy.sh
 
   test-sdk-libs:
     name: tests / sdk-libs
@@ -310,6 +311,28 @@ jobs:
           mode: restore
       - run: just test-program-fast
 
+  test-zk-ring-program:
+    name: tests / zk-ring-program
+    needs: [changes, zolana-tools]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      ZOLANA_PREBUILT: "1"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: true
+      - uses: ./.github/actions/setup
+        with:
+          rust: "true"
+          rust-cache: zk-ring-program
+          token: ${{ secrets.PRIVATE_LIBS_TOKEN }}
+      - uses: ./.github/actions/artifact
+        with:
+          name: zk_ring_circuits
+          mode: restore
+      - run: just test-zk-ring-program
+
   programs:
     name: build / programs
     needs: changes
@@ -347,7 +370,7 @@ jobs:
           mode: save
           cached: ${{ steps.zolana.outputs.hit }}
       - if: steps.ring.outputs.hit != 'true'
-        run: just build-ring-program build-zk-ring-program
+        run: just build-test-ring-program build-zk-ring-program
       - uses: ./.github/actions/artifact
         with:
           name: ring_program
@@ -689,6 +712,7 @@ jobs:
       - test-sdk-libs
       - test-postgres
       - test-program
+      - test-zk-ring-program
       - programs
       - keys
       - zolana-tools

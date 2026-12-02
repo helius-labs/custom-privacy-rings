@@ -43,7 +43,7 @@ use ring_service_core::clock::Clock;
 use ring_service_core::database::{ServiceStore, Store};
 use ring_service_core::error::CarriedFault;
 use ring_service_core::keys::{GrantRowsSecret, RootSecret};
-use ring_service_core::origins::{OriginPolicy, Origins};
+use ring_service_core::origins::{CorsOrigins, OriginPolicy};
 use ring_service_core::replay::spent_nonces;
 use ring_service_core::upstream::{
     MergeAuditRequest, RecordsTip, RingConfiguration, RingFrame, RingHistoryPage, ScopeUnreadable,
@@ -264,7 +264,7 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, jsonrpsee::MethodsError>) -> i3
     }
 }
 
-fn origins() -> Origins {
+fn origins() -> CorsOrigins {
     OriginPolicy::new(vec![ORIGIN.to_owned()])
         .with_relying_party_id("localhost".to_owned())
         .build()
@@ -302,7 +302,7 @@ fn auth<S: ReadSigner + ?Sized>(signer: &S) -> ReadAuth {
     signed_request(signer, target(RING), unix_now().expect("clock")).auth
 }
 
-fn decide_now(auth: &ReadAuth, origins: &Origins) -> Result<ReaderKey, Unauthorized> {
+fn decide_now(auth: &ReadAuth, origins: &CorsOrigins) -> Result<ReaderKey, Unauthorized> {
     let attestation = ReadAttestation {
         read: PagedRead::DecryptedTransactions,
         target: target(RING),

@@ -32,7 +32,7 @@ impl<S: TransactionSource> Hub<S> {
         }
     }
 
-    pub async fn pending_list_approvals(
+    pub(crate) async fn pending_list_approvals(
         &self,
         request: &GetPendingListApprovalsRequest,
     ) -> Result<GetPendingListApprovalsResponse, RingRelayError> {
@@ -50,7 +50,7 @@ impl<S: TransactionSource> Hub<S> {
         Ok(writer.pending_list_approvals(request).await?)
     }
 
-    pub async fn refuse_list_approval(
+    pub(crate) async fn refuse_list_approval(
         &self,
         request: &RefuseListApprovalRequest,
     ) -> Result<RecordUpdateStatus, RingRelayError> {
@@ -124,7 +124,9 @@ mod tests {
         keys::RootSecret,
         upstream::{ChainSource, Upstreams},
     };
-    use ring_writer::enrollment_applier::{EnrollmentApplier, EnrollmentApplierParts};
+    use ring_writer::enrollment_applier::{
+        EnrollmentApplier, EnrollmentApplierParts, EnrollmentRegistrations,
+    };
     use solana_keypair::Keypair;
     use solana_signer::Signer;
     use zolana_ring_client::{rpc::ReadTarget, CustomRing};
@@ -155,6 +157,7 @@ mod tests {
     async fn applier() -> EnrollmentApplier {
         let mut policy = RingPolicy::zeroed();
         policy.discriminator = RING_POLICY;
+        policy.bump = Address::find_program_address(&[RingPolicy::SEED], &REGISTERED).1;
         policy.tracking = REGISTRY;
         policy.roles.policy = policy_key().pubkey();
         policy.roles.enrollment_writer = payer().pubkey();
@@ -177,12 +180,12 @@ mod tests {
             rings: Vec::new(),
             budget_lamports: u64::MAX,
             ring_budget_lamports: u64::MAX,
-            max_rings: 2,
-            store: Store::in_memory().await.expect("store"),
+            registrations: Some(EnrollmentRegistrations {
+                store: Store::in_memory().await.expect("store"),
+                max_rings: 2,
+            }),
         }
         .applier()
-        .await
-        .expect("applier")
     }
 
     async fn hub() -> Hub<ChainSource> {

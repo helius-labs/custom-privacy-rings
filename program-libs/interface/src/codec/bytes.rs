@@ -33,7 +33,7 @@ impl<'a, E: Copy> Bytes<'a, E> {
     }
 
     /// `T` of alignment one, the cast then fails on a short read alone.
-    pub fn pod<T: bytemuck::Pod>(&mut self) -> Result<&'a T, E> {
+    pub(crate) fn pod<T: bytemuck::Pod>(&mut self) -> Result<&'a T, E> {
         bytemuck::try_from_bytes(self.take(core::mem::size_of::<T>())?).map_err(|_| self.short)
     }
 
@@ -46,7 +46,7 @@ impl<'a, E: Copy> Bytes<'a, E> {
     }
 
     /// `T`'s wincode image, a short or malformed read fails with `short`.
-    pub fn schema<T: SchemaRead<'a, DefaultConfig, Dst = T>>(&mut self) -> Result<T, E> {
+    pub(crate) fn schema<T: SchemaRead<'a, DefaultConfig, Dst = T>>(&mut self) -> Result<T, E> {
         T::get(&mut self.data).map_err(|_| self.short)
     }
 
@@ -56,16 +56,16 @@ impl<'a, E: Copy> Bytes<'a, E> {
 }
 
 impl<'a> Bytes<'a> {
-    pub fn u16(&mut self) -> Result<u16, CustomRingError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, CustomRingError> {
         Ok(u16::from_le_bytes(*self.array()?))
     }
 
-    pub fn u32(&mut self) -> Result<u32, CustomRingError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, CustomRingError> {
         Ok(u32::from_le_bytes(*self.array()?))
     }
 
     /// `ceil(len / 8)` bytes, bit `i` at byte `i / 8` bit `i % 8`, no bit set past `len`.
-    pub fn bitmap(&mut self, len: usize) -> Result<u64, CustomRingError> {
+    pub(crate) fn bitmap(&mut self, len: usize) -> Result<u64, CustomRingError> {
         if len > u64::BITS as usize {
             return Err(self.short);
         }
@@ -82,7 +82,9 @@ impl<'a> Bytes<'a> {
         Ok(bits)
     }
 
-    pub fn interface_transfers(&mut self) -> Result<Vec<InterfaceTransfer>, CustomRingError> {
+    pub(crate) fn interface_transfers(
+        &mut self,
+    ) -> Result<Vec<InterfaceTransfer>, CustomRingError> {
         <containers::Vec<InterfaceTransfer, FixIntLen<u8>> as SchemaRead<'a, DefaultConfig>>::get(
             &mut self.data,
         )

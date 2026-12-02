@@ -31,22 +31,24 @@ import {
   type Bytes32,
   type ClientError,
 } from "@heliuslabs/spr";
-import { type RuleTable } from "../../src/ring/advanced.js";
+import {
+  RingProgramBinary,
+  enrollmentIntentInstruction,
+  enrollmentRequest,
+  initializeRingInstruction,
+  ringAuthAddress,
+  type RuleTable,
+} from "../../src/ring/advanced.js";
 import {
   RingError,
-  RingProgramBinary,
   RingReaderGrantRequest,
   RingRpc,
   deployRingProgram,
-  enrollmentRequest,
+  enrollmentNotifyRequest,
   enrollmentState,
-  fetchRingPolicy,
-  initializeRingInstruction,
   proveEnrollment,
-  signEnrollment,
   LocalRingKeys,
   messageSignerReader,
-  ringAuthAddress,
   ringWalletKeys,
   AnonymousWallet,
   ViewingHistory,
@@ -244,17 +246,16 @@ export async function readableRing(
 /** A ring note spends only under an applied tracking row. */
 export async function enroll(input: Readonly<{ ring: ReadableRing; owner: Actor }>): Promise<void> {
   const { ring, owner } = input;
-  const { client, ringProgramId, ringRpc } = ring;
-  const { tracking: trackingRegistry } = await fetchRingPolicy(client, ringProgramId);
+  const { client, ringProgramId } = ring;
   const { seal, proof } = await proveEnrollment({
     holder: owner.keypair,
     owner: owner.signer.address,
-    trackingRegistry,
+    ringProgramId,
     listSalt: await ringKeys(owner).listSalt(ringProgramId),
     client,
     prover: client,
   });
-  const signed = await enrollmentRequest(
+  const prepared = await enrollmentRequest(
     {
       ringProgramId,
       owner: owner.signer.address,
@@ -264,12 +265,22 @@ export async function enroll(input: Readonly<{ ring: ReadableRing; owner: Actor 
     },
     client,
   );
-  await ringRpc.submitEnrollment(await signEnrollment(signed, owner.signer));
-  await poll(() => enrollmentState({ trackingRegistry, owner: owner.signer.address }, client), {
-    timeoutMs: SETTLE_MS,
-    intervalMs: 200,
-    timedOut: `no root holds the enrollment of ${owner.signer.address}`,
+  const intent = await enrollmentIntentInstruction({
+    payer: ring.authority,
+    owner: owner.signer,
+    enrollment: prepared,
   });
+  await sendInstruction(client, intent, [ring.authority, owner.signer], 1_400_000);
+  await ring.ringRpc.submitEnrollment(enrollmentNotifyRequest(prepared));
+  await poll(
+    () =>
+      enrollmentState({ trackingRegistry: prepared.registry, owner: owner.signer.address }, client),
+    {
+      timeoutMs: SETTLE_MS,
+      intervalMs: 200,
+      timedOut: `no root holds the enrollment of ${owner.signer.address}`,
+    },
+  );
 }
 
 export function ringHoldings(actor: Actor, ringProgramId: Address): bigint {

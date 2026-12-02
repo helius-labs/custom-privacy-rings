@@ -23,19 +23,19 @@ use zolana_ring_client::{
     entry_shape_keyed, mint_balances, owner_record_key, rpc::DecryptedOutputKind,
     select_spend_where, shape_keyed, AnonymousMove, CoSignScope, CustomRingConfig,
     CustomRingTransfer, CustomRingTransferInput, DepositAsset, DepositRecipient, EntrySpend,
-    ListRegistry, LocalSigners, PolicySources, PublicOwnerTransfer, ReaderKey, RingDeposit,
+    ListRegistry, LocalSigners, PolicySources, PublicOwnerTransfer, Rail, ReaderKey, RingDeposit,
     RingDepositReceipt, RingError, RingMode, RingOperation, RingPayment, RingSubmission,
+    RingTransfer,
 };
 use zolana_ring_keys::{
-    ring_address::RING_PAYMENT_SCHEME, ListSaltHolder, RingAddress, RingPaymentRequest,
-    RotatingRingKeys,
+    ListSaltHolder, RingAddress, RingPaymentRequest, RotatingRingKeys, RING_PAYMENT_SCHEME,
 };
-use zolana_ring_policy::{ListId, Member, OutflowLimit};
-use zolana_ring_transaction::{ReplyMetadata, RingAssets};
+use zolana_ring_policy::{ListId, Member, MintPolicy};
+use zolana_ring_transaction::{RingAssets, SenderMemo};
 
 use crate::{
     assets,
-    audit::OpenedSlot,
+    audit::DecryptedSlot,
     fund::TopUp,
     line,
     list::{ListChange, ListUpdate, Subject},
@@ -56,28 +56,28 @@ pub(crate) const SENDER_FEE_BUDGET: u64 = 20_000_000;
 pub(crate) const PAYER_FEE_BUDGET: u64 = 10_000_000;
 
 named_enum! {
-    pub enum Funding("funding") {
+    pub(crate) enum Funding("funding") {
         Deposit = "deposit",
-        Held = "held",
+        Wallet = "wallet",
     }
 }
 
 named_enum! {
-    pub enum OwnerRail("owner rail") {
+    pub(crate) enum OwnerAuth("owner auth") {
         Signer = "signer",
         InProof = "in-proof",
     }
 }
 
 named_enum! {
-    pub enum EntrySpendName("entry spend") {
+    pub enum DefaultRingInputs("default ring inputs") {
         Refuse = "refuse",
         Allow = "allow",
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Recipient {
+pub(crate) enum Recipient {
     Shielded(ShieldedAddress),
     /// Paid under the request tag until the pair is known.
     Ring(Box<RingPaymentRequest>),
@@ -99,7 +99,7 @@ struct Payments {
     mint: Address,
     payees: Payees,
     outputs: Option<usize>,
-    /// Only a `zolana:` address names a salt.
+    /// Only a `zolana:` payment request carries a list salt.
     list_salts: Vec<(Member, [u8; 32])>,
 }
 
@@ -159,10 +159,10 @@ struct Requirement {
 /// Applies only on a policy that reads the ring's own `Allow`.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AllowListing {
+pub(crate) enum AllowListing {
     /// The fresh recipient has no entry, the demo stops before it deposits.
     Refuse,
-    Enrol,
+    Enroll,
 }
 
 /// The demo parties a table referencing `Allow` refuses until their records carry it.
@@ -193,7 +193,7 @@ struct Transfer<'a> {
     payments: &'a Payments,
     reply: Reply,
     cosigner: Option<Address>,
-    owner_rail: OwnerRail,
+    owner_auth: OwnerAuth,
     spend_public: Option<Address>,
 }
 
@@ -203,7 +203,7 @@ enum Inputs {
         amounts: [u64; 2],
         cosigner: Option<Address>,
     },
-    Held(Vec<WalletUtxo>),
+    Wallet(Vec<WalletUtxo>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,26 +221,32 @@ struct Sent {
 
 fn sender_list_salt(sender: &ShieldedKeypair, ring: Address) -> Result<(Member, [u8; 32])> {
     let member = Member::from_bytes(sender.signing_pubkey().owner_proof_input_hash()?)?;
-    Ok((member, sender.list_salt(&ring)?))
+    Ok((member, *sender.list_salt(&ring)?))
 }
 
-pub fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
     let listing = args.allow_listing(ctx.config.target)?;
     let config = ctx.ring_config()?;
-    args.owner_rail.check(config.mode)?;
+    args.owner_auth.check(config.mode)?;
     let program = ctx.ring.program_id();
     let sender = ShieldedKeypair::from_keypair(&ctx.sender()?)?;
     let held = ctx.ring_keys(&sender)?;
     let recipient = ShieldedKeypair::new_ed25519()?;
     let to = match config.mode {
-        RingMode::Anonymous => {
-            Recipient::Address(Box::new(RingAddress::enrolled(&recipient, program)?))
-        }
+        RingMode::Anonymous => Recipient::Ring(Box::new(
+            RingPaymentRequest::new(RingAddress::enrolled(&recipient, program)?)
+                .with_list_salt(*recipient.list_salt(&program)?)?,
+        )),
         RingMode::Confidential => Recipient::Shielded(recipient.shielded_address()?),
     };
-    let payments = PaymentPlan::new(&[to])
+    let mut payments = PaymentPlan::new(&[to])
         .with_amount(args.amount)
         .resolve(config.mode, program)?;
+    if config.mode == RingMode::Confidential {
+        payments
+            .list_salts
+            .push(sender_list_salt(&recipient, program)?);
+    }
     let assets = assets::resolve(ctx.rpc(), SOL_MINT)?.assets;
     let demand = payments.outflow(&sender.signing_pubkey())?.demand(ctx)?;
     let inputs = Inputs::Deposits {
@@ -257,7 +263,7 @@ pub fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
         payments: &payments,
         reply: Reply::Omitted,
         cosigner: args.cosigner.sign(&config, demand)?,
-        owner_rail: args.owner_rail,
+        owner_auth: args.owner_auth,
         spend_public: None,
     };
     payments.fits(&inputs)?;
@@ -294,7 +300,7 @@ pub fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
 }
 
 /// Zero-key notes print apart, spending one names the wallet and shows its sender the spend.
-pub fn run_balance(ctx: &Context, args: BalanceArgs) -> Result<()> {
+pub(crate) fn run_balance(ctx: &Context, args: BalanceArgs) -> Result<()> {
     let sender = ShieldedKeypair::from_keypair(&ctx.sender()?)?;
     let held = ctx.ring_keys(&sender)?;
     let mint = args.mint.map_or(SOL_MINT, |mint| mint.0);
@@ -303,12 +309,12 @@ pub fn run_balance(ctx: &Context, args: BalanceArgs) -> Result<()> {
         keys: &held,
         assets: &assets,
     };
-    let notes = if args.recover {
-        scan.recover_notes(ctx)?
+    let scanned = if args.recover {
+        scan.recover_utxos(ctx)?
     } else {
-        scan.fetch_notes(ctx)?
+        scan.fetch_utxos(ctx)?
     };
-    let all = notes.spendable.utxos().chain(&notes.exposed_if_spent);
+    let all = scanned.spendable.utxos().chain(&scanned.exposed_if_spent);
     for (mint, balance) in mint_balances(all, |_| false) {
         line("mint", mint);
         line("spendable", balance.spendable);
@@ -318,9 +324,9 @@ pub fn run_balance(ctx: &Context, args: BalanceArgs) -> Result<()> {
 }
 
 /// Every recipient is checked against the ring's mode before anything is deposited.
-pub fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
+pub(crate) fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
     let config = ctx.ring_config()?;
-    args.owner_rail.check(config.mode)?;
+    args.owner_auth.check(config.mode)?;
     let sender = ShieldedKeypair::from_keypair(&ctx.sender()?)?;
     if let Some(wallet) = args.spend_public {
         ensure!(
@@ -331,7 +337,7 @@ pub fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
     }
     let held = ctx.ring_keys(&sender)?;
     let reply = args.reply();
-    let payments = PaymentPlan::of(&args).resolve(config.mode, ctx.ring.program_id())?;
+    let payments = PaymentPlan::from_args(&args).resolve(config.mode, ctx.ring.program_id())?;
     let payments = payments.with_reply(reply, &held.address()?)?;
     let total = payments.total()?;
     let demand = payments.outflow(&sender.signing_pubkey())?.demand(ctx)?;
@@ -345,7 +351,7 @@ pub fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
         payments: &payments,
         reply,
         cosigner: args.cosigner.sign(&config, demand)?,
-        owner_rail: args.owner_rail,
+        owner_auth: args.owner_auth,
         spend_public: args.spend_public,
     };
     let inputs = match args.funding {
@@ -364,12 +370,12 @@ pub fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
                 cosigner: deposit_cosigner,
             }
         }
-        Funding::Held => {
+        Funding::Wallet => {
             ensure!(
                 args.token_account.is_none(),
-                "--token-account funds a deposit, `--funding held` deposits nothing"
+                "--token-account funds a deposit, `--funding wallet` deposits nothing"
             );
-            Inputs::Held(transfer.held_utxos(ctx)?)
+            Inputs::Wallet(transfer.wallet_utxos(ctx)?)
         }
     };
     payments.fits(&inputs)?;
@@ -399,7 +405,7 @@ pub fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn run_deposit(ctx: &Context, args: DepositArgs) -> Result<()> {
+pub(crate) fn run_deposit(ctx: &Context, args: DepositArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     let mint = args.mint.map_or(SOL_MINT, |mint| mint.0);
     let deposit_cosigner = args.cosigner.sign(&config, Demand::Deposit)?;
@@ -461,21 +467,21 @@ impl FromStr for Recipient {
     }
 }
 
-impl OwnerRail {
+impl OwnerAuth {
     fn check(self, mode: RingMode) -> Result<()> {
         ensure!(
             self == Self::Signer || mode != RingMode::Anonymous,
-            "--owner-rail in-proof needs a confidential ring"
+            "--owner-auth in-proof needs a confidential ring"
         );
         Ok(())
     }
 }
 
-impl From<EntrySpendName> for EntrySpend {
-    fn from(name: EntrySpendName) -> Self {
+impl From<DefaultRingInputs> for EntrySpend {
+    fn from(name: DefaultRingInputs) -> Self {
         match name {
-            EntrySpendName::Refuse => Self::Refuse,
-            EntrySpendName::Allow => Self::Allow,
+            DefaultRingInputs::Refuse => Self::Refuse,
+            DefaultRingInputs::Allow => Self::Allow,
         }
     }
 }
@@ -492,8 +498,8 @@ impl<'a> PaymentPlan<'a> {
         }
     }
 
-    fn of(args: &'a TransferArgs) -> Self {
-        let mut plan = Self::new(&args.to).with_entry_spend(args.entry_spend.into());
+    fn from_args(args: &'a TransferArgs) -> Self {
+        let mut plan = Self::new(&args.to).with_entry_spend(args.allow_default_ring_inputs.into());
         if let Some(amount) = args.amount {
             plan = plan.with_amount(amount);
         }
@@ -577,7 +583,19 @@ impl<'a> PaymentPlan<'a> {
                 for recipient in self.recipients {
                     match recipient {
                         Recipient::Ring(request) => {
-                            in_ring(&request.address, ring)?;
+                            in_ring(request.address(), ring)?;
+                            if let Some(list_salt) = request.list_salt().copied() {
+                                list_salts.push((
+                                    Member::from_bytes(
+                                        request
+                                            .address()
+                                            .recipient
+                                            .signing_pubkey
+                                            .owner_proof_input_hash()?,
+                                    )?,
+                                    list_salt,
+                                ));
+                            }
                             ring_payees
                                 .push(RingPayment::to_request(request, amount(request.amount)?));
                         }
@@ -609,7 +627,7 @@ impl<'a> PaymentPlan<'a> {
                 match self.entry {
                     EntrySpend::Refuse => {}
                     EntrySpend::Allow => bail!(
-                        "`--entry-spend` gates the default-ring notes an anonymous ring spends, ring {ring} is confidential"
+                        "`--allow-default-ring-inputs` gates the default-ring UTXOs an anonymous ring spends, ring {ring} is confidential"
                     ),
                 }
                 Payees::Confidential(
@@ -622,15 +640,6 @@ impl<'a> PaymentPlan<'a> {
                             }),
                             Recipient::Address(address) => {
                                 let address = in_ring(address, ring)?;
-                                list_salts.push((
-                                    Member::from_bytes(
-                                        address
-                                            .recipient
-                                            .signing_pubkey
-                                            .owner_proof_input_hash()?,
-                                    )?,
-                                    address.list_salt,
-                                ));
                                 Ok(Payment {
                                     to: address.recipient,
                                     amount: amount(None)?,
@@ -690,10 +699,7 @@ impl Reply {
                 let without_reply: Vec<RingPayment> = payees
                     .iter()
                     .cloned()
-                    .map(|payment| RingPayment {
-                        reply: None,
-                        ..payment
-                    })
+                    .map(RingPayment::without_reply)
                     .collect();
                 send(&without_reply)
             }
@@ -717,7 +723,7 @@ impl Payments {
             Reply::Omitted => return Ok(self),
             Reply::Preferred | Reply::Required => {}
         }
-        let reply = ReplyMetadata {
+        let reply = SenderMemo {
             viewing_key: address.viewing_pubkey,
             owner_key: address.signing_pubkey.as_ed25519()?,
             nullifier_pk: address.nullifier_pubkey,
@@ -779,7 +785,7 @@ impl Payments {
         })
     }
 
-    fn select_held(
+    fn select_wallet_utxos(
         &self,
         scanned: &SpendableDecryptionResult,
         ring: Address,
@@ -808,18 +814,18 @@ impl Payments {
             Payees::Anonymous { entry, .. } => *entry,
         };
         let ring_utxos = held(Spendable::RingOnly);
-        let (kind, utxos) = if held_total(&ring_utxos)? >= total {
+        let (kind, utxos) = if utxo_total(&ring_utxos)? >= total {
             (Spendable::RingOnly, ring_utxos)
         } else {
             let default_utxos = held(Spendable::DefaultRingOnly);
             ensure!(
-                held_total(&default_utxos)? >= total,
-                "neither the sender's ring notes nor the default-ring notes alone fund the payment"
+                utxo_total(&default_utxos)? >= total,
+                "neither the sender's ring UTXOs nor the default-ring UTXOs alone fund the payment"
             );
             match entry {
                 EntrySpend::Allow => (Spendable::DefaultRingOnly, default_utxos),
                 EntrySpend::Refuse => bail!(
-                    "the sender's ring notes do not fund the payment, `--entry-spend allow` spends the default-ring notes and publishes the hidden owner's key"
+                    "the sender's ring UTXOs do not fund the payment, `--allow-default-ring-inputs allow` spends the default-ring UTXOs and publishes the hidden owner's key"
                 ),
             }
         };
@@ -845,7 +851,7 @@ impl Payments {
                     match entry {
                         EntrySpend::Refuse => {}
                         EntrySpend::Allow => bail!(
-                            "`--entry-spend allow` spends held default-ring notes, `--funding deposit` spends fresh deposits"
+                            "`--allow-default-ring-inputs allow` spends wallet default-ring UTXOs, `--funding deposit` spends fresh deposits"
                         ),
                     }
                     let outputs = self.anonymous_outputs();
@@ -853,13 +859,13 @@ impl Payments {
                         Spendable::RingOnly
                             .widest_anonymous(outputs)
                             .is_some_and(|widest| widest >= amounts.len()),
-                        "no anonymous audit key spends {} deposited notes into {outputs} outputs",
+                        "no anonymous audit key spends {} deposited UTXOs into {outputs} outputs",
                         amounts.len()
                     );
                 }
             }
-            Inputs::Held(utxos) => {
-                self.shape(utxos.len(), held_total(utxos)?)?;
+            Inputs::Wallet(utxos) => {
+                self.shape(utxos.len(), utxo_total(utxos)?)?;
             }
         }
         Ok(())
@@ -900,7 +906,7 @@ impl Outflow {
     /// Under the pinned policy's limits, an audit-only ring pins none.
     fn demand(self, ctx: &Context) -> Result<Demand> {
         if !ctx.ring_config()?.has_policy {
-            return self.demand_under(&[]);
+            return self.demand_under(MintPolicy::EMPTY);
         }
         let member = Member::asset(&self.mint)?;
         let read = crate::records::read_one(
@@ -912,28 +918,21 @@ impl Outflow {
         )?;
         let policy = read
             .record()
-            .map_or(Default::default(), |record| record.mint_policy);
-        self.demand_under(&[OutflowLimit::of(&member)
-            .with_cap(policy.cap)
-            .with_cosign_above(policy.cosign_above)])
+            .map_or(MintPolicy::EMPTY, |record| record.mint_policy);
+        self.demand_under(policy)
     }
 
     /// Refused past a nonzero cap before anything is deposited, approval past a nonzero bound.
-    fn demand_under(self, limits: &[OutflowLimit]) -> Result<Demand> {
-        let asset = *Member::asset(&self.mint)?.as_bytes();
+    fn demand_under(self, policy: MintPolicy) -> Result<Demand> {
         let over = |bound: u64| bound != 0 && self.amount > bound;
-        let mut approval = false;
-        for limit in limits.iter().filter(|limit| *limit.asset() == asset) {
-            ensure!(
-                !over(limit.cap),
-                "the outflow {} passes the policy cap {} of mint {}",
-                self.amount,
-                limit.cap,
-                self.mint
-            );
-            approval |= over(limit.cosign_above);
-        }
-        Ok(if approval {
+        ensure!(
+            !over(policy.cap),
+            "the outflow {} passes the policy cap {} of mint {}",
+            self.amount,
+            policy.cap,
+            self.mint
+        );
+        Ok(if over(policy.cosign_above) {
             Demand::Approval
         } else {
             Demand::Transfer
@@ -947,7 +946,7 @@ impl CosignerArg {
         config: &CustomRingConfig,
         demand: Demand,
     ) -> Result<Option<Address>> {
-        self.sign_for(Requirement::of(config.account(), demand)?)
+        self.sign_for(Requirement::for_demand(config.account(), demand)?)
     }
 
     /// Refused when the operation demands a co-signer the operator did not pass.
@@ -961,7 +960,7 @@ impl CosignerArg {
 }
 
 impl Requirement {
-    fn of(config: &RingPolicy, demand: Demand) -> Result<Self> {
+    fn for_demand(config: &RingPolicy, demand: Demand) -> Result<Self> {
         ensure!(
             demand != Demand::Approval || config.co_signers.covered().is_some(),
             "dual control needs a configured co-signer"
@@ -985,15 +984,15 @@ impl Requirement {
 
 impl TransactArgs {
     /// List entries are the policy authority's to write, a payment writes them only in a localnet demo.
-    pub fn allow_listing(&self, target: Target) -> Result<AllowListing> {
-        if !self.enrol_allow {
+    pub(crate) fn allow_listing(&self, target: Target) -> Result<AllowListing> {
+        if !self.enroll_allow {
             return Ok(AllowListing::Refuse);
         }
         ensure!(
             target == Target::Localnet,
-            "`--enrol-allow` runs on localnet only"
+            "`--enroll-allow` runs on localnet only"
         );
-        Ok(AllowListing::Enrol)
+        Ok(AllowListing::Enroll)
     }
 }
 
@@ -1011,8 +1010,8 @@ impl AllowListWrite<'_> {
             return Ok(());
         }
         ensure!(
-            self.listing == AllowListing::Enrol,
-            "`--enrol-allow` is required on a policy that reads the ring's own allow list"
+            self.listing == AllowListing::Enroll,
+            "`--enroll-allow` is required on a policy that reads the ring's own allow list"
         );
         let subjects = self
             .parties
@@ -1021,7 +1020,6 @@ impl AllowListWrite<'_> {
                 Ok(Subject {
                     member: owner_record_key(keys.pubkey().as_array())?,
                     label: (*party).to_owned(),
-                    unregistered: None,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1063,7 +1061,7 @@ impl Deposit<'_> {
             cosigner: public_cosigner
                 .as_ref()
                 .map(|key| key as &(dyn Signer + Sync)),
-            list_salt: Some(self.sender.list_salt(&ctx.ring.program_id())?),
+            list_salt: Some(*self.sender.list_salt(&ctx.ring.program_id())?),
             tags: selected.as_ref(),
         };
         let prepared = ctx.block(deposit.prepare(ctx.chain()))?;
@@ -1092,19 +1090,18 @@ impl Inputs {
             Self::Deposits { asset, amounts, .. } => amounts.iter().fold(0, |sum, amount| {
                 sum.saturating_add(deposit_lamports(*asset, *amount))
             }),
-            Self::Held(_) => 0,
+            Self::Wallet(_) => 0,
         }
     }
 }
 
 impl Transfer<'_> {
-    fn held_utxos(&self, ctx: &Context) -> Result<Vec<WalletUtxo>> {
+    fn wallet_utxos(&self, ctx: &Context) -> Result<Vec<WalletUtxo>> {
         let mut scanned = WalletScan {
             keys: self.held,
             assets: self.assets,
         }
-        .fetch_notes(ctx)?;
-        // Only a spend naming its wallet takes a zero-key note.
+        .fetch_utxos(ctx)?;
         if self.spend_public.is_some() {
             scanned
                 .spendable
@@ -1112,7 +1109,7 @@ impl Transfer<'_> {
                 .extend(scanned.exposed_if_spent);
         }
         self.payments
-            .select_held(&scanned.spendable, ctx.ring.program_id())
+            .select_wallet_utxos(&scanned.spendable, ctx.ring.program_id())
     }
 
     /// Runs after the key enrollments and the allow writes, their top-ups would otherwise leave the deposits short.
@@ -1125,7 +1122,7 @@ impl Transfer<'_> {
         let mut deposits = Vec::new();
         let mut fund_and_spend = |inputs: Inputs| -> Result<Signature> {
             let utxos = match inputs {
-                Inputs::Held(utxos) => utxos,
+                Inputs::Wallet(utxos) => utxos,
                 Inputs::Deposits {
                     asset,
                     amounts,
@@ -1201,10 +1198,10 @@ impl Transfer<'_> {
     }
 
     fn spend(&self, ctx: &Context, inputs: Vec<WalletUtxo>) -> Result<Signature> {
-        let shape = self.payments.shape(inputs.len(), held_total(&inputs)?)?;
+        let shape = self.payments.shape(inputs.len(), utxo_total(&inputs)?)?;
         let tree_id = inputs
             .first()
-            .context("no note funds the transfer")?
+            .context("no UTXO funds the transfer")?
             .tree_id;
         let ring = ctx.ring.program_id();
         let transaction = |inputs, fee_payer| -> Result<ConfidentialTransaction> {
@@ -1215,9 +1212,9 @@ impl Transfer<'_> {
         };
         match &self.payments.payees {
             Payees::Confidential(payees) => {
-                let payer: &(dyn Signer + Sync) = match self.owner_rail {
-                    OwnerRail::Signer => self.sender,
-                    OwnerRail::InProof => self.payer,
+                let payer: &(dyn Signer + Sync) = match self.owner_auth {
+                    OwnerAuth::Signer => self.sender,
+                    OwnerAuth::InProof => self.payer,
                 };
                 let mut transaction = transaction(inputs, payer.pubkey())?;
                 for payment in payees {
@@ -1227,32 +1224,30 @@ impl Transfer<'_> {
                         transaction.transfer(&payment.to, self.payments.mint, payment.amount)?;
                     }
                 }
-                let (sender, sender_salt) = sender_list_salt(self.sender, ctx.ring.program_id())?;
-                let mut transfer = CustomRingTransfer::new(CustomRingTransferInput {
-                    ring: ctx.ring,
-                    sender: self.held,
-                    nullifier_key: Some(&self.sender.nullifier_key),
-                    transaction,
-                })
-                .with_list_salt(sender, sender_salt);
-                for (owner, list_salt) in &self.payments.list_salts {
-                    transfer = transfer.with_list_salt(*owner, *list_salt);
-                }
+                let mut transfer = self.with_list_salts(
+                    CustomRingTransfer::new(CustomRingTransferInput {
+                        ring: ctx.ring,
+                        sender: self.held,
+                        nullifier_key: Some(&self.sender.nullifier_key),
+                        transaction,
+                    }),
+                    ring,
+                )?;
                 if let Some(shape) = shape {
                     transfer = transfer.with_shape(shape)?;
                 }
                 if let Some(cosigner) = self.cosigner {
                     transfer = transfer.with_co_signer(cosigner);
                 }
-                match self.owner_rail {
+                match self.owner_auth {
                     // The owner signs its spends, it pays the transaction too.
-                    OwnerRail::Signer => TopUp {
+                    OwnerAuth::Signer => TopUp {
                         funder: self.payer,
                         who: self.sender.pubkey(),
                         lamports: SENDER_FEE_BUDGET,
                     }
                     .send(ctx)?,
-                    OwnerRail::InProof => {
+                    OwnerAuth::InProof => {
                         transfer = transfer.with_in_proof_owner(&self.sender.signing_key);
                     }
                 }
@@ -1289,17 +1284,16 @@ impl Transfer<'_> {
                                 None,
                             )?;
                         }
-                        let (sender, sender_salt) =
-                            sender_list_salt(self.sender, ctx.ring.program_id())?;
-                        let transfer = CustomRingTransfer::new(CustomRingTransferInput {
-                            ring: ctx.ring,
-                            sender: self.held,
-                            nullifier_key: Some(&self.sender.nullifier_key),
-                            transaction,
-                        })
-                        .with_list_salt(sender, sender_salt)
-                        .spend_public(wallet);
-                        let mut transfer = self.named_wallet(ctx, transfer)?;
+                        let transfer = self.with_list_salts(
+                            CustomRingTransfer::new(CustomRingTransferInput {
+                                ring: ctx.ring,
+                                sender: self.held,
+                                nullifier_key: Some(&self.sender.nullifier_key),
+                                transaction,
+                            }),
+                            ring,
+                        )?;
+                        let mut transfer = self.named_wallet(ctx, transfer.spend_public(wallet))?;
                         for payment in payees {
                             transfer = transfer.with_payment(payment.in_asset(mint))?;
                         }
@@ -1333,7 +1327,7 @@ impl Transfer<'_> {
                             co_signer: self.cosigner,
                             tags: Some(&selected),
                         };
-                        ctx.block(select.select(ctx.ring_client()))?
+                        self.with_list_salts(ctx.block(select.select(ctx.ring_client()))?, ring)?
                     } else {
                         let mut transaction = transaction(inputs.clone(), self.payer.pubkey())?;
                         for payment in default_ring {
@@ -1344,16 +1338,17 @@ impl Transfer<'_> {
                                 None,
                             )?;
                         }
-                        let (sender, sender_salt) =
-                            sender_list_salt(self.sender, ctx.ring.program_id())?;
-                        let mut transfer = CustomRingTransfer::new(CustomRingTransferInput {
-                            ring: ctx.ring,
-                            sender: self.held,
-                            nullifier_key: Some(&self.sender.nullifier_key),
-                            transaction,
-                        })
-                        .with_list_salt(sender, sender_salt)
-                        .with_anonymous_signer(&self.sender.signing_key);
+                        let mut transfer = self
+                            .with_list_salts(
+                                CustomRingTransfer::new(CustomRingTransferInput {
+                                    ring: ctx.ring,
+                                    sender: self.held,
+                                    nullifier_key: Some(&self.sender.nullifier_key),
+                                    transaction,
+                                }),
+                                ring,
+                            )?
+                            .with_anonymous_signer(&self.sender.signing_key);
                         for payment in payees {
                             transfer = transfer.with_payment(payment.in_asset(mint))?;
                         }
@@ -1380,6 +1375,19 @@ impl Transfer<'_> {
 }
 
 impl<'a> Transfer<'a> {
+    fn with_list_salts<R: Rail>(
+        &self,
+        mut transfer: RingTransfer<R>,
+        ring: Address,
+    ) -> Result<RingTransfer<R>> {
+        let (sender, sender_salt) = sender_list_salt(self.sender, ring)?;
+        transfer = transfer.with_list_salt(sender, sender_salt);
+        for (owner, list_salt) in &self.payments.list_salts {
+            transfer = transfer.with_list_salt(*owner, *list_salt);
+        }
+        Ok(transfer)
+    }
+
     /// A wallet with no applied row takes zero-key change, a keyed change needs the row.
     fn named_wallet(
         &self,
@@ -1441,7 +1449,7 @@ fn name_kept_deposits(error: anyhow::Error, deposits: &[Signature]) -> anyhow::E
     };
     let landed: Vec<String> = deposits.iter().map(Signature::to_string).collect();
     error.context(format!(
-        "the {noun} {} landed in the sender's ring balance, `transfer --funding held` spends from that balance",
+        "the {noun} {} landed in the sender's ring balance, `transfer --funding wallet` spends from that balance",
         landed.join(" and ")
     ))
 }
@@ -1453,10 +1461,10 @@ fn deposit_lamports(asset: DepositAsset, amount: u64) -> u64 {
     }
 }
 
-fn held_total(utxos: &[WalletUtxo]) -> Result<u64> {
+fn utxo_total(utxos: &[WalletUtxo]) -> Result<u64> {
     utxos
         .iter()
-        .try_fold(0u64, |held, utxo| held.checked_add(utxo.utxo.amount))
+        .try_fold(0u64, |sum, utxo| sum.checked_add(utxo.utxo.amount))
         .context("the inputs overflow a u64")
 }
 
@@ -1495,20 +1503,19 @@ fn print_signatures(ctx: &Context, sent: &Sent) -> Result<()> {
     Ok(())
 }
 
-/// What the auditor opens for a granted reader, once the indexer has the slot.
 fn read_back(ctx: &Context, reader: &dyn Signer, signature: Signature) -> Result<()> {
-    println!("waiting for the indexer and the ring rpc to open the transaction");
+    println!("waiting for the indexer and the ring rpc to decrypt the transaction");
     ctx.wait_for_indexed(signature)?;
     let target = ctx.ring_rpc_target()?;
-    let opened = ctx
+    let decrypted = ctx
         .ring_rpc()?
         // The submission carries one ring operation, its SPP event sits at index zero.
         .wait_for_decrypted(target, reader, signature, 0)
-        .context("the ring rpc did not open the transfer")?;
-    let heading = format!("auditor sees slot {} at {signature}", opened.slot);
+        .context("the ring rpc did not decrypt the transfer")?;
+    let heading = format!("auditor sees slot {} at {signature}", decrypted.slot);
     ui::heading(icon::AUDITOR, &heading);
-    println!("  nullifiers {}", opened.nullifiers.len());
-    for output in &opened.outputs {
+    println!("  nullifiers {}", decrypted.nullifiers.len());
+    for output in &decrypted.outputs {
         let kind = match output.kind {
             DecryptedOutputKind::Ring => "ring",
             DecryptedOutputKind::Exit => "exit",
@@ -1518,7 +1525,7 @@ fn read_back(ctx: &Context, reader: &dyn Signer, signature: Signature) -> Result
             println!("  slot {}  {kind}", output.slot_index);
             continue;
         };
-        let opened = OpenedSlot {
+        let slot = DecryptedSlot {
             slot: output.slot_index,
             kind,
             owner: utxo.owner_key.0,
@@ -1527,9 +1534,9 @@ fn read_back(ctx: &Context, reader: &dyn Signer, signature: Signature) -> Result
                 .map_or_else(|| hex::encode(utxo.asset.0), |mint| mint.0.to_string()),
             amount: utxo.amount,
         };
-        println!("{opened}");
+        println!("{slot}");
     }
-    for error in &opened.payload_errors {
+    for error in &decrypted.payload_errors {
         println!("  slot {} payload {:?}", error.slot_index, error.kind);
     }
     Ok(())
@@ -1567,7 +1574,7 @@ mod tests {
         }
 
         fn signs(&self, config: &RingPolicy, demand: Demand) -> Result<Option<Address>> {
-            self.sign_for(Requirement::of(config, demand)?)
+            self.sign_for(Requirement::for_demand(config, demand)?)
         }
     }
 
@@ -1607,10 +1614,12 @@ mod tests {
         }
     }
 
-    fn limits(cap: u64, cosign_above: u64) -> [OutflowLimit; 1] {
-        [OutflowLimit::of(&Member::asset(&SOL_MINT).unwrap())
-            .with_cap(cap)
-            .with_cosign_above(cosign_above)]
+    fn mint_policy(cap: u64, cosign_above: u64) -> MintPolicy {
+        MintPolicy {
+            cap,
+            cosign_above,
+            ..MintPolicy::EMPTY
+        }
     }
 
     fn sol(amount: u64) -> Outflow {
@@ -1627,18 +1636,12 @@ mod tests {
             (10, 11, Demand::Approval),
             (0, u64::MAX, Demand::Transfer),
         ] {
-            let demanded = sol(amount).demand_under(&limits(0, threshold)).unwrap();
+            let demanded = sol(amount).demand_under(mint_policy(0, threshold)).unwrap();
             assert_eq!(demanded, demand);
         }
-        assert_eq!(sol(u64::MAX).demand_under(&[]).unwrap(), Demand::Transfer);
-        let other = Outflow {
-            mint: Address::new_from_array([7; 32]),
-            amount: 5,
-        };
         assert_eq!(
-            other.demand_under(&limits(0, 1)).unwrap(),
-            Demand::Transfer,
-            "another mint"
+            sol(u64::MAX).demand_under(MintPolicy::EMPTY).unwrap(),
+            Demand::Transfer
         );
     }
 
@@ -1647,7 +1650,7 @@ mod tests {
         let landed = [Signature::from([1; 64]), Signature::from([2; 64])];
         let failed = name_kept_deposits(anyhow::anyhow!("the prover is down"), &landed);
         let text = format!("{failed:#}");
-        assert!(text.contains("--funding held"), "{text}");
+        assert!(text.contains("--funding wallet"), "{text}");
         for signature in landed {
             assert!(text.contains(&signature.to_string()), "{text}");
         }
@@ -1677,13 +1680,15 @@ mod tests {
             token_program: RING,
         });
         assert_eq!(deposits(spl).drawn_lamports(), 0);
-        assert_eq!(Inputs::Held(Vec::new()).drawn_lamports(), 0);
+        assert_eq!(Inputs::Wallet(Vec::new()).drawn_lamports(), 0);
     }
 
     #[test]
     fn an_outflow_past_the_cap_is_refused() {
-        assert!(sol(10).demand_under(&limits(10, 0)).is_ok());
-        assert!(refusal(sol(11).demand_under(&limits(10, 0))).contains("passes the policy cap 10"));
+        assert!(sol(10).demand_under(mint_policy(10, 0)).is_ok());
+        assert!(
+            refusal(sol(11).demand_under(mint_policy(10, 0))).contains("passes the policy cap 10")
+        );
     }
 
     fn keypair(seed: u8) -> ShieldedKeypair {
@@ -1694,7 +1699,6 @@ mod tests {
         RingAddress {
             recipient: keypair(seed).shielded_address().unwrap(),
             ring_program_id: ring,
-            list_salt: [7; 32],
         }
     }
 
@@ -1707,26 +1711,38 @@ mod tests {
     }
 
     #[test]
-    fn a_confidential_payee_named_by_address_carries_its_list_salt() {
+    fn a_ring_address_checks_its_ring_and_a_request_carries_its_optional_list_salt() {
         let member = keypair(1);
         let address = |ring| {
             Recipient::Address(Box::new(RingAddress {
                 recipient: member.shielded_address().unwrap(),
                 ring_program_id: ring,
-                list_salt: [7; 32],
             }))
         };
         let payments = PaymentPlan::new(&[address(RING)])
             .resolve(RingMode::Confidential, RING)
             .unwrap();
-        let owner = member.signing_pubkey().owner_proof_input_hash().unwrap();
-        assert_eq!(
-            payments.list_salts,
-            [(Member::from_bytes(owner).unwrap(), [7; 32])]
-        );
+        assert!(payments.list_salts.is_empty());
         let foreign = Address::new_from_array([5; 32]);
         let refused = PaymentPlan::new(&[address(foreign)]).resolve(RingMode::Confidential, RING);
         assert!(refusal(refused).contains("the address pays ring"));
+
+        let salted = Recipient::Ring(Box::new(
+            RingPaymentRequest::new(RingAddress {
+                recipient: member.shielded_address().unwrap(),
+                ring_program_id: RING,
+            })
+            .with_list_salt([7; 32])
+            .unwrap(),
+        ));
+        let anonymous = PaymentPlan::new(&[salted])
+            .resolve(RingMode::Anonymous, RING)
+            .unwrap();
+        let owner = member.signing_pubkey().owner_proof_input_hash().unwrap();
+        assert_eq!(
+            anonymous.list_salts,
+            [(Member::from_bytes(owner).unwrap(), [7; 32])]
+        );
     }
 
     #[test]
@@ -1782,7 +1798,7 @@ mod tests {
         let confidential = PaymentPlan::new(std::slice::from_ref(&shielded))
             .with_entry_spend(EntrySpend::Allow)
             .resolve(RingMode::Confidential, RING);
-        assert!(refusal(confidential).contains("`--entry-spend` gates"));
+        assert!(refusal(confidential).contains("`--allow-default-ring-inputs` gates"));
         let confidential = PaymentPlan::new(&[shielded])
             .with_default_ring()
             .resolve(RingMode::Confidential, RING);
@@ -1837,7 +1853,8 @@ mod tests {
             .into_iter()
             .chain(flags.iter().copied())
             .collect();
-            PaymentPlan::of(&transfer_args(&argv).unwrap()).resolve(RingMode::Anonymous, RING)
+            PaymentPlan::from_args(&transfer_args(&argv).unwrap())
+                .resolve(RingMode::Anonymous, RING)
         };
         assert!(refusal(resolve(&[shielded.as_str()])).contains("not shielded address"));
         let payments = resolve(&[shielded.as_str(), "--default-ring"]).unwrap();
@@ -1849,7 +1866,13 @@ mod tests {
             Payees::Anonymous { ref default_ring, entry: EntrySpend::Refuse, .. }
                 if default_ring.len() == 1
         ));
-        let allowed = resolve(&["--funding", "held", "--entry-spend", "allow"]).unwrap();
+        let allowed = resolve(&[
+            "--funding",
+            "wallet",
+            "--allow-default-ring-inputs",
+            "allow",
+        ])
+        .unwrap();
         assert!(matches!(
             allowed.payees,
             Payees::Anonymous {
@@ -1923,8 +1946,8 @@ mod tests {
             },
             outputs: None,
         };
-        assert!(anonymous(15).fits(&deposits).is_ok());
-        let refused = refusal(anonymous(16).fits(&deposits));
+        assert!(anonymous(7).fits(&deposits).is_ok());
+        let refused = refusal(anonymous(8).fits(&deposits));
         assert!(refused.contains("no anonymous audit key"), "{refused}");
     }
 
@@ -1943,7 +1966,7 @@ mod tests {
     }
 
     fn ring_payees(args: &TransferArgs) -> Vec<RingPayment> {
-        let payments = PaymentPlan::of(args)
+        let payments = PaymentPlan::from_args(args)
             .resolve(RingMode::Anonymous, RING)
             .unwrap()
             .with_reply(args.reply(), &sender())
@@ -1957,7 +1980,7 @@ mod tests {
     #[test]
     fn each_anonymous_payment_carries_the_senders_reply_by_default() {
         let sender = sender();
-        let reply = Some(ReplyMetadata {
+        let reply = Some(SenderMemo {
             viewing_key: sender.viewing_pubkey,
             owner_key: sender.signing_pubkey.as_ed25519().unwrap(),
             nullifier_pk: sender.nullifier_pubkey,
@@ -1967,7 +1990,7 @@ mod tests {
         for flags in asked {
             let replies: Vec<_> = ring_payees(&paying_requests(flags))
                 .into_iter()
-                .map(|payment| payment.reply)
+                .map(|payment| payment.reply.clone())
                 .collect();
             assert_eq!(replies, [reply.clone(), reply.clone()], "{flags:?}");
         }
@@ -2052,7 +2075,7 @@ mod tests {
                 .chain(flags.iter().copied())
                 .collect();
             let args = transfer_args(&argv).unwrap();
-            PaymentPlan::of(&args)
+            PaymentPlan::from_args(&args)
                 .resolve(RingMode::Confidential, RING)
                 .unwrap()
                 .with_reply(args.reply(), &sender())
@@ -2113,7 +2136,7 @@ mod tests {
     }
 
     #[test]
-    fn an_anonymous_ring_spends_default_ring_notes_only_on_an_explicit_allow() {
+    fn an_anonymous_ring_spends_default_ring_utxos_only_on_an_explicit_allow() {
         let ring = |amount| held_utxo(Some(RING), amount);
         let default = |amount| held_utxo(None, amount);
         let mut other_mint = ring(30);
@@ -2131,10 +2154,13 @@ mod tests {
                     amount: 6,
                 }
                 .payments()
-                .select_held(scanned, RING)
+                .select_wallet_utxos(scanned, RING)
             };
             let refused = refusal(select(EntrySpend::Refuse, &ring_short));
-            assert!(refused.contains("`--entry-spend allow`"), "{refused}");
+            assert!(
+                refused.contains("`--allow-default-ring-inputs allow`"),
+                "{refused}"
+            );
             for entry in [EntrySpend::Refuse, EntrySpend::Allow] {
                 let refused = refusal(select(entry, &both_short));
                 assert!(refused.contains("alone"), "{refused}");
@@ -2151,16 +2177,34 @@ mod tests {
             amount,
         };
         let ring_wide = scanned(vec![ring(3), ring(4), ring(5)]);
-        let picked = |outputs| rings(plan(outputs, 6).payments().select_held(&ring_wide, RING));
+        let picked = |outputs| {
+            rings(
+                plan(outputs, 6)
+                    .payments()
+                    .select_wallet_utxos(&ring_wide, RING),
+            )
+        };
         assert_eq!(picked(None).len(), 3, "the SDK picks from the whole pool");
         assert_eq!(picked(Some(4)).len(), 2);
         let merge = scanned((0..20).map(|_| ring(1)).chain([default(30)]).collect());
-        let refused = refusal(plan(Some(8), 20).payments().select_held(&merge, RING));
+        let refused = refusal(
+            plan(Some(8), 20)
+                .payments()
+                .select_wallet_utxos(&merge, RING),
+        );
         assert!(refused.contains("merge first"), "{refused}");
-        let refused = refusal(plan(Some(16), 6).payments().select_held(&ring_short, RING));
+        let refused = refusal(
+            plan(Some(16), 6)
+                .payments()
+                .select_wallet_utxos(&ring_short, RING),
+        );
         assert!(refused.contains("no anonymous audit key"), "{refused}");
         let entry_wide = scanned((0..9).map(|_| default(1)).collect());
-        let refused = refusal(plan(Some(4), 9).payments().select_held(&entry_wide, RING));
+        let refused = refusal(
+            plan(Some(4), 9)
+                .payments()
+                .select_wallet_utxos(&entry_wide, RING),
+        );
         assert!(refused.contains("more than 8"), "{refused}");
         let deposits = Inputs::Deposits {
             asset: DepositAsset::Sol,
@@ -2172,7 +2216,7 @@ mod tests {
     }
 
     #[test]
-    fn a_confidential_ring_spends_ring_and_default_ring_notes_together() {
+    fn a_confidential_ring_spends_ring_and_default_ring_utxos_together() {
         let to = keypair(1).shielded_address().unwrap();
         let payments = Payments {
             list_salts: Vec::new(),
@@ -2181,7 +2225,10 @@ mod tests {
             outputs: None,
         };
         let held = scanned(vec![held_utxo(Some(RING), 3), held_utxo(None, 4)]);
-        assert_eq!(rings(payments.select_held(&held, RING)), [None, Some(RING)]);
+        assert_eq!(
+            rings(payments.select_wallet_utxos(&held, RING)),
+            [None, Some(RING)]
+        );
     }
 
     #[test]
@@ -2200,10 +2247,11 @@ mod tests {
             });
             assert!(key.is_some(), "{outputs}");
         };
-        for outputs in [2, 4, 8, 16] {
+        for outputs in [2, 4, 8] {
             within(Spendable::RingOnly, outputs, false);
         }
-        assert_eq!(Spendable::RingOnly.widest_anonymous(17), None);
+        assert_eq!(Spendable::RingOnly.widest_anonymous(9), None);
+        assert_eq!(Spendable::RingOnly.widest_anonymous(16), None);
         for outputs in [2, 4, 8] {
             within(Spendable::DefaultRingOnly, outputs, true);
         }

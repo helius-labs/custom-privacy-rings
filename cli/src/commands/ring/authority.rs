@@ -17,7 +17,7 @@ use crate::{
     AuthorityCommand, Context,
 };
 
-pub fn run(ctx: &Context, command: AuthorityCommand) -> Result<()> {
+pub(crate) fn run(ctx: &Context, command: AuthorityCommand) -> Result<()> {
     let program = ctx.ring.program_id();
     let declined = format!("{program} keeps its upgrade authority, the change was not confirmed");
     match command {
@@ -118,7 +118,7 @@ fn set_upgrade_authority(ctx: &Context, new_authority: Option<&dyn OperatorSigne
         }
         None => {
             let renounce = loader::set_upgrade_authority(&program, &authority.address(), None);
-            ctx.send_operator(Operators::solo(authority.as_ref()), &[renounce])?;
+            ctx.send_operator(Operators::payer_only(authority.as_ref()), &[renounce])?;
         }
     }
     Ok(())

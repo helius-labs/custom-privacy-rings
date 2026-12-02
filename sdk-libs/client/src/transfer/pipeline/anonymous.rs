@@ -1,15 +1,15 @@
 //! The hidden owner signs inside the AnonymousRingEddsa proof.
 
+use core::fmt;
+
 use custom_ring_interface::{
-    anonymous_exit::{TokenAccountControl, TokenAccountState},
     key_catalog::{RecordPools, TransferSpend},
     stream::slot_tag,
-    RingMode, RingRail,
+    RingMode, RingRail, TokenAccountControl,
 };
-use solana_account::Account;
 use solana_address::Address;
 use spr_client::{AsyncRpc, Shape};
-use spr_interface::{pda, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID};
+use spr_interface::pda;
 use spr_keypair::{viewing_key::ViewTag, NullifierKey, PublicKey, ShieldedAddress, SigningKey};
 use spr_transaction::{
     instructions::transact::{
@@ -17,8 +17,10 @@ use spr_transaction::{
     },
     Mint, WalletUtxo,
 };
-use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest};
-use zolana_ring_transaction::{AnonymousPlan, ClassifiedInput, ReplyMetadata, RingDelivery};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+use zolana_ring_keys::{bootstrap_slot_tag, RingAddress, RingPaymentRequest, REDACTED};
+use zolana_ring_policy::Member;
+use zolana_ring_transaction::{AnonymousPlan, ClassifiedInput, RingDelivery, SenderMemo};
 
 use super::{
     canonical_shape,
@@ -26,14 +28,14 @@ use super::{
     public_owners::check_zero_key_inputs,
     sealed,
     selection::{payment_total, widest, Candidate, Funding},
-    spends_default_ring, transfer_key, CoOwnerKey, OutputSeal, OwnerSource, Rail, RailKind,
-    RingSender, RingTransfer, SealedOutputs, Spend, Staged, TransferAuthority,
+    spends_default_ring, transfer_key, CoOwnerKey, EncryptedOutputs, OutputEncryptor, OwnerSource,
+    Rail, RailKind, RingSender, RingTransfer, Spend, Staged, TransferAuthority,
 };
 use crate::{
     client::{RingClient, RingIndexerBackend},
-    rpc::SubjectListSalt,
+    transfer_accounts::is_token_program,
     viewing_history::TransferTags,
-    AnonymousExitDestination, CustomRing, CustomRingConfig, RingError,
+    AnonymousExitDestination, CustomRing, CustomRingConfig, RingError, WithdrawalTokenAccount,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,26 +44,48 @@ pub struct AnonymousPayment {
     pub asset: Mint,
     pub amount: u64,
     /// An unauthenticated claim to its recipient, [`Self::with_reply`] opts in.
-    pub reply: Option<ReplyMetadata>,
-    pub data: NoteData,
+    pub reply: Option<SenderMemo>,
+    pub data: UtxoData,
     /// The tag of the request it pays, the recipient's bootstrap tag without one.
     pub request_tag: Option<ViewTag>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RingPayment {
     pub to: RingAddress,
     pub amount: u64,
     /// An unauthenticated claim to its recipient, [`Self::with_reply`] opts in.
-    pub reply: Option<ReplyMetadata>,
-    pub data: NoteData,
+    pub reply: Option<SenderMemo>,
+    pub data: UtxoData,
     /// The tag of the request it pays, the recipient's bootstrap tag without one.
     pub request_tag: Option<ViewTag>,
+    pub list_salt: Option<[u8; 32]>,
 }
 
-/// What a paid note commits beside its amount, the recipient's body carries it.
+impl fmt::Debug for RingPayment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RingPayment")
+            .field("to", &self.to)
+            .field("amount", &self.amount)
+            .field("reply", &self.reply)
+            .field("data", &self.data)
+            .field("request_tag", &self.request_tag)
+            .field("list_salt", &self.list_salt.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+impl Drop for RingPayment {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RingPayment {}
+
+/// What a paid UTXO commits beside its amount, the recipient's body carries it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NoteData {
+pub struct UtxoData {
     pub ring_data_hash: Option<[u8; 32]>,
     /// SPP holds a nonzero hash to an owner who signs, the hidden owner or a public signer.
     pub application: Option<ApplicationData>,
@@ -76,13 +100,19 @@ pub struct ApplicationData {
 
 impl AnonymousPayment {
     #[must_use = "use the updated payment"]
-    pub fn with_reply(mut self, reply: ReplyMetadata) -> Self {
+    pub fn with_reply(mut self, reply: SenderMemo) -> Self {
         self.reply = Some(reply);
         self
     }
 
     #[must_use = "use the updated payment"]
-    pub fn with_data(mut self, data: NoteData) -> Self {
+    pub fn without_reply(mut self) -> Self {
+        self.reply = None;
+        self
+    }
+
+    #[must_use = "use the updated payment"]
+    pub fn with_data(mut self, data: UtxoData) -> Self {
         self.data = data;
         self
     }
@@ -94,10 +124,12 @@ impl AnonymousPayment {
             .or(self.request_tag)
     }
 
-    pub(super) fn add_to(
+    pub(super) fn add_to_ring(
         &self,
+        ring: CustomRing,
         transaction: &mut ConfidentialTransaction,
     ) -> Result<(), RingError> {
+        check_payment_ring(self, ring)?;
         if self.to.recipient.signing_pubkey.is_zero() {
             return Err(spr_transaction::TransactionError::ZeroRecipientOwner.into());
         }
@@ -130,31 +162,45 @@ impl RingPayment {
             to,
             amount,
             reply: None,
-            data: NoteData::default(),
+            data: UtxoData::default(),
             request_tag: None,
+            list_salt: None,
         }
     }
 
     #[must_use = "use the updated payment"]
-    pub fn with_reply(mut self, reply: ReplyMetadata) -> Self {
+    pub fn with_reply(mut self, reply: SenderMemo) -> Self {
         self.reply = Some(reply);
         self
     }
 
     #[must_use = "use the updated payment"]
-    pub fn with_data(mut self, data: NoteData) -> Self {
+    pub fn without_reply(mut self) -> Self {
+        self.reply = None;
+        self
+    }
+
+    #[must_use = "use the updated payment"]
+    pub fn with_data(mut self, data: UtxoData) -> Self {
         self.data = data;
+        self
+    }
+
+    #[must_use = "use the updated payment"]
+    pub fn with_list_salt(mut self, list_salt: [u8; 32]) -> Self {
+        self.list_salt = Some(list_salt);
         self
     }
 
     /// The request's amount when it names one.
     pub fn to_request(request: &RingPaymentRequest, amount: u64) -> Self {
         Self {
-            to: request.address.clone(),
+            to: request.address().clone(),
             amount: request.amount.unwrap_or(amount),
-            data: NoteData::default(),
+            data: UtxoData::default(),
             reply: None,
             request_tag: request.tag,
+            list_salt: request.list_salt().copied(),
         }
     }
 
@@ -208,7 +254,7 @@ pub enum OwnerExposure {
 }
 
 impl OwnerExposure {
-    pub(super) const fn of(owner_exposed: bool) -> Self {
+    pub(super) const fn from_exposed(owner_exposed: bool) -> Self {
         if owner_exposed {
             Self::Accepted
         } else {
@@ -237,28 +283,28 @@ pub struct Anonymous<'a> {
     read_cache: Option<ReadCache>,
 }
 
-/// Notes SPP reads from a cache account instead of proving their inclusion.
+/// UTXOs SPP reads from a cache account instead of proving their inclusion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadCache {
     pub cache: Address,
-    pub notes: Vec<CachedNote>,
+    pub notes: Vec<CachedUtxo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CachedNote {
+pub struct CachedUtxo {
     pub nullifier: [u8; 32],
     pub slot: u8,
 }
 
 pub type AnonymousTransfer<'a> = RingTransfer<Anonymous<'a>>;
 
-impl sealed::Sealed for Anonymous<'_> {}
-
-impl Rail for Anonymous<'_> {
+impl sealed::Sealed for Anonymous<'_> {
     fn kind(&self) -> RailKind<'_> {
         RailKind::Anonymous(self)
     }
 }
+
+impl Rail for Anonymous<'_> {}
 
 impl<'a> RingTransfer<Owner<'a>> {
     /// The hidden Ed25519 owner an anonymous ring proves, it must be the sender's signing key.
@@ -270,26 +316,16 @@ impl<'a> RingTransfer<Owner<'a>> {
         self,
         signer: OwnerSource<'a>,
     ) -> RingTransfer<Anonymous<'a>> {
-        RingTransfer {
-            ring: self.ring,
-            co_signers: self.co_signers,
-            priority_fee: self.priority_fee,
-            rail: Anonymous {
-                owner: self.rail,
-                signer,
-                exposure: OwnerExposure::Refused,
-                payments: Vec::new(),
-                tags: None,
-                exit_token_owner: None,
-                co_owners: Vec::new(),
-                read_cache: None,
-            },
-            list_salts: self.list_salts,
-            ring_salt: self.ring_salt,
-            approval: self.approval,
-            seal_row: self.seal_row,
-            program: self.program,
-        }
+        self.map_rail(|owner| Anonymous {
+            owner,
+            signer,
+            exposure: OwnerExposure::Refused,
+            payments: Vec::new(),
+            tags: None,
+            exit_token_owner: None,
+            co_owners: Vec::new(),
+            read_cache: None,
+        })
     }
 }
 
@@ -301,7 +337,7 @@ impl<'a> RingTransfer<Anonymous<'a>> {
         self
     }
 
-    /// Named notes spend from `cache`, SPP checks each slot against the frame's selector.
+    /// Named UTXOs spend from `cache`, SPP checks each slot against the frame's selector.
     #[must_use = "use the updated transfer"]
     pub fn with_read_cache(mut self, read_cache: ReadCache) -> Self {
         self.rail.read_cache = Some(read_cache);
@@ -310,8 +346,7 @@ impl<'a> RingTransfer<Anonymous<'a>> {
 
     /// Every ring output owner other than the sender is paid here, before the transaction is padded.
     pub fn with_payment(mut self, payment: AnonymousPayment) -> Result<Self, RingError> {
-        check_payment_ring(&payment, self.ring)?;
-        payment.add_to(&mut self.rail.owner.transaction)?;
+        payment.add_to_ring(self.ring, &mut self.rail.owner.transaction)?;
         self.rail.payments.push(payment);
         Ok(self)
     }
@@ -325,14 +360,7 @@ impl<'a> RingTransfer<Anonymous<'a>> {
 
     /// Unset, staging pads to the smallest supported shape.
     pub fn with_shape(mut self, shape: Shape) -> Result<Self, RingError> {
-        if !shape.is_supported() {
-            return Err(spr_transaction::TransactionError::UnsupportedShape {
-                n_in: shape.n_inputs(),
-                n_out: shape.n_outputs(),
-            }
-            .into());
-        }
-        self.rail.owner.shape = Some(shape);
+        self.rail.owner.set_supported_shape(shape)?;
         Ok(self)
     }
 
@@ -354,7 +382,8 @@ impl<'a> RingTransfer<Anonymous<'a>> {
         &self,
         signers: impl IntoIterator<Item = Address>,
     ) -> Result<(), RingError> {
-        let owner = HiddenOwner::of(&self.rail.owner.sender.address()?.signing_pubkey)?;
+        let owner =
+            HiddenOwner::from_public_key(&self.rail.owner.sender.address()?.signing_pubkey)?;
         match self.rail.exposure.guard(owner) {
             Some(owner) => owner.check_signers(signers),
             None => Ok(()),
@@ -372,7 +401,8 @@ impl<'a> AnonymousMove<'a> {
         let payments = self.payments.len();
         let owner = self.sender.address()?.signing_pubkey;
         let ring = Some(self.ring.program_id());
-        let widest_spend = |key: AnonymousKey| widest(payments + 1, |shape| key.serves(shape));
+        let widest_spend =
+            |key: AnonymousKey| widest(payments + 1, |shape| key.supports_shape(shape));
         let max_inputs = widest_spend(AnonymousKey::Commitment).ok_or(RingError::ShapeUnkeyed {
             rail: RingRail::Anonymous,
         })?;
@@ -429,8 +459,21 @@ impl<'a> AnonymousMove<'a> {
         };
         self.payments
             .iter()
-            .try_fold(transfer, |transfer, payment| {
-                transfer.with_payment(payment.in_asset(self.asset))
+            .try_fold(transfer, |transfer, payment| -> Result<_, RingError> {
+                let transfer = transfer.with_payment(payment.in_asset(self.asset))?;
+                match payment.list_salt {
+                    Some(list_salt) => {
+                        let member = Member::from_bytes(
+                            payment
+                                .to
+                                .recipient
+                                .signing_pubkey
+                                .owner_proof_input_hash()?,
+                        )?;
+                        Ok(transfer.with_list_salt(member, list_salt))
+                    }
+                    None => Ok(transfer),
+                }
             })?
             .with_shape(shape)
     }
@@ -439,7 +482,7 @@ impl<'a> AnonymousMove<'a> {
     fn shape(&self, key: AnonymousKey, candidate: &Candidate) -> Option<Shape> {
         let sender_change = usize::from(!candidate.change);
         candidate.shape(self.payments.len() + sender_change, |shape| {
-            key.serves(shape)
+            key.supports_shape(shape)
         })
     }
 }
@@ -451,7 +494,7 @@ pub(super) enum AnonymousKey {
 }
 
 impl AnonymousKey {
-    pub fn serves(self, shape: Shape) -> bool {
+    pub(super) fn supports_shape(self, shape: Shape) -> bool {
         super::keyed(RingRail::Anonymous, shape, self == Self::Entry)
     }
 }
@@ -465,7 +508,7 @@ pub(crate) struct AnonymousSpend<'a> {
 }
 
 impl HiddenOwner {
-    pub(crate) fn of(key: &PublicKey) -> Result<Self, RingError> {
+    pub(crate) fn from_public_key(key: &PublicKey) -> Result<Self, RingError> {
         Ok(Self(Address::new_from_array(key.as_ed25519()?)))
     }
 
@@ -497,7 +540,7 @@ impl Anonymous<'_> {
         }
         let guarded = self
             .exposure
-            .guard(HiddenOwner::of(&sender.signing_pubkey)?);
+            .guard(HiddenOwner::from_public_key(&sender.signing_pubkey)?);
         self.owner.check_settlement_accounts()?;
         if let Some(owner) = guarded {
             owner.check_signers([self.owner.transaction.payer()])?;
@@ -516,7 +559,7 @@ impl Anonymous<'_> {
             Some(shape) => shape,
             None => canonical_shape(&transaction, &sender)?,
         };
-        let SealedOutputs { rail, proof_inputs } = OutputSeal {
+        let EncryptedOutputs { rail, proof_inputs } = OutputEncryptor {
             keys,
             sender: &sender,
             auditor: config.auditor_pubkey,
@@ -532,14 +575,14 @@ impl Anonymous<'_> {
             shape,
             program_salt: None,
         }
-        .seal(transaction)?;
+        .encrypt(transaction)?;
         let proof_inputs = self.cached(proof_inputs)?;
         check_anonymous_inputs(&proof_inputs, &sender, self.exposure)?;
         let owner_signers = public_co_owners(&proof_inputs, &sender)?;
         // A signer owning no input authorizes its data output alone, it spends with no key, and an address slot spends nothing.
         let spends = |owner: &&Address| {
             proof_inputs.input_utxos.iter().any(|input| {
-                input.is_note()
+                input.is_utxo()
                     && input.utxo.owner.confidential_view_tag().ok() == Some(owner.to_bytes())
             })
         };
@@ -552,7 +595,7 @@ impl Anonymous<'_> {
                     .iter()
                     .find(|co_owner| co_owner.owner == *owner)
                     .ok_or(RingError::MissingCoOwnerKey { owner: *owner })?;
-                CoOwnerKey::of(held)
+                CoOwnerKey::from_co_owner(held)
             })
             .collect::<Result<_, RingError>>()?;
         Ok(Staged {
@@ -576,27 +619,24 @@ impl Anonymous<'_> {
 }
 
 impl Anonymous<'_> {
-    /// After sealing, a slot's cache source changes no blinding and no output.
+    /// After encrypting, a slot's cache source changes no blinding and no output.
     fn cached(&self, mut inputs: SppProofInputs) -> Result<SppProofInputs, RingError> {
         let Some(read_cache) = &self.read_cache else {
             return Ok(inputs);
         };
-        for note in &read_cache.notes {
+        for utxo in &read_cache.notes {
             let input = inputs
                 .input_utxos
                 .iter_mut()
-                .find(|input| input.nullifier() == note.nullifier)
+                .find(|input| input.nullifier() == utxo.nullifier)
                 .ok_or(RingError::CachedInputUnknown)?;
-            *input = input.clone().with_cache_slot(note.slot)?;
+            *input = input.clone().with_cache_slot(utxo.slot)?;
         }
         Ok(inputs.with_read_cache(read_cache.cache))
     }
 }
 
-pub(super) fn check_payment_ring(
-    payment: &AnonymousPayment,
-    ring: CustomRing,
-) -> Result<(), RingError> {
+fn check_payment_ring(payment: &AnonymousPayment, ring: CustomRing) -> Result<(), RingError> {
     if payment.to.ring_program_id == ring.program_id() {
         Ok(())
     } else {
@@ -605,24 +645,6 @@ pub(super) fn check_payment_ring(
             ring: ring.program_id(),
         })
     }
-}
-
-pub(super) fn payment_salts(
-    payments: &[AnonymousPayment],
-) -> Result<Vec<SubjectListSalt>, RingError> {
-    payments
-        .iter()
-        .map(|payment| {
-            Ok(SubjectListSalt {
-                member: payment
-                    .to
-                    .recipient
-                    .signing_pubkey
-                    .owner_proof_input_hash()?,
-                list_salt: payment.to.list_salt,
-            })
-        })
-        .collect()
 }
 
 pub(super) struct TaggedPayments<'a> {
@@ -635,7 +657,7 @@ pub(super) struct TaggedPayments<'a> {
 impl TaggedPayments<'_> {
     /// Without the wallet's sender tag change takes random bytes, the ring note the wallet spends
     /// leads its ring sync to the change.
-    pub fn plan(self) -> Result<AnonymousPlan, RingError> {
+    pub(super) fn plan(self) -> Result<AnonymousPlan, RingError> {
         let Self {
             transaction,
             sender,
@@ -649,7 +671,7 @@ impl TaggedPayments<'_> {
         let mut own_notes = transaction
             .inputs()
             .iter()
-            .filter(|input| input.is_note() && input.utxo.owner == sender.signing_pubkey)
+            .filter(|input| input.is_utxo() && input.utxo.owner == sender.signing_pubkey)
             .peekable();
         let entry = own_notes.peek().is_some()
             && own_notes.all(|input| input.utxo.ring_program_id.is_none());
@@ -682,7 +704,7 @@ impl TaggedPayments<'_> {
                 None => plan,
             };
             Ok(match &payment.reply {
-                Some(reply) => plan.with_reply(reply.clone()),
+                Some(reply) => plan.with_sender_memo(reply.clone()),
                 None => plan,
             })
         })
@@ -699,7 +721,7 @@ pub(super) fn check_anonymous_inputs(
     let hidden_leads = inputs
         .input_utxos
         .iter()
-        .find(|input| input.is_note())
+        .find(|input| input.is_utxo())
         .is_some_and(|input| input.utxo.owner == sender.signing_pubkey);
     if !hidden_leads {
         return Err(RingError::HiddenOwnerMissing);
@@ -726,7 +748,7 @@ pub(super) fn public_co_owners(
     inputs: &SppProofInputs,
     sender: &ShieldedAddress,
 ) -> Result<Vec<Address>, RingError> {
-    let hidden = HiddenOwner::of(&sender.signing_pubkey)?.0;
+    let hidden = HiddenOwner::from_public_key(&sender.signing_pubkey)?.0;
     Ok(inputs
         .owner_signer_pubkeys()?
         .into_iter()
@@ -769,7 +791,7 @@ fn check_entry_inputs(inputs: &SppProofInputs, sender: &ShieldedAddress) -> Resu
             .input_utxos
             .iter()
             .enumerate()
-            .filter(|(_, input)| input.is_note() && input.utxo.owner == sender.signing_pubkey)
+            .filter(|(_, input)| input.is_utxo() && input.utxo.owner == sender.signing_pubkey)
     };
     let holds_default = live().any(|(_, input)| input.utxo.ring_program_id.is_none());
     match live().find(|(_, input)| holds_default && input.utxo.ring_program_id.is_some()) {
@@ -881,34 +903,16 @@ impl AnonymousExits<'_> {
             mint,
             token_account,
         } = exit;
-        let invalid = || RingError::AnonymousExitTokenAccountInvalid(token_account);
-        let (control, token_program) = match client.get_account(token_account).await? {
-            Some(account) => (
-                token_account_state(&account, &mint)
-                    .ok_or_else(invalid)?
-                    .control,
-                account.owner,
-            ),
-            // The associated token program creates it with the named owner and no other authority.
-            None => {
-                let owner = self.named_owner.ok_or_else(invalid)?;
-                let token_program = client
-                    .get_account(mint)
-                    .await?
-                    .map(|mint| mint.owner)
-                    .filter(is_token_program)
-                    .ok_or_else(invalid)?;
-                if pda::associated_token_address_with_program(&owner, &mint, &token_program)
-                    != token_account
-                {
-                    return Err(invalid());
-                }
-                (
-                    TokenAccountControl::SoleOwner(owner.to_bytes()),
-                    token_program,
-                )
-            }
-        };
+        let WithdrawalTokenAccount {
+            control,
+            token_program,
+        } = SplTokenAccount {
+            mint,
+            token_account,
+            named_owner: self.named_owner,
+        }
+        .resolve(client)
+        .await?;
         let owner = Address::new_from_array(*control.owner());
         if let Some(hidden) = self.hidden_owner {
             // An associated token account stays derivable from its first owner.
@@ -927,15 +931,39 @@ impl AnonymousExits<'_> {
     }
 }
 
-fn token_account_state(account: &Account, mint: &Address) -> Option<TokenAccountState> {
-    if !is_token_program(&account.owner) {
-        return None;
-    }
-    TokenAccountState::unpack(&account.data)
-        .ok()
-        .filter(|state| state.mint == mint.to_bytes())
+pub(super) struct SplTokenAccount {
+    pub mint: Address,
+    pub token_account: Address,
+    pub named_owner: Option<Address>,
 }
 
-fn is_token_program(program: &Address) -> bool {
-    [SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID].contains(program.as_array())
+impl SplTokenAccount {
+    pub(super) async fn resolve<R: AsyncRpc + ?Sized>(
+        self,
+        client: &R,
+    ) -> Result<WithdrawalTokenAccount, RingError> {
+        let invalid = || RingError::AnonymousExitTokenAccountInvalid(self.token_account);
+        let account = client.get_account(self.token_account).await?;
+        if let Some(stored) =
+            WithdrawalTokenAccount::read(account.as_ref(), &self.mint).map_err(|_| invalid())?
+        {
+            return Ok(stored);
+        }
+        let owner = self.named_owner.ok_or_else(invalid)?;
+        let token_program = client
+            .get_account(self.mint)
+            .await?
+            .map(|mint| mint.owner)
+            .filter(is_token_program)
+            .ok_or_else(invalid)?;
+        if pda::associated_token_address_with_program(&owner, &self.mint, &token_program)
+            != self.token_account
+        {
+            return Err(invalid());
+        }
+        Ok(WithdrawalTokenAccount {
+            control: TokenAccountControl::SoleOwner(owner.to_bytes()),
+            token_program,
+        })
+    }
 }

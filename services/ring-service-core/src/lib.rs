@@ -8,6 +8,7 @@ pub mod clock;
 #[path = "storage/database.rs"]
 pub mod database;
 pub mod error;
+#[cfg(feature = "rpc-service")]
 #[path = "rpc/finalized_history.rs"]
 mod finalized_history;
 #[path = "operations/keyed_tasks.rs"]
@@ -16,6 +17,7 @@ pub mod keyed_tasks;
 pub mod keys;
 #[path = "config/kms.rs"]
 pub mod kms;
+#[cfg(feature = "rpc-service")]
 #[path = "rpc/landing.rs"]
 pub mod landing;
 #[path = "config/limits.rs"]
@@ -30,6 +32,7 @@ pub mod replay;
 mod replay_nonces;
 #[path = "storage/sql.rs"]
 pub mod sql;
+#[cfg(feature = "rpc-service")]
 #[path = "rpc/upstream.rs"]
 pub mod upstream;
 #[path = "security/webauthn.rs"]

@@ -19,7 +19,7 @@ import { bootstrapSlotTag, txKeySlotSecret } from "../../src/crypto/derivation/r
 import { AnonymousSync } from "../../src/state/anonymous-sync.js";
 import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
 import { LocalRingKeys } from "../../src/state/ring-keys.js";
-import { ViewingHistory } from "../../src/state/viewing-history.js";
+import { ViewingHistory, viewingHistoryInternal } from "../../src/state/viewing-history.js";
 import { ClientError } from "@heliuslabs/spr/client";
 import {
   ASSETS,
@@ -142,7 +142,12 @@ describe("ring scan position", () => {
 
     const replica = new ScanIndexer();
     replica.contexts.push(12n);
-    const raised = bob.fresh()._withRingCheckpoint(RING, bob.viewingKey, 30n);
+    const raised = viewingHistoryInternal.withRingCheckpoint(
+      bob.fresh(),
+      RING,
+      bob.viewingKey,
+      30n,
+    );
     const lower = await limited.fetch(replica.client(), raised);
     expect(position(lower.history)).toBe(30n);
   });
@@ -183,7 +188,7 @@ describe("ring scan position", () => {
     expect(position(history)).toBeNull();
     indexer.refuseAt = undefined;
     const scan = await limited.fetch(indexer.client(), history);
-    await wallet.absorb(scan);
+    await wallet.applyScan(scan);
     expect(wallet.notes()).toHaveLength(3);
     expect(position(wallet.history())).toBe(20n);
   });
@@ -206,7 +211,7 @@ describe("ring scan position", () => {
     const bob = new ScanWallet(2);
     const [, , last] = await slotSplit(indexer, bob, alice);
     const wallet = anonymousWallet(bob, bob.fresh());
-    await wallet.absorb(await bob.sync(indexer, bob.fresh()));
+    await wallet.applyScan(await bob.sync(indexer, bob.fresh()));
     const back = AnonymousWallet.fromJson(wallet.toJson());
     expect(back.notes()).toHaveLength(3);
     expect(position(back.history())).toBe(last.slot);
@@ -228,7 +233,7 @@ describe("atomic progress", () => {
     const scan = await bob.sync(indexer, wallet.history());
     const during = await wallet.history().requestTag(bob.keys);
     wallet.commitTag(during);
-    await wallet.absorb(scan);
+    await wallet.applyScan(scan);
     expect(wallet.history().current().requestCount).toBe(1n);
     expect(position(wallet.history())).toBe(9n);
     expect(wallet.notes().map((note) => note.utxo.amount)).toEqual([7n]);
@@ -248,7 +253,7 @@ describe("atomic progress", () => {
       expected: wallet.history(),
       updated: wallet.history().withRotatedKey(added, 5n),
     });
-    await wallet.absorb(scan);
+    await wallet.applyScan(scan);
     expect(wallet.history().current().viewingPublicKey.equals(added)).toBe(true);
     expect(wallet.history().entry(added)?.ringPosition(RING)).toBeNull();
     expect(wallet.history().entry(bob.viewingKey)?.ringPosition(RING)).toBe(9n);
@@ -264,7 +269,7 @@ describe("atomic progress", () => {
     const ring = randomAddress();
     await wallet.takeTransferTags(bob.keys);
     wallet.updateHistory({ expected: wallet.history(), updated: wallet.history().withRing(ring) });
-    await wallet.absorb(scan);
+    await wallet.applyScan(scan);
     const entry = wallet.history().current();
     expect(entry.txCount).toBe(1n);
     expect(entry.ringPosition(ring)).toBeNull();
@@ -279,12 +284,12 @@ describe("atomic progress", () => {
     const original = bob.fresh();
     const wallet = anonymousWallet(bob, original);
     const late = await bob.sync(indexer, original);
-    await wallet.absorb(await bob.sync(indexer, original));
+    await wallet.applyScan(await bob.sync(indexer, original));
     const stored = wallet.toJson();
-    await expect(wallet.absorb(late)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
+    await expect(wallet.applyScan(late)).rejects.toThrow("RING_SCAN_HISTORY_CHANGED");
     expect(wallet.toJson()).toBe(stored);
     const unchanged = anonymousWallet(bob, ViewingHistory.fromJson(original.toJson()));
-    await unchanged.absorb(late);
+    await unchanged.applyScan(late);
     expect(unchanged.notes().map((note) => note.utxo.amount)).toEqual([7n]);
   });
 
@@ -345,7 +350,7 @@ describe("atomic progress", () => {
       slot: 9n,
     });
     const wallet = anonymousWallet(bob, bob.fresh());
-    await wallet.absorb(await bob.sync(indexer, bob.fresh()));
+    await wallet.applyScan(await bob.sync(indexer, bob.fresh()));
     const back = AnonymousWallet.fromJson(wallet.toJson());
     expect(back.notes().map((note) => note.utxo.amount)).toEqual([7n]);
     expect(position(back.history())).toBe(9n);
@@ -361,7 +366,7 @@ describe("atomic progress", () => {
     const history = bob.fresh();
     const scan = await bob.sync(indexer, history);
     const absorbed = anonymousWallet(bob, history);
-    await absorbed.absorb(scan);
+    await absorbed.applyScan(scan);
     // A store of two writes crashed after the first, the notes stored beside the old position.
     const back = AnonymousWallet.create(
       deserializeWallet(serializeWallet(absorbed.wallet)),
@@ -369,7 +374,7 @@ describe("atomic progress", () => {
     );
     expect(back.notes()).toHaveLength(1);
     expect(position(back.history())).toBeNull();
-    await back.absorb(await bob.sync(indexer, back.history()));
+    await back.applyScan(await bob.sync(indexer, back.history()));
     expect(back.notes().map((note) => note.utxo.amount)).toEqual([7n]);
     expect(position(back.history())).toBe(9n);
   });
@@ -388,7 +393,7 @@ describe("atomic progress", () => {
     expect(position(wallet.history())).toBeNull();
     // A position written alone reads as no document, the wallet keeps its stored one.
     expect(() => AnonymousWallet.fromJson(scan.history.toJson())).toThrow("RING_WALLET_DOCUMENT");
-    await wallet.absorb(await bob.sync(indexer, wallet.history()));
+    await wallet.applyScan(await bob.sync(indexer, wallet.history()));
     expect(wallet.notes().map((note) => note.utxo.amount)).toEqual([7n]);
   });
 
@@ -428,7 +433,7 @@ describe("atomic progress", () => {
       new Wallet({ identity: bob.address, registry }),
       bob.fresh(),
     );
-    await wallet.absorb(scan);
+    await wallet.applyScan(scan);
     expect(wallet.notes()).toEqual([]);
     expect(wallet.pendingOpenings().map((note) => bytesToHex(note.outputContext.hash))).toEqual([
       hash,
@@ -492,9 +497,13 @@ describe("viewing keys", () => {
   it("adds missing ring positions without changing an existing checkpoint", () => {
     const bob = new ScanWallet(2);
     const added = keypair(5).viewingKey();
-    const history = ViewingHistory.create(bob.viewingKey, 0n)
-      .withRotatedKey(added.publicKey(), 5n)
-      ._withRingCheckpoint(RING, added.publicKey(), 30n)
+    const history = viewingHistoryInternal
+      .withRingCheckpoint(
+        ViewingHistory.create(bob.viewingKey, 0n).withRotatedKey(added.publicKey(), 5n),
+        RING,
+        added.publicKey(),
+        30n,
+      )
       .withRing(RING, 10n);
     expect(history.entries.map((entry) => entry.ringPosition(RING))).toEqual([10n, 30n]);
   });
@@ -533,9 +542,12 @@ describe("viewing keys", () => {
   it("scans an imported older key from the ring's start, the current key stays last", async () => {
     const bob = new ScanWallet(2);
     const imported = ViewingKey.generate();
-    const synced = ViewingHistory.create(bob.viewingKey, 9n)
-      .withRing(RING)
-      ._withRingCheckpoint(RING, bob.viewingKey, 50n);
+    const synced = viewingHistoryInternal.withRingCheckpoint(
+      ViewingHistory.create(bob.viewingKey, 9n).withRing(RING),
+      RING,
+      bob.viewingKey,
+      50n,
+    );
     const history = synced.withImportedKey(imported.publicKey(), 2n);
     expect(history.entry(imported.publicKey())?.ringPosition(RING)).toBeNull();
     expect(history.current().viewingPublicKey.equals(bob.viewingKey)).toBe(true);
@@ -556,7 +568,7 @@ describe("viewing keys", () => {
     );
     await alice.pay(indexer, [{ to: bob.address, amount: 1n }], { slot: 10n });
     const wallet = anonymousWallet(bob, bob.fresh());
-    await wallet.absorb(await bob.sync(indexer, wallet.history()));
+    await wallet.applyScan(await bob.sync(indexer, wallet.history()));
     wallet.updateHistory({
       expected: wallet.history(),
       updated: wallet.history().withRotatedKey(added.publicKey(), 5n),
@@ -570,7 +582,7 @@ describe("viewing keys", () => {
     });
     expect(holder.viewingPublicKeys()).toHaveLength(2);
     const sync = AnonymousSync.create(holder, ASSETS);
-    await wallet.absorb(await sync.fetch(indexer.client(), wallet.history()));
+    await wallet.applyScan(await sync.fetch(indexer.client(), wallet.history()));
     expect(wallet.notes().map((note) => note.utxo.amount)).toEqual([1n, 2n]);
     const restarted = AnonymousWallet.fromJson(wallet.toJson());
     expect(restarted.notes().map((note) => note.utxo.amount)).toEqual([1n, 2n]);

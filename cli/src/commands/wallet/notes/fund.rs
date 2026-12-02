@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Fees and the rent of every account `init` creates and of one reader.
-pub const MIN_AUTHORITY_BALANCE: u64 = 50_000_000;
+pub(crate) const MIN_AUTHORITY_BALANCE: u64 = 50_000_000;
 
 const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 /// `solana airdrop` shares this quota and is rate limited to refusing.
@@ -45,7 +45,7 @@ impl TopUp<'_> {
 }
 
 /// Rechecks as long as the operator answers, without a terminal it fails instead of hanging.
-pub fn wait_for_balance<R: Rpc>(
+pub(crate) fn wait_for_balance<R: Rpc>(
     rpc: &R,
     ask: &mut dyn Ask,
     authority: Address,

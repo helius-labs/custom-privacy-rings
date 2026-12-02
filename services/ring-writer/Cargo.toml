@@ -15,10 +15,9 @@ async-trait = { workspace = true }
 bytemuck = { workspace = true }
 clap = { workspace = true }
 custom-ring-interface = { workspace = true }
-hex = { workspace = true }
 jsonrpsee = { workspace = true }
 log = { workspace = true }
-ring-service-core = { workspace = true }
+ring-service-core = { workspace = true, features = ["rpc-service"] }
 sea-orm = { workspace = true }
 serde_json = { workspace = true }
 solana-account = { workspace = true }

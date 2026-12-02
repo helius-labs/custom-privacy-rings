@@ -1,534 +1,421 @@
-# Custom rings
+# Custom rings specification
 
-A custom ring enforces your own compliance rules on private transfers in the Solana Privacy Program (SPP). The ring program moves a ring note only after it verifies the proofs and approvals its settings demand. Ring RPC proves, co-signs, pays for and sends wallet operations, and a wallet can also prove and send its own. This document describes each control, who can change it, what each party is trusted with, and the decisions behind them.
+## Table of contents
 
-The docs form one ladder from this overview down to the code. Each rung says only what the rung above cannot.
+- [Abstract](#abstract)
+- [Architecture](#architecture)
+- [Glossary](#glossary)
+- [Properties](#properties)
+- [Cryptography and encoding](#cryptography-and-encoding)
+- [Registries and state trees](#registries-and-state-trees)
+- [Ring proofs and public inputs](#ring-proofs-and-public-inputs)
+- [On-chain enforcement](#on-chain-enforcement)
+- [User flows and privacy matrix](#user-flows-and-privacy-matrix)
 
-1. This spec: the controls, components, roles, trust, flows and decisions.
-2. Design notes, one short file for each concept that is hard to see from here: [records and roots](design/records-and-roots.md), [owner rails](design/owner-rails.md), [the record writer](design/record-writer.md), [co-signing](design/co-signing.md), [privacy](design/privacy.md), [audit and recovery](design/audit-and-recovery.md), and [proof composition](design/proof-composition.md).
-3. Exact sub-specs: [hashing](spec/crypto/hashing.md), [envelope](spec/crypto/envelope.md), [disclosure](spec/crypto/disclosure.md) and [public inputs](spec/crypto/public-inputs.md).
-4. Component READMEs, the interface contracts and operator setup: [repository](../README.md), [Storage program](../programs/storage/README.md), [Ring RPC](../services/ring-rpc/README.md) and [TypeScript SDK](../sdk-libs/ts/README.md).
-5. Code comments, the invariant at each check.
+## Abstract
 
-## Compliance Rules
+The Solana Privacy Program (SPP) settles shielded UTXOs in the default ring without policy lists, mandatory auditability, or authority transfers. Custom rings add programmable lists, outflow caps, co-signing, revocable delegation, mandatory audit encryption, and optional anonymity over unmodified SPP circuits.
 
-1. ZK Policy
-   1. Allowlist
-   2. Blocklist
-   3. Frozen list
-   4. Asset allowlist
-   5. Outflow limits per transfer
-   6. Auditor
-2. Ring account controls
-   1. Pause
-   2. Permanent delegate
-   3. Co-signer approval
-3. Ring RPC
-   1. Readers
-   2. Co-signer limits
+Operators deploy one Custom Ring program per ring beside a shared Storage program (`rnGSTosTQ9gToNQP44THEZph8xtBtuGa5FEwzhKrWjL`). The ring program verifies a composed Groth16 proof over live roots on transfers, authority moves, and merges, then invokes SPP as `ring_auth`.
 
-## 1. ZK Policy
+Three mode borders partition ring guarantees:
 
-The policy defines which checks a transfer must prove. `Initialize` pins the first rule table, and the policy authority then sets the rule table and signs the list entries. A rule screens the sender, every output owner or every asset, and rules join with AND. A rule is a grant, met by presence on any of its grant lists, or a denial, met by absence from its one deny list. The program refuses three rule forms. A rule that reads several lists by absence fails with `MultiListAbsenceRule`. A rule that reads a grant list by absence or a deny list by presence fails with `InvertedListPolarity`. A rule that mixes presence with absence fails with `MixedPolarityRule`. Each denied list therefore takes its own rule. A list has no effect until a rule reads it. A new rule table binds at once, and every proof made under the old one fails. A ring created without a rule table never gets one. [Records and roots](design/records-and-roots.md)
+- Confidential mode hides assets and amounts with public senders and recipients. Anonymous mode hides assets, amounts, senders, and recipients paid under fresh request tags.
+- Audit-only rings enforce audit encryption and optional per-mint approval thresholds with no rule table. Policy rings add programmable list rules over senders, recipients, and assets.
+- `ring.delegate` moves any ring UTXO without owner signatures, policy rules, caps, or co-signers. A Token-2022 `PermanentDelegate` moves only that mint's UTXOs, even with zero `ring.delegate`.
 
-### 1.1. Allowlist
+See [zolana/docs/spec.md](../zolana/docs/spec.md) for SPP primitives, [design.md](design.md) for design decisions and limits, and [services/ring-rpc/README.md](../services/ring-rpc/README.md) for Ring RPC JSON-RPC methods and error codes.
 
-An allowlist is a list of approved identities. A rule can require the sender, every recipient, or both, to be on it. A recipient rule screens every output, the sender's change and each exit included, and the owner of each withdrawal. A guard can exempt payments at or below a threshold, so only recipients above it must be listed. The threshold is one value for the rule, compared with each owner's total of each asset, or one value per asset in the asset's record. Change that the sender's own ring notes fund adds no receipt.
+## Architecture
 
-A listed identity can vouch for one transfer. It signs the transfer, the proof verifies the signature without revealing the key, and its entry on `Allow` or `PrivateAllow` then admits every sender and recipient of that transfer. The ring must have a rule table, and the voucher must hold an entry on one of those two lists and pass every sender rule itself. A vouch covers no other list, so a blocked or frozen identity stays refused. The auditor reads the voucher's key from the transfer. A wallet or a program address its user never listed transacts this way under the user's one listed key. See [proof composition](design/proof-composition.md#a-vouchers-allow-entry-admits-the-transfer-it-signs).
+Three on-chain programs enforce ring state transitions. The Custom Ring program stores `RingPolicy` and `CoSigner`, verifies ring proofs, checks roles and co-signers, and invokes SPP as `ring_auth`. The shared Storage program maintains `StorageRegistry`, `TrackingRegistry`, `EnrollmentIntent`, and `OwnerGrant` accounts. SPP manages shielded UTXOs, token vaults, and nullifiers.
 
-### 1.2. Blocklist
+Off-chain services hold no spend authority unless configured as `ring.delegate`, a `CoSigner`, or a `RingRole`. Ring RPC holds `auditor_sk` to decrypt history, resolve `list_salt` on relays, and run record and enrollment writers. It also checks windowed `AssetLimits` and operator lists before co-signing and runs opt-in managed merges. `ring-indexer` replays Storage writes and inner-CPI `EnrollmentsApplied` events to serve Merkle openings. The ring prover compiles the 24-key catalog alongside SPP circuits, and direct clients can prove on client hardware.
 
-A blocklist is a list of identities or assets the ring refuses. A sender rule over it stops every transfer of a blocked identity. Its notes stay in the ring, it can still merge them, and the delegate can still move them. A blocklist refuses known members only. A fresh key passes it.
+`Initialize` fixes `RingKind` (`0=AuditOnly`, `1=Policy`, `2=Anonymous`, `3=AnonymousPolicy`). `RingMode` selects confidential (`0`) or anonymous (`2`), and nonzero `policy_hash` marks policy rings.
 
-### 1.3. Frozen list
-
-The frozen list is a second authority list, kept apart from the blocklist. A sender rule over it stops every transfer of a frozen identity. A merge and a delegate move read no rule. The private frozen list is its salted counterpart. It holds an owner under the key of its own salt or of the ring salt, and a rule reads it as its own deny list.
-
-### 1.4. Asset allowlist
-
-An asset rule over the allowlist admits only listed assets to deposits and transfers. A guard on that rule can admit small amounts of other assets. A deposit runs the owner and asset rules on each recipient and asset, and no sender rule, because a depositor spends no note.
-
-### 1.5. Outflow limits per transfer
-
-An asset's record can hold a cap and a co-sign bound. The transfer proof keeps each owner's charged outflow of the asset at or below the cap. It sets the `OUTFLOW` approval bit when a charged outflow passes the co-sign bound. An asset with no record has neither, and a ring with no own records bounds no outflow. An owner's net outflow is its actual decrease, `debit`. Its charged outflow adds `charge`, a share of what leaves the ring beyond every owner's debit. The two differ only when an owner's spend returns to it while something else leaves in the same transaction.
-
-Per asset `a`, over the sender rows `j` in ascending owner identity order:
-
-```text
-held_j     = row j's live inputs of a, default-ring notes included
-returned_j = row j's live ring outputs of a
-leaving    = every exit of a, whoever receives it, + the gross public withdrawal of a
-debit_j    = max(held_j - returned_j, 0)               net outflow
-kept_j     = held_j - debit_j
-H = sum held_j, T = sum debit_j, K = sum kept_j
-D          = min(leaving, H) - min(leaving, T)
-R_j        = kept_0 + ... + kept_j
-share_j    = floor(D * R_j / K), D on the last row, share_-1 = 0
-charge_j   = share_j - share_(j-1)
-charged_j  = debit_j + charge_j                        charged outflow
-```
-
-`D` is at most `K`, and `K = 0` forces every charge to zero. Each charge is `floor(D * kept_j / K)` or one more, the charges sum to `D` exactly, and no charge passes `kept_j`. The row order alone places a rounding unit, and no prover input picks a share. The gross public withdrawal subtracts no deposit. An asset with no live ring output is bound over its debits, since no row keeps it.
-
-`leaving` names no payer. A transaction that composes independent payments can therefore charge an owner for an exit or a withdrawal another party funds. The charge stays within what that owner kept. Payments in separate transactions never charge each other. The SDKs report each owner's charge before signing, so a caller can split such payments.
-
-As an example, A spends 100 of an asset and receives 100 back in a ring output. B deposits 100, and the transaction withdraws 100 in public. A's net outflow is 0 and its charged outflow is 100. A cap of 100 proves and a cap of 99 refuses. The charge is intended.
-
-Limits over time are Ring RPC's, see 3.2. [Co-signing](design/co-signing.md)
-
-### 1.6. Auditor
-
-The auditor holds the ring's viewing key. It reads the tokens, amounts and owners of every transfer, deposit and merge, and on an anonymous ring the hidden sender. Every operation carries a proof that the auditor can open it. The auditor can't move funds. [Audit and recovery](design/audit-and-recovery.md)
-
-## 2. Ring account controls
-
-The ring account holds the keys of these controls. SPP's ring config holds the pause flag.
-
-### 2.1. Pause
-
-Pausing stops all activity in the ring until it's resumed: deposits, transfers, withdrawals, merges and delegate moves. Funds stay where they are. Record updates, policy changes and other controls still run.
-
-### 2.2. Permanent delegate
-
-A permanent delegate is a key that can move any note of the ring without its owner's signature. The admin and the delegate set it once, on any ring kind. A delegate move transfers within the ring and withdraws, and takes no deposit leg. SPP has no exit selector on its authority rail, so a delegate move sends no output to the default ring. It reads no rule, guard, cap or approval, so a blocked or frozen member's funds move. Its nonzero-key inputs still match their owners' tracking rows, its outputs still meet the output key rule, and its records still open to the auditor. On an anonymous ring the delegate is public, and the source stays hidden. A recipient stays hidden only under a request tag, see [privacy](design/privacy.md#anonymous-rings). SPP opens the ring's authority rail at creation on a pool with permissionless ring activation, and SPP governance opens it on any other pool.
-
-The permanent delegate of a Token-2022 mint signs the same move for a transfer whose every input and output is of that mint. It needs no ring delegate. Ring RPC builds its proofs and returns it no nullifier secret.
-
-### 2.3. Co-signer approval
-
-A co-signer is a key that the co-signer admin designates to approve selected operations. Each co-signer has its own account and scope. A transaction carries a co-signer for each demanded class, and one co-signer may cover several classes. The program refuses a co-signer that covers no class still uncovered, and a hidden sender cannot approve itself. The co-signer on its own cannot move funds.
-
-A program that owns ring notes makes its transfer by CPI, see [program owners](design/owner-rails.md#program-owners). Its co-signer approves the call with a top-level `ApproveTransfer` instruction that names a position and a digest, and the transfer reads the approval from the instructions sysvar in place of the signature. The program counts no calls, and Ring RPC signs only when its simulation makes the call exactly once.
-
-#### Operations that can require approval
-
-- **`TRANSFERS`**: a transfer that spends a note. A frame with `no_spend` set, a merge and a delegate move never demand it.
-- **`DEPOSITS`**: a deposit, and a transfer with a deposit leg.
-- **`WITHDRAWALS`**: a transfer with a public withdrawal.
-- **`APPROVE_OUTFLOW`**: an owner's charged outflow of an asset above the asset's co-sign bound, see 1.5.
-- **`APPROVE_WITHDRAWAL`**: the gross withdrawn of an asset, with no deposit subtracted, above the asset's withdrawal threshold. It reads no owner and limits what a transaction withdraws in public, whoever funds it.
-
-The first three demand a co-signer only when the ring configured a co-signer of that class. The proof sets the two approval bits in `approval_mask`. A set bit demands its approver whether or not the ring configured one, so it fails closed without one. A delegate move sets no bit.
-
-## 3. Ring RPC
-
-### 3.1. Readers
-
-A reader accesses decrypted activity through Ring RPC without holding the auditor key. The policy authority grants access across the ring. A wallet grants access to its own activity, and its own key reads nothing without that grant. A deployment keeps every grant in one store, the ring's storage tree or Ring RPC's encrypted database.
-
-### 3.2. Co-signer limits
-
-Ring RPC co-signs only within limits the policy authority writes to each asset's record:
-
-1. **Sender limit:** what one sender outputs to another owner or another ring and withdraws of the asset within a window. A deposit does not lower it.
-2. **Volume limit:** what the ring transfers, takes in and pays out of the asset within a window.
-3. **Deposit and withdrawal limits:** what the ring takes in and pays out in public deposits and withdrawals, each with its own window.
-
-Ring RPC's operator can also set an exit limit per asset. It caps what one owner moves out of the ring of the asset within a window, through exits and withdrawals, and no record or proof holds it.
-
-These limits bind only the operations the ring requires co-signing for. Ring RPC enforces them when it decides whether to co-sign, and the ring program checks only that the co-signer signed. Ring RPC refuses to co-sign an operation that moves an asset with no record. A limit binds every operation of a class, for example Transfers, only when Ring RPC is the one co-signer that covers that class. Otherwise a transfer below the co-sign bound, or one that another co-signer signs, can pass uncounted. The per-transfer cap and co-sign bound of 1.5 hold either way.
-
-## Components and ownership
-
-1. **Ring program:** one deployment per ring. Verifies the ring proofs and controls, then calls SPP signed by its ring PDA.
-2. **Storage program:** one shared deployment. Keeps the root history of policy record trees, each under one authority, and of each ring's tracking tree. It verifies the proof of each tree update and of each first enrollment. It checks no policy.
-3. **Ring RPC:** our hosted service. Holds the auditor key, writes policy records, applies enrollments, relays and pays for wallet operations, co-signs under limits, merges enrolled owners' notes and serves readers. It opens every enrolled owner's sealed secret, and each tracking row commits its seal by hash.
-4. **Ring indexer:** projects every policy and tracking tree from confirmed blocks. It serves record and tracking openings, and forwards every other call to Photon. Ring RPC and the ring indexer can each announce their methods to Photon. Photon forwards them after its operator approves the service key, so either Photon or the ring indexer can be the one client endpoint.
-5. **Ring prover:** the zolana prover with the ring circuits added.
-6. **SDKs and CLI:** the Rust and TypeScript SDKs build ring operations. A wallet sends them through Ring RPC by default, or reads the records and Merkle paths from the ring indexer, proves and sends them itself. The operator CLI creates, deploys and governs rings.
-
-Zolana owns SPP: its programs, its circuits and its rails. Those circuits are audited, and this repository never refactors them. The ring imports zolana gadgets unchanged and keeps its own copy of any gadget it must change. A new SPP circuit enters zolana as new files only.
-
-The ring uses these SPP rails:
-
-1. **Confidential signer rail:** each input owner signs the Solana transaction.
-2. **Confidential in-proof rail:** the owner signs inside the proof of SPP's anonymous rail, and public co-owners can sign the transaction beside it. SPP hides the owner, and the ring statement publishes it as the sender.
-3. **Anonymous rail:** a hidden owner signs inside the SPP proof, with optional public co-owners who sign the transaction. Under the frame's `PUBLIC_OWNERS` flag no hidden owner exists, every live owner is a published signer, and SPP's confidential rail settles the frame.
-4. **Authority rail:** the ring PDA moves notes with no owner signature, for the delegate, on a confidential and on an anonymous ring.
-5. **Ring merge.** A deposit is a transfer on the signer rail, or under `PUBLIC_OWNERS` on an anonymous ring, that spends no note.
-
-An in-proof owner on ring transfers lets Ring RPC pay for and send a confidential transfer from one wallet signature. Zolana's own in-proof circuit serves default-ring transfers only, so the confidential in-proof rail proves on SPP's anonymous rail. Both confidential owner rails stay. [Owner rails](design/owner-rails.md)
-
-## Accounts
-
-1. **Ring account:** one per ring. Holds the roles, the mode, the auditor key, the delegate, the co-signer counts and the policy. It binds the addresses of the ring's tracking registry, of its records tree and of its one curator tree. A ring without a policy, anonymous included, may bind no records tree.
-2. **Co-signer account:** one per co-signer, holding its key and its scope.
-3. **Storage registry:** one per policy record tree, owned by the Storage program. Holds the authority, the grace period, the next leaf, the immutable ring id, the immutable tracking registry pin, the tracking floor and the root history. Record contents live in instruction data and the ring indexer. A nonzero ring id makes the tree that ring's own records. A zero ring id makes it a curator only. Any registry can serve as a curator, the ring's own records included. A nonzero pin names the one tracking registry whose enrolled owners the registry can hold salted entries for. `Initialize` and `UpdatePolicy` refuse a salted source that pins no tracking registry or another one before they store a policy. A refused write changes nothing. A frame that reads a salted list refuses such a source again.
-4. **SPP ring config:** owned by SPP at the ring PDA. Holds the activation, pause and authority-rail flags.
-5. **Tracking registry:** one per ring, owned by the Storage program and created by `Initialize`. Holds the immutable ring id, the immutable auditor key, the next leaf as a `u64` and the root history of the ring's enrollments. Its tree has `TRACKING_QUAD_HEIGHT = 16` levels of four, so it holds `TRACKING_CAPACITY = 2^32` leaves. A leaf holds the member, the next member, the nullifier key, the ciphertext hash, the list tag and the hash of the viewing key. No account exists per owner. Each `EnrollmentsApplied` event carries the writes of its batch, with each viewing key and each ciphertext that seals a nullifier secret and a list salt to the auditor. [Tracking](design/records-and-roots.md#tracking)
-6. **Owner grant:** one per owner, tracking registry and reader, owned by the Storage program. Holds whether a program owner grants that reader access to its activity.
-
-A transfer or deposit passes the ring account and the tracking registry. It adds the records registry when it reads the policy or the thresholds, and the curator registry when the policy uses a curator source. It adds a co-signer account for each co-signer the demanded classes need. The program checks each registry against the address the ring account binds and reads its roots live. A storage tree is a root history over an indexed tree, not account compression. [Records and roots](design/records-and-roots.md)
-
-## Authorities
-
-Five role keys and one delegate govern a ring. Every role key is nonzero, and one key may hold several roles. The delegate holds none.
-
-1. **Admin:** hands any of the five roles to a new key, which also signs. It appoints the delegate once.
-2. **Policy authority:** sets the policy and signs the authority record updates: authority lists, mint settings and limits, ring-wide reader grants and list approvals.
-3. **Pauser:** pauses and resumes the ring.
-4. **Co-signer admin:** creates, rescopes and closes co-signer accounts.
-5. **Enrollment writer:** sends `EnrollBatch`, the one path into the ring's tracking tree.
-6. **Delegate:** moves any note of the ring outside the rules. Set once, never rotated.
-
-The upgrade authority deploys the program. Among ring instructions it signs only `Initialize`, which names the five role keys. Before that it can request the auditor key and the records tree from Ring RPC.
-
-Ring RPC signs through separate AWS KMS Ed25519 keys for service attestations, storage updates, co-signatures, relay fees and enrollment batches. It unwraps the auditor secret and the database grant key in memory. One auditor root can derive auditors for many rings on one cluster. Each wrapped secret binds the deployment, cluster and purpose. A single-ring auditor also binds the ring program ID. Ring RPC refuses to start when two signing roles pin the same address or the grant key matches the auditor secret, and its root secret yields auditor keys only.
-
-## Trust Assumptions
-
-1. **Storage authority:** trusted for every policy record. The tree proof verifies the update, not the record. A write the authority signs directly skips every Ring RPC check, the wallet's signature included. The enrollment writer alone submits tracking writes. It can delay an enrollment and cannot change one, since the Storage program checks each owner's consent. No write removes a row.
-2. **Policy authority:** trusted to set policy rules, lists, limits and ring-wide grants, and to bind the records. Each other role is trusted for its own control.
-3. **Ring RPC:** trusted to protect the auditor key and every proof input a wallet hands it. It is trusted to enforce reader grants and co-signer limits, and to write records as signed. A depositor or the delegate signs the message Ring RPC builds. The ring SDKs sign it only when the quoted fee payer pays and the one instruction is the ring operation the request asked for. Public owners and funders check the published outputs, their tags, each public leg and the SPP external data hash from the sealing wallet. The hash binds the recipient keys and encrypted delivery data to the message they sign. Ring RPC checks no non-exit tag of a frame it relays. A public signer's SDK refuses a non-exit slot under a tag its terms do not name, and item 12 states the delegate's check. With derived keys Ring RPC relays and pays only for a ring whose config names an auditor key it derives, and its rate limits bound what it pays. Replicas share the store and the same service, auditor and co-signer keys. One projection lease owns each ring, and one writer serves each storage authority. Ring RPC holds the auditor key, so it opens the nullifier secret of every enrolled owner and links that owner's spends. Only a note under the zero nullifier key carries no secret, and its sender and the auditor both compute its nullifier.
-4. **Curator:** a ring trusts the authority of its one curator tree.
-5. **Delegate:** trusted with every member's funds. It moves and withdraws any note of the ring outside the rules, guards, caps and approvals.
-6. **Upgrade authority:** trusted to create the ring and to deploy upgrades that keep the program's guarantees. An upgrade can replace every check. Only the operator tools refuse an upgrade over a ring account the new release cannot read.
-7. **Key generator:** the ring proving keys come from a single-party setup. Whoever ran it could forge every ring proof.
-8. **Revocation timing:** a restrictive update binds on chain the moment the Storage program applies it. A transaction that passed Ring RPC or a relayer before then fails on chain. The apply proof marks an update restrictive when it tightens a list, guard or bound, writes a private list or changes an asset limit. A curator's revocation binds as fast as its authority writes it.
-9. **Limits:** Ring RPC enforces co-signer limits only on what it co-signs. A co-signer outside Ring RPC enforces none.
-10. **Photon, ring indexer and chain RPC:** Photon and the ring indexer that forwards to it are trusted for complete history, the chain RPC for confirmed contents. A balance read observes the service's verified finalized history. No authoritative balance or limit decision reads it, see [reading through Ring RPC](design/audit-and-recovery.md#reading-through-ring-rpc). Ring RPC verifies each record opening under the newest root. While the ring indexer lags that root, Ring RPC's tree-mode reader grant checks, its limit updates and its co-signatures on a deposit, transfer or withdrawal fail.
-11. **SPP governance:** trusted to activate the ring and to open its authority rail when SPP does neither at creation.
-12. **Delegate message:** before the delegate signs, the ring SDKs open the message's output records and check the move against the request. Each requested payment must match its output kind, owner key, nullifier key, mint and amount. Each ring payment also has a tag, its requested tag or with none its recipient's bootstrap tag. On a confidential frame the payment's slot must publish that tag, and on an anonymous frame some non-exit slot of the frame must. A payment to the source whose change leads the frame sits among that change, and the builder publishes its tag on a change slot. Each ring record must be sealed to its owner's viewing key. Each withdrawal must match its recipient, mint, amount and token program. Every other ring output must return to a requested source. On a confidential frame such an output must publish that source's bootstrap tag. On an anonymous frame the check holds it to no tag. The message carries no deposit, extra leg or data. For a ring delegate, the published nullifiers of notes opened for the requested sources must number `R`, the proven count of spent notes. The SDKs do not choose which of those notes the move spends. Per requested source and mint, the outputs that return to the source total at most the notes of that mint the frame spends from it. A source that spent no note of a mint gets no value of it back, so a spent note always leads a source's sync to its change. A mint's permanent delegate receives an opening for each of the `R` spent notes from the authenticated prepare call. Its SDK rebuilds the input commitments under the requested mint and sources, then checks their order and the real outputs against the SPP private transaction hash. The delegate sees the selected notes and receives no holder nullifier secret.
+| Rail | Mode | Tag | Bits `(in_proof, hidden, delegate)` | SPP rail | Authorizer | Public on chain |
+| --- | --- | ---: | --- | --- | --- | --- |
+| Confidential signer | `Confidential` | `55` | `(0, 0, 0)` | `ConfidentialRingEddsa` | SPP signers | Senders, legs, exit tags |
+| Confidential in-proof | `Confidential` | `55` | `(1, 0, 0)` | `AnonymousRingEddsa` | In-proof EdDSA | `in_proof_owner`, legs, exit tags |
+| Anonymous hidden | `Anonymous` | `55` | `(0, 1, 0)` | `AnonymousRingEddsa` | In-proof EdDSA | Payer, legs, short tags, exit tags |
+| Anonymous public | `Anonymous` | `55` | `(0, 0, 0)` | `ConfidentialRingEddsa` | SPP signers | Signers, legs, short tags |
+| Delegate (conf.) | `Confidential` | `56` | `(0, 0, 1)` | `RingAuthority` | Delegate | Delegate, mint, withdrawals |
+| Delegate (anon.) | `Anonymous` | `56` | `(0, 0, 1)` | `RingAuthority` | Delegate | Delegate, mint, withdrawals, short tags |
 
 ## Glossary
 
-| # | Term | Type | Definition |
+Shared SPP types (`PublicKey`, `X25519Pubkey`, `ShieldedAddress`, `ViewTag`) follow [zolana/docs/spec.md#glossary](../zolana/docs/spec.md#glossary).
+
+| Term | Type | Definition |
+| --- | --- | --- |
+| `ring_id` | `Fr` | `hash_bytes(ring_program_id)` bound in ring UTXOs and proofs |
+| `owner_identity` | `Fr` | `solana_owner_identity(owner_pubkey)` ([zolana/docs/spec.md#owner-hash](../zolana/docs/spec.md#owner-hash)) |
+| `asset_field` | `Fr` | `SOL_ASSET_FIELD` or `hash_bytes(mint)` |
+| `nullifier_pk` | `Fr` | Poseidon nullifier public key, or `ZERO_NULLIFIER_PUBKEY` if unenrolled |
+| `list_salt` | `Fr` | Nonzero 31-byte scalar (`list_salt[0] == 0`, `< 2^248`) per viewing key and ring |
+| `list_tag` | `Fr` | `Poseidon(CRPT, list_salt)` pinned in the tracking leaf |
+| `auditor_pubkey` | `[u8; 33]` | Immutable `0x04 \|\| canonical u` large-order X25519 key |
+| `tx_viewing_pk` | `[u8; 33]` | Per-transfer `0x04 \|\| tx_u` whose clamped `tx_viewing_sk` encrypts records |
+| `V_i` | `[u8; 32]` | Unbound recipient X25519 u-coordinate for slot `i`, encrypted to `auditor_pubkey` |
+| Ring / Default UTXO | UTXO | SPP UTXO with `ring_program_id == ring_id` (ring) or `0` (default) |
+| `StorageRegistry` | Account | Height-13 policy tree (`32` roots, default `750`-slot grace) and `tracking_floor` |
+| `TrackingRegistry` | Account | Height-16 enrollment tree (`128` roots, fixed `750`-slot retained grace) |
+| `EnrollmentIntent` | Account | Temporary owner-signed PDA holding pending `ENROLL` or `ROTATE` |
+| `OwnerGrant` | Account | Owner-signed PDA granting audit read for one `ReaderKeyBytes` (`[u8; 34]`) |
+| `RingPolicy` | Account | `[b"policy"]` PDA storing mode, roles, delegate, auditor, registries, and rules |
+| `CoSigner` | Account | `[b"co_signer", signer]` PDA authorizing `signer` over nonzero `CoSignScope` bits |
+| `ring_auth` | Signer PDA | `[b"ring_auth"]` PDA serving as SPP `RingConfig` and CPI signer |
+| Curator | `StorageRegistry` | Optional external list registry shared across rings (at most one) |
+| Voucher | Ed25519 key | Listed key signing `VouchDigest` to satisfy `Allow` or `PrivateAllow` |
+
+## Properties
+
+### Functional and privacy guarantees
+
+1. Only the live loader-v3 upgrade authority runs `Initialize`. Matching `RingPolicy.roles` signers authorize governance and enrollment batches (`P1`).
+2. All five `RingPolicy.roles` keys stay nonzero and distinct from `RingPolicy.delegate` (`P2`).
+3. Non-delegate transfers supply active `CoSigner` accounts covering matched configured classes (`TRANSFERS`, `DEPOSITS`, `WITHDRAWALS`) and proven `ApprovalMask` classes (`APPROVE_OUTFLOW`, `APPROVE_WITHDRAWAL`). Each authorizes by signature or top-level `ApproveTransfer` (`P3`).
+4. On the anonymous rail, the circuit proves the hidden owner differs from `party_0..4` co-signers and published signers (`P4`).
+5. A Token-2022 `PermanentDelegate` signs `AuthorityTransfer` under `delegate_asset = hash_bytes(mint)`, constraining live inputs and outputs to `delegate_asset` (`P5`).
+6. `SubmitEnrollmentIntent`, `CancelEnrollmentIntent`, and `OwnerGrant` require the owner's signature on canonical PDAs (`P6`).
+7. The transfer circuit recomputes `private_tx_hash` via `TXPB(n0, CRBS(tx_viewing_sk, salt))` with dummies-last slot order (`P7`).
+8. The ring program derives `TransferStatement` and expanded SPP `TransactIxData` from one byte slice (`P8`).
+9. `Transfer` and `Merge` resolve roots on chain by revision and slot from pinned registries (`P9`).
+10. After `ApplyEnrollments` inserts a tracking leaf from a `RegisterKey` proof, `nullifier_pk`, `ct_hash`, and `list_tag` stay fixed. `ROTATE` updates `viewing_hash` after matching `prior_viewing_hash` (`P10`).
+11. `StorageRegistry` writes clearing a grant, setting a deny, tightening a bound, or editing `AssetLimits` prove `restrictive = 1` and clear all 32 prior roots (`P11`).
+12. Private owner writes verify a live tracking leaf and advance `tracking_floor`. `LiveRoots::tracking` rejects salted transfers below `tracking_floor` (`P12`).
+13. Shielded amounts, assets, blindings, and internal recipients stay encrypted with AES-256-CTR under `CRDS_i` and `CR_S` (`P13`).
+14. Private owner list keys use `Poseidon(CRPL, owner_identity, list_salt)` with nonzero `list_salt` (`P14`).
+15. On the anonymous hidden rail, SPP's `AnonymousRingEddsa` authorizes spends without owner signers (`P15`).
+16. Anonymous outputs with a fresh `recipient_request_view_tag` hide recipient linkage until spent or revealed (`P16`).
+17. `Transfer`, `AuthorityTransfer`, and `Merge` prove the auditor ciphertext decrypts to all slots, `tx_viewing_sk`, `R`, entry records, `V_i`, and voucher keys. `Merge` also binds SPP's `PoseidonCtrV1` ciphertext (`P17`).
+18. Spent live ring UTXOs with nonzero `nullifier_pk` (other than `ZERO_NULLIFIER_PUBKEY`) match the owner's tracking leaf (newly created outputs are not checked against a tracking leaf until spent). Ring outputs with `ZERO_NULLIFIER_PUBKEY` prove recipient absence at the accepted tracking root, and ring outputs reject literal zero `nullifier_pk` (`P18`).
+19. `RingPolicy::set_policy` validates rows, polarities, sources, and single-curator rules before writing `policy_hash`, and the transfer circuit enforces active rules (`P19`).
+20. With nonzero `RingPolicy.records`, the circuit enforces `charged_outflow <= MintPolicy.cap`, sets `ApprovalMask::OUTFLOW` above `cosign_above`, and sets `ApprovalMask::WITHDRAWAL` above `withdrawal_threshold` (`P20`).
+21. With zero `RingPolicy.delegate` (`has_delegate = 0`), `DelistWithdrawalOnly = 1` exempts spent ring UTXOs, exits, and withdrawals from asset rules. Ring outputs and entries stay screened (`P21`).
+22. `TrackingRegistry` retains retired roots for `750` slots across 127 retired entries (128 with tip) and returns `RootHistoryRetained` before early eviction (`P22`).
+23. On-chain guarantees depend on uncompromised Custom Ring, Storage, and SPP binaries and honest ceremony Groth16 keys (`P23`).
+
+### Controls, bypasses, and real-world gaps
+
+| Control | Enforced predicate | Explicit bypasses | Real-world gap |
 | --- | --- | --- | --- |
-| 1 | **Ring note** | UTXO | An SPP note tagged with the ring's id. Only a transaction the ring program signs moves it. |
-| 2 | **Default ring** | Note set | SPP notes outside every ring. An exit pays into it. |
-| 3 | **Ring account** | Account | The one account that holds a ring's roles, settings, policy and the addresses of its record trees. |
-| 4 | **Mode** | Ring setting | A `RingKind`: `AuditOnly`, `Policy`, `Anonymous` or `AnonymousPolicy`. Fixed at creation. Setting a delegate changes no mode. |
-| 5 | **Policy ring** | Ring setting | A ring with a rule table. Every transfer proves it inside its one ring proof. An audit-only ring proves the same statement with the policy section switched off. |
-| 6 | **Member record** | Tree leaf | One member's list bits and, for an asset, mint settings, in a policy registry. |
-| 7 | **Mint settings** | Record fields | An asset's guard threshold, cap, co-sign bound, withdrawal threshold and window limits. |
-| 8 | **Records** | Storage tree | The ring's own record tree. |
-| 9 | **Curator** | Storage tree | A record tree of any authority that serves some of a ring's lists. A ring has at most one. |
-| 10 | **Revision** | Root number | The sequence number of a storage root. A proof names its root by revision, and the program reads that root live from the registry. |
-| 11 | **Rail** | Transfer form | How SPP authorizes a spend: owner signer, in-proof owner, hidden owner or delegate. |
-| 12 | **Exit** | Output | An output paid to the default ring. Its owner is public. |
-| 13 | **Public leg** | Transfer part | A SOL or SPL deposit or withdrawal inside a transfer. Its account, asset and amount are public. |
-| 14 | **Enrollment** | Tracking row | An owner's fixed nullifier key, list tag and ciphertext hash in the tracking tree, beside the hash of its current viewing key. The `EnrollmentsApplied` event carries the viewing key and the ciphertext that seals the secret and the salt. `RegisterKey` proves the seal. It lets the auditor link that owner's spends and lets Ring RPC merge its notes and serve the delegate. |
-| 15 | **Record update** | Signed request | A signed list of record writes that Ring RPC queues and applies. |
-| 16 | **List approval** | Record update | A wallet's policy record update that waits for the policy authority to set the lists it needs. It is separate from enrollment. |
-| 17 | **Relay** | Ring RPC operation | Ring RPC proves, co-signs, pays for and sends an operation the wallet requested. |
-| 18 | **Shape** | Proof width | The input and output counts of a transfer. SPP has one proving key per shape, and a ring key serves every shape up to its input class. |
-| 19 | **Wallet** | User | Holds spending keys and authorizes transfers of its ring notes. |
-| 20 | **Reader** | User | Uses granted read access to query decrypted ring activity through Ring RPC. |
-| 21 | **Auditor** | Authority | Holds the auditor key and decrypts ring transfers, deposits and merges. It also decrypts each enrolled owner's sealed nullifier secret and list salt. |
-| 22 | **Co-signer** | Authority | Signs operations when the ring's co-signer scopes or outflow bounds demand it. |
-| 23 | **Delegate** | Authority | Moves any note of the ring with no owner signature and outside the rules. |
-| 24 | **Policy authority** | Authority | Sets the ring's rules, lists, mint settings and ring-wide grants. |
-| 25 | **Storage authority** | Authority | Signs the updates of one record tree. Ring RPC holds it for the ring's records. |
-| 26 | **Upgrade authority** | Authority | Deploys and upgrades the ring program and signs `Initialize`. |
-| 27 | **Auditor stream** | Ciphertext | One AES-256-CTR stream per transfer, sealed to the auditor key and proven. It carries the transaction viewing secret, the note count, the entry records on an entry key and each published slot's recipient key. |
-| 28 | **Output record** | Ciphertext | One per published slot, the slot's kind, amount, owner key, mint and blinding, sealed to the recipient key the sender supplies. A ring output's record names the zero key by a bit and publishes no other key, and an exit's record carries its key. The proof holds it to the slot's commitment. A non-exit slot's body carries it, and an exit's travels in the auditor message. |
-| 29 | **Change** | Output | The output the SDK adds for the sender's remainder. It leads every frame, an SPL change ahead of the SOL change, then each dataless ring output declared to the sender, then every other output in declared order. An anonymous frame carries a zero one in a spare slot when nothing returns. [Discovery](spec/crypto/disclosure.md#discovery) fixes the tag of a change slot. Its record is sealed to the sender's own viewing key. |
-| 30 | **Slot tag** | Output field | The owner tag of a published slot. A non-exit slot publishes 8 bytes the sender supplies. A confidential frame takes them from the slot's recipient key. An anonymous frame takes the bootstrap tag, a request tag, the paying wallet's sender tag or random bytes. The bootstrap tag is the recipient's viewing key. An exit publishes its owner key. No proof constrains a non-exit tag. |
-| 31 | **Reply metadata** | Ciphertext | An optional unauthenticated claim about the sender, one fixed length per frame. |
-| 32 | **Published slot** | Output position | An output position below the frame's count `m`. A compact frame omits every later position. |
-| 33 | **Tracking registry** | Storage tree | One ring's tree of enrollments. Its authority alone applies owner-signed writes to it, and a ring's registry has the ring PDA as that authority. |
-| 34 | **Tracking floor** | Registry field | The highest tracking revision a private write proved a row or an absence under. A frame that reads a salted list through the registry names no lower tracking revision. |
-| 35 | **Note count** | Envelope field | The sealed count `R` of spent notes among the published inputs. The proof names no note position. |
-| 36 | **Payload** | Ciphertext | A non-exit slot's application data past its record, under the frame's `HAS_DATA`. No proof constrains it. |
-| 37 | **Payment request** | Off-chain text | The `zolana:` text a recipient hands a sender. It names the recipient's ring address and can name an amount, a mint, a label and a request tag. Its query part is unauthenticated. |
-
-## Flows
-
-1. Enrollment and list approval
-2. Record updates
-3. Deposit
-4. Transfer (anonymous, confidential, exit to the default ring, withdrawal)
-5. User merge
-6. Managed merge
-7. Authority transfer
-8. Reader access grants and revocation
-9. Co-signer limits configuration
-
-## 1. Enrollment and list approval
-
-Every owner that spends a ring note under a nonzero nullifier key enrolls on the ring's tracking registry, on every ring kind. A sender may pay an owner under any nonzero key, and the note spends only once that key is the owner's enrolled one. A note under the zero nullifier key needs no row for its key. A wallet has one nullifier secret, so enrollment discloses it to each ring's auditor it enrolls with. An owner's nullifier key, list tag and ciphertext are final on one registry after the first enrollment.
-
-1. **Owner:** signs an enrollment write off chain with its nullifier key, its list tag, its viewing key, an ephemeral key and a ciphertext. The ciphertext seals its nullifier secret and list salt to the ring's auditor key, and a `RegisterKey` proof shows the seal. The owner sends no transaction and pays nothing.
-2. **Enrollment writer:** the holder of the ring's `EnrollmentWriter` role verifies each write and its proof, batches the held writes, and sends ring `EnrollBatch` behind an Ed25519 precompile instruction carrying every owner signature. The ring calls Storage `ApplyEnrollments` as `ring_auth`. Ring RPC is that writer for the rings its operator names, under a key none of its other jobs uses, and within the fee budget the operator sets.
-3. **Storage program:** reads each owner signature from the precompile instruction, verifies every first enrollment's `RegisterKey` proof against the ring id and the auditor key the tracking registry pins, refuses the zero nullifier key, and applies the batch proof over the entries it computes from the writes.
-4. **Ring indexer:** projects the tracking tree and serves its openings, each with the viewing key and the seal its row commits.
-
-An enrollment grants nothing until an apply places its row under a tracking root. The owner's notes under its key spend from the first root that holds its row. Before then a salted owner write for it lands only under the ring salt of a ring that commits one. The `EnrollmentWriter` alone sends `EnrollBatch`, and Storage checks every owner signature itself. [Tracking](design/records-and-roots.md#tracking)
-
-A wallet rotates its viewing key per ring. It signs a rotation write for that ring's tracking registry, which names the new viewing key, the prior one and the prior sequence number. The rotation carries no proof and reaches the tree in an `EnrollBatch` as an enrollment does. The apply moves only the viewing key hash of the owner's row, and a rotation for an owner with no row changes nothing. A sender's SDK checks the viewing key of a recipient's address against that hash under the tracking root it proves with, and refuses a stale key.
-
-List approval admits a wallet to lists, and it is separate from enrollment:
-
-1. **Wallet:**
-   1. Signs a record update for its own lists.
-   2. Names the reader list, or the allow or approval list its ring's rules read from its own records, when it awaits one.
-2. **Ring RPC:**
-   1. Checks the cluster, the signature, the expiry, and that the wallet writes only its own record and its own grant records.
-   2. Holds an update pending list approval until the **Policy authority** approves it or refuses it, or its window ends.
-3. **Policy authority:** approves a pending update with its own update that sets every awaited list, and both reach the tree in one root.
-4. **Ring RPC:** queues the update, proves the tree update, submits it to the **Storage Program**, and pays fees.
-5. **Ring indexer:** projects the applied records and serves their openings.
-
-## 2. Record updates
-
-The **Wallet** writes its own viewing flag and its wallet grants. The **Policy authority** writes the authority lists, the mint settings and ring-wide grants.
-
-1. **Wallet or Policy authority:** signs an update for one cluster, ring and tree, valid until a slot, and sends it to **Ring RPC**.
-2. **Ring RPC:**
-   1. Checks that the signer may write each entry.
-   2. Queues wallet and authority updates in separate batches. An update its list approval joined rides first in its approver's batch.
-   3. Sends an authority batch at its next pass, and a wallet batch when it is full, aged or ahead of a queued authority update.
-   4. Leaves the grace to the **Storage program**. The apply proof marks a batch [restrictive](design/records-and-roots.md#root-history) when it tightens a list, guard or bound, writes a private list or changes an asset limit. Such a batch retires every earlier root. Any other batch keeps the outgoing root for the grace period, and over a full history it evicts the oldest kept root.
-   5. Proves a batch with salted owner writes under the private apply key. The proof opens each such owner's applied row, or the row that proves the owner absent, under one root of the pinned tracking registry. A key under the owner's salt needs the enrolled row, and the row's list tag fixes the salt. A key under the ring domain takes any salt, and the SDK refuses one that does not open the policy's ring list tag. The update names that root's revision. The Storage program reads the root and raises the registry's tracking floor to the revision in the same instruction. A batch whose owner has no applied row fails before the proof unless its key sits under the committed ring salt.
-   6. Refuses a queued authority update once its signer no longer holds the policy role.
-   7. Proves each batch and submits it, paying fees.
-
-[The record writer](design/record-writer.md)
-
-## 3. Deposit
-
-A deposit moves SOL or tokens from a wallet's public balance into up to 8 ring notes. The token and amounts are public. It is a transfer that spends no note, every SPP input a dummy, funded by a deposit leg.
-
-**Limit:** one deposit carries at most 3 distinct tokens, the public slots of a transfer key. The SDKs refuse a wider deposit before proving, and the wallet splits it.
-
-1. **Wallet:**
-   1. Chooses the token, amount and recipient.
-   2. Prepares the deposit notes and seals one record per note.
-   3. Sends the deposit request to **Ring RPC** on the deposit relay rail. The funder signs a text that names the cluster, the Ring RPC service, the ring, the funder, each leg's mint and amount, and `deposit_request_digest`, the SHA-256 of `"zolana/ring-rpc-relay-deposit"` and the proof input bytes. No owner signs.
-2. **Ring RPC:**
-   1. Checks that the ring is active. Refuses a frame with a real input, with two funders, with the fee payer as funder, or with a signature the funder did not make.
-   2. Generates the transfer proof. It shows the owner and asset rules hold for each recipient and asset. It also proves each zero-key recipient absent at the accepted tracking root.
-   3. Returns the transaction to the **Wallet** for signing.
-3. **Wallet:** the funder signs the transaction to authorize the SOL or SPL token transfer.
-4. **Ring RPC:**
-   1. Co-signs when deposits demand approval.
-   2. Pays fees and submits the deposit to the **Ring Program**.
-   3. Follows the deposit to confirmation. The recipient's **Wallet** finds its notes by view tag.
+| Policy rules | Active rules hold on live `Sender`, `OutputOwner`, `Asset` under `policy_hash` (OR in grant row, AND across rows) | `AuthorityTransfer`, `Merge`, `Vouch` (`Allow`/`PrivateAllow`), `DelistWithdrawalOnly`, guarded rules `<=` threshold, unenrolled owners on private denies | Compromised `Policy` replaces rules. Blocked users use unlisted keys |
+| Outflow cap | `charged_outflow <= MintPolicy.cap` per owner and asset (`cap > 0`) | `AuthorityTransfer`, `Merge`, or `cap == 0` | Split transfers across transactions unless co-signer checks windows |
+| Threshold co-signing | Sets `ApprovalMask` bit `0` (`OUTFLOW`) or `1` (`WITHDRAWAL`), requiring matching `CoSigner` | `AuthorityTransfer`, `Merge`, or threshold `== 0` | Compromised co-signer approves any transfer in scope |
+| Ring RPC `AssetLimits` / lists | Ring RPC checks off chain before co-signing | Un-co-signed ops, other co-signers, `AuthorityTransfer` | Separate keys hold separate per-sender windows |
+| Ring pause | Sets SPP `RingConfig.paused = true`, blocking SPP rails | Governance and Storage instructions still run | `Pauser` can halt settlement |
+
+### Non-goals
+
+- Hidden enrollment (`SubmitEnrollmentIntent` and `EnrollmentsApplied` publish owner, `nullifier_pk`, `list_tag`, and `viewing_u`).
+- Recipient hiding without payment requests (unsolicited anonymous outputs publish static 8-byte `bootstrap_slot_tag`).
+- Circuit checks on `V_i`, non-exit tags, trailing app data, or `CRING/rpl` replies.
+- Relayed anonymity from Ring RPC (Ring RPC receives plaintext UTXO and viewing secrets and holds `auditor_sk`).
+- Cross-ring unlinkability against an auditor (owners reuse SPP's single `nullifier_secret`, letting one auditor derive nullifiers for `utxo_hash` values observed elsewhere).
+- Protection against upgrade authority compromise, single-party setup toxic waste, or on-chain windowed `AssetLimits`.
+
+## Cryptography and encoding
+
+Custom rings reuse SPP's BN254 Poseidon, `hash_bytes`, `pack_be`, `HashChain4`, X25519, and AES-256-CTR primitives from [zolana/docs/spec.md](../zolana/docs/spec.md#utxo). `right_align(b)` places big-endian bytes `b` at the tail of a zeroed 32-byte field element, and `pack_be(b)` follows [zolana/docs/spec.md#fixed-byte-proof-input-encoding](../zolana/docs/spec.md#fixed-byte-proof-input-encoding).
+
+Each custom-ring Poseidon domain tag is 4 ASCII bytes right-aligned into a 32-byte big-endian BN254 scalar:
+
+| Tag | Hex | First input of | Tag | Hex | First input of |
+| --- | --- | --- | --- | --- | --- |
+| `CRTX` | `0x43525458` | `TransferStatement` | `CRMG` | `0x43524d47` | `MergePublicInput` |
+| `CRDS` | `0x43524453` | Delivered slot key | `CRPW` | `0x43525057` | `policy_withdrawal_hash` |
+| `CRBS` | `0x43524253` | Ring blinding seed | `CRRU` | `0x43525255` | Record-update digest |
+| `CR_S` | `0x43525f53` | Auditor ECDH secret | `CRPT` | `0x43525054` | `list_tag` |
+| `CRQW` | `0x43525157` | `RecordWrite` hash | `CRVC` | `0x43525643` | `VouchDigest` |
+| `CRAP` | `0x43524150` | `ApplyRecordsStatement` | `CRTB` | `0x43525442` | `policy_hash` sponge |
+| `CRRG` | `0x43525247` | `RegisterKeyStatement` | `CRAO` | `0x4352414f` | `ApprovalTotals` digest |
+| `CRTK` | `0x4352544b` | `TrackingRegistry` leaf | `CRPL` | `0x4352504c` | `ListKey(owner, salt)` |
+| `CRTQ` | `0x43525451` | `TrackingEntry` write | `CRWG` | `0x43525747` | Wallet grant key |
+| `CRVH` | `0x43525648` | `viewing_hash` | `CRDK` | `0x4352444b` | Dummy slot key |
+| `CRTA` | `0x43525441` | `ApplyEnrollmentsStatement` | | | |
+
+### Key and hash derivations
+
+`pack_left31(ct)` splits `ct` into 31-byte chunks `c` encoded as `[0x00] || c || 0^{31 - |c|}`. `ciphertext_digest(ct)` equals `Poseidon(right_align(u32be(|ct|)), HashChain4(pack_left31(ct)))`, preventing trailing-zero length collisions.
+
+```text
+// Ring blinding seed (clamped tx_viewing_sk, 16-byte salt)
+[sk0, sk1]          = pack_be(tx_viewing_sk)
+blinding_seed       = Poseidon(CRBS, sk0, sk1, right_align(salt))
+private_tx_blinding = TXPB(n0, blinding_seed)
+
+// Auditor ECDH secret (transfer ciphertext salts via Poseidon(shared, right_align(salt)))
+dh     = X25519(eph_sk, auditor_u)
+shared = Poseidon(CR_S, pack_be(dh), pack_be(0x04 || eph_u), pack_be(auditor_pubkey))
+
+// Delivered slot key (recipient and auditor derive equal CRDS_i)
+dh_i   = X25519(tx_viewing_sk, V_i)
+CRDS_i = Poseidon(CRDS, pack_be(dh_i), pack_be(tx_viewing_pk),
+                  pack_be(0x04 || V_i), right_align(salt), right_align(u32be(i)), n0)
+
+// List keys, viewing hash (seq = 0 on ENROLL, prior_seq + 1 on ROTATE), and vouch digest
+list_tag     = Poseidon(CRPT, list_salt)
+list_key     = Poseidon(CRPL, owner_identity, 0_or_list_salt)
+viewing_hash = Poseidon(CRVH, pack_be(viewing_u), right_align(u64be(seq)))
+VouchDigest  = Poseidon(CRVC, ring_id, private_tx_hash, withdrawal_hash)
+```
 
-Without Ring RPC the **Wallet** reads the records itself, generates the transfer proof, and pays for and submits the deposit.
+For dummy slots, clients take big-endian `s = Poseidon(CRDK, pack_be(tx_viewing_sk), right_align(u32be(i)))`, clamp `s` as little-endian (`s[0] &= 248`, `s[31] = (s[31] & 127) | 64`), and compute `V_i = X25519_base(s)`. Circuits leave `CRDK` unconstrained.
 
-On every ring each note's record names its owner key, and the transfer proof binds that key to the note's owner commitment. No ring instruction signs SPP's proofless ring deposit.
+On vouched transfers, the circuit verifies the voucher's Ed25519 signature over `VouchDigest` and runs all `Sender` rules on the voucher. It ORs the voucher's `Allow` and `PrivateAllow` bits onto `Sender` and `OutputOwner`.
 
-## 4. Transfer
+### AES-256-CTR key schedule
+
+All six ring ciphertexts use AES-256-CTR with a Poseidon key schedule (`IV = nonce || u32be(counter)`, counter starting at `2`):
 
-A unified flow for anonymous and confidential transfers, exits and withdrawals. On every rail the transfer proof holds each live input to the rail's owner rule. It holds each live ring input under a nonzero key to its owner's tracking row. The proof seals the count `R` of spent notes and names no note position. The auditor classifies each published nullifier from its own note index, and `R` checks the count. Each output's record is sealed to the recipient key the sender supplies.
+```text
+head  = Poseidon(right_align(label || 0x00), secret)
+tail  = Poseidon(right_align(label || 0x01), secret)
+key   = head[1..32] || tail[19]          // 32 bytes
+nonce = tail[20..32]                     // 12 bytes
+```
 
-**Variants:**
+| Label | Secret | Plaintext | Statement binding |
+| --- | --- | --- | --- |
+| `CRING/adt` | `Poseidon(CR_S_shared, salt)` | Auditor header, `V_0..V_{m-1}`, optional voucher key | `AuditHead.stream_digest` in `Transfer` |
+| `CRING/rcp` | `CRDS_i` | Slot record prefix (+ app data on non-exits). Exit records sit in auditor message | Record prefix ciphertext in `record_chain`. App data unbound |
+| `CRING/rpl` | `CRDS_i` | Unproven reply metadata (`>= 97` B) | SPP external data hash |
+| `CRING/nfk` | `CR_S_shared` | 64 B `nullifier_secret \|\| list_salt` | `hash_bytes(ciphertext)` in `RegisterKey` |
+| `CRING/mrg` | `CR_S_shared` | 64 B `eph_sk \|\| recipient_u` | `hash_bytes(key_ct)` in `Merge` |
+| `CRING/mro` | `CRDS_0` (`eph_sk`, `recipient_u`, `salt = 0`, `i = 0`, `n0`) | 169 B merge record (`head \|\| nullifier_pk \|\| seed`) | `hash_bytes(record)` in `Merge` |
 
-1. **Anonymous:** a hidden owner signs inside the SPP proof, and public co-owners can sign beside it. The sender stays hidden from chain observers. A recipient stays hidden only when its payment takes a request tag. A payment with no request publishes the low 8 bytes of its recipient's viewing key, see [privacy](design/privacy.md#anonymous-rings). No proof constrains a payload or a non-exit tag, and SPP's external data hash binds their bytes. The discovery guarantee is [Discovery](spec/crypto/disclosure.md#discovery). A sender can attach reply metadata, and a recipient reads it as an unauthenticated claim.
-2. **Confidential:** the policy screens the sender and recipients as public inputs. The wallet signs inside the proof, and the signer rail serves one or more owners who send their own transaction.
-3. **Exit to the default ring:** some outputs leave the ring to a public owner.
-4. **Public withdrawal:** SOL or SPL transfers to one or more accounts, optionally alongside other outputs. On the anonymous rail every withdrawal pays one key. Ring RPC can create the missing token account of an SPL withdrawal.
+### Transfer record and output layouts
 
-**Steps:**
+Each transfer output slot encrypts 169 bytes (`TRANSFER_RECORD_LEN`) and publishes a prefix selected by `RecordForm { data, ring_data }`. Circuits constrain omitted trailing fields to zero.
 
-1. **Wallet:** takes a quote that names the fee payer and builds the transfer from its own notes. It seals the **Auditor** stream, signs the SPP message hash and sends the proof inputs to **Ring RPC**. It reads no Merkle path and no record.
-2. **Ring RPC:**
-   1. Verifies the owner's signature.
-   2. Reads the required member records and Merkle paths.
-   3. Generates the SPP proof and the ring proof.
-   4. Co-signs within the limits when the transfer demands a co-signer.
-   5. Pays fees, submits the transaction to Solana and follows it to confirmation.
+```text
+Transfer record (169 bytes, big-endian integers and canonical BN254 scalars):
+  [0..1]     kind       u8 (0 = Dummy, 1 = Ring, 2 = Exit, +4 if live with ZERO_NULLIFIER_PUBKEY)
+  [1..9]     amount     u64be (0 on Dummy)
+  [9..41]    owner_key  [u8; 32] raw Solana address (0 on Dummy)
+  [41..73]   mint       [u8; 32] raw mint or SOL_ASSET_ADDRESS (0 on Dummy)
+  [73..105]  blinding   fe32be UTXO blinding (0 on Dummy)
+  [105..137] tail_0     Exit uses nullifier_pk, Ring/Dummy uses data_hash if data else ring_data_hash
+  [137..169] tail_1     Exit uses data_hash, Ring/Dummy uses ring_data_hash
+```
 
-A recipient wallet finds an anonymous note by asking the indexer for its own tags, see [wallet scanning](design/audit-and-recovery.md#wallet-scanning). A payment takes the tag of its payment request, or with none its recipient's bootstrap tag. Without Ring RPC the **Wallet** does step 2 itself and pays from a fee payer it chooses. A demanded co-signer still signs. On the anonymous rail a co-signer must differ from the hidden owner. The payer, a funder, another signer or an exit may name the hidden owner, and such a party exposes it. The SDKs refuse that by default, and a caller can waive it.
+| Slot kind | `(!data, !ring_data)` | `(data, !ring_data)` | `(!data, ring_data)` | `(data, ring_data)` |
+| --- | ---: | ---: | ---: | ---: |
+| `Ring` or `Dummy` | `105` B | `137` B | `137` B | `169` B |
+| `Exit` | `137` B | `169` B | `137` B | `169` B |
 
-A frame publishes `m` output slots up to the key's capacity, and omits the rest as a suffix. A ring output publishes no owner identity, and an exit's owner is public. Every ring program transaction is one inline v1 transaction, with no frame buffer and no lookup table. The SDKs refuse before proving a frame whose transaction passes 4,096 bytes or 64 addresses, or whose SPP CPI data passes 10 KiB. The key catalog in `program-libs/interface/src/proof/key_catalog.rs` fixes each key's input class. The SDKs refuse a wider shape as unkeyed, and the sender merges first. A relayed transfer carries withdrawals only, and a relayed deposit takes the deposit relay rail of [Deposit](#3-deposit). A transfer that spends a note beside a deposit leg goes out in the owner's own transaction, and on an anonymous ring its payer funds the leg.
+Non-exit outputs (scheme `10`) write `0x01 || u32le(total_len) || 0x0a || u16le(body_len) || body || reply`. `body` carries the `CRING/rcp` record prefix, followed inside that ciphertext by `u16be(app_len) || app_bytes || zero_pad` if `RecordForm.data` is true. Optional `reply` uses `CRING/rpl` over `viewing_u[32] || owner_key[32] || nullifier_pk[32] || wincode(Data) || zero_pad` (`>= 97` B).
 
-The table names construction paths, subject to policy, key capacity and frame fit. Direct SDK paths build their own proofs. Hosted paths ask Ring RPC to prove and submit. Public co-owners still sign the transaction. A missing proving key refuses every path.
+Exit outputs (scheme `3`) use SPP's scheme `3` body, and the proven exit record travels in the auditor message. Merge outputs encrypt `head[105] || fe32be(nullifier_pk)[32] || fe32be(seed)[32]` (169 B) under `CRING/mro`, where `seed` is the enrolled nullifier secret padded on the left with zero. The output blinding is `TMOB(seed, n0)`.
 
-| Transfer combination | Direct Rust | Direct TypeScript | Hosted Ring RPC | Proof and program boundary |
-|---|---|---|---|---|
-| Confidential signer, ring or default-ring inputs, optional public co-owners | Yes | Yes | No signer path | SPP verifies public owner signatures. Default-ring inputs select an entry key. |
-| Confidential in-proof owner, ring inputs, optional public co-owners | Yes | Yes | Yes | SPP verifies the owner's proof signature and each public co-owner's transaction signature. |
-| Confidential in-proof owner with a default-ring input | Refused | Refused | Refused | The ring entry proof permits the input, but the SDK paths refuse it. |
-| Anonymous hidden owner, ring inputs, optional public co-owners | Yes | Yes | Yes | Input zero belongs to the hidden owner. Its key is nonzero. Public co-owners sign. |
-| Anonymous entry, one owner, default-ring inputs only, no input data | Yes | Yes | Yes | SPP publishes the default-ring owner's identity. An entry key names those inputs to the auditor in entry records. |
-| Anonymous entry with public co-owners or input data | Yes | Yes | Yes | The hidden owner cannot mix its own ring and default-ring notes. Public co-owners sign. |
-| Anonymous owner mixing its own ring and default-ring inputs | Refused | Refused | Refused | SPP refuses the mixture. Use the public-owner path. |
-| Anonymous public owners, ring or default-ring inputs | Yes | Yes | No public-owner path | Every spending owner signs. Default-ring inputs select an entry key. A recipient stays hidden only under a request tag. |
-| Delegate, ring inputs, payments or withdrawals | Yes | Yes | Yes | The delegate signs. Policy checks and co-signer demand are bypassed. |
-| Delegate with default-ring inputs | Refused | Refused | Refused | The authority proof and key selector require ring inputs. |
+### Auditor ciphertext layout
 
-The capacity profiles below use one input, a separate payer, one co-signer and one curator, with no application data or replies.
+Transfers append one auditor message as SPP's final message under view tag `auditor_pubkey[1..33]`, carrying `0x04 || tx_u || header_ct || keys_ct || voucher_key_ct || exit_records_ct...`. Each exit record in `exit_records_ct...` is a separate `CRING/rcp` ciphertext under `CRDS_i` from counter `2`, in slot order.
 
-| Rail | Output capacity | Conditions |
-|---|---|---|
-| Confidential published owner | 8 total slots | Change consumes a slot, leaving at most 7 recipient payments when change is present |
-| Anonymous hidden owner | 8 total slots | Change consumes a slot, leaving at most 7 recipient payments when change is present |
+| Region | Start CTR | Reserved blocks | Transmitted bytes | Plaintext |
+| --- | --- | --- | --- | --- |
+| `header_ct` | `2` | `E = ceil((head_len + entry_len * class) / 16)` | `33` or `41 + 136 * n` (entry) | `tx_viewing_sk[32] \|\| R` (`u8`), plus entry keys `default_bits` (`u64be`) and `n * entry[136]` |
+| `keys_ct` | `K0 = 2 + E` | `2 * N` | `32 * m` | `V_0 \|\| ... \|\| V_{m-1}` |
+| `voucher_key_ct` | `K0 + 2 * N` | `2` | `32` if `vouched` else `0` | Voucher Ed25519 pubkey (`AuditLayout` bit `0 == 1`) |
 
-The largest transfer key supports 16 outputs. The frame size can limit how many fit in one transaction.
+Entry record `k` (136 B) holds `owner_key[32] || fe32be(nullifier_pk)[32] || u64be(amount)[8] || mint[32] || fe32be(utxo_hash)[32]` when bit `k` of `default_bits` equals `1`, and zeros otherwise. `AuditLayout` packs four bits (`bit 0 = vouched`, `bit 1 = entry`, `bit 2 = records.data`, `bit 3 = records.ring_data`). `AuditHead.stream_digest` equals `Poseidon(ciphertext_digest(header_ct), ciphertext_digest(keys_ct), voucher_key_hash)`, with `voucher_key_hash = hash_bytes(voucher_key_ct)` when vouched and `0` otherwise.
 
-The confidential in-proof SDK rail does not accept default-ring inputs. Other combinations require their own frame-fit check. A missing proving key refuses the operation. A supported encoding does not establish that its production key is available.
+### Policy table, outflow attribution, and approvals
 
-The SDKs select the largest eligible notes first within the rail's input and tree limits. Selection can refuse a payment even when another note subset fits. The sender can merge notes before another attempt.
+`RingPolicy` stores 9 positional `SourceSlot { list_id, registry }` slots (slot `i` is `0` or list `i + 1`) and 16 rule rows. Bit `list_id - 1` represents list `list_id` in bitmaps and masks.
 
-## 5. User merge
+| List ID | Name | Writer | Polarity | Salted | Vouched |
+| ---: | --- | --- | --- | --- | --- |
+| `1` | `allow` | Authority | Grant (present) | No | Yes |
+| `2` | `block` | Authority | Deny (absent) | No | No |
+| `3` | `frozen` | Authority | Deny (absent) | No | No |
+| `4` | `ring-viewing` | Member (via Ring RPC) | Non-policy | No | No |
+| `5` | `private-block` | Authority | Deny (absent) | Yes | No |
+| `6` | `reader` | Authority | Non-policy | No | No |
+| `7` | `approval` | Authority | Grant (present) | No | No |
+| `8` | `private-allow` | Authority | Grant (present) | Yes | Yes |
+| `9` | `private-frozen` | Authority | Deny (absent) | Yes | No |
 
-A merge combines notes of the same wallet, token and ring into one note with their total value, up to 24 at once.
+Each 32-byte rule row packs `reserved[17] (zero) || alternative: u16be || threshold: u64be || guard_tag: u8 || mask: u16be || mode: u8 || subject: u8`. `subject` is `1` (`OutputOwner`), `2` (`Sender`), or `4` (`Asset`). `mode` is `1` (`Present`) or `2` (`Absent`), `guard_tag` is `0` (`Always`), `1` (`AboveAmount`), or `2` (`AboveAmountByAsset`), and `alternative` stays `0`.
 
-1. **Wallet:** selects the notes and sends them with its nullifier secret to **Ring RPC**. It signs nothing, because the merge proves the nullifier secret. A note under the zero key has no merge.
-2. **Ring RPC:**
-   1. Checks that the notes are unspent and belong to the same wallet, token, ring and tree.
-   2. Generates SPP's merge proof and the ring merge proof. The ring proof seals one record of the output and its seed to the owner's viewing key, and an envelope that opens it to the **Auditor**. It opens the owner's tracking row and binds SPP's output ciphertext to the output's amount and mint. It opens no input.
-   3. Pays fees and submits the merge to the **Ring Program**.
-   4. Indexes the result.
+`EncodedRuleTable::validate` restricts rules to mapped policy-readable lists (never `RingViewing` or `Reader`) and at most one nonzero curator. Rows must hold one polarity (grant bits in `present`, one deny list in `absent`), unique `(subject, present, absent)` tuples, and zero padding past `rule_count`. Validation rejects `AboveAmount(0)`, rejects `AboveAmount` on `Sender`, and allows `AboveAmountByAsset` on `OutputOwner` only. Grant bits within one row join with OR, and distinct rows join with AND.
 
-The SDKs refuse a merge whose payer is the owner under a nonzero key, on any ring mode, since such a payer names the owner to every chain reader. The merge proof admits it. A wallet merges in one of two ways:
+`policy_hash` absorbs 44 fields (`CRTB`, 9 `(list_id, registry_field)` pairs, `salted_bits`, `rule_count`, 16 rule rows, 7 zero pads), with `registry_field = 0` for own records or `hash_bytes(curator)`. Four sponge steps compute `acc = Poseidon(acc, chunk[0..11])` from `acc = 0`.
 
-- Through a second funded key, with the **Wallet** generating both proofs.
-- Through **Ring RPC**, which receives the wallet's nullifier secret.
+For owner `o` and asset `a`, let `held` equal spent inputs of `(o, a)` and `returned` equal same-ring outputs. Set `debit = max(0, held - returned)`, `kept = held - debit`, `leaving = exits(a) + gross_withdrawals(a)`, and `displaced = min(leaving, sum_debit + sum_kept) - min(leaving, sum_debit)`. If `displaced == 0`, each `charge_k = 0`. Otherwise sort distinct live input owners ascending by `owner_identity`:
 
-A confidential wallet with only its owner key can spend its notes through a signer rail transfer. An anonymous wallet can spend them through a public-owner rail transfer. A demanded co-signer still signs.
+```text
+running_k = sum_{j <= k} kept_j
+share_k   = floor(displaced * running_k / sum_kept)
+charge_k  = share_k - share_{k-1}
+charged_outflow_k = debit_k + charge_k
+```
 
-A merge runs no policy rule and demands no co-signer. The **Auditor** opens the merge envelope, then the record, rebuilds the output from it, and marks the inputs spent through their nullifiers.
+Each owner row must satisfy `charged_outflow_k <= MintPolicy.cap` (`cap > 0`). Amount guards compare `owner_guard = max(0, ring_outputs(o,a) - ring_inputs(o,a)) + exits_and_withdrawals(o,a)`, and `Asset` guards sum `owner_guard` across distinct owners.
 
-## 6. Managed merge
-
-Managed merge is initiated by **Ring RPC** on every ring it audits, in either mode, for a wallet whose tracking enrollment it holds. It combines one wallet's notes of one token toward the wallet's settings.
-
-1. **Wallet:** signs its merge settings for a token: a target note count and a minimum average amount. A zero target revokes them.
-2. **Ring RPC:**
-   1. When the wallet holds more notes than its settings allow, selects its smallest notes in the tree that holds most of them, up to 24 so that the merge fits one transaction.
-   2. Opens the wallet's nullifier secret from its tracking seal with the auditor key and prepares the merged note.
-   3. Generates SPP's merge proof and the ring merge proof.
-   4. Pays fees and submits the merge through its relay.
-   5. Indexes the result.
-
-Ring RPC stores merge settings on any ring, and gives no error where it cannot merge.
-
-## 7. Authority transfer
-
-An authority transfer moves a wallet's funds to recipients within the same ring or to withdrawals, authorized by the permanent **Delegate**.
-
-1. **Delegate:** signs a request naming the source wallets, ring payments and withdrawals, including each mint, recipient and amount. SPL withdrawals also bind their token program when supplied.
-2. **Ring RPC:**
-   1. Checks that the signer is the ring's delegate, or the live permanent delegate of the one mint every leg names, and that the ring's config names the auditor key Ring RPC holds. A mint's delegate is funded from notes of that mint alone.
-   2. Opens the source's nullifier secret from its tracking seal, or takes zero under the zero key, and checks it against the source's nullifier key.
-   3. Funds the payments from the source's notes and returns the change to the source.
-   4. Generates the SPP proof and the ring proof, the inputs' tracking rows and the outputs' key rule included.
-3. **Delegate:** checks the message against its request, see trust assumption 12, then signs the transaction.
-4. **Ring RPC:** pays fees, submits the transfer to the **Ring Program** and indexes the result. The delegate rail demands no co-signer.
-
-A **Delegate** can generate the proofs and send the move without Ring RPC. It reads the source's nullifier secret and openings through `getDelegateNotes`, which Ring RPC answers only to the ring's configured delegate.
-
-## 8. Reader access grants and revocation
-
-The **Policy authority** grants and revokes **Reader** access across the ring. A **Wallet** grants and revokes access to its own activity.
-
-1. **Policy authority or Wallet:** signs a grant or revocation and sends it to **Ring RPC**. It names the ring, the **Reader**'s key and, for a wallet grant, the wallet.
-2. **Ring RPC:**
-   1. In tree mode, writes it as a record update, see Flow 2.
-   2. In database mode, verifies the signature and stores the grant sealed under its grant rows key. The grant with the newest signed timestamp holds.
-3. **Reader:** signs a read request with its wallet key or passkey.
-4. **Ring RPC:** verifies the signature and an active grant, then returns the permitted activity.
-   1. A ring-wide grant covers every wallet.
-   2. Wallet scope admits the sender of an anonymous transfer, a confidential spender and the owner of an output, and returns only that wallet's view.
-   3. A confidential spender is an owner signer or the in-proof owner, and it sees every output, payload error and withdrawal of its transfer.
-   4. Signing or paying the fee alone admits no wallet.
-
-A revoked reader keeps what it already read.
-
-## 9. Co-signer limits configuration
-
-The **Policy authority** configures the limits applied by the **Co-signer** that Ring RPC runs.
-
-1. **Policy authority:** sets, updates or removes each asset's sender, volume, deposit and withdrawal caps and their windows, in a record update.
-2. **Ring RPC:**
-   1. Refuses a cap without its window, a window without its cap, a window past its bound, and limits for an asset with no record. Limits for a new asset go in an update submitted after the one that creates its record lands.
-   2. Applies the update as Flow 2 does.
-3. **Ring RPC**, before each co-signature:
-   1. Reads the limits under the records' newest root.
-   2. Reserves the operation's flows and signs only when every limit holds.
-   3. Keeps the reservation at confirmation and frees it on failure or expiry.
-   4. Refuses to co-sign when it cannot read the limits.
-
-The **Ring Program** checks only the required co-signer signature, never the limits. A limit binds only the operations the ring requires co-signing for. [Co-signing](design/co-signing.md)
-
-## Instructions
-
-### Ring Program
-
-1. `Initialize`: creates the ring account with the five role keys and the auditor key. It creates the ring's tracking registry through the Storage program, binds the records, and on a policy ring pins the rule table. It registers the ring with SPP. It refuses a records registry whose ring id is not this ring's. The upgrade authority signs.
-2. `UpdatePolicy`: replaces the rule table, repoints one list's source, rebinds the records to a registry of this ring, or commits the ring list tag. Its trailing accounts are the registries the write names, then every other registry a private list of the resulting account reads, matched by address. It refuses a salted source of another ring and stores nothing on a refusal. The policy authority signs.
-3. `UpdateAuthority`: hands one role to a new key. The admin and the new key sign.
-4. `SetPaused`: pauses or resumes the ring in SPP. The pauser signs.
-5. `SetCoSigner`: creates a co-signer account or changes its scope. The co-signer admin and the payer sign.
-6. `ClearCoSigner`: closes a co-signer account to a rent recipient. The co-signer admin signs.
-7. `SetDelegate`: sets the delegate once. It changes no mode and needs no policy. The admin and the delegate sign.
-8. Tag 58 is unassigned. A deposit is a `Transfer` that spends no note.
-9. `Transfer`: verifies the one ring proof before SPP CPI. Its statement carries the audit, the tracking root and the policy section under the ring's written policy hash. It also carries `approval_mask` under the thresholds of the ring's own records. The payer signs. On the signer rail each input owner also signs. On the in-proof rail the owner the frame names signs inside the SPP proof, and each other owner of the run signs the transaction. The proof holds every input to one of them. On the anonymous rail each public co-owner signs. Each co-signer the demanded classes need and each deposit leg's funder also sign. A program owner's PDA signs through its program's CPI. A co-signer pair that names `[co_signer_record, instructions_sysvar]` reads an `ApproveTransfer` of that record in place of the signature.
-10. `AuthorityTransfer`: as `Transfer` on the authority rail, on a confidential or an anonymous ring. It reads no policy root, sets no approval bit, demands no co-signer and takes no deposit leg. The delegate and the payer sign. A signer other than the ring's delegate names a Token-2022 mint whose permanent delegate it is, and the proof holds every note to that mint.
-11. `Merge`: verifies the ring merge proof before SPP CPI. Its statement carries the output hash, the first nullifier, the ring id, the auditor and ephemeral keys and the sealed envelope and record. It also carries the payer, the tracking root and SPP's output ciphertext. The payer signs. No co-signer signs.
-12. `ApproveTransfer`: tag 65, accounts `[ring, co_signer_record, co_signer]`. It approves the `Transfer` call of one position and digest, counts no calls and writes nothing. Its data names the top-level position of the instruction that makes the call, and the SHA-256 digest of the call's program id, data and ordered accounts. The program refuses it below the top level. The record's co-signer signs.
-13. `EnrollBatch`: tag 66, accounts `[writer, ring, ring_auth, tracking_registry, owner_authorization, storage_program]`. It forwards its data unchanged to the Storage program's `ApplyEnrollments` under the ring PDA's signature. It refuses a tracking registry other than the one the ring account binds. The enrollment writer signs.
-
-### Storage Program
-
-1. `Initialize`: creates a policy registry at an address only its creator can take, with the empty root. Its grace, ring id and tracking registry pin are final. The creator becomes the authority.
-2. `Update`: applies 1 to 16 writes with a proof of the tree update. The proof binds whether the batch is restrictive, and a restrictive batch retires every earlier root. Any other batch keeps the earlier root valid for the grace period and evicts the oldest kept root from a full history. A write to a private list is a private write, unless it names an asset whose mint hashes to its member. A batch with a private write proves under the private apply key. That proof opens each private write's owner row under the pinned tracking registry's root at the revision the update names. It holds the written key to `Poseidon(CRPL, member, list_salt)` for a salt whose `Poseidon(CRPT, list_salt)` is the row's list tag. The program refuses a private write on a registry with no tracking pin. It raises the tracking floor to that revision with the new root. The authority signs.
-3. `UpdateAuthority`: hands the registry to a new authority. Both keys sign.
-4. `ApplyEnrollments`: accounts `[authority, tracking_registry, owner_authorization, storage_program]`. It applies 1 to 5 owner-signed writes to the tracking tree with a proof of the tree update. The registry's authority signs. A ring's registry has the ring PDA as its authority, so its writes arrive through ring `EnrollBatch`. `owner_authorization` is the instructions sysvar, and the Ed25519 precompile instruction directly before carries one owner signature per write over the registry, the entry and the action. A PDA owner instead signs as `owner_authorization` for one write of its own. The program verifies the `RegisterKey` proof of each first enrollment, and a viewing key rotation carries none. Every retired root keeps its full grace, and an apply over a full history of unexpired roots fails with `RootHistoryRetained`.
-5. `OwnerGrant`: grants or revokes one reader's access to a program owner's activity. The owner signs, a program through CPI, and the payer funds the account.
-6. `InitializeTracking`: creates a tracking registry under a signing creator, with its final ring id and auditor key. Ring `Initialize` creates the ring's own through CPI signed by its ring PDA, and binds its address.
-
-## Design decisions
-
-1. Records live in Storage program trees, and the ring account binds their addresses. Every root reader takes the registry accounts and reads their roots live, so a revocation binds on chain the moment storage applies it.
-2. The Storage program verifies each tree update and each first enrollment's `RegisterKey` proof on chain. Ring RPC checks the signatures of policy record updates off chain. No false seal reaches a tracking row.
-3. No account exists per enrolled owner. Each `EnrollmentsApplied` event repeats the writes of its batch, so the tracking tree and every sealed secret rebuild from events alone. A reader accepts a seal only when it hashes to the ciphertext hash of a row under the tracking root.
-4. An enrolled nullifier key, ciphertext and list tag are final, and a later rotation moves only the viewing key hash. No later write can redirect an owner's seal, and a viewing key rotation touches one ring.
-5. The program retires every earlier root only for a batch whose apply proof marks it restrictive, and keeps the others within grace. A block binds at once. An allowlist addition or a wallet write keeps the outgoing root valid for the grace period. A kept root reads no policy field more permissively than the newest root, so it admits no transfer the newest refuses.
-6. Authority and wallet writes never share a batch, except an update its list approval joined. After proving, the writer checks each update's expiry and any required policy role before signing. An invalid member prevents submission of the batch. Later expiry or role rotation does not revoke an already signed transaction.
-7. An update pending list approval waits within a bounded window under rate limits, with no cap on pending updates. A cap would let spam lock list approval out.
-8. The config and the policy are one ring account. A transfer loads fewer accounts.
-9. Five role keys and the delegate replace the single Config Authority, and one key may hold several roles. A stolen key other than the admin key reaches only the controls of the roles it holds.
-10. Ring RPC pins a separate KMS signing address per role. A compromised signing key exposes one job. The root secret opens audit records for every ring that uses a derived auditor from that root.
-11. Each co-signer has its own account. A transaction carries a co-signer for each demanded class, and one co-signer may cover several. A ring can then keep separate outflow and withdrawal approvers. The hot path loads each co-signer account by owner and discriminator.
-12. Co-signer limits live per asset in the asset record, each cap with its own window. The tree already serves per-asset data under a root the program reads.
-13. Co-signing fails closed when Ring RPC cannot read the limits or the asset has no record. Either would otherwise read as no limits.
-14. Ring RPC relays and pays for every wallet operation except a transfer that spends a note beside a deposit leg, or an operation that needs an outside co-signer. A deposit relays on its own rail, where the funder signs the deposit request and no owner signs. A relayed wallet never fetches a Merkle path.
-15. The confidential in-proof rail proves on SPP's anonymous rail, and admits signing co-owners beside the in-proof owner, as SPP does. The transfer proof holds every input to the in-proof owner or an owner of the signed run. It follows the maintainer's suggestion and keeps no new SPP circuit.
-16. Both confidential owner rails stay. The program admits an entry key on every rail but the delegate's. The SDKs refuse a default-ring input on the in-proof rail, and a hidden owner's ring notes beside its own default-ring note.
-17. This repository never refactors zolana circuits. They are audited, and a source change reopens the audit.
-18. The transfer statement binds each output record and, through the auditor stream, each slot's recipient key. The proof makes each record's encryption to its supplied key correct, and the sender chooses the key. One record per output serves the recipient and the auditor.
-19. A deposit proves on a transfer key and opens the curator root. Curator asset lists then admit deposits.
-20. The SDKs refuse a merge whose payer is the owner under a nonzero key, on every ring. The merge circuit admits it, and such a payer names the owner.
-21. Every ring merge proves one record of its output and the seed, sealed to the owner's viewing key, and an envelope that opens it to the auditor. Both stay in the ring instruction, since SPP's merge data has no free output field. SPP's proof ties every input to that owner, asset and sum, so the ring proof opens no input and one ring key serves every width.
-22. A deployment keeps reader grants in one store. Every read checks one source of truth.
-23. A passkey reader's record is keyed by a hash of its tagged key. Ed25519 and passkey readers share one record space.
-24. Wallet scope admits the anonymous sender, a confidential spender and the owner of an output. A key that only signs or pays is no party to the transfer.
-25. Replicas with the same co-signer key share one store. Asset locks serialize admission, and each signature reserves once. Different signing keys have separate reservations and cannot share one message allowance. Projection writes require the ring lease. Record writers remain single per storage authority.
-26. No instruction migrates an older ring layout. Rings are created fresh, and the repository forbids compatibility shims. A change to the `RegisterKey` seal needs a fresh deployment. An enrolled owner's nullifier key, ciphertext and list tag are final in its ring's one tracking registry.
-27. `Initialize` creates the ring account, binds the records and registers the ring with SPP in one instruction. No half-created ring exists.
-28. The ring's authority creates and pays for the ring's records tree under Ring RPC's storage authority, Ring RPC signs that one creation as its creator, and `Initialize` binds it. The program accepts any storage registry of this ring as the records, so whoever binds them picks the records writer. A tree written outside Ring RPC skips its checks.
-29. One Poseidon schedule under a 9-byte label keys every ring stream, the merge record included.
-30. Every published slot has one record in its own output data, an exit's in the auditor message, and the statement chains the records. The record proves `data_hash` and `ring_data_hash`, and a clear frame bit proves that hash zero on every slot. Each chain cell is tagged with the slot's exit claim. The payload holds application data only, so a lost payload loses the data and not the commitment. The auditor stream holds the envelope and one recipient key per slot, and no counter serves two regions.
-31. The key catalog fixes one input class per family and output count. A wider class costs a key, so no class grows without a verdict behind it.
-32. A nullifier key enters a tracking row only through a write its owner authorized. A wallet signs the enrollment text for an Ed25519 precompile instruction, and a PDA signs the instruction through CPI. The enrollment writer decides when a write lands and never what it contains. Only an entry whose `RegisterKey` proof verified inserts a row, so a row under a root proves a verified enrollment.
-33. Enrollment lives in a tracking tree apart from the policy registry, because one tree would make enrollment and revocation race on one revision. A curator reads list bits and can use the ring's own registry.
-34. Reply metadata is optional. On an anonymous ring the CLI's `transfer` sends the sender's reply by default where the transfer fits with it, and `transfer --no-reply` leaves it out. An SDK caller names the reply per payment, and no SDK path adds one. The mandatory record names neither sender nor memo, and a reply stays an unauthenticated claim.
-35. A transfer's co-signer derives each owner's debit from the frame it signs with the auditor key. Client-sent openings would widen what the co-signer learns.
-36. A note under the zero nullifier key needs no enrollment. A zero-key transfer output requires owner absence at the accepted tracking root. A retained root can prove absence during the enrollment grace period. An old zero-key note stays spendable after enrollment, and no merge takes it. Readers mark a zero-key note `exposed_if_spent`, and automatic selection leaves it out.
-37. A slot's discovery tag is a hint no proof constrains. A wrong tag hides a note from its recipient's sync, unless another read of that sync returns its transaction. One every-site scan reads no tag, so it finds each note its recipient can decrypt.
-38. A salted owner write proves the owner's row or absence under one tracking root. In the same instruction it raises the source's tracking floor to that root's revision. Rows never leave the tracking tree, so every root a salted read accepts holds each owner with an entry under its own salt. No such owner proves absence to skip that entry. Every owner also reads the record under the ring salt the policy commits, whatever its row, so an entry there binds before and after enrollment.
-39. The envelope seals the note count `R` and no note position. The ring's inputs hold SPP's spent notes in note order, and the proof takes the address chain as a private witness the shared `private_tx_hash` checks. The auditor classifies each nullifier from its own index, and `R` checks the count.
-40. No statement element counts a signer's outputs. The SDKs sign for a relayed signer only after every published output opens to it.
-41. A program owns ring notes under its PDA and spends them by CPI into `Transfer`. A policy lists the PDA as a member like a wallet, so the ring program has no hook for programs.
-
-## Notes
-
-1. Anonymity holds only under the conditions in [privacy](design/privacy.md). A confidential ring publishes its sender and each recipient's viewing key.
-2. An anonymous transfer cannot create an address.
-3. A delegate is permanent for the deployed program. An enrolled nullifier key, ciphertext and list tag are final.
-4. A paused ring, or one SPP governance has not activated, moves no note.
-5. A tracking registry keeps `TRACKING_ROOT_HISTORY = 128` roots, and every retired root serves its full `TRACKING_GRACE_SLOTS = 750` slots. An apply that would evict an unexpired root fails with `RootHistoryRetained` (9037), and its writes wait until the oldest root expires. A rotation is a write of a batch and moves the root as an enrollment does. A proof under a served tracking root therefore stays valid for the grace, and enrollment waits under sustained apply load.
-
-## Open questions for the maintainer
-
-2. Ring RPC pays fees and token account rent with no charge. Which fees does the policy authority set, and who charges the relay fee?
-3. SPP reads an output's encryption scheme byte as its exit marker. Should SPP carry an explicit exit marker in the output data instead?
-5. Does this scope fit the two-week audit, and what moves out if it does not?
-7. A ring reads lists from one curator. Is one enough?
-10. An enrolled nullifier key cannot change once its tracking row exists. Should a wallet be able to rotate it?
-11. Roots are read live from the storage registries, so a policy transfer passes the ring account plus one or two registry accounts. Do you accept this over your question 3.1, which syncs roots into the policy account?
+The circuit sets `ApprovalMask::OUTFLOW` (bit `0`, value `1`) when `charged_outflow_k > cosign_above` (`> 0`) and `ApprovalMask::WITHDRAWAL` (bit `1`, value `2`) when public `gross > withdrawal_threshold` (`> 0`). Nonzero `approval_totals` equals `HashChain4(CRAO, blinder, [asset, peak, charged_outflow] * N, [asset, peak, outflow, gross] * 3)`. Each `peak` is that slot asset's largest single-owner charged outflow (or debit on public slots).
+
+### Discovery tags and payment requests
+
+Compact transfer instructions carry 8-byte tags (`SLOT_TAG_LEN`) for non-exit outputs, zero-padded on chain to `0^{24} || tag[8]` before calling SPP. Exits carry 32-byte SPP tags.
+
+| Slot class | Discovery tag | Linkability |
+| --- | --- | --- |
+| Confidential or unsolicited anonymous output | `bootstrap_slot_tag(viewing_u)` (`0^{24} \|\| viewing_u[24..32]`) | Attributable to enrolled owner |
+| Anonymous output with payment request | `slot_tag(recipient_request_view_tag(index))` | Fresh, unlinkable |
+| Anonymous change output | `slot_tag(sender_view_tag(index))` | Fresh per index |
+| Auditor message | `auditor_pubkey[1..33]` (32 bytes) | Static per ring |
+
+`RingAddress` is Base58 of `ShieldedAddress || ring_program_id || sha256("zolana/ring-addr" || body)[0..4]`. Payment requests use `zolana:<RingAddress>?amount=&mint=&label=&tag=&list_salt=`, with unauthenticated query parameters. `list_salt` requires nonzero `nullifier_pubkey` and a nonzero canonical scalar.
+
+## Registries and state trees
+
+Both Storage registries are 4-ary indexed Merkle trees whose accounts store root histories and counters (exact `#[repr(C)]` layouts live in `program-libs/interface/src/accounts/`). Leaf `0` is the sentinel `(member = 0, next = q - 1)`, bracketing valid members in `[1, q - 2]`.
+
+Policy tree (`StorageRegistry`, height 13, $4^{13} = 67{,}108{,}864$ leaves) hashes leaves as `Poseidon(member, next_member, lists, mint_policy_field, withdrawal_threshold, limits_0, limits_1, limits_2)`. `mint_policy_field` packs `threshold || cap || cosign_above` in bytes `8..32`, and `limits_0..2` pack the eight `AssetLimits` `u64be` fields (`sender`, `volume`, `deposit`, `withdrawal` caps and windows). `RecordWrite::hash` is `Poseidon(CRQW, member, mask, value, mint_policy_write, withdrawal_threshold, limits_0, limits_1, limits_2)`, with bit 192 of `mint_policy_write` flagging mint replacement. On `restrictive == 1`, all 32 prior roots clear at once. Permissive writes retire the tip with `expires_at = slot + grace_slots`, evicting slot `31` if full.
+
+Tracking tree (`TrackingRegistry`, height 16, $4^{16} = 4{,}294{,}967{,}296$ leaves) hashes leaves as `Poseidon(CRTK, member, next_member, nullifier_pk, ct_hash, list_tag, viewing_hash)`. `TrackingEntry::hash` is `Poseidon(CRTQ, member, nullifier_pk, ct_hash, list_tag, viewing_hash, prior_viewing_hash, proven)`. `proven == 1` inserts a leaf (`seq = 0`). `ROTATE` sets `proven = 0`, matches `prior_viewing_hash`, and updates `viewing_hash` to `viewing_hash(new_viewing_u, prior_seq + 1)`. `TrackingRegistry` retains retired roots for `750` slots across 127 retired entries (128 with tip) and returns `RootHistoryRetained` if slot `127` remains unexpired.
+
+Salted private lists require `source.tracking_registry == RingPolicy.tracking`. Any `Storage::Update` writing a private list bit without an `AssetWrite` preimage verifies each owner's tracking leaf at `tracking_revision` and advances `tracking_floor = max(tracking_floor, tracking_revision)`. `LiveRoots::tracking` rejects salted transfers below `tracking_floor`.
+
+## Ring proofs and public inputs
+
+All five circuits compile to 192-byte Groth16 + BSB22 (`CustomRingProof`, `proof_a[32] || proof_b[64] || proof_c[32] || commitment[32] || commitment_pok[32]`) over BN254 with one on-chain public input.
+
+| Statement | Domain | Chain | Elements | Verifier | Keys |
+| --- | --- | --- | ---: | --- | ---: |
+| `Transfer` | `CRTX` | `HashChain4` | `45` | Custom Ring (`55`, `56`) | `8` transfer shapes |
+| `ApplyRecords` (Public / Private) | `CRAP` | `HashChain4` | `9` / `11` | Storage (`1`) | `10` (`2 * {1,2,4,8,16}`) |
+| `ApplyEnrollments` | `CRTA` | `HashChain4` | `8` | Storage (`7`) | `4` (`{1,2,4,8}`) |
+| `RegisterKey` | `CRRG` | `HashChain4` | `10` | Storage (`11`) | `1` |
+| `Merge` | `CRMG` | 2-ary `HashChain` | `16` | Custom Ring (`57`) | `1` |
+
+### Transfer statement and key catalog
+
+The ring program reconstructs all 45 elements of `TransferStatement` and chains them with `HashChain4`:
+
+| Index | Field | Role |
+| --- | --- | --- |
+| `0..10` | `CRTX`, `n0`, `ring_id`, `txpk0..1`, `aud0..1`, `stream_digest`, `salt`, `layout` | `AuditHead` binding auditor ciphertext, `tx_viewing_sk`, `V_i`, and `CRBS` seed |
+| `10..14` | `in_proof`, `hidden`, `delegate`, `has_delegate` | Rail bits (at most one set) and `DelistWithdrawalOnly = 1 - has_delegate` |
+| `14..17` | `approval_mask`, `approval_totals`, `no_spend` | Threshold bits, `CRAO` digest, and `R == 0` flag |
+| `17..19` | `m`, `record_chain` | Published count and `HashChain4(Poseidon(exit_i, hash_bytes(record_ct_i)))`, zero-padded `m..N` |
+| `19..23` | `n`, `private_tx_hash`, `in_proof_sender`, `delegate_asset` | Input count, SPP hash, confidential in-proof sender, and mint-delegate asset |
+| `23..28` | `party_0..4` | Anonymous co-signer identities (`0` off anonymous rail). Hidden owner must differ |
+| `28..30` | `signer_count`, `signer_chain` | Deduplicated SPP owner signers (`0` on authority rails) |
+| `30..34` | `policy_hash`, `own_root`, `curator_root`, `tracking_root` | Live roots from pinned registries (`0` when unread) |
+| `34..43` | `3 * (public_asset, public_net, public_gross)` | SPP public slots (withdrawal net is `q - \|amount\|`) |
+| `43..45` | `withdrawal_hash`, `45` | `HashChain4(CRPW, len, [owner, asset, amount]...)` and closing length |
+
+`FrameKey` picks the first matching row in `TRANSFER_SHAPES`:
+
+| Key (`custom_ring_transfer_*`) | `N` | In | W | Own | Entry | Wide / `frame_wide` | Track | Own / Cur |
+| --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| `2_in24_w4_s4` | `2` | `24` | `4` | `4` | No | No / No | `10` | `39` / `39` |
+| `2_in32_w4_s9` | `2` | `32` | `4` | `9` | No | No / No | `15` | `61` / `61` |
+| `4_in24_w4_s4` | `4` | `24` | `4` | `4` | No | No / No | `12` | `43` / `43` |
+| `8_in16_w4_s4` | `8` | `16` | `4` | `4` | No | No / No | `16` | `45` / `45` |
+| `wide_8_in24_w32_s13` | `8` | `24` | `32` | `13` | No | Yes / Yes | `42` | `99` / `99` |
+| `entry_4_in8_w4_s8` | `4` | `8` | `4` | `8` | Yes | Yes / No | `16` | `47` / `47` |
+| `entry_8_in4_w4_s4` | `8` | `4` | `4` | `4` | Yes | Yes / No | `16` | `47` / `47` |
+| `entry_8_in8_w32_s8` | `8` | `8` | `32` | `8` | Yes | Yes / Yes | `41` | `94` / `94` |
+
+### Registry, enrollment, and merge statements
+
+- `ApplyRecords` (`HashChain4`, 9 or 11 elements) hashes `[CRAP, old_root, new_root, old_next_index, new_next_index, chain_start, chain_end, count, restrictive]` plus `[private_writes, tracking_root]` on `Private` keys. Each write chains `RecordWrite::hash` from `HashChain4(CRAP, registry_field, revision)`.
+- `ApplyEnrollments` (`HashChain4`, 8 elements) hashes `[CRTA, old_root, new_root, old_next_index, new_next_index, chain_start, chain_end, count]`, chaining `TrackingEntry::hash` from `HashChain4(CRTA, registry_field, revision)`.
+- `RegisterKey` (`HashChain4`, 10 elements) hashes `[CRRG, ring_id, owner_identity, nullifier_pk, list_tag, aud0, aud1, eph0, eph1, hash_bytes(ciphertext)]`. It proves `nullifier_pk = Poseidon(nullifier_secret)`, `list_tag = Poseidon(CRPT, list_salt)`, nonzero `list_salt`, and `CRING/nfk` encryption to `auditor_pubkey`.
+- `Merge` (2-ary `HashChain`, 16 elements) hashes `[CRMG, output_utxo_hash, first_nullifier, ring_id, aud0, aud1, eph0, eph1, hash_bytes(key_ct), hash_bytes(record), payer_identity, tracking_root, right_align(output_salt), ct_amount, ct_mint_lo, ct_mint_hi]`. It proves audit encryption, enrolled `nullifier_pk`, and equivalence of SPP's `PoseidonCtrV1` ciphertext. SPP `merge_ring` enforces single owner, single asset, value conservation, nullifiers, and `output_ring_data_hash`.
+
+### Not proven by circuits
+
+| Unproven item | Attacker | Victim observation | Reason |
+| --- | --- | --- | --- |
+| Recipient key `V_i` | Sender / relay | Cannot decrypt slot `i` until auditor recovery | Strands self-sync. Auditor decrypts `V_i` |
+| Non-exit short tag | Sender / relay | Misses UTXO on tag sync, needs full scan or recovery | Discovery hint. SPP checks only exit tags |
+| Trailing app data | Sender / relay | Bad framing drops data. App checks `data_hash` | Record proves `data_hash` for app checks |
+| Reply (`CRING/rpl`) | Sender / relay | Spoofed sender address or memo claim | Unverified `SenderMemoClaim`. Proving breaks deniability |
+| Fresh `tx_viewing_sk` / `salt` | Sender / relay | Reuse under equal `n0` reuses the CTR keystream | SPP blocks duplicate `n0`. Randomness is unprovable |
+| Dummy `V_i` (`CRDK`) | Sender / relay | Auditor decrypts `V_i` and sees all-zero dummy | `CRDK` lets relays omit dummy keys |
+
+## On-chain enforcement
+
+Account layouts, PDA seeds, discriminators, and instruction encodings live in `program-libs/interface/src/`.
+
+### Custom Ring program
+
+The 13 Custom Ring instruction tags (`6`, `11`, `27`, `53..=57`, `62`, `64..=67`) avoid colliding with forwarded SPP tags.
+
+- `Initialize` (`53`) requires the live loader-v3 upgrade authority (`P1`). It checks canonical large-order `auditor_pubkey` (`P17`), nonzero `roles` (`P2`), policy rules (`P19`), and salted source pairing (`P12`). It creates `RingPolicy`, calls Storage `InitializeTracking`, and calls SPP `CreateRingConfig` (SPP `ProtocolConfig` controls activation).
+- Governance instructions (`UpdatePolicy` `54`, `UpdateAuthority` `6`, `SetPaused` `11`, `SetCoSigner` `27`, `ClearCoSigner` `62`, `SetDelegate` `64`, `RevokeDelegate` `67`) enforce role separation (`P1`, `P2`). `UpdatePolicy` rejects `Rules`/`Source` on audit-only rings and does not grandfather in-flight proofs. `SetPaused` pauses only SPP rails (governance and Storage still run). `RevokeDelegate` clears `ring.delegate` to activate `DelistWithdrawalOnly` (`P21`) without affecting Token-2022 `PermanentDelegate` (`P5`).
+- `ApproveTransfer` (`65`) enforces `stack_height() == 1` and a `CoSigner` signature (`P3`) over `sha256(ring_program_id || u32le(data.len()) || transfer_data || account_keys...)` from tag `55`. It writes no state and does not check whether `Transfer` executes later.
+- `Transfer` (`55`) builds `TransferStatement` and expanded SPP `TransactIxData` from one byte slice (`P8`). It verifies live roots (`P9`), `tracking_floor` on salted reads (`P12`), `ring_auth` in `ring_config`, and 1-of-N co-signers per class (`P3`). One `CoSigner` covers all bits in its scope. The program checks withdrawal owners, decompresses `spp_proof.b`, appends the auditor message last, and calls SPP `RING_TRANSACT`. Unproven circuit items and off-chain `AssetLimits` windows stay unchecked.
+- `AuthorityTransfer` (`56`) skips policy roots and co-signers, rejects `ApprovalMask != 0`, deposits, `entry` frames, `cache` extensions, and owner signers, and sets `withdrawal_hash = policy_withdrawal_hash(&[])`. It sets `delegate_asset = 0` for `ring.delegate`, or `hash_bytes(mint)` after checking live Token-2022 `PermanentDelegate` (`P5`), then calls SPP `RING_AUTHORITY_TRANSACT`.
+- `Merge` (`57`) verifies a live tracking root (`P9`, ignoring `tracking_floor`), `eph_pk[0] == 0x04`, `ring_auth` placement, payer signature, and `MergePublicInput` (`P17`, `P18`). It calls SPP `RING_MERGE_TRANSACT` and skips policy rules, caps, and co-signers.
+- `EnrollBatch` (`66`) checks `EnrollmentWriter` (`P1`), `ring.tracking`, and `1..=8` `[intent, payer]` pairs, then calls Storage `ApplyEnrollments` as `ring_auth`.
+
+### Storage program
+
+Storage implements 9 instructions across tags `0`, `1`, `4`, `7..=12`.
+
+- `Initialize` (`0`) and `InitializeTracking` (`9`) create `StorageRegistry` and immutable `TrackingRegistry` accounts without checking `tracking_registry` existence or whether `creator` is a ring program. `UpdateAuthority` (`4`) rotates `StorageRegistry.authority` with signatures from both old and new authorities.
+- `Update` (`1`) checks `authority`, `revision`, `mask` in `ListSet::STORAGE_WRITES` (all 9 lists), `AssetWrite` preimages, live `tracking_root`, and `ApplyRecordsStatement` (`P11`, `P12`). Ring RPC's record writer enforces the authority and wallet list split off chain. `Update` advances roots and `tracking_floor` without checking enrollment on public writes.
+- `SubmitEnrollmentIntent` (`11`) checks signatures (`P6`), canonical viewing keys, and `RegisterKeyStatement` on `ENROLL` (`P10`, `P18`) without checking prior enrollment. `CancelEnrollmentIntent` (`12`) takes `owner`, `payer`, `tracking_registry`, and `intent`, checks PDA ownership and `intent.payer`, and closes `intent` into `payer`.
+- `ApplyEnrollments` (`7`) checks `authority`, `revision`, retained 750-slot grace (`P22`), `1..=8` intent PDAs, and `ApplyEnrollmentsStatement` (`P10`). It refunds each `intent.payer` and self-CPIs `EmitEvent` (`tag 10`, `kind 1`, `EnrollmentsApplied`). Indexers must ignore top-level `EmitEvent` calls.
+- `OwnerGrant` (`8`) accepts any signing owner (EOA or CPI PDA, `P6`) without enrollment. It validates `active <= 1` and canonical `ReaderKeyBytes` (`0x00` P-256 `0x02`/`0x03`, `0x01` Ed25519 zero-tailed), then writes `grant.active`.
+
+## User flows and privacy matrix
+
+### Transfer flow
+
+```mermaid
+sequenceDiagram
+    participant W as Wallet
+    participant R as Ring RPC / Co-Signer
+    participant I as Ring Indexer
+    participant C as Ring Program
+    participant S as SPP
+    W->>I: Fetch openings
+    I-->>W: Merkle paths + revisions
+    W->>W: Prove SPP + TransferStatement
+    opt Co-signing or relay
+        W->>R: Submit transfer + ApprovalTotals
+        R-->>W: Signature or ApproveTransfer
+    end
+    W->>C: Transfer (55)
+    C->>C: Check roots, floor, co-signers, proof
+    C->>S: CPI ring_transact (ring_auth)
+    S-->>C: Verify SPP + settle UTXOs
+```
+
+Setup deploys the ring binary, calls `Initialize`, and rotates policy through `UpdatePolicy`. Enrollment creates `EnrollmentIntent` (`11`), batched by `EnrollmentWriter` in `EnrollBatch` (`66`). Wallets sync from Photon by discovery tags, decrypt `CRING/rcp` under `CRDS_i`, check `utxo_hash`, and recover malformed tags or wrong `V_i` via Ring RPC.
+
+### Privacy guarantee matrix
+
+Rows marked `(Confidential)` and `(Anonymous)` show mode differences. `ring.delegate` reflects `getDelegateNotes` via Ring RPC, and a Token-2022 mint delegate receives input UTXO plaintexts without raw `nullifier_secret`.
+
+| Field or linkage | Public chain | Indexer | Counterparty | Ring RPC | Co-signer | `ring.delegate` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Sender (Confidential) | Public | Public | Public | Public | Public | Public |
+| Sender (Anonymous hidden) | Private | Private | Private | Public | Private | Ring RPC |
+| Recipient (Confidential / no request) | Attributable (`bootstrap_slot_tag`) | Attributable | Sender only | Public | Attributable | Ring RPC |
+| Recipient (Anonymous + request tag) | Private | Query-linkable | Sender only | Public | Private | Ring RPC |
+| Shielded asset and amount | Private | Private | Own slots | Public | Private (unless `ApprovalTotals`) | Ring RPC |
+| Public deposit / withdrawal | Public | Public | Public | Public | Public | Public |
+| Enrollment metadata | Public | Public | Public | Public (+ secrets) | Public | Public (+ `nullifier_secret`) |
+| Private list membership | Private (`ListKey`) | Private | Private | Public | Private | Private |
+| Spent UTXO link | Private | Private | Own only | Public | Private | Ring RPC |
+
+### Trust boundaries
+
+| Actor | Capability | Failure impact |
+| --- | --- | --- |
+| Upgrade authority | Replaces Custom Ring, Storage, or SPP code | Bypasses checks and drains vaults |
+| Groth16 setup | Generates proving and verifying keys | Toxic waste forges proofs |
+| Auditor (`auditor_sk`) | Decrypts ciphertexts, `nullifier_secret`, `list_salt` | Exposes history and cross-ring links. Cannot spend |
+| `Admin` / `Policy` / `Pauser` | Rotates roles, sets delegate, edits rules, pauses | Halts ring, weakens rules, or sets hostile delegate |
+| `ring.delegate` / mint delegate | Runs `AuthorityTransfer` without owner signature | Seizes ring UTXOs or one mint's UTXOs |
+| `CoSigner` / Ring RPC | Co-signs, relays, serves audit history | Censors moves, reads relayed secrets, ignores windows |
+| `EnrollmentWriter` | Submits `EnrollBatch` for pending intents | Delays enrollments. Cannot alter intents |

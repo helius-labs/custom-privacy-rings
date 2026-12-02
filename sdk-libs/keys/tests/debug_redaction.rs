@@ -4,8 +4,8 @@ use custom_ring_interface::RecordKind;
 use solana_address::Address;
 use spr_keypair::{ShieldedKeypair, SigningKey};
 use zolana_ring_keys::{
-    AuditEnvelope, AuditEvidence, MergeEnvelope, MergeRecord, OutputRecord, RecordKey, RingAddress,
-    RingPaymentRequest,
+    AuditCiphertext, AuditEvidence, MergeEnvelope, MergeRecord, OutputRecord, RecordKey,
+    RingAddress, RingPaymentRequest,
 };
 
 /// Fills every secret below, its decimal and hex forms appear in no other field.
@@ -43,7 +43,6 @@ fn address() -> RingAddress {
     RingAddress {
         recipient,
         ring_program_id: Address::new_from_array([0x11; 32]),
-        list_salt: [SECRET; 32],
     }
 }
 
@@ -53,8 +52,8 @@ fn an_output_record_prints_no_blinding() {
 }
 
 #[test]
-fn an_audit_envelope_prints_no_transaction_viewing_secret() {
-    assert_redacted(&AuditEnvelope {
+fn an_audit_ciphertext_prints_no_transaction_viewing_secret() {
+    assert_redacted(&AuditCiphertext {
         tx_viewing_secret: [SECRET; 32],
         real_inputs: 1,
         evidence: AuditEvidence::None,
@@ -79,10 +78,12 @@ fn a_merge_envelope_prints_no_ephemeral_secret() {
 
 #[test]
 fn a_payment_request_prints_neither_its_list_salt_nor_its_tag() {
-    let request = RingPaymentRequest {
-        tag: Some([SECRET; 32]),
-        ..RingPaymentRequest::new(address())
-    };
-    assert_redacted(&request.address);
+    let mut salt = [SECRET; 32];
+    salt[0] = 0;
+    let mut request = RingPaymentRequest::new(address())
+        .with_list_salt(salt)
+        .unwrap();
+    request.tag = Some([SECRET; 32]);
+    assert_redacted(request.address());
     assert_redacted(&request);
 }

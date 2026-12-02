@@ -30,7 +30,7 @@ pub struct RemoteCluster;
 impl KmsNetwork<'_> {
     pub fn check(self, endpoint: &KmsEndpoint) -> Result<(), RemoteCluster> {
         if matches!(endpoint, KmsEndpoint::Localnet(_))
-            && !(self.bind.is_loopback() && crate::origins::loopback_url(self.rpc_url))
+            && !(self.bind.is_loopback() && crate::origins::is_loopback_url(self.rpc_url))
         {
             return Err(RemoteCluster);
         }

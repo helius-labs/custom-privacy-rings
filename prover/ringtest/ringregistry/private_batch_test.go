@@ -5,9 +5,11 @@ import (
 	"testing"
 
 	"github.com/consensys/gnark-crypto/ecc"
+	"github.com/consensys/gnark/frontend"
 	"github.com/consensys/gnark/test"
 
 	"github.com/helius-labs/zolana-custom-rings/prover/circuits/registry"
+	"github.com/helius-labs/zolana-custom-rings/prover/circuits/shared"
 	"github.com/helius-labs/zolana-custom-rings/prover/ringtest"
 	"github.com/helius-labs/zolana-custom-rings/prover/ringtest/ringregistry"
 	"github.com/helius-labs/zolana/prover/server/prover-test/spp/spptest"
@@ -15,6 +17,15 @@ import (
 
 func solvePrivate(c *registry.PrivateApplyRecordsCircuit) error {
 	return test.IsSolved(c, c, ecc.BN254.ScalarField())
+}
+
+func bindPrivateAs(t testing.TB, c *registry.PrivateApplyRecordsCircuit, restrictive int64) {
+	t.Helper()
+	fields := []frontend.Variable{
+		shared.ApplyRecordsDomain, c.OldRoot, c.NewRoot, c.OldNextIndex, c.NewNextIndex, c.ChainStart, c.ChainEnd, c.Count,
+		restrictive, c.PrivateWrites, c.TrackingRoot,
+	}
+	c.PublicInputHash = spptest.MustHashChain4(t, ringtest.ToBigInts(fields))
 }
 
 func TestPrivateWriteOpensTheOwnersTrackingRow(t *testing.T) {
@@ -45,9 +56,23 @@ func TestPrivateWriteOpensTheOwnersTrackingRow(t *testing.T) {
 			opening := other.Opening(big.NewInt(103))
 			c.Owners[0].Record, c.Owners[0].Path = opening.Record.Wires(), opening.Path.Wires()
 		}, owner},
+		{"an unenrolled owner opened as absent", func(c *registry.PrivateApplyRecordsCircuit) {
+			tracking := ringregistry.SaltedTracking(t, big.NewInt(13))
+			absent := big.NewInt(103)
+			opening := tracking.Opening(absent)
+			c.Owners[0].Owner = absent
+			c.Owners[0].Present = 0
+			c.Owners[0].Record, c.Owners[0].Path = opening.Record.Wires(), opening.Path.Wires()
+		}, owner},
 		{"the sentinel", func(c *registry.PrivateApplyRecordsCircuit) {
 			opening := ringregistry.NewTracking(t).Opening(big.NewInt(1))
 			c.Owners[0].Record, c.Owners[0].Path = opening.Record.Wires(), opening.Path.Wires()
+		}, owner},
+		{"a nonzero owner in an unselected slot", func(c *registry.PrivateApplyRecordsCircuit) {
+			c.Owners[1].Owner = 1
+		}, owner},
+		{"a nonzero salt in an unselected slot", func(c *registry.PrivateApplyRecordsCircuit) {
+			c.Owners[1].ListSalt = 1
 		}, owner},
 		{"a bit past count", func(c *registry.PrivateApplyRecordsCircuit) {
 			c.PrivateWrites = 3
@@ -71,47 +96,51 @@ func TestPrivateKeyRefusesAPublicMask(t *testing.T) {
 	ringtest.RequireRefused(t, solvePrivate(ringregistry.PrivateBatch(t, 2, ringregistry.AllowBit)), "registry.(*PrivateApplyRecordsCircuit).Define")
 }
 
-// A write under the ring domain needs no enrolled row and no tag, a write under the owner's salt keeps both.
-func TestPrivateWriteUnderTheRingDomain(t *testing.T) {
-	ringWrite := func(member, salt int64) *registry.PrivateApplyRecordsCircuit {
-		return ringregistry.PrivateBatchFor(t, 2, ringregistry.PrivateBlockBit, ringregistry.NewRingOwnerWrite(t, member, big.NewInt(salt)))
-	}
-	for _, member := range []int64{101, 103} {
-		if err := solvePrivate(ringWrite(member, 0x5a17)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const owner = "registry.PrivateOwner.Assert"
+func TestPrivateBatchRestrictiveBit(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		batch  func() *registry.PrivateApplyRecordsCircuit
-		mutate func(*registry.PrivateApplyRecordsCircuit)
+		name        string
+		mask        int64
+		restrictive int64
 	}{
-		{"an absent owner keyed under its own salt domain", func() *registry.PrivateApplyRecordsCircuit { return ringWrite(103, 0x5a17) }, func(c *registry.PrivateApplyRecordsCircuit) {
-			c.Owners[0].Ring = 0
-		}},
-		{"a ring key claimed for the owner's salt domain", func() *registry.PrivateApplyRecordsCircuit { return ringWrite(101, 13) }, func(c *registry.PrivateApplyRecordsCircuit) {
-			c.Owners[0].Ring = 0
-		}},
-		{"an own salted key claimed for the ring domain", func() *registry.PrivateApplyRecordsCircuit {
-			return ringregistry.PrivateBatch(t, 2, ringregistry.PrivateBlockBit)
-		}, func(c *registry.PrivateApplyRecordsCircuit) {
-			c.Owners[0].Ring = 1
-		}},
-		{"an absent owner called present", func() *registry.PrivateApplyRecordsCircuit { return ringWrite(103, 0x5a17) }, func(c *registry.PrivateApplyRecordsCircuit) {
-			c.Owners[0].Present = 1
-		}},
-		{"an enrolled owner called absent", func() *registry.PrivateApplyRecordsCircuit { return ringWrite(101, 0x5a17) }, func(c *registry.PrivateApplyRecordsCircuit) {
-			c.Owners[0].Present = 0
-		}},
-		{"another owner behind the ring key", func() *registry.PrivateApplyRecordsCircuit { return ringWrite(103, 0x5a17) }, func(c *registry.PrivateApplyRecordsCircuit) {
-			c.Owners[0].Owner = 104
-		}},
+		{"private allow addition is permissive", ringregistry.PrivateAllowBit, 0},
+		{"private block addition is restrictive", ringregistry.PrivateBlockBit, 1},
+		{"private frozen addition is restrictive", ringregistry.PrivateFrozenBit, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := tc.batch()
-			tc.mutate(c)
-			ringtest.RequireRefused(t, solvePrivate(c), owner)
+			c := ringregistry.PrivateBatch(t, 2, tc.mask)
+			if got := ringregistry.Restrictive(c.Writes, 1); got != tc.restrictive {
+				t.Fatalf("restrictive %d, want %d", got, tc.restrictive)
+			}
+			if err := solvePrivate(c); err != nil {
+				t.Fatal(err)
+			}
+			bindPrivateAs(t, c, 1-tc.restrictive)
+			ringtest.RequireRefused(t, solvePrivate(c), "registry.(*PrivateApplyRecordsCircuit).Define")
 		})
 	}
+	t.Run("private allow clear is restrictive", func(t *testing.T) {
+		owner := ringregistry.NewOwnerWrite(t, big.NewInt(13))
+		members := ringregistry.New(t)
+		members.Apply(t, ringregistry.Entry{Member: owner.Key, Mask: big.NewInt(ringregistry.PrivateAllowBit), Value: big.NewInt(ringregistry.PrivateAllowBit)})
+		c, err := registry.NewPrivateApplyRecordsCircuit(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.OldRoot, c.OldNextIndex, c.ChainStart = members.Root(), members.NextIndex(), 17
+		c.Count, c.PrivateWrites, c.TrackingRoot = 1, 1, owner.Tracking.Root()
+		clear := ringregistry.Entry{Member: owner.Key, Mask: big.NewInt(ringregistry.PrivateAllowBit), Value: big.NewInt(0)}
+		c.Writes[0], c.Owners[0] = members.Apply(t, clear).Wires(), owner.Owner
+		c.Writes[1], c.Owners[1] = ringregistry.ZeroWrite().Wires(), ringregistry.ZeroPrivateOwner()
+		c.NewRoot, c.NewNextIndex = members.Root(), members.NextIndex()
+		c.ChainEnd = ringtest.MustPoseidonHash(t, ringtest.AsBigInt(c.ChainStart), clear.Hash(t))
+		ringregistry.BindPrivateBatch(t, c)
+		if got := ringregistry.Restrictive(c.Writes, 1); got != 1 {
+			t.Fatalf("restrictive %d, want 1", got)
+		}
+		if err := solvePrivate(c); err != nil {
+			t.Fatal(err)
+		}
+		bindPrivateAs(t, c, 0)
+		ringtest.RequireRefused(t, solvePrivate(c), "registry.(*PrivateApplyRecordsCircuit).Define")
+	})
 }

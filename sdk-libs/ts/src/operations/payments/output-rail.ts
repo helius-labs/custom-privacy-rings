@@ -1,5 +1,11 @@
 /** The ring output rails, mirrors Rust `zolana-ring-transaction` over the ring program's expansion. */
-import { encryptConfidential, equalBytes, isZero, ZERO_32 } from "@heliuslabs/spr/internal";
+import {
+  encryptConfidential,
+  equalBytes,
+  isZero,
+  U64_MAX,
+  ZERO_32,
+} from "@heliuslabs/spr/internal";
 import type { Address } from "@heliuslabs/spr/interface";
 import type { Bytes16, Bytes32, TransactOutput } from "@heliuslabs/spr/interface";
 import { randomSalt, ViewingKey } from "@heliuslabs/spr/keypair";
@@ -13,7 +19,6 @@ import {
   SppProofInputs,
   TransactionError,
   type AssetRegistry,
-  type ConfidentialTransfer,
   type PreparedTransfer,
   type ProofOutputUtxo,
 } from "@heliuslabs/spr/transaction";
@@ -29,11 +34,11 @@ import {
   DUMMY_RECORD,
   RecordKind,
   sealedRecordKey,
-  encodeRecipientPayload,
   type OutputRecord,
   type RecipientPayload,
 } from "../../protocol/codec/audit-stream.js";
-import { sealOutputSlot } from "../../crypto/audit/ring-disclosure.js";
+import { encryptOutputSlot } from "../../crypto/audit/ring-disclosure.js";
+import { randomBytes } from "../../crypto/random.js";
 import { bootstrapSlotTag, txKeySlotSecret } from "../../crypto/derivation/ring-stream.js";
 import { dummyRecipientKey } from "../../crypto/derivation/dummy-key.js";
 import { withOutputFields } from "../../protocol/proof/proof-output.js";
@@ -48,6 +53,12 @@ import { ringBlindedOutputs, ringBlindingSeed } from "../../crypto/derivation/bl
 import { RingError } from "../../protocol/error.js";
 import { ringTransactOutput, type RingOutput } from "../../protocol/transaction/transact.js";
 import { defined } from "../../protocol/defined.js";
+
+/** Notes SPP reads from a cache account instead of proving their inclusion, Rust `ReadCache`. */
+export interface ReadCache {
+  readonly cache: Address;
+  readonly notes: readonly Readonly<{ nullifier: Bytes32; slot: number }>[];
+}
 
 /** How the ring outputs of one transfer reach their recipients, Rust `RingDelivery`. */
 export type RingDelivery =
@@ -101,20 +112,20 @@ function outputRecord(output: ProofOutputUtxo): OutputRecord {
   });
 }
 
-/** Every check runs ahead of the one write, `payment` then holds an address object its output keeps as its owner. */
-export function declarePayment(
-  transfer: ConfidentialTransfer,
-  payment: AnonymousPayment,
-): AnonymousPayment {
-  const { ringProgramId, listSalt } = payment.to;
+/** Clones the recipient address for unique output slot matching. */
+export function declarePayment(payment: AnonymousPayment): AnonymousPayment {
+  const { ringProgramId } = payment.to;
   const recipient = ShieldedAddress.fromBytes(payment.to.recipient.toBytes());
-  const declared = Object.freeze({
-    ...payment,
-    to: new RingAddress({ recipient, ringProgramId, listSalt }),
-  });
   checkDataBound(payment.data);
-  transfer.sendToRing(recipient, payment.asset, payment.amount, ringProgramId);
-  return declared;
+  if (typeof payment.amount !== "bigint" || payment.amount < 0n || payment.amount > U64_MAX)
+    throw new TransactionError("TRANSACTION_INVALID_AMOUNT", {
+      name: "recipient amount",
+      actual: String(payment.amount),
+    });
+  return Object.freeze({
+    ...payment,
+    to: new RingAddress({ recipient, ringProgramId }),
+  });
 }
 
 /** SPP commits the application hash unchecked, a zero one binds no data. */
@@ -171,7 +182,7 @@ export function bodyForm(outputs: readonly ProofOutputUtxo[]): BodyForm {
     throw new RingError("RING_EXIT_RING_DATA", { details: { slotIndex: exitRingData } });
   const live = published.filter((output) => !output.isDummy());
   const records: RecordForm = Object.freeze({
-    data: live.some((output) => nonzero(output.dataHash) || output.data.utxoData() !== undefined),
+    data: live.some((output) => nonzero(output.dataHash) || hasUtxoData(output)),
     ringData: live.some((output) => nonzero(output.ringDataHash)),
   });
   return Object.freeze({
@@ -181,11 +192,32 @@ export function bodyForm(outputs: readonly ProofOutputUtxo[]): BodyForm {
           (width, output) =>
             output.ringProgramId === undefined && !output.isDummy()
               ? width
-              : Math.max(width, encodeRecipientPayload(recipientPayload(output)).length),
+              : Math.max(width, recipientPayloadLength(output)),
           PAYLOAD_LENGTH_LEN,
         )
       : undefined,
   });
+}
+
+function hasUtxoData(output: ProofOutputUtxo): boolean {
+  const data = output.data.utxoData();
+  if (data === undefined) return false;
+  data.fill(0);
+  return true;
+}
+
+function recipientPayloadLength(output: ProofOutputUtxo): number {
+  const data = output.data.utxoData();
+  try {
+    const length = PAYLOAD_LENGTH_LEN + (data?.length ?? 0);
+    if (length > 0xffff)
+      throw new RingError("RING_TRANSACT_DATA_INVALID", {
+        details: { reason: "RingTransactLength" },
+      });
+    return length;
+  } finally {
+    data?.fill(0);
+  }
 }
 
 export type SlotWire = RingOutput;
@@ -248,7 +280,7 @@ export class RingOutputRail {
   }
 
   /** The CRDS slot secret of the slot at `slotIndex` sealed to `recipient`. */
-  slotSecret(recipient: X25519PublicKey, slotIndex: number): Bytes32 {
+  #slotSecret(recipient: X25519PublicKey, slotIndex: number): Bytes32 {
     return txKeySlotSecret({
       txViewingKey: this.txViewingKey,
       recipientViewingKey: recipient,
@@ -259,7 +291,7 @@ export class RingOutputRail {
   }
 
   /** SPP's `blinding_seed`, rebuilt by any holder of the transaction key. */
-  blindingSeed(): Bytes32 {
+  #blindingSeed(): Bytes32 {
     const txViewingSecret = this.txViewingKey.secretBytes();
     try {
       return ringBlindingSeed(txViewingSecret, this.salt);
@@ -277,8 +309,7 @@ export class RingOutputRail {
       /** An exit's record seals to the auditor's key. */
       auditor: X25519PublicKey;
       instructionDiscriminator: number;
-      /** Set under a program commitment, its circuit keeps a zero change in the asset it spent. */
-      zeroChangeAsset?: Address;
+      readCache?: ReadCache;
     }>,
   ): SppProofInputs {
     const { prepared, sender, auditor } = input;
@@ -286,27 +317,38 @@ export class RingOutputRail {
     const anonymous = this.delivery.kind === "anonymous";
     const proofOutputs = withPaymentData(prepared.proofOutputs(), this.#payments);
     checkCompactSuffix(proofOutputs);
+    const declared = prepared.outputs.slice(prepared.senderOutputCount);
     // SPP leads with the change it adds, an anonymous frame with no change of the sender takes a zero one.
     const added = new Set(Array.from({ length: prepared.senderOutputCount }, (_, slot) => slot));
+    const spendsNote = prepared.inputs.some(
+      (spent) => !spent.isDummy() && !spent.isCompact() && !spent.isAddress(),
+    );
     const spare =
-      anonymous && !proofOutputs.some((output) => isChange(output, sender))
+      anonymous && spendsNote && !proofOutputs.some((output) => isChange(output, sender))
         ? spareSlot(proofOutputs)
         : -1;
     const ringProgramId = proofOutputs[spare]?.ringProgramId;
+    const payment = declared.find(
+      (output) => !output.isDummy() && output.ringProgramId === ringProgramId,
+    );
     const zeroChange =
-      ringProgramId === undefined
-        ? undefined
-        : createProofOutput({
+      ringProgramId !== undefined && payment !== undefined
+        ? createProofOutput({
             ownerAddress: sender,
-            asset: input.zeroChangeAsset ?? SOL_MINT,
+            asset: payment.asset,
             amount: 0n,
             ringProgramId,
-          });
+          })
+        : undefined;
     if (zeroChange !== undefined) added.add(spare);
-    const led = leadChange(
-      proofOutputs.map((output, slot) => (slot === spare ? (zeroChange ?? output) : output)),
+    const led = stripSynthesizedTagChange(
+      declared,
+      leadChange(
+        proofOutputs.map((output, slot) => (slot === spare ? (zeroChange ?? output) : output)),
+        sender,
+        added,
+      ),
       sender,
-      added,
     );
     const planned = anonymous
       ? led.map((output) =>
@@ -316,36 +358,42 @@ export class RingOutputRail {
             : output,
         )
       : led;
-    const outputs = ringBlindedOutputs({
-      outputs: planned,
-      firstNullifier: this.#firstNullifier,
-      blindingSeed: this.blindingSeed(),
-    });
-    const live = publishedOutputs(outputs);
-    const slots = this.#plannedSlots(live, sender, auditor);
-    const lengths = frameLengths(this.delivery, live);
-    const published: TransactOutput[] = slots.map((slot, slotIndex) => {
-      const wire = this.#wire(slot, slotIndex, prepared.outputTreeId, input.assets, lengths);
-      return ringTransactOutput(wire, this.#reply(slot, slotIndex, lengths));
-    });
-    return new SppProofInputs({
-      payer: prepared.payer,
-      inputUtxos: paddedInputs(prepared),
-      outputs,
-      externalData: createExternalData({
-        instructionDiscriminator: input.instructionDiscriminator,
-        interfaceTransfers: prepared.interfaceTransfers,
-        txViewingPublicKey: this.txViewingKey.publicKey(),
-        salt: this.salt,
-        outputs: published,
-        resolvedOwnerTags: published.map(({ ownerTag }) =>
-          ownerTag.kind === "inline" ? ownerTag.value : ZERO_32,
-        ),
-        messages: [],
-      }),
-      blindingSeed: this.blindingSeed(),
-      outputTreeId: prepared.outputTreeId,
-    });
+    const blindingSeed = this.#blindingSeed();
+    try {
+      const outputs = ringBlindedOutputs({
+        outputs: planned,
+        firstNullifier: this.#firstNullifier,
+        blindingSeed,
+      });
+      const live = publishedOutputs(outputs);
+      const slots = this.#plannedSlots(live, sender, auditor);
+      const lengths = frameLengths(this.delivery, live);
+      const published: TransactOutput[] = slots.map((slot, slotIndex) => {
+        const wire = this.#wire(slot, slotIndex, prepared.outputTreeId, input.assets, lengths);
+        return ringTransactOutput(wire, this.#reply(slot, slotIndex, lengths));
+      });
+      return new SppProofInputs({
+        payer: prepared.payer,
+        inputUtxos: paddedInputs(prepared, input.readCache),
+        cacheAccounts: defined({ read: input.readCache?.cache }),
+        outputs,
+        externalData: createExternalData({
+          instructionDiscriminator: input.instructionDiscriminator,
+          interfaceTransfers: prepared.interfaceTransfers,
+          txViewingPublicKey: this.txViewingKey.publicKey(),
+          salt: this.salt,
+          outputs: published,
+          resolvedOwnerTags: published.map(({ ownerTag }) =>
+            ownerTag.kind === "inline" ? ownerTag.value : ZERO_32,
+          ),
+          messages: [],
+        }),
+        blindingSeed,
+        outputTreeId: prepared.outputTreeId,
+      });
+    } finally {
+      blindingSeed.fill(0);
+    }
   }
 
   /**
@@ -456,7 +504,8 @@ export class RingOutputRail {
   ): SlotWire {
     const { output } = slot;
     const hash = output.hash(treeId);
-    const secret = this.slotSecret(slot.recipientKey, slotIndex);
+    const secret = this.#slotSecret(slot.recipientKey, slotIndex);
+    let payload: RecipientPayload | undefined;
     try {
       const record = outputRecord(output);
       const form = lengths.records;
@@ -465,16 +514,16 @@ export class RingOutputRail {
         return {
           hash,
           ownerTag: exitTag(output, slotIndex),
-          record: sealOutputSlot(secret, { record, form }),
+          record: encryptOutputSlot(secret, { record, form }),
           body: { kind: "exit", payload: this.#exitBody(output, slotIndex, assets) },
         };
       }
-      const sealed = sealOutputSlot(secret, {
+      const { payloadLength } = lengths;
+      payload = payloadLength === undefined ? undefined : recipientPayload(output);
+      const sealed = encryptOutputSlot(secret, {
         record,
         form,
-        ...(lengths.payloadLength === undefined
-          ? {}
-          : { payload: recipientPayload(output), payloadLength: lengths.payloadLength }),
+        ...(payload === undefined || payloadLength === undefined ? {} : { payload, payloadLength }),
       });
       const recordLength = publishedRecordLen(form, RecordKind.ring);
       return {
@@ -484,6 +533,7 @@ export class RingOutputRail {
         body: { kind: "recipient", payload: sealed.slice(recordLength) },
       };
     } finally {
+      payload?.data.fill(0);
       secret.fill(0);
     }
   }
@@ -497,12 +547,12 @@ export class RingOutputRail {
   ): SlotWire {
     const { hash, ownerTag } = inline(published, slotIndex);
     if (!equalBytes(ownerTag, exitTag(slot.output, slotIndex))) throw framingError(slotIndex);
-    const secret = this.slotSecret(slot.recipientKey, slotIndex);
+    const secret = this.#slotSecret(slot.recipientKey, slotIndex);
     try {
       return {
         hash,
         ownerTag,
-        record: sealOutputSlot(secret, { record: outputRecord(slot.output), form }),
+        record: encryptOutputSlot(secret, { record: outputRecord(slot.output), form }),
         body: {
           kind: "exit",
           payload: schemeBody(
@@ -541,7 +591,7 @@ export class RingOutputRail {
     if (length === undefined || slot.tag === undefined) return undefined;
     if (slot.output.isDummy()) return randomBytes(length);
     const reply = slot.anonymous?.kind === "payment" ? slot.anonymous.payment.reply : null;
-    const secret = this.slotSecret(slot.recipientKey, slotIndex);
+    const secret = this.#slotSecret(slot.recipientKey, slotIndex);
     try {
       return reply === null ? sealNoReply(secret, length) : sealReply(secret, reply, length);
     } finally {
@@ -565,6 +615,34 @@ function schemeBody(data: Uint8Array, scheme: RingScheme, slotIndex: number): Ui
   const frame = readRingOutput(data);
   if (frame.encoding !== "encrypted" || frame.scheme !== scheme) throw framingError(slotIndex);
   return frame.body;
+}
+
+/** Ring circuits accept zero dummy tags without synthetic change. */
+function stripSynthesizedTagChange(
+  declared: readonly ProofOutputUtxo[],
+  outputs: readonly ProofOutputUtxo[],
+  sender: ShieldedAddress,
+): readonly ProofOutputUtxo[] {
+  if (!declared.every((output) => output.isDummy())) return outputs;
+  const live = outputs.filter((output) => !output.isDummy());
+  if (
+    live.length === 0 ||
+    !live.every(
+      (output) => output.amount === 0n && output.asset === SOL_MINT && isChange(output, sender),
+    )
+  )
+    return outputs;
+  return outputs.map((output) =>
+    output.isCompact()
+      ? output
+      : createProofOutput({
+          asset: SOL_MINT,
+          amount: 0n,
+          blinding: output.blinding,
+          ...defined({ ringProgramId: output.ringProgramId }),
+          ownerTag: new Uint8Array(32) as Bytes32,
+        }),
+  );
 }
 
 /** Omission removes a suffix, no index moves and every published slot keeps its blinding. */
@@ -604,7 +682,10 @@ function sameOutput(expanded: TransactOutput, published: TransactOutput): boolea
 }
 
 /** Random dummies join the last input tree and compact padding the first, as SPP reads them. */
-function paddedInputs(prepared: PreparedTransfer): readonly ProofInputUtxo[] {
+function paddedInputs(
+  prepared: PreparedTransfer,
+  cache: ReadCache | undefined,
+): readonly ProofInputUtxo[] {
   const treeId = prepared.compactPadding ? prepared.inputTreeIds[0] : prepared.inputTreeIds.at(-1);
   if (treeId === undefined) throw new TransactionError("TRANSACTION_NO_INPUTS");
   const inputs = [...prepared.inputs];
@@ -614,6 +695,15 @@ function paddedInputs(prepared: PreparedTransfer): readonly ProofInputUtxo[] {
         ? ProofInputUtxo.compact(treeId)
         : ProofInputUtxo.dummy(undefined, treeId),
     );
+  for (const note of cache?.notes ?? []) {
+    const at = inputs.findIndex((input) => equalBytes(input.nullifier(), note.nullifier));
+    const spent = inputs[at];
+    if (spent === undefined)
+      throw new RingError("RING_TRANSACT_DATA_INVALID", {
+        details: { reason: "CachedInputUnknown" },
+      });
+    inputs[at] = spent.withCacheSlot(note.slot);
+  }
   return inputs;
 }
 
@@ -638,10 +728,4 @@ function exitTag(output: ProofOutputUtxo, slotIndex: number): Bytes32 {
 
 function framingError(slotIndex: number): RingError {
   return new RingError("RING_OUTPUT_FRAMING", { details: { slotIndex } });
-}
-
-function randomBytes(length: number): Uint8Array {
-  const bytes = new Uint8Array(length);
-  globalThis.crypto.getRandomValues(bytes);
-  return bytes;
 }

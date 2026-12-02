@@ -6,14 +6,18 @@ use spr_indexer_api::Hash;
 use zolana_ring_indexer::rpc::{
     GetStorageApplyProofInputsResponse, GetStorageMemberOpeningsRequest,
     GetStorageMemberOpeningsResponse, GetStorageMemberRecordsResponse,
-    GetStorageRecordPoolResponse, RegistryApplyProofInputsResponse, RegistryRecordPoolResponse,
-    RingMemberOpening, RingMemberRecordView, RingRecordOpening, RingRecordPathView,
-    RingRecordWriteView, MAX_RING_MEMBER_PAGE_LIMIT,
+    RegistryApplyProofInputsResponse, RingMemberOpening, RingMemberRecordView, RingRecordOpening,
+    RingRecordPathView, RingRecordWriteView, MAX_RING_MEMBER_PAGE_LIMIT,
 };
+#[cfg(feature = "operations")]
+use zolana_ring_indexer::rpc::{GetStorageRecordPoolResponse, RegistryRecordPoolResponse};
 use zolana_ring_member_registry::{
-    ApplyProofInputs, Canopy, IndexedLeaf, MemberRecord, OpeningCheck, PoolSubject, QuadPathOf,
-    RecordOpening, RecordPool, RecordPoolOf, RecordTreeError, RecordWriteProofInput, SharedPath,
-    SharedProof,
+    ApplyProofInputs, IndexedLeaf, MemberRecord, OpeningCheck, QuadPathOf, RecordOpening,
+    RecordTreeError, RecordWriteProofInput,
+};
+#[cfg(feature = "operations")]
+use zolana_ring_member_registry::{
+    Canopy, PoolSubject, RecordPool, RecordPoolOf, SharedPath, SharedProof,
 };
 use zolana_ring_policy::{ListId, Member, MemberError};
 
@@ -40,22 +44,25 @@ pub struct StorageTip {
 }
 
 /// Every record of a pool read under one root, each subject's own or the low record bracketing it.
+#[cfg(feature = "operations")]
 #[derive(Clone, PartialEq, Eq)]
-pub struct RecordPoolRead {
+pub(crate) struct RecordPoolRead {
     pool: RecordPool,
 }
 
 /// One pool read of distinct `members` under `root`, its canopy sized for `openings` paths.
+#[cfg(feature = "operations")]
 #[must_use]
-pub struct RecordPoolCheck<'a> {
+pub(crate) struct RecordPoolCheck<'a> {
     pub response: &'a GetStorageRecordPoolResponse,
     pub root: &'a [u8; 32],
     pub members: &'a [[u8; 32]],
     pub openings: usize,
 }
 
+#[cfg(feature = "operations")]
 impl RecordPoolCheck<'_> {
-    pub fn verify(self) -> Result<RecordPoolRead, AuditError> {
+    pub(crate) fn verify(self) -> Result<RecordPoolRead, AuditError> {
         let invalid = |_| AuditError::InvalidMemberRegistry;
         let pool = ServedPool {
             response: self.response,
@@ -69,13 +76,14 @@ impl RecordPoolCheck<'_> {
     }
 }
 
+#[cfg(feature = "operations")]
 impl RecordPoolRead {
-    pub fn pool(&self) -> &RecordPool {
+    pub(crate) fn pool(&self) -> &RecordPool {
         &self.pool
     }
 
     /// The member's record, `None` for an absent member or one outside the pool.
-    pub fn record(&self, member: &[u8; 32]) -> Option<&MemberRecord> {
+    pub(crate) fn record(&self, member: &[u8; 32]) -> Option<&MemberRecord> {
         self.position(member)
             .and_then(|index| self.pool.records.get(index))
             .filter(|record| record.member == *member)
@@ -180,6 +188,7 @@ impl MemberOpeningRead {
 }
 
 /// `members` stay distinct.
+#[cfg(feature = "operations")]
 pub(crate) struct ServedPool<'a, R> {
     pub response: &'a RegistryRecordPoolResponse<R>,
     pub root: &'a [u8; 32],
@@ -187,8 +196,9 @@ pub(crate) struct ServedPool<'a, R> {
     pub canopy: Canopy,
 }
 
+#[cfg(feature = "operations")]
 impl<R> ServedPool<'_, R> {
-    pub fn verify<L: IndexedLeaf + Default + Clone>(
+    pub(crate) fn verify<L: IndexedLeaf + Default + Clone>(
         self,
         leaf: impl Fn(&R) -> L,
     ) -> Result<RecordPoolOf<L>, RecordTreeError> {
@@ -255,7 +265,7 @@ pub(crate) enum OpeningError {
 
 impl<R> ServedOpening<'_, R> {
     /// The member's record or the low record bracketing it, refused unless its path reaches `root`.
-    pub fn verify<L, const H: usize>(
+    pub(crate) fn verify<L, const H: usize>(
         self,
         leaf: impl FnOnce(&R) -> L,
     ) -> Result<RecordOpening<L>, OpeningError>
@@ -296,7 +306,7 @@ pub fn path_of<const H: usize>(view: &RingRecordPathView) -> Result<QuadPathOf<H
     })
 }
 
-pub fn member_record(view: &RingMemberRecordView) -> MemberRecord {
+fn member_record(view: &RingMemberRecordView) -> MemberRecord {
     MemberRecord {
         member: view.member.0,
         next: view.next.0,

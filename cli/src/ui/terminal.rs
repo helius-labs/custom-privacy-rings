@@ -11,23 +11,23 @@ const AMBER: u8 = 179;
 const RED: u8 = 167;
 
 /// One glyph per section heading or final line, never per row.
-pub mod icon {
-    pub const RING: &str = "🪐";
-    pub const POLICY: &str = "📜";
-    pub const LISTS: &str = "🗂";
-    pub const CURATOR: &str = "🤝";
-    pub const PIN: &str = "🔏";
-    pub const AUDITOR: &str = "🧾";
-    pub const PAUSE: &str = "⏸";
-    pub const RESUME: &str = "▶";
-    pub const WIZARD: &str = "🧭";
+pub(crate) mod icon {
+    pub(crate) const RING: &str = "🪐";
+    pub(crate) const POLICY: &str = "📜";
+    pub(crate) const LISTS: &str = "🗂";
+    pub(crate) const CURATOR: &str = "🤝";
+    pub(crate) const PIN: &str = "🔏";
+    pub(crate) const AUDITOR: &str = "🧾";
+    pub(crate) const PAUSE: &str = "⏸";
+    pub(crate) const RESUME: &str = "▶";
+    pub(crate) const WIZARD: &str = "🧭";
 }
 
 /// The `check` reason is shown to the operator.
-pub type Check<'a> = &'a dyn Fn(&str) -> Result<(), String>;
+pub(crate) type Check<'a> = &'a dyn Fn(&str) -> Result<(), String>;
 
 /// Every question a command asks goes through one of these.
-pub trait Ask {
+pub(crate) trait Ask {
     fn interactive(&self) -> bool;
     fn text(
         &mut self,
@@ -40,13 +40,13 @@ pub trait Ask {
     fn confirm(&mut self, prompt: &str, default: bool) -> Result<bool>;
 }
 
-pub struct Terminal;
+pub(crate) struct Terminal;
 
 /// Every question takes its default, a choice picks nothing.
-pub struct Defaults;
+pub(crate) struct Defaults;
 
 /// Prompts draw on stderr, both it and stdin must be terminals to ask.
-pub fn ask_for(silent: bool) -> Box<dyn Ask> {
+pub(crate) fn ask_for(silent: bool) -> Box<dyn Ask> {
     if !silent && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
         Box::new(Terminal)
     } else {
@@ -55,26 +55,26 @@ pub fn ask_for(silent: bool) -> Box<dyn Ask> {
 }
 
 /// The aligned label of every status line, an outcome word takes its tone.
-pub fn line(label: &str, value: impl Display) {
+pub(crate) fn line(label: &str, value: impl Display) {
     let text = value.to_string();
     let styled = tone(&text).unwrap_or_default().apply_to(text);
     let width = label.len().max(11) + 1;
     println!("{}{styled}", dim().apply_to(format!("{label:<width$}")));
 }
 
-pub fn heading(icon: &str, text: &str) {
+pub(crate) fn heading(icon: &str, text: &str) {
     println!("{icon} {}", Style::new().bold().apply_to(text));
 }
 
-pub fn hint(text: impl Display) {
+pub(crate) fn hint(text: impl Display) {
     println!("{}", dim().italic().apply_to(text));
 }
 
-pub fn warn(text: impl Display) {
+pub(crate) fn warn(text: impl Display) {
     println!("{}", Style::new().color256(AMBER).apply_to(text));
 }
 
-pub fn refusal(text: impl Display) {
+pub(crate) fn refusal(text: impl Display) {
     println!("{}", Style::new().color256(RED).apply_to(text));
 }
 
@@ -196,7 +196,7 @@ impl Ask for Defaults {
 }
 
 #[cfg(test)]
-pub use scripted::{Answer, Scripted};
+pub(crate) use scripted::{Answer, Scripted};
 
 #[cfg(test)]
 mod scripted {
@@ -207,24 +207,24 @@ mod scripted {
     use super::{Ask, Check};
 
     /// Answers in question order, a text answers `pick` by its item label.
-    pub struct Scripted {
+    pub(crate) struct Scripted {
         answers: VecDeque<Answer>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum Answer {
+    pub(crate) enum Answer {
         Text(String),
         Yes(bool),
     }
 
     impl Scripted {
-        pub fn new(answers: impl IntoIterator<Item = Answer>) -> Self {
+        pub(crate) fn new(answers: impl IntoIterator<Item = Answer>) -> Self {
             Self {
                 answers: answers.into_iter().collect(),
             }
         }
 
-        pub fn is_drained(&self) -> bool {
+        pub(crate) fn is_drained(&self) -> bool {
             self.answers.is_empty()
         }
 

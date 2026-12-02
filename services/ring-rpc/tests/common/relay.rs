@@ -1,5 +1,6 @@
 //! Relay fakes and the sealed transfer a wallet leaves for Ring RPC.
 
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
@@ -8,11 +9,12 @@ use std::sync::{
 use async_trait::async_trait;
 use ring_relay::relay::RelayPayload;
 use ring_relay::relay_prover::{
-    DelegateSeal, ProvenRelay, RelayParties, RelayProofRequest, RelayProver,
+    EncryptedDelegate, ProvenRelay, RelayParties, RelayProofRequest, RelayProver,
 };
 use ring_relay::RingRelayError;
 use ring_service_core::landing::{ChainOutcome, ChainSubmit, LatestBlockhash};
 use ring_service_core::ServiceError;
+use solana_account::Account;
 use solana_address::Address;
 use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
@@ -109,9 +111,9 @@ impl RelayProver for RecordingProver {
         })
     }
 
-    async fn seal_delegate(
+    async fn encrypt_delegate(
         &self,
-        _seal: DelegateSeal<'_>,
+        _delegate: EncryptedDelegate<'_>,
         _parties: RelayParties,
     ) -> Result<RelayProofInputs, RingRelayError> {
         unreachable!("the wallet seals its own transfer")
@@ -129,7 +131,7 @@ pub struct RecordingChain {
     /// Answers every outcome lookup, `None` reads as a sent transaction landing.
     pub outcome: Mutex<Option<Option<ChainOutcome>>>,
     pub slot: AtomicU64,
-    pub accounts: Mutex<Vec<Address>>,
+    pub accounts: Mutex<HashMap<Address, Account>>,
     pub simulation_refusal: Mutex<Option<String>>,
     pub simulated_calls: Mutex<Vec<ring_service_core::landing::InnerCall>>,
     /// The cluster holds no blockhash a co-signed message names.
@@ -179,13 +181,13 @@ impl ChainSubmit for RecordingChain {
         Ok(self.slot.load(Ordering::Relaxed))
     }
 
-    async fn account_data(&self, address: Address) -> Result<Option<Vec<u8>>, ServiceError> {
+    async fn get_account(&self, address: Address) -> Result<Option<Account>, ServiceError> {
         Ok(self
             .accounts
             .lock()
             .expect("accounts")
-            .contains(&address)
-            .then(Vec::new))
+            .get(&address)
+            .cloned())
     }
 
     async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {

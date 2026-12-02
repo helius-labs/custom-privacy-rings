@@ -25,17 +25,21 @@ use ring_service_core::upstream::{
 };
 use ring_service_core::ServiceError;
 use sea_orm::{ConnectionTrait, Statement};
+use solana_account::Account;
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
+use spl_token_2022_interface::pod::{PodAccount, PodMint};
 use spr_client::{ClientError, GetShieldedTransactionsByTagsResponse};
 use spr_instruction::instruction::{
     CreateAssociatedTokenAccount, TransactInterfaceTransferAccounts, TransactSolTransferAccounts,
     TransactSplWithdrawalAccounts,
 };
-use spr_interface::SPL_TOKEN_PROGRAM_ID;
+use spr_interface::{
+    SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_ACCOUNT_INITIALIZED, SPL_TOKEN_PROGRAM_ID,
+};
 use spr_keypair::{NullifierKey, X25519Keypair, X25519Pubkey};
 use spr_transaction::{
     instructions::transact::SettlementTransfer, utxo::SppProofInputUtxo, WalletUtxo,
@@ -45,8 +49,8 @@ use zolana_ring_client::{
         GetRelayQuoteRequest, GetRelayStatusRequest, PrepareRelayRequest, ProofInputBytes,
         RelayIntent, RelayMergeInputs, RelayOperation, RelayProofInputs, RelayQuote, RelayRail,
         RelayRequestAttestation, RelayStatus, RelayStep, RingChainStatus, ServiceTarget,
-        SubmitRelayRequest, TokenAccountSetup, GET_RELAY_QUOTE, GET_RELAY_STATUS, PREPARE_RELAY,
-        SUBMIT_RELAY,
+        SubmitRelayRequest, TokenAccountSetup, TokenAccountSetupError, GET_RELAY_QUOTE,
+        GET_RELAY_STATUS, PREPARE_RELAY, SUBMIT_RELAY,
     },
     AuditError, RingIndexerError, RingOrigin,
 };
@@ -232,6 +236,10 @@ impl Fixture {
     async fn with_budgets(budget: RelayBudget) -> Self {
         let prover = Arc::new(RecordingProver::default());
         let chain = Arc::new(RecordingChain::default());
+        chain.accounts.lock().expect("accounts").insert(
+            TOKEN_MINT,
+            mint_account(Address::new_from_array(SPL_TOKEN_PROGRAM_ID)),
+        );
         let fee_payer = Keypair::new_from_array([31; 32]);
         let fee_payer_address = fee_payer.pubkey();
         let store = store_fixture::test_store().await;
@@ -625,9 +633,22 @@ const TOKEN_OWNER: Address = Address::new_from_array([0x62; 32]);
 /// The rent of the token account it creates, its tree fees and the fee payer's one signature.
 const FUNDED_LAMPORTS: u64 = RENT_LAMPORTS + TREE_FEES + 5_000;
 
+fn mint_account(program: Address) -> Account {
+    let mint = PodMint {
+        is_initialized: true.into(),
+        ..PodMint::default()
+    };
+    Account {
+        lamports: RENT_LAMPORTS,
+        owner: program,
+        data: bytemuck::bytes_of(&mint).to_vec(),
+        ..Account::default()
+    }
+}
+
 /// A confidential withdrawal of `amount` to a token account the relay creates, the one operation the budget funds.
 fn funded_transfer(fixture: &Fixture, quote: RelayQuote, amount: u64) -> PrepareRelayRequest {
-    let token_program = Address::new_from_array(SPL_TOKEN_PROGRAM_ID);
+    let token_program = fixture.chain.accounts.lock().expect("accounts")[&TOKEN_MINT].owner;
     let token_account = CreateAssociatedTokenAccount {
         payer: fixture.fee_payer,
         owner: TOKEN_OWNER,
@@ -1045,92 +1066,97 @@ async fn an_unsigned_or_foreign_delegate_request_consumes_nothing() {
 /// Tree fees charge the budget even when the token account exists.
 #[tokio::test]
 async fn token_account_setup_reserves_the_rent_of_a_missing_account() {
-    let (mint, token_owner) = (TOKEN_MINT, TOKEN_OWNER);
-    for (budget, exists) in [
-        (0, false),
-        (0, true),
-        (FRAME_BUDGET, true),
-        (FRAME_BUDGET, false),
-    ] {
-        let fixture = Fixture::with_budget(budget).await;
-        let token_program = Address::new_from_array(SPL_TOKEN_PROGRAM_ID);
-        let token_account = CreateAssociatedTokenAccount {
-            payer: fixture.fee_payer,
-            owner: token_owner,
-            mint,
-            token_program,
-        }
-        .address();
-        if exists {
-            fixture
-                .chain
-                .accounts
-                .lock()
-                .expect("accounts")
-                .push(token_account);
-        }
-        let mut inputs = proof_inputs(RING, RelayRail::Confidential);
-        inputs
-            .external_data
-            .interface_transfers
-            .push(SettlementTransfer::Spl {
-                mint,
-                is_deposit: false,
-                amount: 15,
-                user_spl_token: token_account,
-            });
-        inputs
-            .interface_transfer_accounts
-            .push(TransactInterfaceTransferAccounts::SplWithdrawal(
-                TransactSplWithdrawalAccounts {
-                    mint,
-                    spl_interface: spr_interface::pda::spl_interface(&mint),
-                    user_token_account: token_account,
-                    token_program,
-                },
-            ));
-        let quote = fixture.quote(RelayOperation::Confidential).await;
-        let mut request = signed_request(quote, &inputs);
-        let RelayIntent::Confidential {
-            token_account_setup,
-            ..
-        } = &mut request.intent
-        else {
-            panic!("a confidential request");
+    for program in [SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID] {
+        let token_program = Address::new_from_array(program);
+        let prefunded = Account {
+            lamports: 1,
+            owner: solana_sdk_ids::system_program::ID,
+            ..Account::default()
         };
-        token_account_setup.push(TokenAccountSetup {
-            mint: mint.into(),
-            owner: token_owner.into(),
-        });
-
-        let prepared = fixture.prepare(&request).await;
-
-        if budget == 0 {
-            assert!(
-                refused_with(&prepared, RelayError::BudgetUnset),
-                "{prepared:?}"
-            );
-            assert!(fixture.sent().is_empty());
-            continue;
-        }
-        let RelayStep::Submitted { relay_id } = prepared.expect("relayed") else {
-            panic!("the owner signed");
+        let base = PodAccount {
+            mint: TOKEN_MINT.to_bytes().into(),
+            owner: TOKEN_OWNER.to_bytes().into(),
+            state: SPL_TOKEN_ACCOUNT_INITIALIZED,
+            ..PodAccount::default()
         };
-        let _: RelayStatus = fixture
-            .call(GET_RELAY_STATUS, GetRelayStatusRequest { relay_id })
-            .await;
-        assert_eq!(fixture.outstanding().await, 0);
-        // A live account takes no create, an owner closing it later finds no rent to spend.
-        assert_eq!(
-            fixture.sent()[0].message.instructions().len(),
-            if exists { 1 } else { 2 }
+        let initialized = Account {
+            owner: token_program,
+            data: bytemuck::bytes_of(&base).to_vec(),
+            ..prefunded.clone()
+        };
+        let invalid = Account {
+            owner: token_program,
+            ..prefunded.clone()
+        };
+        let address = spr_interface::pda::associated_token_address_with_program(
+            &TOKEN_OWNER,
+            &TOKEN_MINT,
+            &token_program,
         );
-        let fee = i64::from(fixture.sent()[0].message.header().num_required_signatures) * 5_000;
-        let kept = if exists {
-            TREE_FEES as i64 + fee
-        } else {
-            RENT_LAMPORTS as i64 + TREE_FEES as i64 + fee
+        let invalid_account =
+            || RelayError::TokenAccountSetup(TokenAccountSetupError::InvalidAccount { address });
+        let wrong_owner = Account {
+            data: bytemuck::bytes_of(&PodAccount {
+                owner: TOKEN_MINT.to_bytes().into(),
+                ..base
+            })
+            .to_vec(),
+            ..initialized.clone()
         };
-        assert_eq!(fixture.committed().await, kept);
+        for (budget, account, expected) in [
+            (0, None, Err(RelayError::BudgetUnset)),
+            (0, Some(initialized.clone()), Err(RelayError::BudgetUnset)),
+            (FRAME_BUDGET, None, Ok(RENT_LAMPORTS)),
+            (FRAME_BUDGET, Some(prefunded), Ok(RENT_LAMPORTS)),
+            (FRAME_BUDGET, Some(initialized), Ok(0)),
+            (FRAME_BUDGET, Some(invalid), Err(invalid_account())),
+            (
+                FRAME_BUDGET,
+                Some(Account {
+                    owner: solana_sdk_ids::system_program::ID,
+                    data: vec![1],
+                    ..Account::default()
+                }),
+                Err(invalid_account()),
+            ),
+            (FRAME_BUDGET, Some(wrong_owner), Err(invalid_account())),
+        ] {
+            let fixture = Fixture::with_budget(budget).await;
+            {
+                let mut accounts = fixture.chain.accounts.lock().expect("accounts");
+                accounts.insert(TOKEN_MINT, mint_account(token_program));
+                if let Some(account) = account {
+                    accounts.insert(address, account);
+                }
+            }
+            let quote = fixture.quote(RelayOperation::Confidential).await;
+            let request = funded_transfer(&fixture, quote, 15);
+            let prepared = fixture.prepare(&request).await;
+
+            let rent = match expected {
+                Ok(rent) => rent,
+                Err(error) => {
+                    assert!(refused_with(&prepared, error), "{prepared:?}");
+                    assert!(fixture.sent().is_empty());
+                    continue;
+                }
+            };
+            let RelayStep::Submitted { relay_id } = prepared.expect("relayed") else {
+                panic!("the owner signed");
+            };
+            let _: RelayStatus = fixture
+                .call(GET_RELAY_STATUS, GetRelayStatusRequest { relay_id })
+                .await;
+            assert_eq!(fixture.outstanding().await, 0);
+            assert_eq!(
+                fixture.sent()[0].message.instructions().len(),
+                1 + usize::from(rent > 0)
+            );
+            let fee = i64::from(fixture.sent()[0].message.header().num_required_signatures) * 5_000;
+            assert_eq!(
+                fixture.committed().await,
+                rent as i64 + TREE_FEES as i64 + fee
+            );
+        }
     }
 }

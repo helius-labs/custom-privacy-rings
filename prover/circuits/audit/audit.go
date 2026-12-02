@@ -92,7 +92,7 @@ func (w AuditWires) OpenEnvelope(api frontend.API, rc frontend.Rangechecker) Env
 	// 1. The salt is 16 bytes, one field below 2^128 the program rebuilds from the instruction.
 	salt := gadget.BytesToFieldWith(api, rc, w.Salt[:])
 	// 2. An unclamped alias keeps tx_u and the stream key under another CRBS seed, and the reader refuses it.
-	AssertClamped(api, w.TxViewingSk)
+	assertClamped(api, w.TxViewingSk)
 	// 3. tx_u is the key of tx_viewing_sk, the generator bounds every secret byte the packings read.
 	txPk := shared.PackedKey(api, x25519.ScalarMulGenerator(api, w.TxViewingSk))
 	packedTxViewingSk := [2]frontend.Variable(shared.PackBounded(api, w.TxViewingSk[:]))
@@ -104,8 +104,8 @@ func (w AuditWires) OpenEnvelope(api frontend.API, rc frontend.Rangechecker) Env
 	}
 }
 
-// AssertClamped pins the RFC 7748 clamped encoding, the one byte string per X25519 key.
-func AssertClamped(api frontend.API, secret [32]frontend.Variable) {
+// assertClamped enforces RFC 7748 clamping and admits twin scalars sharing one X25519 public key.
+func assertClamped(api frontend.API, secret [32]frontend.Variable) {
 	low := api.ToBinary(secret[0], 8)
 	high := api.ToBinary(secret[31], 8)
 	// Bits 0 to 2 are clear, the scalar is a multiple of the cofactor.
@@ -155,6 +155,7 @@ func (w AuditWires) RecordChain(api frontend.API, e Envelope, opened Opened) fro
 	hashes := make([]frontend.Variable, len(opened.records))
 	for i, record := range opened.records {
 		// The index and n0 enter the slot secret, two slots to one key never share a keystream.
+		// RecipientKey is intentionally unbound because a wrong key strands the sender output like a burn and the auditor still recovers it from the stream.
 		ciphertext := shared.SlotSeal{
 			Plaintext: record, EphSk: w.TxViewingSk, Eph: e.txPk[:], RecipientPk: opened.keys[i],
 			Salt: e.salt, Index: i, FirstNullifier: w.FirstNullifier, Info: shared.OutputRecordInfo,

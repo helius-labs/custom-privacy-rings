@@ -21,9 +21,9 @@ use zolana_operator_custody::{
 
 use crate::{client_rate::ClientLimitArgs, server::BindPolicy};
 use ring_audit::wallet_snapshots::WalletSnapshotLimits;
-use ring_cosigner::{cosign::ApproveClass, cosign_limits::ExitCap};
+use ring_cosigner::{cosign::ApproveClass, cosign_limits::OutflowCap};
 use ring_service_core::{
-    database::is_memory_url,
+    database::{default_max_connections, is_memory_url},
     keys::KeySource,
     keys::{GrantRowsSecret, RootSecret},
     kms::{KmsArgs, KmsNetwork, MissingRegion, RemoteCluster},
@@ -50,7 +50,7 @@ pub enum Command {
     SignerRef(SignerRefArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 #[command(group(
     ArgGroup::new("manifest").args(["custody", "custody_json"]).required(true)
 ))]
@@ -93,7 +93,7 @@ pub struct ServeArgs {
         env = "RING_RPC_CO_SIGNER_EXIT_CAPS",
         value_delimiter = ','
     )]
-    pub co_signer_exit_caps: Vec<ExitCap>,
+    pub co_signer_exit_caps: Vec<OutflowCap>,
     #[arg(
         long = "allow-origin",
         env = "RING_RPC_ALLOW_ORIGINS",
@@ -132,6 +132,8 @@ pub struct ServeArgs {
     /// `postgres://` or `sqlite://` URL of the service store, also turns the record writer on.
     #[arg(long, env = "RING_RPC_STORE_URL", requires = "prover_url")]
     pub store_url: Option<String>,
+    #[arg(long, env = "RING_RPC_MAX_DB_CONNECTIONS", requires = "store_url")]
+    pub max_db_connections: Option<NonZeroU32>,
     /// Stable per deployed replica and unique among live ones, a restart then writes at once.
     #[arg(long, env = "RING_RPC_REPLICA_ID", requires = "store_url")]
     pub replica_id: Option<String>,
@@ -154,13 +156,6 @@ pub struct ServeArgs {
         value_delimiter = ','
     )]
     pub enrollment_apply_rings: Vec<Address>,
-    /// A vault program trusted with the enrollment writer's signature.
-    #[arg(
-        long = "enrollment-vault-program",
-        env = "RING_RPC_ENROLLMENT_VAULT_PROGRAMS",
-        value_delimiter = ','
-    )]
-    pub enrollment_vault_programs: Vec<Address>,
     /// Serve plain HTTP on a public address and accept plain HTTP origins, test deployments only.
     #[arg(long, env = "RING_RPC_INSECURE_PUBLIC_BIND")]
     pub insecure_public_bind: bool,
@@ -175,6 +170,64 @@ pub struct ServeArgs {
     pub reader_grants: ReaderGrantStore,
     #[command(flatten)]
     pub client_limits: ClientLimitArgs,
+}
+
+impl std::fmt::Debug for ServeArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use zolana_ring_indexer::redact::redacted;
+        f.debug_struct("ServeArgs")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("indexer_url", &redacted(&self.indexer_url))
+            .field("rpc_url", &redacted(&self.rpc_url))
+            .field("secrets", &self.secrets)
+            .field("custody", &self.custody)
+            .field(
+                "custody_json",
+                &self.custody_json.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ring_program_id", &self.ring_program_id)
+            .field("co_signer_approve", &self.co_signer_approve)
+            .field("co_signer_exit_caps", &self.co_signer_exit_caps)
+            .field("allow_origins", &self.allow_origins)
+            .field("webauthn_rp_id", &self.webauthn_rp_id)
+            .field("max_connections", &self.max_connections)
+            .field("wallet_snapshots", &self.wallet_snapshots)
+            .field(
+                "wallet_snapshots_per_principal",
+                &self.wallet_snapshots_per_principal,
+            )
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("upstream_timeout_secs", &self.upstream_timeout_secs)
+            .field(
+                "photon_registry_url",
+                &self.photon_registry_url.as_ref().map(redacted),
+            )
+            .field("public_url", &self.public_url.as_ref().map(redacted))
+            .field("relay_budget_lamports", &self.relay_budget_lamports)
+            .field(
+                "relay_signer_budget_lamports",
+                &self.relay_signer_budget_lamports,
+            )
+            .field("store_url", &self.store_url.as_ref().map(|_| "<redacted>"))
+            .field("max_db_connections", &self.max_db_connections)
+            .field("replica_id", &self.replica_id)
+            .field("prover_url", &self.prover_url.as_ref().map(redacted))
+            .field(
+                "enrollment_budget_lamports",
+                &self.enrollment_budget_lamports,
+            )
+            .field(
+                "enrollment_ring_budget_lamports",
+                &self.enrollment_ring_budget_lamports,
+            )
+            .field("enrollment_max_rings", &self.enrollment_max_rings)
+            .field("enrollment_apply_rings", &self.enrollment_apply_rings)
+            .field("insecure_public_bind", &self.insecure_public_bind)
+            .field("reader_grants", &self.reader_grants)
+            .field("client_limits", &self.client_limits)
+            .finish()
+    }
 }
 
 #[derive(Debug, Args)]
@@ -257,12 +310,18 @@ pub enum CustodyConfigError {
     RelayBudget,
     #[error("enrollment options require an enrollment applier")]
     Enrollment,
+    #[error("dynamic enrollment registration requires a durable store")]
+    EnrollmentStore,
     #[error("database reader grants require a wrapped grant rows secret")]
     GrantRows,
     #[error("each signing role requires a distinct address")]
     SharedAddress,
     #[error("the grant rows secret matches the auditor secret")]
     SharedSecret,
+    #[error(transparent)]
+    RootSecret(#[from] ring_service_core::keys::RootSecretError),
+    #[error(transparent)]
+    GrantRowsSecret(#[from] ring_service_core::keys::GrantRowsSecretError),
     #[error(transparent)]
     Kms(#[from] CustodyError),
 }
@@ -303,12 +362,16 @@ impl SignerRefArgs {
 impl ServeArgs {
     pub fn enrollment_ring_budget(&self) -> u64 {
         self.enrollment_ring_budget_lamports
-            .unwrap_or(self.enrollment_budget_lamports / 10)
+            .unwrap_or(self.enrollment_budget_lamports.div_ceil(10))
     }
 
     pub fn enrollment_max_rings(&self) -> usize {
-        self.enrollment_max_rings
-            .unwrap_or(DEFAULT_ENROLLMENT_MAX_RINGS)
+        if self.store_url.is_some() {
+            self.enrollment_max_rings
+                .unwrap_or(DEFAULT_ENROLLMENT_MAX_RINGS)
+        } else {
+            0
+        }
     }
 
     pub fn origin_transport(&self) -> OriginTransport {
@@ -335,6 +398,12 @@ impl ServeArgs {
         Duration::from_secs(self.upstream_timeout_secs.get())
     }
 
+    pub fn store_max_connections(&self, store_url: &str) -> u32 {
+        self.max_db_connections
+            .map(NonZeroU32::get)
+            .unwrap_or_else(|| default_max_connections(store_url))
+    }
+
     /// KMS opens each secret and pins each signer of a manifest the arguments accept.
     pub async fn read_keys(
         &self,
@@ -359,16 +428,19 @@ impl ServeArgs {
                 if bool::from(secret.as_slice().ct_eq(grant.as_slice())) {
                     return Err(CustodyConfigError::SharedSecret);
                 }
-                Some(GrantRowsSecret::unwrapped(grant))
+                Some(GrantRowsSecret::unwrapped(grant)?)
             }
             None => None,
         };
         let auditor = match self.ring_program_id {
-            Some(ring) => KeySource::Local {
-                ring,
-                auditor: X25519Keypair::from_bytes(&secret),
-            },
-            None => KeySource::Derived(RootSecret::unwrapped(secret)),
+            Some(ring) => {
+                let checked = RootSecret::unwrapped(secret)?;
+                KeySource::Local {
+                    ring,
+                    auditor: X25519Keypair::from_bytes(checked.as_bytes()),
+                }
+            }
+            None => KeySource::Derived(RootSecret::unwrapped(secret)?),
         };
         let (service, storage_authority, co_signer, fee_payer, enrollment_applier) = tokio::try_join!(
             kms.signer(&manifest.service),
@@ -450,12 +522,14 @@ impl ServeArgs {
         }
         if !applier
             && (!self.enrollment_apply_rings.is_empty()
-                || !self.enrollment_vault_programs.is_empty()
                 || self.enrollment_budget_lamports != 0
                 || self.enrollment_ring_budget_lamports.is_some()
                 || self.enrollment_max_rings.is_some())
         {
             return Err(CustodyConfigError::Enrollment);
+        }
+        if !store && self.enrollment_max_rings.is_some_and(|limit| limit > 0) {
+            return Err(CustodyConfigError::EnrollmentStore);
         }
         if self.reader_grants == ReaderGrantStore::Database && manifest.grant_rows.is_none() {
             return Err(CustodyConfigError::GrantRows);
@@ -680,12 +754,6 @@ mod tests {
                 Enrollment,
             ),
             (
-                "a vault program without an applier",
-                vec!["--enrollment-vault-program", &ring],
-                custody(&[]),
-                Enrollment,
-            ),
-            (
                 "an enrollment budget without an applier",
                 vec!["--enrollment-budget-lamports", "1"],
                 custody(&[]),
@@ -782,12 +850,8 @@ mod tests {
         checked_on_aws(&budgeted, &applier).expect("an applier without a store");
         let defaults = serve(&budgeted, &applier).expect("flags");
         assert_eq!(defaults.enrollment_ring_budget(), 100);
-        assert_eq!(
-            defaults.enrollment_max_rings(),
-            DEFAULT_ENROLLMENT_MAX_RINGS
-        );
-
-        let stated = [
+        assert_eq!(defaults.enrollment_max_rings(), 0);
+        let flags = [
             &budgeted[..],
             &[
                 "--enrollment-ring-budget-lamports",
@@ -797,9 +861,22 @@ mod tests {
             ],
         ]
         .concat();
-        let stated = serve(&stated, &applier).expect("flags");
-        assert_eq!(stated.enrollment_ring_budget(), 7);
-        assert_eq!(stated.enrollment_max_rings(), 3);
+        assert!(matches!(
+            checked_on_aws(&flags, &applier),
+            Err(CustodyConfigError::EnrollmentStore)
+        ));
+        let durable = custody(&[("enrollment_applier", 5), ("storage_authority", 2)]);
+        let flags = [&flags[..], &["--store-url", "sqlite://audit"]].concat();
+        checked_on_aws(&flags, &durable).expect("durable registrations");
+        let configured = serve(&flags, &durable).expect("flags");
+        assert_eq!(configured.enrollment_ring_budget(), 7);
+        assert_eq!(configured.enrollment_max_rings(), 3);
+
+        for (budget, expected) in [("0", 0), ("1", 1), ("9", 1), ("10", 1)] {
+            let small = [&prover[..], &["--enrollment-budget-lamports", budget]].concat();
+            let parsed = serve(&small, &applier).expect("flags");
+            assert_eq!(parsed.enrollment_ring_budget(), expected, "budget {budget}");
+        }
     }
 
     #[test]
@@ -985,5 +1062,74 @@ mod tests {
             ],
             addresses.map(Some)
         );
+    }
+
+    #[test]
+    fn max_db_connections_defaults_by_backend_and_accepts_override() {
+        use ring_service_core::database::{
+            POSTGRES_DEFAULT_CONNECTIONS, SQLITE_DEFAULT_CONNECTIONS,
+        };
+
+        let manifest = custody(&[("storage_authority", 2)]);
+        let default_args = serve(&[&AWS_KMS[..], &STORE[..]].concat(), &manifest).expect("flags");
+        assert_eq!(
+            default_args.store_max_connections("sqlite://ring-rpc.sqlite"),
+            SQLITE_DEFAULT_CONNECTIONS
+        );
+        assert_eq!(
+            default_args.store_max_connections("postgres://localhost/ring"),
+            POSTGRES_DEFAULT_CONNECTIONS
+        );
+
+        let override_args = serve(
+            &[&AWS_KMS[..], &STORE[..], &["--max-db-connections", "16"]].concat(),
+            &manifest,
+        )
+        .expect("override flags");
+        assert_eq!(
+            override_args.store_max_connections("sqlite://ring-rpc.sqlite"),
+            16
+        );
+        assert_eq!(
+            override_args.store_max_connections("postgres://localhost/ring"),
+            16
+        );
+
+        assert!(serve(
+            &[&AWS_KMS[..], &STORE[..], &["--max-db-connections", "0"]].concat(),
+            &manifest,
+        )
+        .is_err());
+        assert!(serve(
+            &[&AWS_KMS[..], &["--max-db-connections", "8"]].concat(),
+            &custody(&[]),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn serve_args_debug_redacts_secrets_and_credentials() {
+        let manifest = custody(&[("storage_authority", 2)]);
+        let args = serve(
+            &[
+                &AWS_KMS[..],
+                &[
+                    "--store-url",
+                    "postgres://ring_rpc:supersecretpw@db.example/ring_rpc",
+                    "--rpc-url",
+                    "https://rpc.example/?api-key=secret-rpc-key",
+                    "--prover-url",
+                    "http://127.0.0.1:3001/?token=secret-prover-tok",
+                ],
+            ]
+            .concat(),
+            &manifest,
+        )
+        .expect("serve args");
+        let rendered = format!("{args:?}");
+        assert!(!rendered.contains("supersecretpw"), "{rendered}");
+        assert!(!rendered.contains("secret-rpc-key"), "{rendered}");
+        assert!(!rendered.contains("secret-prover-tok"), "{rendered}");
+        assert!(!rendered.contains("ciphertext"), "{rendered}");
     }
 }

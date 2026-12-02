@@ -12,7 +12,7 @@ use crate::instructions::loader::load;
 const TOP_LEVEL_STACK_HEIGHT: u64 = 1;
 
 #[inline(never)]
-pub fn process_approve_transfer_ix(
+pub(crate) fn process_approve_transfer_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

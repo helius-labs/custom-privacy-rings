@@ -9,7 +9,7 @@ use pinocchio::{AccountView, Address, ProgramResult};
 
 use crate::loader::{check_authority, check_signer, load_registry_mut};
 
-pub fn process_update_authority_ix(
+pub(crate) fn process_update_authority_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

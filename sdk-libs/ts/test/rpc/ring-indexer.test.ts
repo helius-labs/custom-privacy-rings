@@ -5,6 +5,11 @@ import { SprApi, indexerScalars } from "@heliuslabs/spr/internal";
 
 import { TRACKING_QUAD_HEIGHT } from "../../src/protocol/membership/tracking.js";
 import { QUAD_HEIGHT } from "../../src/protocol/membership/member-registry.js";
+import {
+  getStorageRecordPoolMethod,
+  MAX_RING_MEMBER_BATCH,
+} from "../../src/protocol/indexer/indexer-codec.js";
+import { TRANSFER_SHAPES } from "../../src/protocol/proof/ring-transfer-shapes.js";
 import { RingIndexer } from "../../src/rpc/indexer.js";
 
 const { hash } = indexerScalars;
@@ -53,6 +58,31 @@ describe("ring member registry wire", () => {
       }),
     );
   const zero = new Uint8Array(32) as Bytes32;
+
+  it("derives MAX_RING_MEMBER_BATCH from the widest transfer shape pool", () => {
+    const widest = Math.max(
+      ...TRANSFER_SHAPES.map((shape) =>
+        Math.max(shape.pools.own, shape.pools.curator, shape.pools.tracking),
+      ),
+    );
+    expect(MAX_RING_MEMBER_BATCH).toBe(widest);
+    expect(MAX_RING_MEMBER_BATCH).toBe(99);
+    const wire = getStorageRecordPoolMethod.encodeRequest({
+      registry: REGISTRY,
+      expectedRoot: zero,
+      members: [zero],
+      openings: MAX_RING_MEMBER_BATCH,
+    });
+    expect(wire).toMatchObject({ openings: MAX_RING_MEMBER_BATCH });
+    expect(() =>
+      getStorageRecordPoolMethod.encodeRequest({
+        registry: REGISTRY,
+        expectedRoot: zero,
+        members: [zero],
+        openings: MAX_RING_MEMBER_BATCH + 1,
+      }),
+    ).toThrow();
+  });
 
   it("checks the tracking pool against the requested root, capacity and members", async () => {
     const request = { registry: REGISTRY, expectedRoot: zero, members: [zero], openings: 1 };
@@ -119,7 +149,12 @@ describe("ring member registry wire", () => {
   });
 
   it("decodes contiguous member pages", async () => {
-    const request = { registry: REGISTRY, expectedRoot: zero, startIndex: 1, limit: 100 };
+    const request = {
+      registry: REGISTRY,
+      expectedRoot: zero,
+      startIndex: 1,
+      limit: MAX_RING_MEMBER_BATCH,
+    };
     const page = {
       context: CONTEXT,
       root: { ...root, nextIndex: 3 },

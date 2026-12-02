@@ -4,7 +4,7 @@ use crate::tests::support::{pinned_request, redacts};
 #[test]
 fn an_opening_prints_no_blinding() {
     let opening = Opening {
-        blinding: [0xab; 32],
+        blinding: zeroize::Zeroizing::new([0xab; 32]),
         ..Opening::padding()
     };
     let printed = format!("{opening:?}");

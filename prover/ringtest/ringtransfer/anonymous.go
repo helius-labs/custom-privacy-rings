@@ -27,7 +27,7 @@ type Anonymous struct {
 
 // Hidden is a policy ring transfer of shape on the anonymous rail.
 func Hidden(shape transfer.Shape) Anonymous {
-	return Anonymous{Shape: shape, Rail: HiddenSender, World: World{Policy: Policy{Screened: true, Cap: 1_000_000, CosignAbove: 500_000, WithdrawalThreshold: 100_000}}, Parties: []*big.Int{big.NewInt(11), big.NewInt(12)}}
+	return Anonymous{Shape: shape, Rail: HiddenSender, World: World{HasDelegate: true, Policy: Policy{Screened: true, Cap: 1_000_000, CosignAbove: 500_000, WithdrawalThreshold: 100_000}}, Parties: []*big.Int{big.NewInt(11), big.NewInt(12)}}
 }
 
 func (w Anonymous) Build(t testing.TB) Built {
@@ -44,7 +44,7 @@ func (w Anonymous) Build(t testing.TB) Built {
 	case PublicOwners:
 		run = append([]*big.Int{Sender(t)}, w.CoOwners...)
 	}
-	c.InProof, c.Hidden, c.Delegate, c.Sender, c.DelegateAsset = 0, ringtest.Bit(w.Rail == HiddenSender), ringtest.Bit(w.Rail == AnonymousDelegate), 0, w.delegateAsset()
+	c.InProof, c.Hidden, c.Delegate, c.HasDelegate, c.Sender, c.DelegateAsset = 0, ringtest.Bit(w.Rail == HiddenSender), ringtest.Bit(w.Rail == AnonymousDelegate), ringtest.Bit(w.HasDelegate), 0, w.delegateAsset()
 	for i := range c.PartyIdentities {
 		c.PartyIdentities[i] = 0
 		if i < len(w.Parties) {

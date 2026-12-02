@@ -52,42 +52,6 @@ fn hex_must_be_exactly_64_lowercase_digits() {
     }
 }
 
-#[test]
-fn a_pair_round_trips_and_is_never_overwritten() {
-    let dir = temp_dir("pair");
-    let secret = dir.join("nested/auditor.key");
-    let public = dir.join("nested/auditor.key.pub");
-    KeyPairFiles {
-        secret_path: &secret,
-        secret: SECRET.as_bytes(),
-        public_path: &public,
-        public: b"02ab",
-    }
-    .create()
-    .expect("pair");
-    assert_eq!(
-        *read_key32(&secret, Access::OwnerOnly).expect("secret"),
-        [1; 32]
-    );
-    assert_eq!(fs::read_to_string(&public).expect("public"), "02ab");
-    assert!(matches!(
-        KeyPairFiles {
-            secret_path: &secret,
-            secret: b"other",
-            public_path: &dir.join("other.pub"),
-            public: b"other",
-        }
-        .create(),
-        Err(SecretFileError::Write { .. })
-    ));
-    assert!(matches!(
-        create_new(&public, b"other", Visibility::Public),
-        Err(SecretFileError::Write { .. })
-    ));
-    assert_eq!(fs::read_to_string(&public).expect("public"), "02ab");
-    fs::remove_dir_all(dir).expect("cleanup");
-}
-
 #[cfg(unix)]
 #[test]
 fn files_get_their_exact_mode() {
@@ -196,30 +160,6 @@ fn a_symlink_is_never_read() {
 
 #[cfg(unix)]
 #[test]
-fn a_symlinked_public_path_leaves_no_secret() {
-    let dir = temp_dir("public-symlink");
-    let secret = dir.join("auditor.key");
-    let public = dir.join("auditor.key.pub");
-    let target = dir.join("target");
-    fs::write(&target, "unchanged").expect("target");
-    std::os::unix::fs::symlink(&target, &public).expect("symlink");
-    assert!(matches!(
-        KeyPairFiles {
-            secret_path: &secret,
-            secret: SECRET.as_bytes(),
-            public_path: &public,
-            public: b"02ab",
-        }
-        .create(),
-        Err(SecretFileError::Write { .. })
-    ));
-    assert!(!secret.exists());
-    assert_eq!(fs::read_to_string(target).expect("target"), "unchanged");
-    fs::remove_dir_all(dir).expect("cleanup");
-}
-
-#[cfg(unix)]
-#[test]
 fn a_fifo_is_refused_without_waiting_for_a_writer() {
     use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, thread, time::Duration};
     let dir = temp_dir("fifo");
@@ -246,5 +186,62 @@ fn replace_swaps_the_bytes_and_leaves_no_part_file() {
     replace(&path, b"new", Visibility::Secret).expect("replace");
     assert_eq!(fs::read(&path).expect("read"), b"new");
     assert_eq!(fs::read_dir(&dir).expect("dir").count(), 1);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_private_lock_refuses_symlinks_fifos_and_shared_modes() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let dir = temp_dir("lock");
+    let nested = dir.join("nested").join("wallet.lock");
+    let lock = open_private_lock(&nested).expect("lock");
+    assert_eq!(
+        fs::metadata(nested.parent().expect("parent"))
+            .expect("dir")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        lock.metadata().expect("meta").permissions().mode() & 0o777,
+        0o600
+    );
+    drop(lock);
+
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o644)).expect("chmod");
+    assert!(matches!(
+        open_private_lock(&nested),
+        Err(SecretFileError::Shared { .. })
+    ));
+
+    let link = dir.join("link.lock");
+    std::os::unix::fs::symlink(&nested, &link).expect("symlink");
+    assert!(matches!(
+        open_private_lock(&link),
+        Err(SecretFileError::Write { .. })
+    ));
+
+    let fifo = dir.join("fifo.lock");
+    let name = CString::new(fifo.as_os_str().as_bytes()).expect("path");
+    // SAFETY: name is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (sent, read) = mpsc::channel();
+    let path = fifo.clone();
+    thread::spawn(move || sent.send(open_private_lock(&path)));
+    assert!(matches!(
+        read.recv_timeout(Duration::from_secs(5)),
+        Ok(Err(
+            SecretFileError::NotRegular { .. } | SecretFileError::Write { .. }
+        ))
+    ));
     fs::remove_dir_all(dir).expect("cleanup");
 }

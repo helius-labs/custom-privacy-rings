@@ -9,6 +9,9 @@ use solana_hash::Hash;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_rpc_client_api::{
     client_error::{reqwest, Error as ClientError, ErrorKind},
+    custom_error::{
+        JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED, JSON_RPC_SERVER_ERROR_SLOT_SKIPPED,
+    },
     request::{RpcError as RequestError, RpcRequest},
     response::Response,
 };
@@ -16,17 +19,14 @@ use solana_transaction_status_client_types::{TransactionDetails, UiConfirmedBloc
 use thiserror::Error;
 
 const TIMEOUT: Duration = Duration::from_secs(90);
-/// Both codes name a slot without a block, in recent and in long term storage.
-const SLOT_SKIPPED: i64 = -32007;
-const LONG_TERM_STORAGE_SLOT_SKIPPED: i64 = -32009;
 
-pub struct SolanaRpc {
+pub(crate) struct SolanaRpc {
     client: RpcClient,
     block_headers: BlockHeaders,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub enum BlockHeaders {
+pub(crate) enum BlockHeaders {
     #[default]
     Chain,
     /// Surfpool's synthetic parent link is replaced by the fetched parent's hash.
@@ -35,7 +35,7 @@ pub enum BlockHeaders {
 }
 
 #[derive(Debug, Error)]
-pub enum RpcError {
+pub(crate) enum RpcError {
     #[error("RPC transport failed")]
     Transport(#[source] reqwest::Error),
     #[error("RPC request failed ({0})")]
@@ -50,11 +50,12 @@ pub enum RpcError {
 }
 
 impl RpcError {
-    pub fn is_slot_skipped(&self) -> bool {
+    pub(crate) fn is_slot_skipped(&self) -> bool {
         matches!(
             self,
             Self::Response {
-                code: SLOT_SKIPPED | LONG_TERM_STORAGE_SLOT_SKIPPED,
+                code: JSON_RPC_SERVER_ERROR_SLOT_SKIPPED
+                    | JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_SLOT_SKIPPED,
                 ..
             }
         )
@@ -75,7 +76,7 @@ impl From<ClientError> for RpcError {
 }
 
 impl SolanaRpc {
-    pub fn new(url: String) -> Self {
+    pub(crate) fn new(url: String) -> Self {
         Self {
             client: RpcClient::new_with_timeout(url, TIMEOUT),
             block_headers: BlockHeaders::Chain,
@@ -83,21 +84,29 @@ impl SolanaRpc {
     }
 
     #[must_use]
-    pub fn with_block_headers(mut self, block_headers: BlockHeaders) -> Self {
+    pub(crate) fn with_block_headers(mut self, block_headers: BlockHeaders) -> Self {
         self.block_headers = block_headers;
         self
     }
 
-    pub async fn genesis_hash(&self) -> Result<Hash, RpcError> {
+    pub(crate) async fn genesis_hash(&self) -> Result<Hash, RpcError> {
         Ok(self.client.get_genesis_hash().await?)
     }
 
-    pub async fn get_slot(&self) -> Result<u64, RpcError> {
+    pub(crate) async fn get_slot(&self) -> Result<u64, RpcError> {
         self.call(RpcRequest::GetSlot, json!([{ "commitment": "confirmed" }]))
             .await
     }
 
-    pub async fn get_blocks(&self, slots: RangeInclusive<u64>) -> Result<Vec<u64>, RpcError> {
+    pub(crate) async fn get_finalized_slot(&self) -> Result<u64, RpcError> {
+        self.call(RpcRequest::GetSlot, json!([{ "commitment": "finalized" }]))
+            .await
+    }
+
+    pub(crate) async fn get_blocks(
+        &self,
+        slots: RangeInclusive<u64>,
+    ) -> Result<Vec<u64>, RpcError> {
         self.call(
             RpcRequest::GetBlocks,
             json!([slots.start(), slots.end(), { "commitment": "confirmed" }]),
@@ -105,7 +114,7 @@ impl SolanaRpc {
         .await
     }
 
-    pub async fn get_block(
+    pub(crate) async fn get_block(
         &self,
         slot: u64,
         transaction_details: TransactionDetails,
@@ -132,7 +141,7 @@ impl SolanaRpc {
     }
 
     /// The node refuses to answer from a bank older than `min_context_slot`.
-    pub async fn get_multiple_accounts_from_slot(
+    pub(crate) async fn get_multiple_accounts_from_slot(
         &self,
         addresses: &[Address],
         min_context_slot: u64,

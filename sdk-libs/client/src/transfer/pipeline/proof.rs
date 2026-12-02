@@ -4,10 +4,9 @@ use custom_ring_interface::{
     key_catalog::RingCircuit, CustomRingProof, ParsedTransact, RailAuthorization,
 };
 use spr_client::AsyncRpc;
-use spr_hasher::primitives::solana_owner_identity;
 use spr_transaction::TransactionError;
 
-use super::{audit::AuditSection, policy::PolicyProving, Assembled};
+use super::{audit::AuditSection, padded_owner_identities, policy::PolicyProving, Assembled};
 use crate::{
     client::{RingClient, RingIndexerBackend},
     prover::{to_instruction_proof, RingRequest},
@@ -63,7 +62,7 @@ impl Assembled {
             address_chain: audit.address_chain()?,
             entries,
             signer_count: byte(owner_run.len())?,
-            signers: signer_identities(owner_run, class)?,
+            signers: padded_owner_identities(owner_run, class)?,
             rows: frame.policy.rows.clone(),
             private_tx_hash: parts.private_tx_hash,
             in_proof: matches!(
@@ -72,6 +71,7 @@ impl Assembled {
             ),
             hidden: matches!(parts.authorization, RailAuthorization::AnonymousHidden(_)),
             delegate: parts.authorization.rail().is_delegate(),
+            has_delegate: self.config.delegate().is_some(),
             sender: self.sender,
             delegate_asset: frame.delegate_asset,
             party_identities: self.party_identities.to_vec(),
@@ -91,21 +91,8 @@ impl Assembled {
     }
 }
 
-/// The owner run in its order, zero past the run.
-fn signer_identities(
-    owners: &[solana_address::Address],
-    slots: usize,
-) -> Result<Vec<[u8; 32]>, RingError> {
-    let mut identities = owners
-        .iter()
-        .map(|owner| Ok(solana_owner_identity(owner.as_array())?))
-        .collect::<Result<Vec<_>, RingError>>()?;
-    identities.resize(slots, [0; 32]);
-    Ok(identities)
-}
-
 impl TransferRequest<'_> {
-    pub async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
+    pub(crate) async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
         &self,
         client: &RingClient<R, I>,
     ) -> Result<CustomRingProof, RingError> {

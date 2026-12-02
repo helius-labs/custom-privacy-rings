@@ -78,7 +78,7 @@ const (
 	// StreamFirstCounter is aes.Cipher.CTREncrypt's first counter, mirrored by STREAM_FIRST_COUNTER.
 	StreamFirstCounter  = 2
 	EnvelopeKeyLen      = 32
-	RealInputCountLen   = 1
+	realInputCountLen   = 1
 	DefaultInputBitsLen = 8
 	fieldLen            = 32
 	amountLen           = 8
@@ -104,7 +104,7 @@ func (s StreamShape) Ranges() StreamRanges {
 }
 
 func (r StreamRanges) EnvelopeHeadLen() int {
-	head := EnvelopeKeyLen + RealInputCountLen
+	head := EnvelopeKeyLen + realInputCountLen
 	if r.Entry {
 		return head + DefaultInputBitsLen
 	}

@@ -78,7 +78,7 @@ trait Extension {
     fn extension(&self, length: usize) -> Result<usize>;
 }
 
-pub fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
+pub(crate) fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
     with_buffer(ctx, args, |buffer| {
         let outcome = buffer.send(ctx)?;
         let (program, authority) = (ctx.ring.program_id(), buffer.source.authority.address());
@@ -87,7 +87,7 @@ pub fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
     })
 }
 
-pub fn close_buffer(ctx: &Context, args: DeployArgs) -> Result<()> {
+pub(crate) fn close_buffer(ctx: &Context, args: DeployArgs) -> Result<()> {
     with_buffer(ctx, args, |buffer| buffer.refund(ctx))
 }
 
@@ -130,7 +130,7 @@ impl UploadBuffer<'_> {
         let program = ctx.ring.program_id();
         let payer = authority.address();
         ensure!(payer != program, "program address cannot pay deploy fees");
-        let outcome = match Deployment::of(ctx, payer)? {
+        let outcome = match Deployment::from_chain(ctx, payer)? {
             Deployment::First {
                 program_signer,
                 lamports,
@@ -175,7 +175,7 @@ impl UploadBuffer<'_> {
                 let policy = ctx.rpc().get_account(ctx.ring.policy_pda())?;
                 ensure_policy_compatible(program, policy.as_ref())?;
                 self.fund_and_write(ctx, required_rent(ctx.rpc(), binary.len, Some(&data))?)?;
-                let operators = Operators::solo(authority);
+                let operators = Operators::payer_only(authority);
                 if binary.len > data.capacity {
                     let bytes = u32::try_from(data.extension(binary.len)?)?;
                     let extend = loader::extend_program(&program, Some(&payer), bytes);
@@ -199,7 +199,7 @@ impl UploadBuffer<'_> {
 }
 
 impl Deployment {
-    fn of(ctx: &Context, authority: Address) -> Result<Self> {
+    fn from_chain(ctx: &Context, authority: Address) -> Result<Self> {
         Ok(match program_account(ctx.rpc(), ctx.ring)? {
             ProgramAccount::Vacant { lamports } => Self::First {
                 program_signer: ctx.program_signer()?,
@@ -254,11 +254,8 @@ fn program_account<R: Rpc>(rpc: &R, ring: CustomRing) -> Result<ProgramAccount> 
             && account.data.len() >= UpgradeableLoaderState::size_of_programdata_metadata(),
         "invalid ProgramData account"
     );
-    let mut data =
+    let data =
         zolana_ring_client::program_data(&account).with_context(|| not_program_data(ring))?;
-    data.upgrade_authority = data
-        .upgrade_authority
-        .filter(|authority| *authority != Address::default());
     Ok(ProgramAccount::Deployed(data))
 }
 
@@ -365,7 +362,7 @@ fn ensure_policy_compatible(program: Address, policy: Option<&Account>) -> Resul
     );
     let policy = RingPolicy::decode(&account.owner, &program, &account.data);
     ensure!(
-        policy.is_some_and(|policy| Pinned::of(Box::new(policy)).is_ok()),
+        policy.is_some_and(|policy| Pinned::from_account(Box::new(policy)).is_ok()),
         "program {program} has an incompatible ring policy or policy commitment, deploy a fresh ring"
     );
     Ok(())

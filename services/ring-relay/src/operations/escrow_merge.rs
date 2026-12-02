@@ -18,7 +18,7 @@ pub(crate) struct OwnerMergeProof<'a, R, I> {
 }
 
 impl<R: AsyncRpc, I: RingIndexerBackend> OwnerMergeProof<'_, R, I> {
-    pub async fn prove(
+    pub(crate) async fn prove(
         self,
         merge: OwnerMerge<'_>,
     ) -> Result<ProvenCustomRingMerge, Box<RingError>> {

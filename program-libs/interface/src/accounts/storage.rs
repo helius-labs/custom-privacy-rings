@@ -7,7 +7,7 @@
 //! for a proof in flight.
 //!
 //! Invariants:
-//! 1. An update whose apply proof sets the restrictive bit retires every earlier root in the same instruction, and a proof in flight under one of them fails and proves again. The bit is set when a write clears a grant bit, sets a deny bit, masks a private list, tightens a mint setting or changes an asset limit, and the statement binds it.
+//! 1. An update whose apply proof sets the restrictive bit retires every earlier root in the same instruction, and a proof in flight under one of them fails and proves again. The bit is set when a write clears a grant bit, sets a deny bit, tightens a mint setting or changes an asset limit, and the statement binds it.
 //! 2. Any other update keeps the outgoing root for `grace_slots` and over a full history evicts the oldest kept root, so routine writes never stall. Every served root then reads each policy field no more permissive than the newest root, and rules are monotone in those fields, so a kept root admits no transfer the newest refuses.
 //! 3. Every private owner write proves the owner's row under the pinned tracking registry's root at the named revision, then raises `tracking_floor` to that revision in the same instruction. `LiveRoots::tracking` refuses a frame reading a salted list through the source under a lower revision. Without the floor an enrolled owner whose salted entry was just written names a tracking root from before its enrollment, proves its row absent and skips the salted read. Rows never leave the tree, so every root at or above the floor holds the row.
 //! 4. A revision counts up by one per update and names at most one root.
@@ -251,13 +251,11 @@ pub(crate) enum Retirement {
     Immediate,
 }
 
-/// Writes nothing on a refusal, `revision` is the one the proof was made against.
-pub(crate) fn advance_roots<const N: usize>(
-    roots: &mut [Root; N],
+pub(crate) fn check_advance_roots<const N: usize>(
+    roots: &[Root; N],
     revision: Revision,
     retirement: Retirement,
-    new_root: [u8; 32],
-) -> Result<(), StorageError> {
+) -> Result<u64, StorageError> {
     if revision != roots[0].revision {
         return Err(StorageError::RevisionChanged);
     }
@@ -265,10 +263,23 @@ pub(crate) fn advance_roots<const N: usize>(
         .value()
         .checked_add(1)
         .ok_or(StorageError::RevisionOverflow)?;
-    match retirement {
-        Retirement::Retained { slot, .. } if slot < roots[N - 1].expires_at() => {
+    if let Retirement::Retained { slot, .. } = retirement {
+        if slot < roots[N - 1].expires_at() {
             return Err(StorageError::RootHistoryRetained);
         }
+    }
+    Ok(next)
+}
+
+/// Writes nothing on a refusal, `revision` is the one the proof was made against.
+pub(crate) fn advance_roots<const N: usize>(
+    roots: &mut [Root; N],
+    revision: Revision,
+    retirement: Retirement,
+    new_root: [u8; 32],
+) -> Result<(), StorageError> {
+    let next = check_advance_roots(roots, revision, retirement)?;
+    match retirement {
         // A graced update tightens nothing, so the rotation dropping the oldest root only makes its proofs prove again.
         Retirement::Graced { slot, grace_slots } | Retirement::Retained { slot, grace_slots } => {
             // A saturated expiry never lapses.

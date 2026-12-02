@@ -29,7 +29,7 @@ import { AnonymousPlan } from "../../src/protocol/transaction/anonymous-plan.js"
 import { sealAudit } from "../../src/proof/audit-proof.js";
 import { auditorMessageData } from "../../src/crypto/audit/audit.js";
 import { frameKeyShape } from "../../src/protocol/proof/transfer-shapes.js";
-import { sealOutputSlot } from "../../src/crypto/audit/ring-disclosure.js";
+import { encryptOutputSlot } from "../../src/crypto/audit/ring-disclosure.js";
 import { ZERO_32 } from "@heliuslabs/spr/internal";
 import { RecordKind, sealedRecordKey } from "../../src/protocol/codec/audit-stream.js";
 import { CLEAR_RECORD_FORM } from "../../src/protocol/codec/ring-disclosure-layout.js";
@@ -381,7 +381,7 @@ export function sealedNote(
     nullifierPk?: Bytes32;
   }>,
 ): Uint8Array {
-  return sealOutputSlot(slotSecret, {
+  return encryptOutputSlot(slotSecret, {
     form: CLEAR_RECORD_FORM,
     record: {
       kind: RecordKind.ring,

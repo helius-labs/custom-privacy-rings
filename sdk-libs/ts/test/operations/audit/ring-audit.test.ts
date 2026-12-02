@@ -40,11 +40,11 @@ import {
 } from "../../../src/crypto/audit/audit.js";
 import { ringBlindingSeed, ringOutputBlinding } from "../../../src/crypto/derivation/blinding.js";
 import {
-  sealOutputSlot,
-  sealRingDisclosure as sealStream,
+  encryptOutputSlot,
+  encryptRingDisclosure as sealStream,
 } from "../../../src/crypto/audit/ring-disclosure.js";
 import {
-  sealMergeRecord,
+  encryptMergeRecord,
   type SealedMergeRecord,
 } from "../../../src/crypto/audit/merge-disclosure.js";
 import { ringIdField, txKeySlotSecret } from "../../../src/crypto/derivation/ring-stream.js";
@@ -99,7 +99,7 @@ import type { RingAuditReader } from "../../../src/operations/audit/audit.js";
 import { transactionsPage } from "../../../../../zolana/sdk-libs/ts/test/helpers/clients.js";
 import { x25519FromU } from "../../../src/crypto/keys/x25519.js";
 import { transactionItems } from "../../../../../zolana/sdk-libs/ts/test/helpers/pages.js";
-import { historyCursor } from "../../../src/rpc/history.js";
+import { DEFAULT_MAX_PAGES, historyCursor } from "../../../src/rpc/history.js";
 
 /** The commitment of a test opening, every fixture carries its data hashes. */
 function rebuiltHash(utxo: Parameters<typeof knownUtxoHash>[0], ringId: Bytes32): Bytes32 {
@@ -224,10 +224,10 @@ async function auditAccounts(
     [
       TRACKING,
       trackingRegistryAccount({
+        ringProgramId: RING,
         root: served(tracked.root),
         revision: 1n,
         nextIndex: tracked.nextIndex,
-        auditorPubkey: new Uint8Array(33),
       }),
     ],
   ]);
@@ -348,7 +348,7 @@ function sealedTransfer(
   );
   const txKey = ViewingKey.fromBytes(TX_SECRET.slice() as Bytes32);
   const sealedRecords = records.map((record, slot) =>
-    sealOutputSlot(
+    encryptOutputSlot(
       txKeySlotSecret({
         txViewingKey: txKey,
         recipientViewingKey: keys[slot]!,
@@ -427,7 +427,7 @@ function sealedMerge(
     firstNullifier: Bytes32;
   }>,
 ): Omit<SealedMergeRecord, "proof"> {
-  return sealMergeRecord({
+  return encryptMergeRecord({
     merge: {
       // A merge record carries its key, a transfer's ring output does not.
       record: {
@@ -1606,7 +1606,7 @@ describe("recoverRingMemberNotes", () => {
       recoverStep({ owner, auditor, transaction, tags: endless }),
     ).resolves.toMatchObject({
       kind: "paused",
-      progress: { cursor: historyCursor(RING, "ring", "t32") },
+      progress: { cursor: historyCursor(RING, "ring", `t${DEFAULT_MAX_PAGES}`) },
     });
   });
 

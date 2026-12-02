@@ -113,8 +113,19 @@ impl MintDelegate<'_> {
         {
             return Err(CustomRingError::UnauthorizedDelegate);
         }
-        Ok(hash_bytes(self.mint.as_array())?)
+        if self.mint.as_array() == &ZERO_FIELD {
+            return Err(CustomRingError::InvalidInstructionData);
+        }
+        nonzero_delegate_asset(hash_bytes(self.mint.as_array())?)
     }
+}
+
+/// Zero disables the circuit asset check.
+fn nonzero_delegate_asset(asset: [u8; 32]) -> Result<[u8; 32], CustomRingError> {
+    if asset == ZERO_FIELD {
+        return Err(CustomRingError::InvalidInstructionData);
+    }
+    Ok(asset)
 }
 
 impl RingRail {
@@ -465,7 +476,7 @@ impl SlotBody<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingOutput<'a> {
     pub hash: &'a [u8; 32],
-    /// SPP binds an exit's tag to its owner, any other is a slot tag.
+    /// Unproved discovery hint for nonexit slots including static bootstrap tags by design.
     pub owner_tag: [u8; 32],
     pub body: SlotBody<'a>,
     /// A recipient body's leading bytes, an exit's own section of the auditor message, [`SlotBody::record_len`] long.
@@ -508,7 +519,7 @@ impl<'a> RingOutput<'a> {
     }
 }
 
-/// Every reply of a frame, one length so a hidden dummy matches a recipient.
+/// Unauthenticated `sender_memo` reply bytes carried intentionally outside proof verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Replies<'a> {
     /// `reply_len`, at least [`MIN_REPLY_LEN`].
@@ -607,6 +618,7 @@ impl<'a> ParsedTransact<'a> {
                 layout: data.audit_layout(),
             },
             family,
+            has_delegate: binding.has_delegate,
             approval_mask: data.approval,
             approval_totals: data.extensions.approval_totals.unwrap_or(&ZERO_FIELD),
             no_spend: data.no_spend,
@@ -631,6 +643,7 @@ pub struct TransferBinding<'a> {
     /// `hash_bytes` of the ring program id.
     pub ring_id: &'a [u8; 32],
     pub auditor_pubkey: &'a [u8; TAGGED_X25519_KEY_LEN],
+    pub has_delegate: bool,
     /// The in-proof owner identity, otherwise zero.
     pub sender: &'a [u8; 32],
     pub delegate_asset: &'a [u8; 32],
@@ -977,7 +990,7 @@ impl<'a> RingTransactData<'a> {
     }
 
     /// The legs and the frame's spend and approval bits set the demand, a delegate owes no co-signer.
-    pub fn co_sign_requirement(&self, ring: &RingPolicy) -> Option<CoSignRequirement> {
+    pub(crate) fn co_sign_requirement(&self, ring: &RingPolicy) -> Option<CoSignRequirement> {
         if self.rail().is_delegate() {
             return None;
         }
@@ -1164,7 +1177,7 @@ pub mod extension_flag {
     pub const MESSAGES: u8 = 1 << 2;
     pub const CACHE: u8 = 1 << 3;
     pub const APPROVAL_TOTALS: u8 = 1 << 4;
-    pub const KNOWN: u8 = DATA_HASH | RING_DATA_HASH | MESSAGES | CACHE | APPROVAL_TOTALS;
+    pub(super) const KNOWN: u8 = DATA_HASH | RING_DATA_HASH | MESSAGES | CACHE | APPROVAL_TOTALS;
 }
 
 /// Byte 0 of the compact data, one bit per optional section.
@@ -1172,12 +1185,12 @@ pub mod transact_flag {
     pub const BYTE: usize = 0;
     pub const POLICY: u8 = 1 << 0;
     pub const CURATOR: u8 = 1 << 1;
-    pub const NO_SPEND: u8 = 1 << 2;
+    pub(super) const NO_SPEND: u8 = 1 << 2;
     /// The confidential rail's owner signs inside SPP's anonymous rail proof.
     pub const OWNER_IN_PROOF: u8 = 1 << 3;
     /// The own revision and the SPL withdrawal owners follow.
     pub const OWN_ROOT: u8 = 1 << 4;
-    pub const SECOND_TREE: u8 = 1 << 5;
+    pub(super) const SECOND_TREE: u8 = 1 << 5;
     /// Anonymous frame only, one reply per body-bearing slot.
     pub const REPLY_METADATA: u8 = 1 << 6;
     /// SPP's optional fields follow the salt.
@@ -1186,6 +1199,7 @@ pub mod transact_flag {
 
 /// Byte 1, the index into `SPP_SUPPORTED_SHAPES` below these flags.
 pub mod shape_flag {
+    pub const BYTE: usize = 1;
     pub const DEFAULT_OWNER_TAG: u8 = 1 << 6;
     pub const PUBLIC_OWNERS: u8 = 1 << 7;
 }
@@ -1202,7 +1216,7 @@ pub mod output_flag {
     /// Every non-exit record publishes `ring_data_hash`.
     pub const RING_DATA: u8 = 1 << 5;
     /// The slot count, the widest key capacity stays below the lowest flag.
-    pub const COUNT: u8 = RING_DATA - 1;
+    pub(super) const COUNT: u8 = RING_DATA - 1;
     /// The voucher's sealed key follows the recipient keys.
     pub const VOUCHED: u8 = 1 << 6;
     /// The proof's key opens its full owner rows.
@@ -1451,4 +1465,62 @@ fn invalid<E>(_: E) -> CustomRingError {
 
 fn count_byte(count: usize) -> Result<u8, CustomRingError> {
     u8::try_from(count).map_err(|_| CustomRingError::RingTransactLength)
+}
+
+#[cfg(test)]
+mod tests {
+    use spl_token_2022_interface::extension::{
+        permanent_delegate::PermanentDelegate, BaseStateWithExtensionsMut, ExtensionType,
+        PodStateWithExtensionsMut,
+    };
+
+    use super::*;
+
+    fn delegated_mint_data(delegate: Address) -> Vec<u8> {
+        let extensions = [ExtensionType::PermanentDelegate];
+        let len = ExtensionType::try_calculate_account_len::<PodMint>(&extensions).unwrap();
+        let mut data = vec![0; len];
+        let mut state =
+            PodStateWithExtensionsMut::<PodMint>::unpack_uninitialized(&mut data).unwrap();
+        state
+            .init_extension::<PermanentDelegate>(false)
+            .unwrap()
+            .delegate = Some(delegate.to_bytes().into()).try_into().unwrap();
+        state.base.is_initialized = true.into();
+        state.init_account_type().unwrap();
+        data
+    }
+
+    #[test]
+    fn mint_delegate_rejects_zero_mint_and_zero_asset() {
+        let token_2022 = Address::new_from_array(SPL_TOKEN_2022_PROGRAM_ID);
+        let signer = Address::new_from_array([8; 32]);
+        let data = delegated_mint_data(signer);
+        assert_eq!(
+            MintDelegate {
+                mint: &Address::new_from_array(ZERO_FIELD),
+                owner: &token_2022,
+                data: &data,
+                signer: &signer,
+            }
+            .asset(),
+            Err(CustomRingError::InvalidInstructionData)
+        );
+        let mint = Address::new_from_array([7; 32]);
+        assert_eq!(
+            MintDelegate {
+                mint: &mint,
+                owner: &token_2022,
+                data: &data,
+                signer: &signer,
+            }
+            .asset(),
+            Ok(hash_bytes(mint.as_array()).unwrap())
+        );
+        assert_eq!(
+            nonzero_delegate_asset(ZERO_FIELD),
+            Err(CustomRingError::InvalidInstructionData)
+        );
+        assert_eq!(nonzero_delegate_asset([1; 32]), Ok([1; 32]));
+    }
 }

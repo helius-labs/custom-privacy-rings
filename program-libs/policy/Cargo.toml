@@ -14,7 +14,6 @@ serde = { workspace = true, optional = true }
 bytemuck = { workspace = true }
 solana-address = { workspace = true }
 thiserror = { workspace = true }
-wincode = { workspace = true }
 spr-hasher = { workspace = true }
 
 [dev-dependencies]

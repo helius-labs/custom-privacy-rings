@@ -44,22 +44,20 @@ use zolana_ring_client::rpc::{
     GetRelayStatusRequest, GetSpendCoverageRequest, GetWalletActivityResponse,
     GetWalletStatusRequest, PagedRead, PrepareAuthorityTransferRequest, PrepareRelayRequest,
     RefuseListApprovalRequest, RegisterEnrollmentRingRequest, RingState, RingStatusRequest,
-    RingStatusResponse, SetMergeSettingsRequest, SetReaderGrantRequest, SignedVaultEnrollment,
-    SubmitEnrollmentRequest, SubmitRecordUpdateRequest, SubmitRelayRequest, VaultEnrollmentRequest,
-    CO_SIGN_TRANSACTION, CREATE_AUDITOR_KEY, CREATE_RECORDS_REGISTRY, EDIT_CO_SIGN_LIST,
-    GET_AUDITED_UTXOS, GET_CO_SIGN_LISTS, GET_DELEGATE_NOTES, GET_LIST_SALT,
-    GET_PENDING_LIST_APPROVALS, GET_RECORD_UPDATE_STATUS, GET_RELAY_QUOTE, GET_RELAY_STATUS,
-    GET_SPEND_COVERAGE, GET_WALLET_STATUS, HEALTH, PREPARE_AUTHORITY_TRANSFER, PREPARE_RELAY,
-    PREPARE_VAULT_ENROLLMENT, REFUSE_LIST_APPROVAL, REGISTER_ENROLLMENT_RING,
+    RingStatusResponse, SetMergeSettingsRequest, SetReaderGrantRequest, SubmitEnrollmentRequest,
+    SubmitRecordUpdateRequest, SubmitRelayRequest, CO_SIGN_TRANSACTION, CREATE_AUDITOR_KEY,
+    CREATE_RECORDS_REGISTRY, EDIT_CO_SIGN_LIST, GET_AUDITED_UTXOS, GET_CO_SIGN_LISTS,
+    GET_DELEGATE_NOTES, GET_LIST_SALT, GET_PENDING_LIST_APPROVALS, GET_RECORD_UPDATE_STATUS,
+    GET_RELAY_QUOTE, GET_RELAY_STATUS, GET_SPEND_COVERAGE, GET_WALLET_STATUS, HEALTH,
+    PREPARE_AUTHORITY_TRANSFER, PREPARE_RELAY, REFUSE_LIST_APPROVAL, REGISTER_ENROLLMENT_RING,
     RELEASE_DELEGATE_SNAPSHOT, RELEASE_WALLET_SNAPSHOT, RING_STATUS, SET_MERGE_SETTINGS,
     SET_READER_GRANT, SUBMIT_ENROLLMENT, SUBMIT_RECORD_UPDATE, SUBMIT_RELAY,
-    SUBMIT_VAULT_ENROLLMENT,
 };
 
 use ring_service_core::{
     client_identity::PeerAddress,
     limits::Lane,
-    origins::{OriginError, Origins},
+    origins::{CorsOrigins, OriginError},
     upstream::TransactionSource,
 };
 
@@ -79,7 +77,7 @@ use ring_relay::{
     RingRelayError,
 };
 
-const MAX_REQUEST_BODY_SIZE: u32 = 64 * 1024;
+const MAX_REQUEST_BODY_SIZE: u32 = 1024 * 1024;
 const MAX_RESPONSE_BODY_SIZE: u32 = 16 * 1024 * 1024;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const IDLE_TIMEOUTS: IdleTimeouts = IdleTimeouts {
@@ -275,7 +273,7 @@ async fn run_server_with_idle_timeouts<S: TransactionSource + 'static>(
     Ok(ServedRpc { address, handle })
 }
 
-fn cors(origins: &Origins) -> Result<CorsLayer, OriginError> {
+fn cors(origins: &CorsOrigins) -> Result<CorsLayer, OriginError> {
     if origins.is_empty() {
         return Ok(CorsLayer::new());
     }
@@ -392,18 +390,6 @@ pub fn rpc_module<S: TransactionSource + 'static>(
         &mut module,
         |hub, request: SubmitRecordUpdateRequest| async move {
             Ok(hub.record_writer()?.submit(request).await?)
-        },
-    )?;
-    Route::new(PREPARE_VAULT_ENROLLMENT, Authentication).register(
-        &mut module,
-        |hub, request: VaultEnrollmentRequest| async move {
-            Ok(hub.enrollment_applier()?.prepare_vault(request).await?)
-        },
-    )?;
-    Route::new(SUBMIT_VAULT_ENROLLMENT, Authentication).register(
-        &mut module,
-        |hub, request: SignedVaultEnrollment| async move {
-            Ok(hub.enrollment_applier()?.submit_vault(request).await?)
         },
     )?;
     Route::new(SUBMIT_ENROLLMENT, Authentication).register(
@@ -924,7 +910,7 @@ mod tests {
         }
     }
 
-    async fn hub(mut source: TestSource, origins: Origins) -> Arc<Hub<TestSource>> {
+    async fn hub(mut source: TestSource, origins: CorsOrigins) -> Arc<Hub<TestSource>> {
         let auditor = X25519Keypair::new();
         source.config = Some(RingConfiguration {
             auditor_pubkey: auditor.pubkey(),
@@ -1012,7 +998,7 @@ mod tests {
         let registry_url = format!("http://{}", server.local_addr().expect("address"));
         let registry = server.start(registry);
 
-        let hub = hub(source(), Origins::default()).await;
+        let hub = hub(source(), CorsOrigins::default()).await;
         let served = rpc_module(hub.clone()).expect("module");
         let ServedRpc { handle, .. } = run_server(
             hub.clone(),
@@ -1052,7 +1038,7 @@ mod tests {
     /// A server granting each client a burst of two signed writes.
     async fn write_limited_server(identity: ClientIdentityPolicy) -> ServedRpc {
         run_server(
-            hub(source(), Origins::default()).await,
+            hub(source(), CorsOrigins::default()).await,
             ServerOptions {
                 client_limits: ClientLimits {
                     rates: ClientRates {
@@ -1080,7 +1066,6 @@ mod tests {
             },
             signer: Address::new_from_array([6; 32]).into(),
             signature: Signature::default().into(),
-            unregistered_owners: Vec::new(),
         };
         reqwest::Client::new()
             .post(url)
@@ -1251,7 +1236,7 @@ mod tests {
     #[tokio::test]
     async fn a_path_runs_only_the_method_it_names() {
         let ServedRpc { address, handle } =
-            run_server(hub(source(), Origins::default()).await, options())
+            run_server(hub(source(), CorsOrigins::default()).await, options())
                 .await
                 .expect("server");
         let url = format!("http://{address}");
@@ -1320,7 +1305,7 @@ mod tests {
     #[tokio::test]
     async fn server_refuses_a_websocket_upgrade() {
         let ServedRpc { address, handle } =
-            run_server(hub(source(), Origins::default()).await, options())
+            run_server(hub(source(), CorsOrigins::default()).await, options())
                 .await
                 .expect("server");
         let upgrade = reqwest::Client::new()
@@ -1340,7 +1325,7 @@ mod tests {
     #[tokio::test]
     async fn server_rejects_public_bind_and_failed_readiness() {
         let public = run_server(
-            hub(source(), Origins::default()).await,
+            hub(source(), CorsOrigins::default()).await,
             ServerOptions {
                 bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 bind_policy: BindPolicy::LoopbackOnly,
@@ -1354,7 +1339,7 @@ mod tests {
         .await;
         assert!(matches!(public, Err(ServerError::PublicBind)));
         let insecure = run_server(
-            hub(source(), Origins::default()).await,
+            hub(source(), CorsOrigins::default()).await,
             ServerOptions {
                 bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 bind_policy: BindPolicy::InsecurePublic,
@@ -1375,7 +1360,7 @@ mod tests {
                     healthy: false,
                     ..source()
                 },
-                Origins::default(),
+                CorsOrigins::default(),
             )
             .await,
             options(),
@@ -1396,7 +1381,7 @@ mod tests {
                     delay: Duration::from_secs(3_600),
                     ..source()
                 },
-                Origins::default(),
+                CorsOrigins::default(),
             )
             .await,
             ServerOptions {
@@ -1415,7 +1400,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_and_status_answer_the_served_ring() {
-        let module = rpc_module(hub(source(), Origins::default()).await).expect("module");
+        let module = rpc_module(hub(source(), CorsOrigins::default()).await).expect("module");
         let health: HealthResponse = module.call(HEALTH, [(); 0]).await.expect("health");
         assert_eq!(health.mode, KeyMode::Local);
         let status: RingStatusResponse = module
@@ -1434,7 +1419,7 @@ mod tests {
     async fn readiness_probes_share_a_cached_result() {
         let source = source();
         let calls = source.health_calls.clone();
-        let hub = hub(source, Origins::default()).await;
+        let hub = hub(source, CorsOrigins::default()).await;
         // Paused after the store opens, sqlx waits on the real clock.
         tokio::time::pause();
 
@@ -1454,7 +1439,7 @@ mod tests {
             ..source()
         };
         let calls = source.health_calls.clone();
-        let hub = hub(source, Origins::default()).await;
+        let hub = hub(source, CorsOrigins::default()).await;
         tokio::time::pause();
         let waiter = tokio::spawn({
             let hub = hub.clone();
@@ -1473,7 +1458,7 @@ mod tests {
     /// refuses the next reader rather than queueing it behind them.
     #[tokio::test]
     async fn concurrent_reads_are_capped_and_refused_rather_than_queued() {
-        let hub = hub(source(), Origins::default()).await;
+        let hub = hub(source(), CorsOrigins::default()).await;
         let held = (0..MAX_CONCURRENT_READS)
             .map(|_| hub.admit(Lane::Read).expect("read slot"))
             .collect::<Vec<_>>();
@@ -1488,7 +1473,7 @@ mod tests {
 
     #[tokio::test]
     async fn authentication_attempts_do_not_consume_audit_capacity() {
-        let hub = hub(source(), Origins::default()).await;
+        let hub = hub(source(), CorsOrigins::default()).await;
         for _ in 0..MAX_REQUEST_UNITS_PER_SECOND {
             let _ = hub.admit(Lane::Authentication).expect("authentication");
         }
@@ -1501,7 +1486,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_authentication_attempts_are_capped() {
-        let hub = hub(source(), Origins::default()).await;
+        let hub = hub(source(), CorsOrigins::default()).await;
         let held = (0..MAX_CONCURRENT_AUTHENTICATIONS)
             .map(|_| {
                 hub.admit(Lane::Authentication)
@@ -1605,7 +1590,7 @@ mod tests {
         let ServedRpc {
             address: addr,
             handle,
-        } = run_server(hub(source(), Origins::default()).await, opts)
+        } = run_server(hub(source(), CorsOrigins::default()).await, opts)
             .await
             .expect("server");
 
@@ -1643,9 +1628,13 @@ mod tests {
         let ServedRpc {
             address: addr,
             handle,
-        } = run_server_with_idle_timeouts(hub(source(), Origins::default()).await, opts, timeouts)
-            .await
-            .expect("server");
+        } = run_server_with_idle_timeouts(
+            hub(source(), CorsOrigins::default()).await,
+            opts,
+            timeouts,
+        )
+        .await
+        .expect("server");
 
         let mut keep_alive = tokio::net::TcpStream::connect(addr).await.expect("connect");
         keep_alive.write_all(GET_HEALTH).await.expect("request");
@@ -1758,8 +1747,6 @@ mod tests {
             (SET_MERGE_SETTINGS, SignedWrite),
             (PREPARE_AUTHORITY_TRANSFER, SignedWrite),
             (SUBMIT_RELAY, SignedWrite),
-            (PREPARE_VAULT_ENROLLMENT, SignedWrite),
-            (SUBMIT_VAULT_ENROLLMENT, SignedWrite),
             (SUBMIT_ENROLLMENT, SignedWrite),
             (EDIT_CO_SIGN_LIST, SignedWrite),
             (PREPARE_RELAY, SignedWrite),
@@ -1771,7 +1758,7 @@ mod tests {
         let call = |method| {
             let request =
                 jsonrpsee::types::Request::borrowed(method, None, jsonrpsee::types::Id::Number(1));
-            RatedCall::of(&request)
+            RatedCall::from_request(&request)
         };
         for (method, class) in classes {
             assert_ne!(call(method), RatedCall::Unregistered, "{method}");
@@ -1786,12 +1773,8 @@ mod tests {
         use solana_message::{Message, VersionedMessage};
         use solana_signer::Signer;
         use solana_transaction::versioned::VersionedTransaction;
-        use zolana_ring_client::{
-            rpc::{
-                CoSignList, CoSignListEdit, CoSignSubjectKind, EditCoSignList, ReadTarget,
-                VaultEnrollmentBlock,
-            },
-            CustomRing, OwnedChange, OwnerEnrollment,
+        use zolana_ring_client::rpc::{
+            CoSignList, CoSignListEdit, CoSignSubjectKind, EditCoSignList, ReadTarget,
         };
 
         let signer = Keypair::new_from_array([4; 32]);
@@ -1802,7 +1785,7 @@ mod tests {
                 Some(&params),
                 jsonrpsee::types::Id::Number(1),
             );
-            RatedCall::of(&request)
+            RatedCall::from_request(&request)
         };
         let target = ReadTarget {
             cluster: TEST_GENESIS,
@@ -1821,31 +1804,9 @@ mod tests {
         )
         .sign(&signer)
         .expect("edit");
-        let enrollment = OwnerEnrollment {
-            ring: CustomRing::new(SERVED_RING),
-            tracking_registry: Address::new_from_array([9; 32]),
-            owner: signer.pubkey(),
-            change: OwnedChange::Rotate {
-                viewing_u: [1; 32],
-                prior_viewing_u: [2; 32],
-                prior_seq: [0; 8],
-            },
-        }
-        .sign(&signer)
-        .expect("enrollment");
-        let vault = SignedVaultEnrollment {
-            enrollment: VaultEnrollmentRequest {
-                ring: SERVED_RING.into(),
-                program: Address::new_from_array([2; 32]).into(),
-                manager: signer.pubkey().into(),
-                vault: Address::new_from_array([3; 32]).into(),
-                payload: vec![1].into(),
-            },
-            block: VaultEnrollmentBlock {
-                blockhash: Hash([5; 32]),
-                last_valid_block_height: 1,
-            },
-            signature: Signature::from([8; 64]).into(),
+        let enrollment = SubmitEnrollmentRequest {
+            ring: SERVED_RING.into(),
+            owner: signer.pubkey().into(),
         };
         let paid = VersionedTransaction {
             signatures: vec![Signature::default()],
@@ -1864,12 +1825,18 @@ mod tests {
         };
         for (method, params) in [
             (EDIT_CO_SIGN_LIST, serde_json::to_value(&edit)),
-            (SUBMIT_ENROLLMENT, serde_json::to_value(&enrollment)),
-            (SUBMIT_VAULT_ENROLLMENT, serde_json::to_value(&vault)),
             (CO_SIGN_TRANSACTION, serde_json::to_value(&co_sign)),
         ] {
             assert_eq!(named(method, params.expect("json")), charged, "{method}");
         }
+        assert_eq!(
+            named(
+                SUBMIT_ENROLLMENT,
+                serde_json::to_value(enrollment).expect("json")
+            ),
+            RatedCall::SignedWrite { signer: None },
+            "{SUBMIT_ENROLLMENT}"
+        );
     }
 
     /// `UPDATE_RELAY_MESSAGES=1` rewrites the vector, the TypeScript client reads it.

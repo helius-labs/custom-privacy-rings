@@ -38,8 +38,7 @@ use solana_address::Address;
 use spr_rpc_http::{announce::Announcer, forward::UpstreamUrl};
 use zolana_operator_custody::{KeyArn, SignerRef};
 
-use indexer::Readiness;
-pub use indexer::StartSlot;
+use indexer::{Readiness, StartSlot};
 use migration::Migrator;
 use server::RING_METHODS;
 
@@ -47,60 +46,64 @@ use indexer::Indexer;
 use rpc::{BlockHeaders, SolanaRpc};
 use server::Server;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(version, about)]
 pub struct Args {
     /// `postgres://` or `sqlite://` URL of a database the indexer owns.
     #[arg(long, env = "RING_INDEXER_DB_URL")]
-    pub db_url: String,
+    db_url: String,
 
     /// Solana RPC URL.
-    #[arg(long, default_value = "http://127.0.0.1:8899")]
-    pub rpc_url: String,
+    #[arg(
+        long,
+        env = "RING_INDEXER_RPC_URL",
+        default_value = "http://127.0.0.1:8899"
+    )]
+    rpc_url: String,
 
     /// Photon URL, it serves every call but the ring methods.
     #[arg(long)]
-    pub photon_url: UpstreamUrl,
+    photon_url: UpstreamUrl,
 
     /// Photon's private registry, set to have Photon forward the ring methods here.
     #[arg(long, requires_all = ["public_url", "service_key_arn", "service_address"])]
-    pub photon_registry_url: Option<UpstreamUrl>,
+    photon_registry_url: Option<UpstreamUrl>,
 
     /// The indexer URL Photon connects to.
     #[arg(long, requires = "photon_registry_url")]
-    pub public_url: Option<UpstreamUrl>,
+    public_url: Option<UpstreamUrl>,
 
     /// The KMS key that signs the announcement.
     #[arg(long, requires = "photon_registry_url")]
-    pub service_key_arn: Option<KeyArn>,
+    service_key_arn: Option<KeyArn>,
 
     /// The address the key must hold, the Photon operator approves it.
     #[arg(long, requires = "photon_registry_url")]
-    pub service_address: Option<Address>,
+    service_address: Option<Address>,
 
     #[command(flatten)]
-    pub kms: KmsArgs,
+    kms: KmsArgs,
 
     #[arg(long, env = "RING_INDEXER_BIND", default_value = "127.0.0.1")]
-    pub bind: IpAddr,
+    bind: IpAddr,
 
     #[arg(long, default_value_t = 8786)]
-    pub port: u16,
+    port: u16,
 
     /// First slot an empty index scans, a slot or `latest`, a stored index refuses another.
     #[arg(long)]
-    pub start_slot: Option<StartSlot>,
+    start_slot: Option<StartSlot>,
 
     /// Concurrent `getBlock` requests.
     #[arg(long, default_value_t = 20)]
-    pub block_fetches: usize,
+    block_fetches: usize,
 
     #[arg(long, default_value_t = 10)]
-    pub max_db_connections: u32,
+    max_db_connections: u32,
 
     /// Concurrent HTTP connections.
     #[arg(long, default_value_t = 1024)]
-    pub max_connections: u32,
+    max_connections: u32,
 
     /// Accept Surfpool synthetic block headers from a loopback RPC.
     #[arg(
@@ -108,7 +111,33 @@ pub struct Args {
         env = "ZOLANA_RING_SURFPOOL_FIXTURE",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
-    pub surfpool_fixture: bool,
+    surfpool_fixture: bool,
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use zolana_ring_indexer::redact::redacted;
+        f.debug_struct("Args")
+            .field("db_url", &"<redacted>")
+            .field("rpc_url", &redacted(&self.rpc_url))
+            .field("photon_url", &redacted(&self.photon_url))
+            .field(
+                "photon_registry_url",
+                &self.photon_registry_url.as_ref().map(redacted),
+            )
+            .field("public_url", &self.public_url.as_ref().map(redacted))
+            .field("service_key_arn", &self.service_key_arn)
+            .field("service_address", &self.service_address)
+            .field("kms", &self.kms)
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("start_slot", &self.start_slot)
+            .field("block_fetches", &self.block_fetches)
+            .field("max_db_connections", &self.max_db_connections)
+            .field("max_connections", &self.max_connections)
+            .field("surfpool_fixture", &self.surfpool_fixture)
+            .finish()
+    }
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -199,7 +228,7 @@ fn surfpool_fixture(_rpc_url: &str) -> Result<BlockHeaders> {
 
 #[cfg(feature = "surfpool-fixture")]
 fn surfpool_fixture(rpc_url: &str) -> Result<BlockHeaders> {
-    if !ring_service_core::origins::loopback_url(rpc_url) {
+    if !ring_service_core::origins::is_loopback_url(rpc_url) {
         bail!("the Surfpool fixture accepts loopback RPC only");
     }
     Ok(BlockHeaders::SurfpoolFixture)

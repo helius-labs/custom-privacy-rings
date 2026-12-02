@@ -11,7 +11,7 @@ use ring_service_core::{clock::Clock, database::Store};
 use crate::{
     projection_lease::LeaseClaim,
     projection_reads::EnrollmentKey,
-    spent_index::{LoadSpends, NoteSeal, ProjectionWriter},
+    spent_index::{LoadSpends, ProjectionCipher, ProjectionWriter},
     utxos::{Backing, PageWork, MAX_CACHED_ENTRIES, MAX_LATE_OWNERS},
 };
 
@@ -159,18 +159,18 @@ fn cached_store(database: &Store, auditor: &X25519Keypair, capacity: usize) -> A
         Backing::Database {
             store: database.clone(),
             ring: RING,
-            seal: Box::new(NoteSeal::derive(auditor, RING).expect("seal")),
+            cipher: Box::new(ProjectionCipher::derive(auditor, RING).expect("cipher")),
             capacity,
         },
     )
 }
 
-async fn writer<'a>(database: &'a Store, seal: &'a NoteSeal) -> ProjectionWriter<'a> {
+async fn writer<'a>(database: &'a Store, cipher: &'a ProjectionCipher) -> ProjectionWriter<'a> {
     const NOW: u64 = 1_000;
     ProjectionWriter {
         db: database.connection(),
         ring: RING,
-        seal,
+        cipher,
         lease: LeaseClaim {
             db: database.connection(),
             ring: RING,
@@ -190,8 +190,8 @@ async fn a_bounded_enrollment_cache_holds_its_bound_and_storage_answers_an_evict
     let auditor = X25519Keypair::new();
     let database = Store::in_memory().await.expect("store");
     let store = cached_store(&database, &auditor, 2);
-    let writer_seal = NoteSeal::derive(&auditor, RING).expect("seal");
-    let writer = writer(&database, &writer_seal).await;
+    let writer_cipher = ProjectionCipher::derive(&auditor, RING).expect("cipher");
+    let writer = writer(&database, &writer_cipher).await;
     let rows: Vec<HeldEnrollment> = (1..=5)
         .map(|seed| {
             HeldEnrollment::unsealed(
@@ -244,32 +244,9 @@ async fn cached_scan_rows_are_persisted_before_the_durable_cursor() {
     let auditor = X25519Keypair::new();
     let (source, held) = served(&auditor, &[1, 2, 3]);
     let database = Store::in_memory().await.expect("store");
-    let seal = NoteSeal::derive(&auditor, RING).expect("seal");
-    let store = AuditStore::new(
-        RING,
-        Backing::Database {
-            store: database.clone(),
-            ring: RING,
-            seal: Box::new(NoteSeal::derive(&auditor, RING).expect("seal")),
-            capacity: 4,
-        },
-    );
-    let writer = ProjectionWriter {
-        db: database.connection(),
-        ring: RING,
-        seal: &seal,
-        lease: LeaseClaim {
-            db: database.connection(),
-            ring: RING,
-            holder: database.lease_holder(),
-            now: 1000,
-        }
-        .claim()
-        .await
-        .expect("claim")
-        .expect("lease"),
-        clock: Clock::Fixed(1000),
-    };
+    let cipher = ProjectionCipher::derive(&auditor, RING).expect("cipher");
+    let store = cached_store(&database, &auditor, 4);
+    let writer = writer(&database, &cipher).await;
     let mut cursor = TrackingCursor::default();
     TrackingScan {
         ring: RING,
@@ -282,15 +259,7 @@ async fn cached_scan_rows_are_persisted_before_the_durable_cursor() {
     .await
     .expect("durable scan");
     drop(store);
-    let restarted = AuditStore::new(
-        RING,
-        Backing::Database {
-            store: database.clone(),
-            ring: RING,
-            seal: Box::new(NoteSeal::derive(&auditor, RING).expect("seal")),
-            capacity: 1,
-        },
-    );
+    let restarted = cached_store(&database, &auditor, 1);
     for row in held {
         assert_eq!(enrollment(&restarted, &row.member).await, Some(row));
     }
@@ -333,9 +302,9 @@ async fn durable_admission_keeps_the_backlog_outside_the_active_derivation_set()
         .collect();
     let (source, _) = served(&auditor, &owners);
     let database = Store::in_memory().await.expect("store");
-    let seal = NoteSeal::derive(&auditor, RING).expect("seal");
+    let cipher = ProjectionCipher::derive(&auditor, RING).expect("cipher");
     let store = cached_store(&database, &auditor, 2);
-    let writer = writer(&database, &seal).await;
+    let writer = writer(&database, &cipher).await;
     let mut cursor = TrackingCursor::default();
     assert_eq!(
         TrackingScan {
@@ -438,8 +407,8 @@ async fn a_forked_enrollment_never_enters_the_store_and_the_canonical_one_surviv
         canonical: TrackingLedger::default(),
     };
     let database = Store::in_memory().await.expect("store");
-    let seal = NoteSeal::derive(&auditor, RING).expect("seal");
-    let writer = writer(&database, &seal).await;
+    let cipher = ProjectionCipher::derive(&auditor, RING).expect("cipher");
+    let writer = writer(&database, &cipher).await;
     let scan = |store| TrackingScan {
         ring: RING,
         auditor: &auditor,
@@ -481,4 +450,13 @@ async fn a_forked_enrollment_never_enters_the_store_and_the_canonical_one_surviv
         Some(canonical)
     );
     assert_eq!(enrollment(&restarted, &forked.member).await, None);
+}
+
+#[test]
+fn enrollment_debug_hides_the_private_list_association() {
+    let (_, rows) = served(&X25519Keypair::new(), &[7]);
+    let row = rows[0];
+    let text = format!("{:?}", OwnerEnrollment::Held(Box::new(row)));
+    assert!(!text.contains(&format!("{:?}", row.list_key)));
+    assert!(!text.contains(&format!("{:?}", row.ciphertext)));
 }

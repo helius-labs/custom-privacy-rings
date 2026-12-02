@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// The owner's signature alone authorizes, a program signs its PDA through CPI.
-pub fn process_owner_grant_ix(
+pub(crate) fn process_owner_grant_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],
