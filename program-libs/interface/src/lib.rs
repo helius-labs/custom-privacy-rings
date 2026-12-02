@@ -99,6 +99,7 @@ pub use instruction::*;
 pub use member_registry::*;
 pub use merge::*;
 pub use output::*;
+pub use ring_keys::PROVING_KEY_SHA256S;
 pub use spp::*;
 pub use state::*;
 pub use statement::*;

@@ -53,7 +53,7 @@ zolana-ring-rpc = { path = "services/ring-rpc", version = "0.1.0" }
 ring-audit = { path = "services/ring-audit", version = "0.1.0" }
 ring-cosigner = { path = "services/ring-cosigner", version = "0.1.0" }
 ring-relay = { path = "services/ring-relay", version = "0.1.0" }
-ring-service-core = { path = "services/ring-service-core", version = "0.1.0" }
+ring-service-core = { path = "services/ring-service-core", version = "0.1.0", default-features = false }
 ring-writer = { path = "services/ring-writer", version = "0.1.0" }
 
 # Solana platform-tools Cargo 1.84 cannot build edition2024 crates pulled by

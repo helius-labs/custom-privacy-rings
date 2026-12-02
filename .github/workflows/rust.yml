@@ -347,7 +347,7 @@ jobs:
           mode: save
           cached: ${{ steps.zolana.outputs.hit }}
       - if: steps.ring.outputs.hit != 'true'
-        run: just build-ring-program build-zk-ring-program
+        run: just build-test-ring-program build-zk-ring-program
       - uses: ./.github/actions/artifact
         with:
           name: ring_program
