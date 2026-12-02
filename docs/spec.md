@@ -90,7 +90,7 @@ Shared SPP types (`PublicKey`, `X25519Pubkey`, `ShieldedAddress`, `ViewTag`) fol
 15. On the anonymous hidden rail, SPP's `AnonymousRingEddsa` authorizes spends without owner signers (`P15`).
 16. Anonymous outputs with a fresh `recipient_request_view_tag` hide recipient linkage until spent or revealed (`P16`).
 17. `Transfer`, `AuthorityTransfer`, and `Merge` prove the auditor ciphertext decrypts to all slots, `tx_viewing_sk`, `R`, entry records, `V_i`, and voucher keys. `Merge` also binds SPP's `PoseidonCtrV1` ciphertext (`P17`).
-18. Live ring UTXOs with nonzero `nullifier_pk` match the owner's tracking leaf. `ZERO_NULLIFIER_PUBKEY` outputs require no tracking leaf (`P18`).
+18. Spent live ring UTXOs with nonzero `nullifier_pk` (other than `ZERO_NULLIFIER_PUBKEY`) match the owner's tracking leaf (newly created outputs are not checked against a tracking leaf until spent). Ring outputs with `ZERO_NULLIFIER_PUBKEY` prove recipient absence at the accepted tracking root, and ring outputs reject literal zero `nullifier_pk` (`P18`).
 19. `RingPolicy::set_policy` validates rows, polarities, sources, and single-curator rules before writing `policy_hash`, and the transfer circuit enforces active rules (`P19`).
 20. With nonzero `RingPolicy.records`, the circuit enforces `charged_outflow <= MintPolicy.cap`, sets `ApprovalMask::OUTFLOW` above `cosign_above`, and sets `ApprovalMask::WITHDRAWAL` above `withdrawal_threshold` (`P20`).
 21. With zero `RingPolicy.delegate` (`has_delegate = 0`), `DelistWithdrawalOnly = 1` exempts spent ring UTXOs, exits, and withdrawals from asset rules. Ring outputs and entries stay screened (`P21`).

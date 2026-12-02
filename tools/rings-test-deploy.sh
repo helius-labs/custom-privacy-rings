@@ -175,14 +175,16 @@ ensure_security_group() {
 }
 
 ensure_role() {
-    local name="$1"
+    local name="$1" trust
+    trust="$(jq -cn --arg account "$account" --arg source "arn:aws:ecs:$region:$account:*" '{
+        Version:"2012-10-17", Statement:[{Effect:"Allow", Principal:{Service:"ecs-tasks.amazonaws.com"},
+            Action:"sts:AssumeRole", Condition:{StringEquals:{"aws:SourceAccount":$account},
+                                               ArnLike:{"aws:SourceArn":$source}}}]}')"
     if ! aws_ iam get-role --role-name "$name" >/dev/null 2>&1; then
-        aws_ iam create-role --role-name "$name" --tags "$tag_spec" --assume-role-policy-document "$(jq -n \
-            --arg account "$account" --arg source "arn:aws:ecs:$region:$account:*" '{
-            Version:"2012-10-17", Statement:[{Effect:"Allow", Principal:{Service:"ecs-tasks.amazonaws.com"},
-                Action:"sts:AssumeRole", Condition:{StringEquals:{"aws:SourceAccount":$account},
-                                                   ArnLike:{"aws:SourceArn":$source}}}]}')" >/dev/null
+        aws_ iam create-role --role-name "$name" --tags "$tag_spec" --assume-role-policy-document "$trust" >/dev/null
         aws_ iam wait role-exists --role-name "$name"
+    else
+        aws_ iam update-assume-role-policy --role-name "$name" --policy-document "$trust" >/dev/null
     fi
     aws_ iam get-role --role-name "$name" --query Role.Arn --output text
 }
@@ -243,13 +245,17 @@ ensure_load_balancer() {
 # never changed here. It only becomes the origin of a distribution of this
 # stack, so a page served over HTTPS reads it without a mixed content block.
 ensure_indexer_distribution() {
-    local url="$1" hostport host port=80
+    local url="$1" hostport host port=80 policy=http-only
     [[ "$url" == http://* ]] || return 0
+    if [[ -n "$origin_cert_arn" ]]; then
+        policy=https-only
+        port=443
+    fi
     hostport="${url#http://}"
     hostport="${hostport%%/*}"
     host="${hostport%%:*}"
     [[ "$hostport" != *:* ]] || port="${hostport##*:}"
-    ensure_distribution "$prefix-indexer" "$host" "$port" "http-only" >/dev/null
+    ensure_distribution "$prefix-indexer" "$host" "$port" "$policy" >/dev/null
 }
 
 remove_distribution() {
@@ -383,6 +389,7 @@ up() {
     local origins="${RINGS_TEST_ORIGINS:?set RINGS_TEST_ORIGINS}" rp
     rp="$(origin_rp "$origins" "${RINGS_TEST_RP_ID:-}")"
     local indexer="${RINGS_TEST_INDEXER_URL:?set RINGS_TEST_INDEXER_URL to the photon the ring RPC reads}"
+    [[ "$indexer" == http://* || "$indexer" == https://* ]] || die "RINGS_TEST_INDEXER_URL must start with http:// or https://"
     [[ -z "$origin_cert_arn" || -n "$origin_domain" ]] || die "set RINGS_TEST_ORIGIN_DOMAIN for TLS"
     local prover_tag="${RINGS_TEST_PROVER_TAG:-ring-prover-$branch-${sha:0:12}}"
     local ring_rpc_tag="${RINGS_TEST_RING_RPC_TAG:-ring-rpc-$branch-${sha:0:12}}"
@@ -401,7 +408,8 @@ up() {
         tag="$prover_tag"; repository=zolana-ring-prover
         [[ "$service" == ring-prover ]] || { tag="$ring_rpc_tag"; repository=zolana-ring-rpc; }
         if ! aws_ ecr describe-images --repository-name "$repository" --image-ids "imageTag=$tag" >/dev/null 2>&1; then
-            zolana/tools/publish-image.sh "$service" --repository "$repository" --tag "$tag" --push >&2
+            AWS_REGION="$region" ZOLANA_ECR_REGISTRY="$registry" \
+                zolana/tools/publish-image.sh "$service" --repository "$repository" --tag "$tag" --push >&2
         fi
     done
 
@@ -416,10 +424,14 @@ up() {
     local dns
     dns="$(ensure_load_balancer "$vpc" "$subnets" "$lb_prover_sg" "$lb_rpc_sg")"
     log "== https"
-    local origin_host="$dns" origin_policy="http-only"
+    local origin_host="$dns" origin_policy="http-only" indexer_url="$indexer"
     if [[ -n "$origin_cert_arn" ]]; then
         origin_host="$origin_domain"
         origin_policy="https-only"
+        log "TLS origin: point $origin_domain (CNAME/ALIAS) -> $dns"
+        if [[ "$indexer_url" == http://* ]]; then
+            indexer_url="https://${indexer_url#http://}"
+        fi
     fi
     ensure_distribution "$prefix-prover" "$origin_host" "$prover_port" "$origin_policy" >/dev/null
     ensure_distribution "$prefix-ring-rpc" "$origin_host" "$ring_rpc_port" "$origin_policy" >/dev/null
@@ -441,7 +453,7 @@ up() {
     log "== services"
     local prover_td ring_rpc_td
     prover_td="$(register_prover "$registry/zolana-ring-prover:$prover_tag" "$role_arn")"
-    ring_rpc_td="$(register_ring_rpc "$registry/zolana-ring-rpc:$ring_rpc_tag" "$role_arn" "$task_arn" "$record" "$indexer" "$rpc_ref" "$origins" "$trusted_proxies" "$rp")"
+    ring_rpc_td="$(register_ring_rpc "$registry/zolana-ring-rpc:$ring_rpc_tag" "$role_arn" "$task_arn" "$record" "$indexer_url" "$rpc_ref" "$origins" "$trusted_proxies" "$rp")"
     ensure_service "$prefix-prover" "$prover_td" "$subnets" "$sg" prover "$prover_port"
     ensure_service "$prefix-ring-rpc" "$ring_rpc_td" "$subnets" "$sg" ring-rpc "$ring_rpc_port"
     log "waiting for the services to stabilize"
@@ -465,14 +477,14 @@ status() {
 down() {
     local name
     for name in "$prefix-prover" "$prefix-ring-rpc"; do
-        if [[ "$(aws_ ecs describe-services --cluster "$cluster" --services "$name" --query 'services[0].status' --output text 2>/dev/null)" == ACTIVE ]]; then
+        if [[ "$(aws_ ecs describe-services --cluster "$cluster" --services "$name" --query 'services[0].status' --output text 2>/dev/null || true)" == ACTIVE ]]; then
             aws_ ecs delete-service --cluster "$cluster" --service "$name" --force >/dev/null
         fi
     done
     aws_ ecs wait services-inactive --cluster "$cluster" --services "$prefix-prover" "$prefix-ring-rpc" 2>/dev/null || true
     local td
     for td in $(aws_ ecs list-task-definitions --family-prefix "$prefix-" --query 'taskDefinitionArns[]' --output text); do
-        aws_ ecs deregister-task-definition --task-definition "$td" >/dev/null
+        absent "$td" || aws_ ecs deregister-task-definition --task-definition "$td" >/dev/null
     done
     aws_ ecs delete-cluster --cluster "$cluster" >/dev/null 2>&1 || true
     remove_distribution "$prefix-prover"
@@ -485,8 +497,9 @@ down() {
         aws_ elbv2 wait load-balancers-deleted --load-balancer-arns "$lb"
     fi
     local group
-    for group in $(aws_ elbv2 describe-target-groups --names "$prefix-prover" "$prefix-ring-rpc" --query 'TargetGroups[].TargetGroupArn' --output text 2>/dev/null); do
-        aws_ elbv2 delete-target-group --target-group-arn "$group"
+    for name in "$prefix-prover" "$prefix-ring-rpc"; do
+        group="$(aws_ elbv2 describe-target-groups --names "$name" --query 'TargetGroups[0].TargetGroupArn' --output text 2>/dev/null || true)"
+        absent "$group" || aws_ elbv2 delete-target-group --target-group-arn "$group"
     done
     local vpc sg_name
     vpc="$(deployment_vpc "${RINGS_TEST_VPC:-}")"
@@ -494,13 +507,16 @@ down() {
         delete_security_group "$sg_name" "$vpc"
     done
     aws_ logs delete-log-group --log-group-name "$log_group" 2>/dev/null || true
+    local rpc_secret_arn
+    rpc_secret_arn="$(aws_ secretsmanager describe-secret --secret-id "$prefix/solana-rpc-url" --query ARN --output text 2>/dev/null || true)"
+    absent "$rpc_secret_arn" || aws_ secretsmanager delete-secret --secret-id "$rpc_secret_arn" --force-delete-without-recovery >/dev/null
     if aws_ iam get-role --role-name "$task_role" >/dev/null 2>&1; then
         aws_ iam delete-role-policy --role-name "$task_role" --policy-name custody 2>/dev/null || true
         aws_ iam delete-role --role-name "$task_role"
     fi
     if aws_ iam get-role --role-name "$role" >/dev/null 2>&1; then
         aws_ iam delete-role-policy --role-name "$role" --policy-name rpc-url 2>/dev/null || true
-        aws_ iam detach-role-policy --role-name "$role" --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+        aws_ iam detach-role-policy --role-name "$role" --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy 2>/dev/null || true
         aws_ iam delete-role --role-name "$role"
     fi
     echo "removed $prefix runtime resources"

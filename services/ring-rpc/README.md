@@ -21,7 +21,7 @@ ring-rpc serve --deployment "$DEPLOYMENT" --ring-program-id "$RING_RPC_RING_PROG
 - Provisioning `auditor-root` without `--ring-program-id` enables derived multi-ring mode. Replacing the root changes all derived auditor keys.
 - Runtime KMS IAM needs `kms:GetPublicKey`, `kms:Sign` (`ED25519_SHA_512`), and `kms:Decrypt` scoped to `application=zolana-custom-rings-v1`, `deployment`, `genesis`, `purpose`, and `ring`. Disable host swap, core dumps, and request-body logging.
 - `serve` validates config before touching KMS. `--store-url` (`postgres://` or `sqlite://`, never in-memory) and `storage_authority` pair together. `--prover-url` must appear if and only if `--store-url` or `enrollment_applier` is set. `co_signer` and `fee_payer` need `--store-url`, `co_signer` needs `fee_payer`, `--reader-grants database` needs `grant_rows`, and duplicate signers, duplicate exit-cap mints, or `grant_rows == auditor` fail startup.
-- `--localnet-kms <addr>` excludes `--kms-region`, requires loopback URLs, and rejects mainnet, testnet, and devnet genesis hashes.
+- `--localnet-kms <addr>` excludes `--kms-region`, requires a loopback `--bind`, `--rpc-url`, and KMS endpoint, and rejects mainnet, testnet, and devnet genesis hashes.
 - Enrollment (`--enrollment-budget-lamports`, max `--enrollment-max-rings` default `256`) and relay budgets (`--relay-budget-lamports`, `--relay-signer-budget-lamports`) default to `0`. Zero budgets refuse `submitEnrollment` (`-32185`), `prepareRelay` / `prepareAuthorityTransfer` (`-32210`), and managed merges. Dynamic ring registration requires a persistent store, and without one `enrollment_applier` serves the rings in `--enrollment-apply-ring`.
 
 ## JSON-RPC methods
@@ -92,7 +92,9 @@ Nonce-authenticated requests bind a Unix timestamp within skew and a single-use 
 | `-32130`, `-32131` | Grants | Missing records (`30`), `setReaderGrant` off in `tree` mode (`31`) |
 | `-32140..-32149` | Writer | Disabled (`40`), count (`41`), entry (`42`), sig (`43`), expired (`44`), no ring (`45`), authority (`46`), unauthorized (`47`), unknown `updateId` (`49`) |
 | `-32160..-32169` | Co-sign | Disabled (`60`), limit (`61`), repeat asset (`62`), unreadable (`63`), scope (`64`), class (`65`), released (`66`), `frozen` (`67`), `blocked` (`68`), `notAllowed` (`69`) |
-| `-32170..-32179` | Merge / co-sign | No store (`70`), stale settings (`71`), cursor (`72`), snapshot cap (`73`), bad subject (`75`), `approvedTransfer` (`76`), blockhash (`77`), reserved (`78`), missing sig (`79`) |
+| `-32170`, `-32171` | Merge | No store (`70`), stale settings (`71`) |
+| `-32172`, `-32173` | Audit / snapshot | Snapshot expired (`72`, `InvalidCursor` is `-32600`), snapshot cap (`73`) |
+| `-32175..-32179` | Co-sign | Bad subject (`75`), `approvedTransfer` (`76`), blockhash (`77`), reserved (`78`), missing sig (`79`) |
 | `-32180..-32186` | Enroll | Unserved (`80`), config/writer (`81`), intent (`82`), queue full (`84`), budget (`85`), max rings (`86`) |
 | `-32190` | Cluster | Genesis hash mismatch |
 | `-32200..-32206` | Relay checks | ATA (`00`), depositor is payer (`01`), relay budget (`03`), signer budget (`04`), delegate sig (`06`) |

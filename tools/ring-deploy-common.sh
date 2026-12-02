@@ -107,23 +107,57 @@ PY
 }
 
 ensure_listener() {
-    local lb="$1" port="$2" group="$3" protocol=TCP listener
-    local certificates=()
+    local lb="$1" port="$2" group="$3" protocol=TCP ssl_policy="ELBSecurityPolicy-TLS13-1-2-2021-06"
+    local listener listener_arn existing_protocol
+    local tls_args=()
     if [[ -n "$origin_cert_arn" ]]; then
         protocol=TLS
-        certificates=(--certificates "CertificateArn=$origin_cert_arn")
+        tls_args=(--ssl-policy "$ssl_policy" --certificates "CertificateArn=$origin_cert_arn")
     fi
     listener="$(aws_ elbv2 describe-listeners --load-balancer-arn "$lb" \
         --query "Listeners[?Port==\`$port\`] | [0]" --output json)" || return 1
     if [[ "$listener" == null ]] || (( dry_run )); then
         aws_ elbv2 create-listener --load-balancer-arn "$lb" --port "$port" --protocol "$protocol" \
-            ${certificates[@]+"${certificates[@]}"} --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
-    else
-        jq -e --arg protocol "$protocol" --arg cert "$origin_cert_arn" --arg group "$group" '
-            .Protocol == $protocol and .DefaultActions[0].TargetGroupArn == $group and
-            ($protocol == "TCP" or .Certificates[0].CertificateArn == $cert)' <<< "$listener" >/dev/null \
-            || die "listener on port $port has another protocol, certificate or target group"
+            ${tls_args[@]+"${tls_args[@]}"} --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
+        return 0
     fi
+    jq -e --arg group "$group" '.DefaultActions[0].TargetGroupArn == $group' <<< "$listener" >/dev/null \
+        || die "listener on port $port points to another target group"
+    existing_protocol="$(jq -er '.Protocol' <<< "$listener")" || die "listener on port $port has no protocol"
+    [[ "$existing_protocol" == TCP || "$existing_protocol" == TLS ]] \
+        || die "listener on port $port uses unexpected protocol $existing_protocol"
+    if [[ "$protocol" == TCP ]]; then
+        [[ "$existing_protocol" == TCP ]] || die "refusing to downgrade TLS listener on port $port to TCP"
+        return 0
+    fi
+    if jq -e --arg cert "$origin_cert_arn" --arg policy "$ssl_policy" '
+        .Protocol == "TLS" and .Certificates[0].CertificateArn == $cert and .SslPolicy == $policy' \
+        <<< "$listener" >/dev/null; then
+        return 0
+    fi
+    listener_arn="$(jq -er '.ListenerArn' <<< "$listener")" || die "listener on port $port has no ARN"
+    aws_ elbv2 modify-listener --listener-arn "$listener_arn" --protocol TLS \
+        "${tls_args[@]}" --default-actions "Type=forward,TargetGroupArn=$group" >/dev/null
+}
+
+origin_domain_ready() {
+    python3 -I - "$1" "$2" <<'PY'
+import socket
+import sys
+
+def ips(host):
+    try:
+        return {entry[4][0] for entry in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+    except OSError:
+        return set()
+
+origin = ips(sys.argv[1])
+if not origin:
+    sys.exit(1)
+target = ips(sys.argv[2])
+if not target or not (origin & target):
+    sys.exit(1)
+PY
 }
 
 deployment_vpc() {
@@ -168,7 +202,7 @@ own_distribution() {
 
 ensure_distribution() {
     local name="$1" origin="$2" origin_port="$3" origin_policy="$4"
-    local id http_port="$origin_port" https_port=443
+    local id http_port="$origin_port" https_port=443 raw config etag existing_policy config_file
     if [[ "$origin_policy" == https-only ]]; then
         http_port=80
         https_port="$origin_port"
@@ -192,13 +226,37 @@ ensure_distribution() {
                     OriginRequestPolicyId: "b689b0a8-53d0-40ab-baf2-68738e2966ac", Compress: true}},
             Tags: {Items: [{Key: $key, Value: "1"}]}}')" --query 'Distribution.Id' --output text)" || return 1
     else
-        aws_ cloudfront get-distribution-config --id "$id" --query DistributionConfig --output json |
-            jq -e --arg host "$origin" --arg policy "$origin_policy" --argjson port "$origin_port" '
-                . as $config | .Origins.Items | length == 1 and
-                (.[0] | .Id == $config.DefaultCacheBehavior.TargetOriginId and .DomainName == $host and
+        raw="$(aws_ cloudfront get-distribution-config --id "$id" --output json)" || return 1
+        etag="$(jq -er '.ETag' <<< "$raw")" || die "CloudFront distribution $name has no ETag"
+        config="$(jq -ec '.DistributionConfig' <<< "$raw")" || die "CloudFront distribution $name has no config"
+        jq -e '(.Origins.Items | length == 1) and .Origins.Items[0].Id == .DefaultCacheBehavior.TargetOriginId' \
+            <<< "$config" >/dev/null || die "CloudFront origin layout for $name is unexpected"
+        existing_policy="$(jq -er '.Origins.Items[0].CustomOriginConfig.OriginProtocolPolicy' <<< "$config")" \
+            || die "CloudFront origin for $name has no protocol policy"
+        if [[ "$existing_policy" == https-only && "$origin_policy" != https-only ]]; then
+            die "refusing to downgrade CloudFront origin for $name from https-only to $origin_policy"
+        fi
+        if ! jq -e --arg host "$origin" --arg policy "$origin_policy" \
+            --argjson http_port "$http_port" --argjson https_port "$https_port" '
+                .DefaultCacheBehavior.ViewerProtocolPolicy == "redirect-to-https" and
+                (.Origins.Items[0] | .DomainName == $host and
                  (.CustomOriginConfig | .OriginProtocolPolicy == $policy and
-                  (if $policy == "https-only" then .HTTPSPort else .HTTPPort end) == $port))' >/dev/null \
-            || die "CloudFront origin for $name differs from the requested endpoint"
+                  .HTTPPort == $http_port and .HTTPSPort == $https_port and
+                  .OriginSslProtocols == {Quantity: 1, Items: ["TLSv1.2"]}))' \
+            <<< "$config" >/dev/null; then
+            config_file="$work/dist-$id.json"
+            jq --arg host "$origin" --arg policy "$origin_policy" \
+                --argjson http_port "$http_port" --argjson https_port "$https_port" '
+                .DefaultCacheBehavior.ViewerProtocolPolicy = "redirect-to-https" |
+                .Origins.Items[0].DomainName = $host |
+                .Origins.Items[0].CustomOriginConfig.OriginProtocolPolicy = $policy |
+                .Origins.Items[0].CustomOriginConfig.HTTPPort = $http_port |
+                .Origins.Items[0].CustomOriginConfig.HTTPSPort = $https_port |
+                .Origins.Items[0].CustomOriginConfig.OriginSslProtocols = {Quantity: 1, Items: ["TLSv1.2"]}' \
+                <<< "$config" > "$config_file"
+            aws_ cloudfront update-distribution --id "$id" --if-match "$etag" \
+                --distribution-config "file://$config_file" >/dev/null || return 1
+        fi
     fi
     aws_ cloudfront get-distribution --id "$id" --query 'Distribution.DomainName' --output text
 }

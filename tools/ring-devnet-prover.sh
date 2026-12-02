@@ -10,7 +10,7 @@ url="http://127.0.0.1:$port"
 workdir=target/ring-devnet
 log="$workdir/prover.log"
 
-"$just_bin" check-custom-ring-keys
+"$just_bin" check-custom-ring-test-keys
 keys_dir="$("$just_bin" --evaluate spp-keys-dir)"
 mkdir -p "$workdir"
 pid_file="$workdir/prover.pid"

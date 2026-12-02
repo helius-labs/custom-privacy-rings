@@ -78,7 +78,7 @@ Owners reuse SPP's single wallet-wide `nullifier_secret` across rings. Per-ring 
 
 #### Split five roles, isolate `delegate`, and fix `auditor_pubkey`
 
-Only the loader-v3 upgrade authority runs `Initialize`, blocking PDA front-running. Five role keys (`admin`, `policy`, `pauser`, `cosign_admin`, `enrollment_writer`) stay nonzero and distinct from `delegate`, keeping a role compromise away from authority-rail spends. Fixing `auditor_pubkey` avoids orphaning historical `CRING/nfk` ciphertexts across multiple auditor keys.
+Only the loader-v3 upgrade authority runs `Initialize`, blocking PDA front-running. All five role keys (`admin`, `policy`, `pauser`, `cosign_admin`, `enrollment_writer`) stay nonzero and distinct from `delegate`, isolating the four non-admin roles (`policy`, `pauser`, `cosign_admin`, `enrollment_writer`) from authority-rail spends and keeping `delegate` off governance, while `admin` can revoke (`RevokeDelegate`) and appoint (`SetDelegate`) a delegate. Fixing `auditor_pubkey` avoids orphaning historical `CRING/nfk` ciphertexts across multiple auditor keys.
 
 #### Hold hot `auditor_sk` in Ring RPC
 

@@ -123,7 +123,7 @@ build-ring-tools:
         --features surfpool-fixture,custom-ring-interface/insecure-test-setup --target-dir target
 
 build-zolana-tools: zolana::build-cli
-    cargo build --manifest-path zolana/Cargo.toml -p xtask --target-dir zolana/target
+    cargo build --locked --manifest-path zolana/Cargo.toml -p xtask --target-dir zolana/target
 
 # The zolana and ring clis, the prover server, xtask, Photon, the ring indexer and the ring rpc.
 build-localnet-tools: build-zolana-tools build-prover-server build-photon build-ring-tools
@@ -153,7 +153,7 @@ test-ring-indexer:
 # The Xark test program of a ring, its circuit, insecure test key and verifier module, then its hermetic tests.
 test-zk-ring-program: build-zk-ring-circuits
     git diff --exit-code -- program-tests/zk-ring-program/src/verifier
-    cargo nextest run -p zk-ring-program --features circuits,custom-ring-interface/insecure-test-setup
+    cargo nextest run --locked -p zk-ring-program --features circuits,custom-ring-interface/insecure-test-setup
 
 build-zk-ring-program:
     #!/usr/bin/env bash
@@ -213,7 +213,7 @@ test-custom-ring-program-update *args: build-zk-ring-program build-zk-ring-circu
     set -euo pipefail
     # The archive with the proofs feature sits one level below the plain one.
     export ZOLANA_NEXTEST_ARCHIVE_DIR="${ZOLANA_NEXTEST_ARCHIVE_DIR:+$ZOLANA_NEXTEST_ARCHIVE_DIR/proofs}"
-    {{just_executable()}} test-custom-ring-validator 'test(ring_note_under_a_ring_rpc_approval) | test(updated_note_commitment)' --features proofs {{args}}
+    {{just_executable()}} test-custom-ring-validator 'test(program_update::)' --features proofs {{args}}
 
 test-custom-ring-sanity *args:
     @{{just_executable()}} test-custom-ring-validator 'test(sanity)' {{args}}
@@ -259,7 +259,7 @@ one-key-validation key="custom-ring-transfer-2-in24-w4-s4" test="one_key" spp_ke
         (cd prover && go run ./cmd/prover "setup-$key" --output "$keys/.setup/$file" --vk-out "$keys/$key.vk.bin")
         mv "$keys/.setup/$file" "$keys/$file"
     fi
-    cargo run -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$keys/$key.vk.bin" "$keys/$file" \
+    cargo run --locked -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$keys/$key.vk.bin" "$keys/$file" \
         "$tree/program-libs/interface/src/verifying_keys/transfer" "$module" --insecure-test-setup
     jq --arg name "$file" --arg sha256 "$(shasum -a 256 "$keys/$file" | awk '{ print $1 }')" \
         --argjson size "$(wc -c < "$keys/$file")" \
@@ -396,12 +396,19 @@ custom-ring-key-pins:
     for name in "{{spp-ring-keys}}".split():
         print(name, spp[name]["sha256"])
 
-# The committed verifying keys must be the export of the pinned proving keys.
-check-custom-ring-keys: fetch-custom-ring-keys build-prover-server
+# Committed ceremony verifying keys must match the pinned proving keys.
+check-custom-ring-keys: (_check-custom-ring-keys "")
+
+# Committed test verifying keys must match the pinned proving keys.
+check-custom-ring-test-keys: (_check-custom-ring-keys "--insecure-test-setup")
+
+_check-custom-ring-keys flag="": fetch-custom-ring-keys build-prover-server
     #!/usr/bin/env bash
     set -euo pipefail
     export_dir="$(mktemp -d)"
     trap 'rm -rf "$export_dir"' EXIT
+    flags=()
+    if [[ -n "{{flag}}" ]]; then flags+=("{{flag}}"); fi
     for key in {{custom-ring-keys}}; do
         module="${key#custom_ring_}"
         module="${module%.key}_verifying_key.rs"
@@ -409,7 +416,7 @@ check-custom-ring-keys: fetch-custom-ring-keys build-prover-server
         cp "program-libs/interface/src/verifying_keys/$relative" "$export_dir/committed-$module"
         rustfmt --config-path rustfmt.toml "$export_dir/committed-$module"
         target/prover-server export-vk --keys-file "{{spp-keys-dir}}/$key" --output "$export_dir/$key.vkbin" >/dev/null
-        cargo run -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$export_dir/$key.vkbin" "{{spp-keys-dir}}/$key" "$export_dir" "$module" --insecure-test-setup >/dev/null
+        cargo run --locked -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$export_dir/$key.vkbin" "{{spp-keys-dir}}/$key" "$export_dir" "$module" ${flags[@]+"${flags[@]}"} >/dev/null
         rustfmt --config-path rustfmt.toml "$export_dir/$module"
         diff -u "$export_dir/committed-$module" "$export_dir/$module"
     done
@@ -418,10 +425,10 @@ check-custom-ring-keys: fetch-custom-ring-keys build-prover-server
 
 # Create a ring directory from an operator manifest.
 ring-new *args:
-    cargo run -q -p custom-ring-cli --features custom-ring-interface/insecure-test-setup -- new {{args}}
+    cargo run --locked -q -p custom-ring-cli --features custom-ring-interface/insecure-test-setup -- new {{args}}
 
 # Local validator and services for a ring, ring creation is permissionless.
-ring-localnet: check-custom-ring-keys build-test-programs zolana::build-cli ensure-surfpool build-photon build-ring-tools
+ring-localnet: check-custom-ring-test-keys build-test-programs zolana::build-cli ensure-surfpool build-photon build-ring-tools
     #!/usr/bin/env bash
     set -euo pipefail
     eval "$(cd zolana && tools/ci/xtask.sh program-ids)"
@@ -480,7 +487,7 @@ ring-localnet-stop:
     {{stop-localnet-backends}}
 
 # Photon, the ring indexer and the prover against a cluster from its current slot, RING_INDEXER_START_SLOT moves the ring indexer start.
-ring-devnet-services rpc_url: check-custom-ring-keys build-prover-server build-photon build-ring-tools
+ring-devnet-services rpc_url: check-custom-ring-test-keys build-prover-server build-photon build-ring-tools
     #!/usr/bin/env bash
     set -euo pipefail
     workdir="target/ring-devnet"
@@ -575,7 +582,7 @@ ring-rpc-derived dir="target/ring-localnet/custody": build-ring-tools
 
 # Release the ring and storage programs, ring keys, ring-rpc and zolana-ring, `--upload --prerelease` publishes.
 release tag *args: build-programs check-custom-ring-keys
-    cargo run -p ring-xtask -- create-release --tag {{tag}} {{args}}
+    cargo run --locked -p ring-xtask -- create-release --tag {{tag}} {{args}}
 
 # Pack both TS SDKs into dest and print the SHA-256 and length of each tarball.
 pack-ts dest="target/pack":

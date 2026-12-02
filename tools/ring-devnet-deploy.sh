@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The ring devnet stack on ECS, every AWS name and tag under zolana-ring-devnet.
 #
-#   tools/ring-devnet-deploy.sh up [--dry-run]               build missing images, then create or update the stack
+#   tools/ring-devnet-deploy.sh up [--skip-wait] [--dry-run] build missing images, then create or update the stack
 #   tools/ring-devnet-deploy.sh status [--dry-run]           endpoints, custody keys, demo env and readiness
 #   tools/ring-devnet-deploy.sh down [--purge] [--dry-run]   delete the stack, --purge also its KMS keys, secrets and images
 #
@@ -42,17 +42,20 @@ usage() {
 
 dry_run=0
 purge=0
+skip_wait=0
 command=""
 for arg in "$@"; do
     case "$arg" in
         --dry-run) dry_run=1 ;;
         --purge) purge=1 ;;
+        --skip-wait) skip_wait=1 ;;
         up | status | down) [[ -z "$command" ]] || usage; command="$arg" ;;
         *) usage ;;
     esac
 done
 [[ -n "$command" ]] || usage
 [[ $purge -eq 0 || "$command" == down ]] || usage
+[[ $skip_wait -eq 0 || "$command" == up ]] || usage
 
 # Dry run lines go to fd 3, a caller redirect of stderr cannot hide them.
 exec 3>&2
@@ -297,12 +300,15 @@ ensure_security_group() {
 }
 
 ensure_db_security_group() {
-    local vpc="$1" task_sg="$2" id
+    local vpc="$1" task_sg="$2" id desired
     id="$(security_group_id "$db_security_group" "$vpc")" || return 1
-    absent "$id" || { echo "$id"; return; }
-    id="$(aws_ ec2 create-security-group --group-name "$db_security_group" --description "$prefix databases" --vpc-id "$vpc" \
-        --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
-    aws_ ec2 authorize-security-group-ingress --group-id "$id" --protocol tcp --port 5432 --source-group "$task_sg" >/dev/null
+    if absent "$id"; then
+        id="$(aws_ ec2 create-security-group --group-name "$db_security_group" --description "$prefix databases" --vpc-id "$vpc" \
+            --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
+    fi
+    desired="$(jq -cn --arg task "$task_sg" \
+        '[{IpProtocol: "tcp", FromPort: 5432, ToPort: 5432, UserIdGroupPairs: [{GroupId: $task}]}]')"
+    reconcile_ingress "$id" "$desired" || return 1
     echo "$id"
 }
 
@@ -453,18 +459,25 @@ database_host() {
     aws_ rds describe-db-instances --db-instance-identifier "$prefix-$1" --query 'DBInstances[0].Endpoint.Address' --output text
 }
 
-# Sets created_role, the trust policy in $2 applies only to a new role.
+# Sets created_role and converges its trust policy.
 ensure_role() {
     local name="$1" trust="$2"
     created_role="$(aws_ iam get-role --role-name "$name" --query Role.Arn --output text 2>/dev/null || true)"
-    absent "$created_role" || return 0
-    created_role="$(aws_ iam create-role --role-name "$name" --tags "$tag_spec" --assume-role-policy-document "$trust" \
-        --query Role.Arn --output text)"
-    ((dry_run)) || { log "waiting for $name to propagate"; sleep 15; }
+    if absent "$created_role"; then
+        created_role="$(aws_ iam create-role --role-name "$name" --tags "$tag_spec" --assume-role-policy-document "$trust" \
+            --query Role.Arn --output text)"
+        ((dry_run)) || { log "waiting for $name to propagate"; sleep 15; }
+    else
+        aws_ iam update-assume-role-policy --role-name "$name" --policy-document "$trust" >/dev/null
+    fi
 }
 
 ensure_roles() {
-    local trust='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs-tasks.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+    local trust
+    trust="$(jq -cn --arg account "$account" --arg source "arn:aws:ecs:$region:$account:*" '{
+        Version: "2012-10-17",
+        Statement: [{Effect: "Allow", Principal: {Service: "ecs-tasks.amazonaws.com"}, Action: "sts:AssumeRole",
+            Condition: {StringEquals: {"aws:SourceAccount": $account}, ArnLike: {"aws:SourceArn": $source}}}]}')"
     ensure_role "$role" "$trust"
     role_arn="$created_role"
     aws_ iam attach-role-policy --role-name "$role" \
@@ -477,9 +490,7 @@ ensure_roles() {
             Resource: [$base + ("/ring-rpc/custody", "/solana-rpc-url", "/photon/database-password",
                 "/ring-indexer/database-password", "/ring-rpc/database-password") + "-??????"]}]}')"
 
-    ensure_role "$task_role" "$(jq -c --arg account "$account" --arg source "arn:aws:ecs:$region:$account:*" \
-        '.Statement[0].Condition = {StringEquals: {"aws:SourceAccount": $account}, ArnLike: {"aws:SourceArn": $source}}' \
-        <<< "$trust")"
+    ensure_role "$task_role" "$trust"
     task_role_arn="$created_role"
     aws_ iam put-role-policy --role-name "$task_role" --policy-name custody --policy-document "$(jq -c \
         --arg deployment "$prefix" --arg genesis "$genesis" '
@@ -507,6 +518,7 @@ shell_container() {
     jq -n --arg name "$name" --arg image "$image" --arg script "$script" --argjson secrets "$secrets" \
         --argjson environment "$environment" --argjson port "$port" --arg group "$log_group" --arg region "$region" '
         {name: $name, image: $image, essential: true, entryPoint: ["/bin/sh", "-c"], command: [$script],
+         ulimits: [{name: "core", softLimit: 0, hardLimit: 0}],
          secrets: ($secrets | to_entries | map({name: .key, valueFrom: .value})),
          environment: ($environment | to_entries | map({name: .key, value: .value})),
          logConfiguration: {logDriver: "awslogs",
@@ -644,6 +656,9 @@ up() {
         '[$photon, $indexer] | map({IpProtocol: "tcp", FromPort: ., ToPort: ., IpRanges: [{CidrIp: "0.0.0.0/0"}]})')"
     lb_sg="$(ensure_lb_security_group "$vpc" "$lb_security_group")"
     dns="$(ensure_load_balancer "$vpc" "$subnets" "$lb_sg" "$public_sg")"
+    if [[ -n "$origin_cert_arn" ]]; then
+        log "TLS origin: point $RING_DEVNET_ORIGIN_DOMAIN (CNAME/ALIAS) -> $dns"
+    fi
     local cf_prefix
     cf_prefix="$(cloudfront_prefix_list)"
     reconcile_ingress "$lb_sg" "$(jq -cn --arg cf "$cf_prefix" --argjson rpc "$ring_rpc_port" \
@@ -713,17 +728,16 @@ up() {
             "$(json_object DB_PASSWORD "$ring_indexer_password" SOLANA_RPC_URL "$rpc_arn")" \
             "$(json_object DB_HOST "$ring_indexer_db" PHOTON_URL "$photon_url" RUST_LOG info \
                 START_SLOT "${RING_DEVNET_RING_INDEXER_START_SLOT:-latest}")" "$ring_indexer_port")]")"
-    # A core dump would write the memory of either container, opened secrets included, to the task disk.
-    local no_core='{"ulimits": [{"name": "core", "softLimit": 0, "hardLimit": 0}]}'
     # The prover binds loopback, the Rust prover client accepts plain HTTP only there.
     prover="$(jq -n --arg image "$registry/$prefix-ring-prover:$prover_tag" --arg indexer "$ring_indexer_url" \
-        --arg prover "${prover_url#http://}" --arg group "$log_group" --arg region "$region" --argjson no_core "$no_core" '
+        --arg prover "${prover_url#http://}" --arg group "$log_group" --arg region "$region" '
         {name: "prover", image: $image, essential: true,
+         ulimits: [{name: "core", softLimit: 0, hardLimit: 0}],
+         environment: [{name: "GOTRACEBACK", value: "none"}],
          command: ["start", "--require-optimized-build", "--keys-dir", "/proving-keys/", "--auto-download=true",
                    "--prover-address", $prover, "--metrics-address", "127.0.0.1:9998", "--indexer-url", $indexer],
          logConfiguration: {logDriver: "awslogs",
-             options: {"awslogs-group": $group, "awslogs-region": $region, "awslogs-stream-prefix": "prover"}}}
-        + $no_core')"
+             options: {"awslogs-group": $group, "awslogs-region": $region, "awslogs-stream-prefix": "prover"}}}')"
     ring_rpc="$(shell_container ring-rpc "$registry/$prefix-ring-rpc:$ring_rpc_tag" "$ring_rpc_script" \
         "$(json_object RING_RPC_CUSTODY_JSON "$custody_arn" DB_PASSWORD "$ring_rpc_password" \
             RING_RPC_SOLANA_RPC_URL "$rpc_arn")" \
@@ -738,15 +752,25 @@ up() {
             RING_RPC_ENROLLMENT_RING_BUDGET_LAMPORTS "$ring_budget" RING_RPC_ENROLLMENT_MAX_RINGS "$max_rings" \
             RING_RPC_ALLOW_ORIGINS "$origins" RING_RPC_WEBAUTHN_RP_ID "$rp" \
             RING_RPC_TRUSTED_PROXIES "$trusted_proxies")" "$ring_rpc_port" \
-        | jq --argjson no_core "$no_core" '. + {dependsOn: [{containerName: "prover", condition: "START"}]} + $no_core')"
+        | jq '. + {readonlyRootFilesystem: true, dependsOn: [{containerName: "prover", condition: "START"}]}')"
     ring_rpc_td="$(register_task ring-rpc "${RING_DEVNET_RING_RPC_CPU:-4096}" "${RING_DEVNET_RING_RPC_MEMORY:-16384}" \
         "[$prover,$ring_rpc]" --ephemeral-storage sizeInGiB=40 --task-role-arn "$task_role_arn")"
     ensure_service photon "$photon_td" "$subnets" "$sg" "$photon_port"
     ensure_service ring-indexer "$ring_indexer_td" "$subnets" "$sg" "$ring_indexer_port"
     ensure_service ring-rpc "$ring_rpc_td" "$subnets" "$sg" "$ring_rpc_port"
 
-    log "waiting for the services to stabilize"
-    aws_ ecs wait services-stable --cluster "$cluster" --services "$prefix-photon" "$prefix-ring-indexer" "$prefix-ring-rpc"
+    if [[ -n "$origin_cert_arn" ]]; then
+        log "TLS origin: point $RING_DEVNET_ORIGIN_DOMAIN (CNAME/ALIAS) -> $dns"
+    fi
+    if ((skip_wait)); then
+        log "skipping services-stable wait (--skip-wait)"
+    elif [[ -n "$origin_cert_arn" ]] && (( ! dry_run )) && ! origin_domain_ready "$RING_DEVNET_ORIGIN_DOMAIN" "$dns"; then
+        log "skipping services-stable wait: $RING_DEVNET_ORIGIN_DOMAIN does not resolve to $dns yet"
+        log "create a CNAME or ALIAS record for $RING_DEVNET_ORIGIN_DOMAIN -> $dns, then rerun status or up"
+    else
+        log "waiting for the services to stabilize"
+        aws_ ecs wait services-stable --cluster "$cluster" --services "$prefix-photon" "$prefix-ring-indexer" "$prefix-ring-rpc"
+    fi
     status
 }
 
