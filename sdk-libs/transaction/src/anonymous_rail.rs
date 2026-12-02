@@ -28,7 +28,7 @@ pub struct AnonymousPlan {
     payments: Vec<Payment>,
     /// One per change slot in slot order, a change slot past them takes random bytes.
     change_tags: Vec<ViewTag>,
-    change_asset: Mint,
+    change_asset: Option<Mint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +48,7 @@ impl AnonymousPlan {
         Self {
             payments: Vec::new(),
             change_tags: Vec::new(),
-            change_asset: Mint::SOL,
+            change_asset: None,
         }
     }
 
@@ -96,13 +96,17 @@ impl AnonymousPlan {
         self
     }
 
-    /// The asset of the zero change a frame leads with when nothing returns, SOL unless set.
+    /// The asset of the zero change a frame leads with when nothing returns.
     pub fn with_change_asset(mut self, asset: Mint) -> Self {
-        self.change_asset = asset;
+        self.change_asset = Some(asset);
         self
     }
 
     pub fn change_asset(&self) -> Mint {
+        self.change_asset.unwrap_or(Mint::SOL)
+    }
+
+    pub(crate) fn explicit_change_asset(&self) -> Option<Mint> {
         self.change_asset
     }
 

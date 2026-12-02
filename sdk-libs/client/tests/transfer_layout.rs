@@ -43,6 +43,7 @@ fn ring(rail: RingRail) -> Box<RingPolicy> {
     ring.discriminator = RING_POLICY;
     ring.mode = if rail.anonymous_frame() { 2 } else { 0 };
     ring.auditor_pubkey[0] = 4;
+    ring.auditor_pubkey[1] = 9;
     ring.tracking = address(0x21);
     ring
 }

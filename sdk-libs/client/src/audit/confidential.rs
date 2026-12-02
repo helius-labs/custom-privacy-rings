@@ -870,7 +870,7 @@ mod tests {
         fn ring_delivery_secrets(
             &self,
             requests: &[RingDeliveryRequest],
-        ) -> Result<Vec<[u8; 32]>, RingKeyError> {
+        ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, RingKeyError> {
             self.0.ring_delivery_secrets(requests)
         }
 
@@ -1319,7 +1319,7 @@ mod tests {
             }
         );
 
-        let mut restarted = AnonymousWallet::from_json(&stored.to_json()).unwrap();
+        let mut restarted = AnonymousWallet::from_json(&stored.to_json().unwrap()).unwrap();
         absorb_sync(&scan, &indexer, &mut restarted).await;
         assert_eq!(indexer.take_served(), Served::default());
         assert_eq!(restarted, stored);

@@ -983,7 +983,7 @@ async fn a_rotated_wallet_finds_notes_under_both_keys_through_a_restart_and_a_re
     let to_new = alice.pay(&indexer, &[pay(&new_address, 10)]);
     let to_old_again = alice.pay(&indexer, &[pay(&old_address, 7)]);
 
-    let stored = wallet.to_json();
+    let stored = wallet.to_json().unwrap();
     let mut current = keypair(2);
     current.viewing_key = next;
     let restarted_keys = RotatingRingKeys::new(&current)
@@ -1125,7 +1125,7 @@ async fn a_restart_inside_a_split_slot_skips_nothing_and_repeats_nothing() {
 
     *indexer.failing_page.lock().unwrap() = None;
     indexer.take_ring_pages();
-    let restarted = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+    let restarted = AnonymousWallet::from_json(&wallet.to_json().unwrap()).unwrap();
     let scan = bob.scan_from(&indexer, restarted.history()).await;
     assert_eq!(
         indexer.take_ring_pages(),
@@ -1152,7 +1152,7 @@ async fn a_crash_on_either_side_of_the_one_write_skips_no_funds() {
     let bob = Wallet::new(2);
     let paid = alice.pay(&indexer, &[pay(&bob.address(), 30)]);
     let mut wallet = AnonymousWallet::new(fresh(&bob));
-    let before = wallet.to_json();
+    let before = wallet.to_json().unwrap();
     let scan = bob.scan_from(&indexer, wallet.history()).await;
     assert!(after_slot(scan.history()).is_some());
 
@@ -1170,7 +1170,7 @@ async fn a_crash_on_either_side_of_the_one_write_skips_no_funds() {
 
     // The crash after it.
     wallet.apply_scan(scan).unwrap();
-    let after = wallet.to_json();
+    let after = wallet.to_json().unwrap();
     let mut restarted = AnonymousWallet::from_json(&after).unwrap();
     assert_eq!(restarted, wallet);
     assert_eq!(restarted.notes()[0].utxo_hash, output(&paid, 1));
@@ -1225,7 +1225,7 @@ fn only_one_tag_reservation_can_commit_from_a_shared_snapshot() {
     let first = wallet.history().request_tag(&bob.keys).unwrap();
     let second = wallet.history().request_tag(&bob.keys).unwrap();
     wallet.commit_tag(first).unwrap();
-    let mut reloaded = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+    let mut reloaded = AnonymousWallet::from_json(&wallet.to_json().unwrap()).unwrap();
     assert!(matches!(
         reloaded.commit_tag(second),
         Err(AnonymousError::ScanProgressMoved)
@@ -1624,7 +1624,7 @@ async fn an_unknown_mint_keeps_the_position_moving_and_its_note_unspendable_unti
     assert_eq!(claim.claim.claimed(), &reply);
     wallet.apply_scan(scan).unwrap();
 
-    let mut wallet = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+    let mut wallet = AnonymousWallet::from_json(&wallet.to_json().unwrap()).unwrap();
     let [pending] = wallet.pending_notes() else {
         panic!("one pending note");
     };
@@ -1740,7 +1740,7 @@ impl RingKeys for FlakyHolder {
     fn ring_delivery_secrets(
         &self,
         requests: &[RingDeliveryRequest],
-    ) -> Result<Vec<[u8; 32]>, RingKeyError> {
+    ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, RingKeyError> {
         if self.fails(HolderCall::DeliverySecrets) {
             return Err(RingKeyError::UnknownViewingKey);
         }
@@ -1996,7 +1996,7 @@ async fn a_reply_stays_an_unverified_claim_until_the_wallet_confirms_it() {
         Err(AnonymousError::UnknownSenderClaim)
     ));
     wallet.apply_scan(unconfirmed).unwrap();
-    let restarted = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+    let restarted = AnonymousWallet::from_json(&wallet.to_json().unwrap()).unwrap();
     assert_eq!(restarted.pending_claims().len(), 1);
     assert_eq!(restarted.pending_claims()[0].claimed_viewing_key, sender);
     let mut confirmed = restarted;
@@ -2029,7 +2029,7 @@ fn a_wallet_document_round_trips_and_refuses_an_unknown_field() {
         .with_rotated_key(keypair(4).viewing_pubkey(), 5)
         .unwrap();
     let wallet = AnonymousWallet::new(rotated);
-    let json = wallet.to_json();
+    let json = wallet.to_json().unwrap();
     assert_eq!(AnonymousWallet::from_json(&json).unwrap(), wallet);
     let other = json.replacen('{', r#"{"other":6,"#, 1);
     assert!(matches!(
@@ -2055,7 +2055,7 @@ fn a_wallet_document_round_trips_and_refuses_an_unknown_field() {
 fn a_bare_history_is_refused() {
     let bob = Wallet::new(2);
     let wallet = AnonymousWallet::new(fresh(&bob));
-    let document: serde_json::Value = serde_json::from_str(&wallet.to_json()).unwrap();
+    let document: serde_json::Value = serde_json::from_str(&wallet.to_json().unwrap()).unwrap();
     assert!(matches!(
         AnonymousWallet::from_json(&document["history"].to_string()),
         Err(AnonymousError::WalletDocument(_))
@@ -2459,7 +2459,7 @@ async fn bounded_recovery_resumes_after_restart_at_its_fixed_target() {
     );
     alice.pay(&indexer, &[pay(&bob.address(), 7)]);
     for _ in 0..32 {
-        wallet = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+        wallet = AnonymousWallet::from_json(&wallet.to_json().unwrap()).unwrap();
         let step = AnonymousSync::new(&bob.keys, &assets())
             .with_page_budget(1)
             .unwrap()
@@ -2507,7 +2507,7 @@ async fn a_resumed_recovery_refuses_another_owner_key_set_ring_mode_or_starting_
         .unwrap();
     assert_eq!(paused.status(), zolana_ring_client::RecoveryStatus::Paused);
     wallet.apply_scan(paused).unwrap();
-    let stored: serde_json::Value = serde_json::from_str(&wallet.to_json()).unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&wallet.to_json().unwrap()).unwrap();
     let mut other_owner = stored.clone();
     other_owner["recovery"]["scope"]["owner"] = Wallet::new(3).address().to_string().into();
     let mut moved_history = stored.clone();
@@ -2619,7 +2619,7 @@ async fn a_persisted_pending_note_keeps_a_later_spend_after_registration() {
         .unwrap();
     wallet.apply_scan(initial).unwrap();
     assert_eq!(wallet.pending_notes().len(), 1);
-    wallet = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+    wallet = AnonymousWallet::from_json(&wallet.to_json().unwrap()).unwrap();
     indexer.publish(ShieldedTransaction {
         slot: 20,
         tx_signature: Signature::from(signature(20)),
@@ -2732,7 +2732,7 @@ async fn keyed_unknown_mint_merge_promotes_without_history_replay() {
     assert!(scan.decrypted().utxos.is_empty());
     wallet.apply_scan(scan).unwrap();
     let before = wallet.history().clone();
-    wallet = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+    wallet = AnonymousWallet::from_json(&wallet.to_json().unwrap()).unwrap();
     wallet.resolve_pending(&RingAssets::new([unknown]).unwrap());
     assert_eq!(wallet.notes()[0].utxo_hash, hash);
     assert_eq!(wallet.history(), &before);
@@ -2755,12 +2755,12 @@ async fn canonical_scan_refuses_a_stale_wallet_revision() {
         .fetch_wallet(&chain(&indexer), &wallet)
         .await
         .unwrap();
-    let before = wallet.to_json();
+    let before = wallet.to_json().unwrap();
     wallet.resolve_pending(&assets());
     wallet
         .update_history(wallet.history().advance_to(wallet.history().clone()))
         .unwrap();
-    assert_eq!(wallet.to_json(), before);
+    assert_eq!(wallet.to_json().unwrap(), before);
     let history = wallet.history().clone();
     wallet.resolve_pending(&RingAssets::new([unknown]).unwrap());
     assert_eq!(wallet.history(), &history);
@@ -2798,7 +2798,7 @@ async fn recovery_diagnostics_keep_a_bounded_sample_across_restarts() {
         assert!(scan.auditor_recovery.unopened.len() <= 64);
         let complete = scan.status() == zolana_ring_client::RecoveryStatus::Complete;
         wallet.apply_scan(scan).unwrap();
-        wallet = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+        wallet = AnonymousWallet::from_json(&wallet.to_json().unwrap()).unwrap();
         assert!(wallet.notes().is_empty());
         assert!(wallet.decrypted().spent_nullifiers.is_empty());
         if complete {

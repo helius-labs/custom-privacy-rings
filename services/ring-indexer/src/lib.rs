@@ -47,7 +47,7 @@ use indexer::Indexer;
 use rpc::{BlockHeaders, SolanaRpc};
 use server::Server;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(version, about)]
 pub struct Args {
     /// `postgres://` or `sqlite://` URL of a database the indexer owns.
@@ -113,6 +113,32 @@ pub struct Args {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub surfpool_fixture: bool,
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use zolana_ring_indexer::redact::redacted;
+        f.debug_struct("Args")
+            .field("db_url", &"<redacted>")
+            .field("rpc_url", &redacted(&self.rpc_url))
+            .field("photon_url", &redacted(&self.photon_url))
+            .field(
+                "photon_registry_url",
+                &self.photon_registry_url.as_ref().map(redacted),
+            )
+            .field("public_url", &self.public_url.as_ref().map(redacted))
+            .field("service_key_arn", &self.service_key_arn)
+            .field("service_address", &self.service_address)
+            .field("kms", &self.kms)
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("start_slot", &self.start_slot)
+            .field("block_fetches", &self.block_fetches)
+            .field("max_db_connections", &self.max_db_connections)
+            .field("max_connections", &self.max_connections)
+            .field("surfpool_fixture", &self.surfpool_fixture)
+            .finish()
+    }
 }
 
 pub async fn run(args: Args) -> Result<()> {

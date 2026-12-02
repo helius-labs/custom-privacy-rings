@@ -76,16 +76,6 @@ impl Drop for SaltedOwner {
 
 impl ZeroizeOnDrop for SaltedOwner {}
 
-struct ZeroizeSaltedWrites(Vec<SaltedOwnerWrite>);
-
-impl Drop for ZeroizeSaltedWrites {
-    fn drop(&mut self) {
-        for owner in &mut self.0 {
-            owner.list_salt.zeroize();
-        }
-    }
-}
-
 /// The service that holds a ring's enrollments and auditor key resolves and proves salted owner writes.
 #[async_trait]
 pub trait PrivateWrites: Send + Sync {
@@ -637,7 +627,7 @@ impl BatchWrites<'_> {
             .private_writes
             .get()
             .ok_or(RecordUpdateRefusal::Disabled)?;
-        let mut owners = ZeroizeSaltedWrites(Vec::new());
+        let mut owners = Vec::new();
         for (write_index, entry) in (0u8..).zip(entries) {
             if private_writes & (1 << write_index) == 0 {
                 continue;
@@ -646,7 +636,7 @@ impl BatchWrites<'_> {
                 .salted_owner(ring, entry.member)
                 .await?
                 .ok_or_else(|| storage(RingError::WriteOwnerNotEnrolled { write_index }))?;
-            owners.0.push(SaltedOwnerWrite {
+            owners.push(SaltedOwnerWrite {
                 write_index,
                 owner: owner.owner,
                 list_salt: owner.list_salt,
@@ -658,7 +648,7 @@ impl BatchWrites<'_> {
             inputs,
             registry,
             asset_writes: &[],
-            owners: &owners.0,
+            owners: &owners,
         };
         let proven = source.prove(write).await.map_err(storage)?;
         Ok(BatchProof::Private(Box::new(proven)))

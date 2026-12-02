@@ -31,7 +31,7 @@
 #   RING_DEVNET_VPC                     VPC id, default the account's default VPC
 #   RING_DEVNET_ORIGIN_CERT_ARN         ACM certificate ARN for TLS listeners and https-only CloudFront origins
 #   RING_DEVNET_ORIGIN_DOMAIN           custom origin domain alias matching RING_DEVNET_ORIGIN_CERT_ARN
-#   RING_DEVNET_TRUSTED_PROXIES         comma-separated proxy IPs for client rate limits, default NLB node IPs
+#   RING_DEVNET_TRUSTED_PROXIES         comma-separated proxy IPs or CIDRs for client rate limits, default VPC CIDR
 #   AWS_REGION                          default eu-north-1
 set -euo pipefail
 
@@ -70,6 +70,7 @@ role="$prefix-exec"
 task_role="$prefix-ring-rpc-task"
 log_group="/$prefix"
 load_balancer="$prefix"
+lb_security_group="$prefix-lb-sg"
 security_group="$prefix-sg"
 db_security_group="$prefix-db-sg"
 db_subnet_group="$prefix"
@@ -114,7 +115,7 @@ dry_run_answer() {
         "sts get-caller-identity") echo 000000000000; return ;;
         "ec2 describe-vpcs") printf 'vpc-dry-run\t172.31.0.0/16\n'; return ;;
         "ec2 describe-subnets") printf 'subnet-dry-run-a\tsubnet-dry-run-b\n'; return ;;
-        "ec2 describe-network-interfaces") echo '172.31.0.10'; return ;;
+        "ec2 describe-managed-prefix-lists") echo 'pl-dry-run-cloudfront'; return ;;
     esac
     [[ " $* " == *" --query "* ]] || return 0
     if [[ "$command" == up ]]; then
@@ -202,16 +203,99 @@ security_group_id() {
         --query 'SecurityGroups[0].GroupId' --output text
 }
 
-# Targets answer the balancer, whose nodes reach them from the VPC range alone.
+cloudfront_prefix_list() {
+    local id
+    id="$(aws_ ec2 describe-managed-prefix-lists \
+        --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing \
+        --query 'PrefixLists[0].PrefixListId' --output text)"
+    ! absent "$id" || die "CloudFront origin-facing prefix list not found in $region"
+    echo "$id"
+}
+
+reconcile_ingress() {
+    local id="$1" desired="$2" current stale missing
+    if ((dry_run)); then
+        aws_ ec2 authorize-security-group-ingress --group-id "$id" --ip-permissions "$desired" >/dev/null
+        return
+    fi
+    current="$(aws_ ec2 describe-security-groups --group-ids "$id" --query 'SecurityGroups[0].IpPermissions' --output json)"
+    stale="$(jq -cn --argjson cur "$current" --argjson want "$desired" '
+        def norm:
+            [ .[] | {
+                IpProtocol, FromPort, ToPort,
+                IpRanges: ([(.IpRanges // [])[] | {CidrIp}] | sort_by(.CidrIp)),
+                Ipv6Ranges: ([(.Ipv6Ranges // [])[] | {CidrIpv6}] | sort_by(.CidrIpv6)),
+                PrefixListIds: ([(.PrefixListIds // [])[] | {PrefixListId}] | sort_by(.PrefixListId)),
+                UserIdGroupPairs: ([(.UserIdGroupPairs // [])[] | {GroupId}] | sort_by(.GroupId))
+            } ];
+        ($want | norm) as $w |
+        [ ($cur | norm)[] as $r | select(($w | index($r)) == null) |
+          $r | with_entries(select(.value != null and ((.value | type != "array") or (.value | length > 0)))) ]')"
+    if [[ "$stale" != "[]" ]]; then
+        aws_ ec2 revoke-security-group-ingress --group-id "$id" --ip-permissions "$stale" >/dev/null
+    fi
+    current="$(aws_ ec2 describe-security-groups --group-ids "$id" --query 'SecurityGroups[0].IpPermissions' --output json)"
+    missing="$(jq -cn --argjson cur "$current" --argjson want "$desired" '
+        def norm:
+            [ .[] | {
+                IpProtocol, FromPort, ToPort,
+                IpRanges: ([(.IpRanges // [])[] | {CidrIp}] | sort_by(.CidrIp)),
+                Ipv6Ranges: ([(.Ipv6Ranges // [])[] | {CidrIpv6}] | sort_by(.CidrIpv6)),
+                PrefixListIds: ([(.PrefixListIds // [])[] | {PrefixListId}] | sort_by(.PrefixListId)),
+                UserIdGroupPairs: ([(.UserIdGroupPairs // [])[] | {GroupId}] | sort_by(.GroupId))
+            } ];
+        ($cur | norm) as $c |
+        [ ($want | norm)[] as $r | select(($c | index($r)) == null) |
+          $r | with_entries(select(.value != null and ((.value | type != "array") or (.value | length > 0)))) ]')"
+    if [[ "$missing" != "[]" ]]; then
+        aws_ ec2 authorize-security-group-ingress --group-id "$id" --ip-permissions "$missing" >/dev/null
+    fi
+    current="$(aws_ ec2 describe-security-groups --group-ids "$id" --query 'SecurityGroups[0].IpPermissions' --output json)"
+    jq -e --argjson cur "$current" --argjson want "$desired" '
+        def norm:
+            [ .[] | {
+                IpProtocol, FromPort, ToPort,
+                IpRanges: ([(.IpRanges // [])[] | {CidrIp}] | sort_by(.CidrIp)),
+                Ipv6Ranges: ([(.Ipv6Ranges // [])[] | {CidrIpv6}] | sort_by(.CidrIpv6)),
+                PrefixListIds: ([(.PrefixListIds // [])[] | {PrefixListId}] | sort_by(.PrefixListId)),
+                UserIdGroupPairs: ([(.UserIdGroupPairs // [])[] | {GroupId}] | sort_by(.GroupId))
+            } ] | sort_by(.FromPort, .ToPort, .IpProtocol);
+        ($cur | norm) == ($want | norm)' <<< '{}' >/dev/null \
+        || die "security group $id ingress rules did not converge"
+}
+
+ensure_lb_security_group() {
+    local vpc="$1" id cf_prefix desired
+    cf_prefix="$(cloudfront_prefix_list)"
+    id="$(security_group_id "$lb_security_group" "$vpc")"
+    if absent "$id"; then
+        id="$(aws_ ec2 create-security-group --group-name "$lb_security_group" --description "$prefix load balancer" --vpc-id "$vpc" \
+            --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
+    fi
+    desired="$(jq -cn --arg cf "$cf_prefix" \
+        --argjson rpc "$ring_rpc_port" --argjson photon "$photon_port" --argjson indexer "$ring_indexer_port" '[
+        {IpProtocol: "tcp", FromPort: $rpc, ToPort: $rpc, PrefixListIds: [{PrefixListId: $cf}]},
+        {IpProtocol: "tcp", FromPort: $photon, ToPort: $photon, IpRanges: [{CidrIp: "0.0.0.0/0"}]},
+        {IpProtocol: "tcp", FromPort: $indexer, ToPort: $indexer, IpRanges: [{CidrIp: "0.0.0.0/0"}]}
+    ]')"
+    reconcile_ingress "$id" "$desired"
+    echo "$id"
+}
+
 ensure_security_group() {
-    local vpc="$1" cidr="$2" id port
+    local vpc="$1" cidr="$2" lb_sg="$3" id desired
     id="$(security_group_id "$security_group" "$vpc")"
-    absent "$id" || { echo "$id"; return; }
-    id="$(aws_ ec2 create-security-group --group-name "$security_group" --description "$prefix tasks" --vpc-id "$vpc" \
-        --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
-    for port in $photon_port $ring_rpc_port $ring_indexer_port; do
-        aws_ ec2 authorize-security-group-ingress --group-id "$id" --protocol tcp --port "$port" --cidr "$cidr" >/dev/null
-    done
+    if absent "$id"; then
+        id="$(aws_ ec2 create-security-group --group-name "$security_group" --description "$prefix tasks" --vpc-id "$vpc" \
+            --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
+    fi
+    desired="$(jq -cn --arg lb "$lb_sg" --arg cidr "$cidr" \
+        --argjson rpc "$ring_rpc_port" --argjson photon "$photon_port" --argjson indexer "$ring_indexer_port" '[
+        {IpProtocol: "tcp", FromPort: $rpc, ToPort: $rpc, UserIdGroupPairs: [{GroupId: $lb}]},
+        {IpProtocol: "tcp", FromPort: $photon, ToPort: $photon, IpRanges: [{CidrIp: $cidr}]},
+        {IpProtocol: "tcp", FromPort: $indexer, ToPort: $indexer, IpRanges: [{CidrIp: $cidr}]}
+    ]')"
+    reconcile_ingress "$id" "$desired"
     echo "$id"
 }
 
@@ -230,13 +314,19 @@ target_group_arn() {
 }
 
 ensure_load_balancer() {
-    local vpc="$1" subnets="$2" arn service port health group
+    local vpc="$1" subnets="$2" lb_sg="$3" arn existing_sg service port health group
     arn="$(aws_ elbv2 describe-load-balancers --names "$load_balancer" --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null || true)"
     if absent "$arn"; then
         local subnet_list
         IFS=, read -r -a subnet_list <<< "$subnets"
         arn="$(aws_ elbv2 create-load-balancer --name "$load_balancer" --type network --scheme internet-facing \
-            --subnets "${subnet_list[@]}" --tags "$tag_spec" --query 'LoadBalancers[0].LoadBalancerArn' --output text)"
+            --subnets "${subnet_list[@]}" --security-groups "$lb_sg" --tags "$tag_spec" \
+            --query 'LoadBalancers[0].LoadBalancerArn' --output text)"
+    else
+        existing_sg="$(aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" \
+            --query 'LoadBalancers[0].SecurityGroups[0]' --output text 2>/dev/null || true)"
+        ! absent "$existing_sg" || die "load balancer $load_balancer has no security group, run down then up to recreate it"
+        aws_ elbv2 set-security-groups --load-balancer-arn "$arn" --security-groups "$lb_sg" >/dev/null
     fi
     # Each task runs in one zone, a node of another zone with no target accepts and never answers.
     aws_ elbv2 modify-load-balancer-attributes --load-balancer-arn "$arn" \
@@ -267,21 +357,7 @@ ensure_load_balancer() {
             fi
         fi
     done
-    local dns
-    dns="$(aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" --query 'LoadBalancers[0].DNSName' --output text)"
-    echo "$arn" "$dns"
-}
-
-load_balancer_ips() {
-    local arn="$1" desc ips
-    desc="ELB ${arn#*:loadbalancer/}"
-    aws_ elbv2 wait load-balancer-available --load-balancer-arns "$arn"
-    ips="$(aws_ ec2 describe-network-interfaces \
-        --filters "Name=description,Values=$desc" \
-        --query 'NetworkInterfaces[].PrivateIpAddress' --output text \
-        | awk '{for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? "," : ""), $i}')"
-    ! absent "$ips" || die "no load balancer interface IPs found, set RING_DEVNET_TRUSTED_PROXIES"
-    echo "$ips"
+    aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" --query 'LoadBalancers[0].DNSName' --output text
 }
 
 # A distribution belongs to the stack only under its Comment and the stack tag.
@@ -298,7 +374,8 @@ own_distribution() {
 
 # CloudFront gives HTTPS on an amazon hostname with Amazon's certificate, no domain to validate.
 ensure_distribution() {
-    local name="$1" origin="$2" origin_port="$3" id origin_policy="http-only" http_port="$origin_port" https_port=443
+    local name="$1" origin="$2" origin_port="$3"
+    local id origin_policy="http-only" http_port="$origin_port" https_port=443
     if [[ -n "$origin_cert_arn" ]]; then
         origin="${RING_DEVNET_ORIGIN_DOMAIN:-$origin}"
         origin_policy="https-only"
@@ -670,13 +747,14 @@ up() {
     publish "$root/zolana" photon "$photon_tag"
 
     log "== network, load balancer, logs, cluster"
-    local network vpc cidr subnets sg db_sg lb_arn dns trusted_proxies
+    local network vpc cidr subnets lb_sg sg db_sg dns trusted_proxies
     network="$(vpc_and_subnets)"
     read -r vpc cidr subnets <<< "$network"
-    sg="$(ensure_security_group "$vpc" "$cidr")"
+    lb_sg="$(ensure_lb_security_group "$vpc")"
+    dns="$(ensure_load_balancer "$vpc" "$subnets" "$lb_sg")"
+    sg="$(ensure_security_group "$vpc" "$cidr" "$lb_sg")"
     db_sg="$(ensure_db_security_group "$vpc" "$sg")"
-    read -r lb_arn dns <<< "$(ensure_load_balancer "$vpc" "$subnets")"
-    trusted_proxies="${RING_DEVNET_TRUSTED_PROXIES:-$(load_balancer_ips "$lb_arn")}"
+    trusted_proxies="${RING_DEVNET_TRUSTED_PROXIES:-$cidr}"
     absent "$(aws_ logs describe-log-groups --log-group-name-prefix "$log_group" \
         --query "logGroups[?logGroupName=='$log_group'].logGroupName | [0]" --output text)" \
         && aws_ logs create-log-group --log-group-name "$log_group" --tags "$prefix=1"
@@ -933,8 +1011,8 @@ down() {
     aws_ rds delete-db-subnet-group --db-subnet-group-name "$db_subnet_group" 2>/dev/null || true
 
     local name sg attempt
-    # The database group names the task group as a source, so it goes first.
-    for name in "$db_security_group" "$security_group"; do
+    # Delete dependent security groups before the groups they reference.
+    for name in "$db_security_group" "$security_group" "$lb_security_group"; do
         sg="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$name" --query 'SecurityGroups[0].GroupId' --output text)"
         absent "$sg" && continue
         # Task and database interfaces release the group a little after their owners go.

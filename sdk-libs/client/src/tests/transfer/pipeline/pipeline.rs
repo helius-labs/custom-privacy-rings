@@ -4465,7 +4465,7 @@ impl zolana_ring_keys::RingKeys for ProgramOwner {
     fn ring_delivery_secrets(
         &self,
         requests: &[zolana_ring_keys::RingDeliveryRequest],
-    ) -> Result<Vec<[u8; 32]>, zolana_ring_keys::RingKeyError> {
+    ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, zolana_ring_keys::RingKeyError> {
         self.keys.ring_delivery_secrets(requests)
     }
 

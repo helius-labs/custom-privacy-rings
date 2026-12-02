@@ -67,7 +67,7 @@ pub trait RingKeys {
     fn ring_delivery_secrets(
         &self,
         requests: &[RingDeliveryRequest],
-    ) -> Result<Vec<[u8; 32]>, RingKeyError>;
+    ) -> Result<Vec<Zeroizing<[u8; 32]>>, RingKeyError>;
 
     /// Per request one tag per index, at the width a ring slot publishes.
     fn view_tags(&self, requests: &[ViewTagRequest]) -> Result<Vec<Vec<ViewTag>>, RingKeyError>;
@@ -192,7 +192,7 @@ impl RingKeys for ShieldedKeypair {
     fn ring_delivery_secrets(
         &self,
         requests: &[RingDeliveryRequest],
-    ) -> Result<Vec<[u8; 32]>, RingKeyError> {
+    ) -> Result<Vec<Zeroizing<[u8; 32]>>, RingKeyError> {
         delivery_secrets(self, requests)
     }
 
@@ -205,7 +205,7 @@ impl RingKeys for RotatingRingKeys {
     fn ring_delivery_secrets(
         &self,
         requests: &[RingDeliveryRequest],
-    ) -> Result<Vec<[u8; 32]>, RingKeyError> {
+    ) -> Result<Vec<Zeroizing<[u8; 32]>>, RingKeyError> {
         delivery_secrets(self, requests)
     }
 
@@ -217,21 +217,23 @@ impl RingKeys for RotatingRingKeys {
 fn delivery_secrets<H: HeldKeys>(
     holder: &H,
     requests: &[RingDeliveryRequest],
-) -> Result<Vec<[u8; 32]>, RingKeyError> {
+) -> Result<Vec<Zeroizing<[u8; 32]>>, RingKeyError> {
     let mut agreements = Agreements::new(holder);
     requests
         .iter()
         .map(|request| {
             let agreement = agreements.resolve(&request.viewing_pubkey, &request.tx_viewing_pk)?;
-            Ok(*slot_secret(
-                agreement,
-                &request.tx_viewing_pk,
-                &request.viewing_pubkey,
-                &request.salt,
-                request.output_index,
-                &request.first_nullifier,
-            )?
-            .as_bytes())
+            Ok(Zeroizing::new(
+                *slot_secret(
+                    agreement,
+                    &request.tx_viewing_pk,
+                    &request.viewing_pubkey,
+                    &request.salt,
+                    request.output_index,
+                    &request.first_nullifier,
+                )?
+                .as_bytes(),
+            ))
         })
         .collect()
 }

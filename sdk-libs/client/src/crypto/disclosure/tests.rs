@@ -81,11 +81,14 @@ fn decrypt_stream_header(
 }
 
 /// Seals raw bytes as the envelope plaintext, no clamping runs on the way in.
-fn raw_envelope(plaintext: &[u8], auditor: &X25519Keypair) -> EncryptedAuditStream {
-    let ephemeral = X25519Keypair::new();
+fn raw_envelope(
+    plaintext: &[u8],
+    ephemeral: &X25519Keypair,
+    auditor: &X25519Keypair,
+) -> EncryptedAuditStream {
     let mut envelope = plaintext.to_vec();
     salted_stream(
-        &encryption_secret(&ephemeral, &auditor.pubkey()).unwrap(),
+        &encryption_secret(ephemeral, &auditor.pubkey()).unwrap(),
         &SALT,
         AUDIT_STREAM_LABEL,
     )
@@ -129,14 +132,19 @@ fn the_envelope_opens_to_the_sealed_key_and_a_resend_seals_another_stream() {
 fn an_unclamped_envelope_secret_is_refused() {
     let auditor = X25519Keypair::new();
     let canonical = ViewingKey::new();
+    let ephemeral = X25519Keypair::from_bytes(&canonical.secret_bytes());
     let mut unclamped = *canonical.secret_bytes();
     unclamped[0] |= 0b111;
-    let encrypted = raw_envelope(&[&unclamped[..], &[1]].concat(), &auditor);
+    let encrypted = raw_envelope(&[&unclamped[..], &[1]].concat(), &ephemeral, &auditor);
     assert!(matches!(
         decrypt_stream_header(&encrypted, &auditor, plain_layout()),
         Err(AuditError::NonCanonicalViewingKey)
     ));
-    let encrypted = raw_envelope(&[&canonical.secret_bytes()[..], &[1]].concat(), &auditor);
+    let encrypted = raw_envelope(
+        &[&canonical.secret_bytes()[..], &[1]].concat(),
+        &ephemeral,
+        &auditor,
+    );
     assert_eq!(
         decrypt_stream_header(&encrypted, &auditor, plain_layout())
             .unwrap()
@@ -144,6 +152,29 @@ fn an_unclamped_envelope_secret_is_refused() {
             .pubkey(),
         canonical.pubkey()
     );
+}
+
+#[test]
+fn an_envelope_whose_sealed_key_disagrees_with_eph_u_is_refused() {
+    let auditor = X25519Keypair::new();
+    let sealed = ViewingKey::new();
+    let other_ephemeral = X25519Keypair::new();
+    let encrypted = raw_envelope(
+        &[&sealed.secret_bytes()[..], &[1]].concat(),
+        &other_ephemeral,
+        &auditor,
+    );
+    assert!(matches!(
+        decrypt_stream_header(&encrypted, &auditor, plain_layout()),
+        Err(AuditError::TxViewingKeyMismatch)
+    ));
+    let stream_res = AuditStreamCiphertext {
+        eph_u: other_ephemeral.pubkey().u(),
+        salt: &SALT,
+        ciphertext: &encrypted.envelope,
+    }
+    .decrypt_stream(&sealed, &auditor.pubkey(), plain_layout());
+    assert!(matches!(stream_res, Err(AuditError::TxViewingKeyMismatch)));
 }
 
 /// Each key sits at its own counter, read at another it opens to other bytes.
@@ -292,7 +323,9 @@ fn a_seal_off_its_layout_is_refused() {
 #[test]
 fn evidence_outside_the_field_is_refused() {
     let auditor = X25519Keypair::new();
-    let secret = *ViewingKey::new().secret_bytes();
+    let tx_key = ViewingKey::new();
+    let ephemeral = X25519Keypair::from_bytes(&tx_key.secret_bytes());
+    let secret = *tx_key.secret_bytes();
     let plaintext = |evidence: AuditEvidence| {
         zolana_ring_keys::AuditCiphertext {
             tx_viewing_secret: secret,
@@ -312,13 +345,13 @@ fn evidence_outside_the_field_is_refused() {
             unreachable!("the entry evidence");
         };
         spoil(&mut inputs[0]);
-        let encrypted = raw_envelope(&plaintext(entry), &auditor);
+        let encrypted = raw_envelope(&plaintext(entry), &ephemeral, &auditor);
         assert!(matches!(
             decrypt_stream_header(&encrypted, &auditor, entry_layout()),
             Err(AuditError::DisclosureField)
         ));
     }
-    let encrypted = raw_envelope(&plaintext(entry_evidence()), &auditor);
+    let encrypted = raw_envelope(&plaintext(entry_evidence()), &ephemeral, &auditor);
     assert!(decrypt_stream_header(&encrypted, &auditor, entry_layout()).is_ok());
 }
 
@@ -326,8 +359,10 @@ fn evidence_outside_the_field_is_refused() {
 fn an_entry_record_of_another_length_is_refused() {
     const FULL_OPENING_LEN: usize = 200;
     let auditor = X25519Keypair::new();
+    let tx_key = ViewingKey::new();
+    let ephemeral = X25519Keypair::from_bytes(&tx_key.secret_bytes());
     let plaintext = zolana_ring_keys::AuditCiphertext {
-        tx_viewing_secret: *ViewingKey::new().secret_bytes(),
+        tx_viewing_secret: *tx_key.secret_bytes(),
         real_inputs: 1,
         evidence: entry_evidence(),
     }
@@ -341,13 +376,13 @@ fn an_entry_record_of_another_length_is_refused() {
     let widened = [&plaintext[..records_at], &widened].concat();
     let short = &plaintext[..plaintext.len() - 1];
     for malformed in [widened.as_slice(), short] {
-        let encrypted = raw_envelope(malformed, &auditor);
+        let encrypted = raw_envelope(malformed, &ephemeral, &auditor);
         assert!(matches!(
             decrypt_stream_header(&encrypted, &auditor, entry_layout()),
             Err(AuditError::DisclosureField)
         ));
     }
-    let encrypted = raw_envelope(&plaintext, &auditor);
+    let encrypted = raw_envelope(&plaintext, &ephemeral, &auditor);
     assert_eq!(
         decrypt_stream_header(&encrypted, &auditor, entry_layout())
             .unwrap()

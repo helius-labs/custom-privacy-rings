@@ -177,7 +177,7 @@ mod tests {
             let ephemeral = X25519Keypair::from_bytes(&array(&case["request"]["ephSk"]));
             let recipient = X25519Pubkey::from_u(array(&case["request"]["recipientKey"])).unwrap();
             let encrypted = MergeRecordEncryptor {
-                record: decrypted,
+                record: decrypted.clone(),
                 recipient,
                 first_nullifier,
             }

@@ -23,7 +23,7 @@ use crate::{prover::fe, RingError};
 mod tests;
 
 /// One transaction slot as SPP hashes it, its owner split into the identity and the nullifier key.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Opening {
     #[serde(with = "fe")]
@@ -38,8 +38,8 @@ pub(crate) struct Opening {
     pub asset: [u8; 32],
     #[serde(with = "fe")]
     pub amount: [u8; 32],
-    #[serde(with = "fe")]
-    pub blinding: [u8; 32],
+    #[serde(serialize_with = "fe::zeroizing")]
+    pub blinding: Zeroizing<[u8; 32]>,
     #[serde(with = "fe")]
     pub data_hash: [u8; 32],
     #[serde(with = "fe")]
@@ -106,7 +106,7 @@ impl Opening {
             nullifier_pk: [0; 32],
             asset: [0; 32],
             amount: [0; 32],
-            blinding: [0; 32],
+            blinding: Zeroizing::new([0; 32]),
             data_hash: [0; 32],
             ring_data_hash: [0; 32],
             ring_program_id: [0; 32],
@@ -121,7 +121,7 @@ impl Opening {
             nullifier_pk,
             asset: fields.asset,
             amount: fields.amount,
-            blinding: fields.blinding,
+            blinding: Zeroizing::new(fields.blinding),
             data_hash: fields.data_hash,
             ring_data_hash: fields.ring_data_hash,
             ring_program_id: fields.ring_program_id,
@@ -182,8 +182,8 @@ pub(crate) struct OwnerEntry {
     pub entry: PoolEntry,
     pub tracking: u32,
     /// Zero with no tracking row.
-    #[serde(with = "fe")]
-    pub list_salt: [u8; 32],
+    #[serde(serialize_with = "fe::zeroizing")]
+    pub list_salt: Zeroizing<[u8; 32]>,
     pub own_salted: u32,
     pub curator_salted: [u32; 1],
 }
@@ -673,8 +673,8 @@ pub(crate) struct PrivateApplyRecords {
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PrivateOwnerRequest {
-    #[serde(with = "fe")]
-    pub list_salt: [u8; 32],
+    #[serde(serialize_with = "fe::zeroizing")]
+    pub list_salt: Zeroizing<[u8; 32]>,
     pub record: TrackingLeafRequest,
     pub index: u64,
     #[serde(serialize_with = "fe::seq")]
@@ -692,8 +692,8 @@ pub(crate) struct KeyRegister {
     pub member: [u8; 32],
     #[serde(serialize_with = "fe::zeroizing")]
     pub nullifier_secret: Zeroizing<[u8; 32]>,
-    #[serde(with = "fe")]
-    pub list_salt: [u8; 32],
+    #[serde(serialize_with = "fe::zeroizing")]
+    pub list_salt: Zeroizing<[u8; 32]>,
     #[serde(serialize_with = "fe::zeroizing")]
     pub eph_sk: Zeroizing<[u8; 32]>,
     #[serde(serialize_with = "coordinate")]

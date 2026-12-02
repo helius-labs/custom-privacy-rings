@@ -222,7 +222,7 @@ mod owner_request {
     #[test]
     fn a_write_under_the_owners_salt_needs_its_enrolled_row_and_tag() {
         let own = bound(OWN_SALT).request(present()).unwrap();
-        assert_eq!(own.list_salt, OWN_SALT);
+        assert_eq!(*own.list_salt, OWN_SALT);
         assert!(matches!(
             bound(OWN_SALT).request(absent()),
             Err(RingError::WriteOwnerNotEnrolled { write_index: 0 })
@@ -249,5 +249,11 @@ mod owner_request {
                 Err(RingError::ListKeyMismatch { write_index: 0 })
             ));
         }
+    }
+
+    #[test]
+    fn salted_owner_write_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SaltedOwnerWrite>();
     }
 }

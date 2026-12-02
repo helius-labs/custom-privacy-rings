@@ -206,7 +206,7 @@ fn viewing_key_rotation_survives_restart_and_a_wallet_wipe() -> Result<()> {
             ensure!(wallet.notes().len() == 1 && wallet.notes()[0].utxo.amount == 101);
         }
     }
-    let stored = wallet.to_json();
+    let stored = wallet.to_json()?;
     let mut restarted = AnonymousWallet::from_json(&stored)?;
     let restarted_keys =
         RotatingRingKeys::new(&rotated)?.with_retired(vec![recipient.viewing_key.clone()])?;

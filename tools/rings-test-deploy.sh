@@ -23,6 +23,7 @@
 #   RINGS_TEST_ORIGINS    explicit browser origins for the ring RPC, required (or CORS_ORIGINS)
 #   RINGS_TEST_ORIGIN_CERT_ARN  ACM certificate ARN for TLS listeners and https-only CloudFront origins
 #   RINGS_TEST_ORIGIN_DOMAIN    custom origin domain alias matching RINGS_TEST_ORIGIN_CERT_ARN
+#   RINGS_TEST_TRUSTED_PROXIES  comma-separated proxy IPs or CIDRs for client rate limits, default VPC CIDR
 set -euo pipefail
 
 usage() {
@@ -53,14 +54,16 @@ role="$prefix-exec"
 log_group="/$prefix"
 task_role="$prefix-rpc"
 parameter="/$prefix/custody"
+lb_prover_security_group="$prefix-lb-prover-sg"
+lb_rpc_security_group="$prefix-lb-rpc-sg"
 security_group="$prefix-sg"
 load_balancer="$prefix"
 prover_port=3001
 ring_rpc_port=8785
+genesis="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 redis_image="public.ecr.aws/docker/library/redis:7.4.4-alpine3.21"
 fetch_image="public.ecr.aws/docker/library/alpine:3.21"
-# The prover embeds this lockfile, so reading the prefix here keeps the two aligned.
-published_keys="https://d3gbdb0egjwcw9.cloudfront.net/$(python3 -c "import json;print(json.load(open('$(dirname "$0")/../zolana/prover/server/prover/provingkeys/proving-keys.lock'))['prefix'])")"
+published_keys="https://d3gbdb0egjwcw9.cloudfront.net/$(jq -r '.prefix' "$root/zolana/prover/server/prover/provingkeys/proving-keys.lock")"
 
 aws_() { aws --region "$region" "$@"; }
 
@@ -72,28 +75,106 @@ ensure_repository() {
 }
 
 vpc_and_subnets() {
-    local vpc="${RINGS_TEST_VPC:-}"
-    if [[ -z "$vpc" ]]; then
-        vpc="$(aws_ ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)"
+    local vpc="${RINGS_TEST_VPC:-}" cidr subnets vpc_info
+    if [[ -n "$vpc" ]]; then
+        vpc_info="$(aws_ ec2 describe-vpcs --vpc-ids "$vpc" --query 'Vpcs[0].[VpcId,CidrBlock]' --output text)"
+    else
+        vpc_info="$(aws_ ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].[VpcId,CidrBlock]' --output text)"
     fi
-    [[ "$vpc" != None && -n "$vpc" ]] || { log "no default VPC, set RINGS_TEST_VPC"; exit 1; }
+    read -r vpc cidr <<< "$vpc_info"
+    [[ "$vpc" != None && -n "$vpc" && "$cidr" != None && -n "$cidr" ]] || { log "no default VPC, set RINGS_TEST_VPC"; exit 1; }
     subnets="$(aws_ ec2 describe-subnets --filters "Name=vpc-id,Values=$vpc" "Name=map-public-ip-on-launch,Values=true" \
         --query 'Subnets[].SubnetId' --output text | tr '\t' ',')"
     [[ -n "$subnets" ]] || { log "VPC $vpc has no public subnets"; exit 1; }
-    echo "$vpc" "$subnets"
+    echo "$vpc" "$cidr" "$subnets"
+}
+
+cloudfront_prefix_list() {
+    local id
+    id="$(aws_ ec2 describe-managed-prefix-lists \
+        --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing \
+        --query 'PrefixLists[0].PrefixListId' --output text)"
+    [[ "$id" != None && -n "$id" ]] || { log "CloudFront origin-facing prefix list not found in $region"; exit 1; }
+    echo "$id"
+}
+
+reconcile_ingress() {
+    local id="$1" desired="$2" current stale missing
+    current="$(aws_ ec2 describe-security-groups --group-ids "$id" --query 'SecurityGroups[0].IpPermissions' --output json)"
+    stale="$(jq -cn --argjson cur "$current" --argjson want "$desired" '
+        def norm:
+            [ .[] | {
+                IpProtocol, FromPort, ToPort,
+                IpRanges: ([(.IpRanges // [])[] | {CidrIp}] | sort_by(.CidrIp)),
+                Ipv6Ranges: ([(.Ipv6Ranges // [])[] | {CidrIpv6}] | sort_by(.CidrIpv6)),
+                PrefixListIds: ([(.PrefixListIds // [])[] | {PrefixListId}] | sort_by(.PrefixListId)),
+                UserIdGroupPairs: ([(.UserIdGroupPairs // [])[] | {GroupId}] | sort_by(.GroupId))
+            } ];
+        ($want | norm) as $w |
+        [ ($cur | norm)[] as $r | select(($w | index($r)) == null) |
+          $r | with_entries(select(.value != null and ((.value | type != "array") or (.value | length > 0)))) ]')"
+    if [[ "$stale" != "[]" ]]; then
+        aws_ ec2 revoke-security-group-ingress --group-id "$id" --ip-permissions "$stale" >/dev/null
+    fi
+    current="$(aws_ ec2 describe-security-groups --group-ids "$id" --query 'SecurityGroups[0].IpPermissions' --output json)"
+    missing="$(jq -cn --argjson cur "$current" --argjson want "$desired" '
+        def norm:
+            [ .[] | {
+                IpProtocol, FromPort, ToPort,
+                IpRanges: ([(.IpRanges // [])[] | {CidrIp}] | sort_by(.CidrIp)),
+                Ipv6Ranges: ([(.Ipv6Ranges // [])[] | {CidrIpv6}] | sort_by(.CidrIpv6)),
+                PrefixListIds: ([(.PrefixListIds // [])[] | {PrefixListId}] | sort_by(.PrefixListId)),
+                UserIdGroupPairs: ([(.UserIdGroupPairs // [])[] | {GroupId}] | sort_by(.GroupId))
+            } ];
+        ($cur | norm) as $c |
+        [ ($want | norm)[] as $r | select(($c | index($r)) == null) |
+          $r | with_entries(select(.value != null and ((.value | type != "array") or (.value | length > 0)))) ]')"
+    if [[ "$missing" != "[]" ]]; then
+        aws_ ec2 authorize-security-group-ingress --group-id "$id" --ip-permissions "$missing" >/dev/null
+    fi
+    current="$(aws_ ec2 describe-security-groups --group-ids "$id" --query 'SecurityGroups[0].IpPermissions' --output json)"
+    jq -e --argjson cur "$current" --argjson want "$desired" '
+        def norm:
+            [ .[] | {
+                IpProtocol, FromPort, ToPort,
+                IpRanges: ([(.IpRanges // [])[] | {CidrIp}] | sort_by(.CidrIp)),
+                Ipv6Ranges: ([(.Ipv6Ranges // [])[] | {CidrIpv6}] | sort_by(.CidrIpv6)),
+                PrefixListIds: ([(.PrefixListIds // [])[] | {PrefixListId}] | sort_by(.PrefixListId)),
+                UserIdGroupPairs: ([(.UserIdGroupPairs // [])[] | {GroupId}] | sort_by(.GroupId))
+            } ] | sort_by(.FromPort, .ToPort, .IpProtocol);
+        ($cur | norm) == ($want | norm)' <<< '{}' >/dev/null \
+        || { log "security group $id ingress rules did not converge"; exit 1; }
+}
+
+# One SG per CloudFront port, the origin-facing prefix list fills one SG's rule quota.
+ensure_lb_security_group() {
+    local vpc="$1" name="$2" port="$3" cf_prefix="$4" id desired
+    id="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$name" "Name=vpc-id,Values=$vpc" \
+        --query 'SecurityGroups[0].GroupId' --output text)"
+    if [[ "$id" == None || -z "$id" ]]; then
+        id="$(aws_ ec2 create-security-group --group-name "$name" --description "$name" --vpc-id "$vpc" \
+            --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
+    fi
+    desired="$(jq -cn --arg cf "$cf_prefix" --argjson port "$port" \
+        '[{IpProtocol: "tcp", FromPort: $port, ToPort: $port, PrefixListIds: [{PrefixListId: $cf}]}]')"
+    reconcile_ingress "$id" "$desired"
+    echo "$id"
 }
 
 ensure_security_group() {
-    local vpc="$1" id
+    local vpc="$1" lb_prover_sg="$2" lb_rpc_sg="$3" id desired
     id="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$security_group" "Name=vpc-id,Values=$vpc" \
         --query 'SecurityGroups[0].GroupId' --output text)"
     if [[ "$id" == None || -z "$id" ]]; then
         id="$(aws_ ec2 create-security-group --group-name "$security_group" --description "$prefix" --vpc-id "$vpc" \
             --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
-        for port in $prover_port $ring_rpc_port; do
-            aws_ ec2 authorize-security-group-ingress --group-id "$id" --protocol tcp --port "$port" --cidr 0.0.0.0/0 >/dev/null
-        done
     fi
+    desired="$(jq -cn --arg prover_sg "$lb_prover_sg" --arg rpc_sg "$lb_rpc_sg" \
+        --argjson prover "$prover_port" --argjson rpc "$ring_rpc_port" '[
+        {IpProtocol: "tcp", FromPort: $prover, ToPort: $prover, UserIdGroupPairs: [{GroupId: $prover_sg}]},
+        {IpProtocol: "tcp", FromPort: $rpc, ToPort: $rpc, UserIdGroupPairs: [{GroupId: $rpc_sg}]}
+    ]')"
+    reconcile_ingress "$id" "$desired"
     echo "$id"
 }
 
@@ -138,13 +219,20 @@ key_fetch_script() {
 }
 
 ensure_load_balancer() {
-    local vpc="$1" subnets="$2" arn
+    local vpc="$1" subnets="$2" lb_prover_sg="$3" lb_rpc_sg="$4" arn existing_sg
     arn="$(aws_ elbv2 describe-load-balancers --names "$load_balancer" --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null || true)"
     if [[ "$arn" == None || -z "$arn" ]]; then
         local subnet_list
         IFS=, read -r -a subnet_list <<< "$subnets"
         arn="$(aws_ elbv2 create-load-balancer --name "$load_balancer" --type network --scheme internet-facing \
-            --subnets "${subnet_list[@]}" --tags "$tag_spec" --query 'LoadBalancers[0].LoadBalancerArn' --output text)"
+            --subnets "${subnet_list[@]}" --security-groups "$lb_prover_sg" "$lb_rpc_sg" --tags "$tag_spec" \
+            --query 'LoadBalancers[0].LoadBalancerArn' --output text)"
+    else
+        existing_sg="$(aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" \
+            --query 'LoadBalancers[0].SecurityGroups[0]' --output text 2>/dev/null || true)"
+        [[ "$existing_sg" != None && -n "$existing_sg" ]] \
+            || { log "load balancer $load_balancer has no security group, run down then up to recreate it"; exit 1; }
+        aws_ elbv2 set-security-groups --load-balancer-arn "$arn" --security-groups "$lb_prover_sg" "$lb_rpc_sg" >/dev/null
     fi
     # The prover task and the ring RPC task each run in one zone, and not the
     # same one. Without cross-zone the nodes of the other zones have no target,
@@ -161,6 +249,8 @@ ensure_load_balancer() {
                 --target-type ip --health-check-protocol HTTP --health-check-path /health --tags "$tag_spec" \
                 --query 'TargetGroups[0].TargetGroupArn' --output text)"
         fi
+        aws_ elbv2 modify-target-group-attributes --target-group-arn "$group" --attributes \
+            Key=preserve_client_ip.enabled,Value=false Key=deregistration_delay.timeout_seconds,Value=30 >/dev/null
         if [[ -z "$(aws_ elbv2 describe-listeners --load-balancer-arn "$arn" --query "Listeners[?Port==\`$port\`].ListenerArn" --output text)" ]]; then
             if [[ -n "$origin_cert_arn" ]]; then
                 aws_ elbv2 create-listener --load-balancer-arn "$arn" --protocol TLS --port "$port" \
@@ -302,12 +392,12 @@ register_prover() {
 }
 
 register_ring_rpc() {
-    local image="$1" role_arn="$2" task_arn="$3" record="$4" indexer="$5" rpc="$6" origins="$7"
+    local image="$1" role_arn="$2" task_arn="$3" record="$4" indexer="$5" rpc="$6" origins="$7" trusted_proxies="$8"
     aws_ ecs register-task-definition --family "$prefix-ring-rpc" --tags "$ecs_tag_spec" \
         --requires-compatibilities FARGATE --network-mode awsvpc --cpu 512 --memory 1024 \
         --execution-role-arn "$role_arn" --task-role-arn "$task_arn" --runtime-platform cpuArchitecture=X86_64,operatingSystemFamily=LINUX \
         --container-definitions "$(jq -n --arg image "$image" --argjson record "$record" --arg deployment "$prefix" \
-            --arg indexer "$indexer" --arg rpc "$rpc" --arg origins "$origins" \
+            --arg indexer "$indexer" --arg rpc "$rpc" --arg origins "$origins" --arg proxies "$trusted_proxies" \
             --arg rp "${RINGS_TEST_RP_ID:-}" --arg group "$log_group" --arg region "$region" --argjson port "$ring_rpc_port" '[
             {name: "ring-rpc", image: $image, essential: true,
              readonlyRootFilesystem: true, ulimits:[{name:"core",hardLimit:0,softLimit:0}],
@@ -317,7 +407,8 @@ register_ring_rpc() {
                {name: "RING_RPC_INDEXER_URL", value: $indexer}, {name: "RING_RPC_SOLANA_RPC_URL", value: $rpc},
                {name: "RING_RPC_CUSTODY_JSON", value: ($record.custody|tojson)},
                {name: "RING_RPC_DEPLOYMENT", value: $deployment}, {name: "AWS_REGION", value: $region},
-               {name: "RING_RPC_ALLOW_ORIGINS", value: $origins}]
+               {name: "RING_RPC_ALLOW_ORIGINS", value: $origins},
+               {name: "RING_RPC_TRUSTED_PROXIES", value: $proxies}]
                + (if $rp == "" then [] else [{name: "RING_RPC_WEBAUTHN_RP_ID", value: $rp}] end)),
              portMappings: [{containerPort: $port, protocol: "tcp"}],
              logConfiguration: {logDriver: "awslogs", options: {"awslogs-group": $group, "awslogs-region": $region, "awslogs-stream-prefix": "ring-rpc"}}}
@@ -348,6 +439,24 @@ public_ip() {
     aws_ ec2 describe-network-interfaces --network-interface-ids "$eni" --query 'NetworkInterfaces[0].Association.PublicIp' --output text
 }
 
+check_devnet_origin() {
+    local rpc_url="$1" lowered observed
+    if [[ -n "$origin_cert_arn" ]]; then
+        [[ -n "$origin_domain" ]] || { log "RINGS_TEST_ORIGIN_CERT_ARN requires RINGS_TEST_ORIGIN_DOMAIN"; exit 1; }
+        return 0
+    fi
+    lowered="$(printf '%s' "$rpc_url" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$lowered" == *mainnet* ]]; then
+        log "plaintext CloudFront origin is refused off devnet, set RINGS_TEST_ORIGIN_CERT_ARN"
+        exit 1
+    fi
+    observed="$(curl -sS --max-time 15 -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"getGenesisHash"}' "$rpc_url" \
+        | jq -r '.result // empty' 2>/dev/null || true)"
+    [[ "$observed" == "$genesis" ]] \
+        || { log "plaintext CloudFront origin requires devnet genesis $genesis, got '${observed:-unreadable}'"; exit 1; }
+}
+
 up() {
     [[ $# -eq 0 ]] || usage
     local origins="${RINGS_TEST_ORIGINS:-${CORS_ORIGINS:-}}" origin origin_list
@@ -364,12 +473,9 @@ up() {
             exit 1
         fi
     done
-    if [[ -n "$origin_cert_arn" && -z "$origin_domain" ]]; then
-        log "RINGS_TEST_ORIGIN_CERT_ARN requires RINGS_TEST_ORIGIN_DOMAIN"
-        exit 1
-    fi
     local indexer="${RINGS_TEST_INDEXER_URL:?set RINGS_TEST_INDEXER_URL to the photon the ring RPC reads}"
     local rpc="${RINGS_TEST_SOLANA_RPC_URL:-https://api.devnet.solana.com}"
+    check_devnet_origin "$rpc"
     local prover_tag="${RINGS_TEST_PROVER_TAG:-ring-prover-$branch-${sha:0:12}}"
     local ring_rpc_tag="${RINGS_TEST_RING_RPC_TAG:-ring-rpc-$branch-${sha:0:12}}"
 
@@ -389,11 +495,17 @@ up() {
     done
 
     log "== network, load balancer, role, logs, cluster"
-    read -r vpc subnets <<< "$(vpc_and_subnets)"
-    local sg role_arn task_arn
-    sg="$(ensure_security_group "$vpc")"
+    local network vpc cidr subnets
+    network="$(vpc_and_subnets)"
+    read -r vpc cidr subnets <<< "$network"
+    local cf_prefix lb_prover_sg lb_rpc_sg sg role_arn task_arn trusted_proxies
+    cf_prefix="$(cloudfront_prefix_list)"
+    lb_prover_sg="$(ensure_lb_security_group "$vpc" "$lb_prover_security_group" "$prover_port" "$cf_prefix")"
+    lb_rpc_sg="$(ensure_lb_security_group "$vpc" "$lb_rpc_security_group" "$ring_rpc_port" "$cf_prefix")"
     local dns
-    dns="$(ensure_load_balancer "$vpc" "$subnets")"
+    dns="$(ensure_load_balancer "$vpc" "$subnets" "$lb_prover_sg" "$lb_rpc_sg")"
+    sg="$(ensure_security_group "$vpc" "$lb_prover_sg" "$lb_rpc_sg")"
+    trusted_proxies="${RINGS_TEST_TRUSTED_PROXIES:-$cidr}"
     role_arn="$(ensure_role "$role")"
     task_arn="$(ensure_role "$task_role")"
     aws_ iam attach-role-policy --role-name "$role" \
@@ -407,7 +519,7 @@ up() {
     log "== services"
     local prover_td ring_rpc_td
     prover_td="$(register_prover "$registry/zolana-ring-prover:$prover_tag" "$role_arn")"
-    ring_rpc_td="$(register_ring_rpc "$registry/zolana-ring-rpc:$ring_rpc_tag" "$role_arn" "$task_arn" "$record" "$indexer" "$rpc" "$origins")"
+    ring_rpc_td="$(register_ring_rpc "$registry/zolana-ring-rpc:$ring_rpc_tag" "$role_arn" "$task_arn" "$record" "$indexer" "$rpc" "$origins" "$trusted_proxies")"
     ensure_service "$prefix-prover" "$prover_td" "$subnets" "$sg" prover "$prover_port"
     ensure_service "$prefix-ring-rpc" "$ring_rpc_td" "$subnets" "$sg" ring-rpc "$ring_rpc_port"
     log "== https"
@@ -464,9 +576,11 @@ down() {
     for group in $(aws_ elbv2 describe-target-groups --names "$prefix-prover" "$prefix-ring-rpc" --query 'TargetGroups[].TargetGroupArn' --output text 2>/dev/null); do
         aws_ elbv2 delete-target-group --target-group-arn "$group"
     done
-    local sg
-    sg="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$security_group" --query 'SecurityGroups[0].GroupId' --output text)"
-    [[ "$sg" == None || -z "$sg" ]] || { sleep 20; aws_ ec2 delete-security-group --group-id "$sg"; }
+    local sg sg_name
+    for sg_name in "$security_group" "$lb_prover_security_group" "$lb_rpc_security_group"; do
+        sg="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$sg_name" --query 'SecurityGroups[0].GroupId' --output text)"
+        [[ "$sg" == None || -z "$sg" ]] || { sleep 20; aws_ ec2 delete-security-group --group-id "$sg"; }
+    done
     aws_ logs delete-log-group --log-group-name "$log_group" 2>/dev/null || true
     if aws_ iam get-role --role-name "$task_role" >/dev/null 2>&1; then
         aws_ iam delete-role-policy --role-name "$task_role" --policy-name custody 2>/dev/null || true

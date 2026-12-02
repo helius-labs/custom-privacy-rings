@@ -162,7 +162,7 @@ impl<K: ShieldedKeys + RingKeys + ?Sized> RingNoteCodec<'_, K> {
             let candidate = RingDeliveredCandidate {
                 tx: event,
                 slot_index: request.output_index,
-                slot_secret: SlotSecret::new(secret)?,
+                slot_secret: SlotSecret::new(*secret)?,
             };
             let Some(body) = open_recipient_candidate(&address, self.assets, &candidate)? else {
                 continue;

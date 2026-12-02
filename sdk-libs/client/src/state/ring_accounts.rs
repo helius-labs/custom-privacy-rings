@@ -217,6 +217,9 @@ impl CustomRingCoSigner {
 impl CustomRingConfig {
     fn new(account: Box<RingPolicy>, address: Address) -> Result<Self, RingError> {
         let invalid = || RingError::InvalidAccount { address };
+        if !custom_ring_interface::is_auditor_key(&account.auditor_pubkey) {
+            return Err(invalid());
+        }
         Ok(Self {
             roles: account.roles,
             auditor_pubkey: X25519Pubkey::from_bytes(account.auditor_pubkey)

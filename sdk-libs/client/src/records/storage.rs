@@ -26,6 +26,7 @@ use spr_client::{compile_message, AsyncRpc, ComputeBudgetConfig};
 use spr_hasher::primitives::solana_owner_identity;
 use spr_indexer_api::Hash;
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zolana_ring_indexer::tracking::{
     GetTrackingApplyProofInputsRequest, GetTrackingApplyProofInputsResponse, RingTrackingEntryView,
 };
@@ -99,12 +100,20 @@ pub struct StorageApplyProof<'a> {
 }
 
 /// The owner and list salt behind the salted key at `write_index`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SaltedOwnerWrite {
     pub write_index: u8,
     pub owner: Address,
     pub list_salt: [u8; 32],
 }
+
+impl Drop for SaltedOwnerWrite {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SaltedOwnerWrite {}
 
 /// Proves a batch with salted owner writes, one per private write without a mint preimage.
 #[must_use]
@@ -340,7 +349,7 @@ impl BoundOwner {
             });
         }
         Ok(Self {
-            write: *write,
+            write: write.clone(),
             member,
         })
     }
@@ -360,7 +369,7 @@ impl BoundOwner {
             });
         }
         Ok(PrivateOwnerRequest {
-            list_salt: self.write.list_salt,
+            list_salt: Zeroizing::new(self.write.list_salt),
             record: (&record).into(),
             index: path.index,
             path: path.siblings.as_flattened().to_vec(),
