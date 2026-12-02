@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ring localnet, one SPL test mint and a derived mode Ring RPC for the demo, then demo.env by tools/demo-env.md.
+# Starts a ring localnet, one SPL test mint, and a derived-mode Ring RPC, then writes target/ring-localnet/demo.env.
 # DEMO_LOCALNET_DRY_RUN=1 starts nothing and writes demo.env from fixed fake values.
 # write_env reads each key by name.
 # shellcheck disable=SC2034

@@ -3,7 +3,7 @@
 //! An SPP proof binds SPP's own public values. A ring proof has one public input, the fold of a
 //! statement the verifier rebuilds, so a prover picks no element the program derives. A statement
 //! element enforces nothing alone, it fixes a value and a constraint or a program check gives it
-//! meaning. `docs/design/proof-composition.md` names the enforcer of each.
+//! meaning. `docs/spec.md` names the enforcer of each element.
 //!
 //! Each order here is the circuit's, a change on one side alone fails every proof. The Go twins are
 //! `TransferCircuit.statement` in `prover/circuits/transfer/transfer.go`, `Envelope.Head` in

@@ -8,7 +8,7 @@
 //! its accounts and the frame, then forwards SPP's own data under the ring PDA's signature. Paths sit
 //! under `program-libs/interface/src/` unless they say otherwise.
 //!
-//! 1. `docs/spec.md`, `docs/design/proof-composition.md`. What a ring enforces, and the side enforcing each guarantee.
+//! 1. `docs/spec.md`, `docs/design.md`. Protocol specification, design decisions, and limitations.
 //! 2. `accounts/state.rs`. The ring account, its pinned table, and the registries a frame may read.
 //! 3. `accounts/member_registry.rs`, `accounts/storage.rs`, `accounts/tracking.rs`, `proof/auditor_key.rs`. The policy and tracking trees, the root history, zero grace, the floor and the auditor key check.
 //! 4. `instructions/transact.rs`. The frame, each section named against SPP's `TransactIxData`.

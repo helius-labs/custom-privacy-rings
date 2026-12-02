@@ -5,8 +5,8 @@
 #   tools/ring-devnet-deploy.sh status [--dry-run]           endpoints, custody keys, demo env and readiness
 #   tools/ring-devnet-deploy.sh down [--purge] [--dry-run]   delete the stack, --purge also its KMS keys, secrets and images
 #
-# --dry-run prints each aws call, runs none and changes nothing. tools/ring-devnet.md
-# describes the stack. Needs aws (with write access), docker, jq, openssl, python3, git, curl.
+# --dry-run prints each aws call, runs none and changes nothing.
+# Needs aws (with write access), docker, jq, openssl, python3, git, curl.
 #
 # Environment
 #   RING_DEVNET_PHOTON_START_SLOT       first slot Photon indexes, required while its database is absent

@@ -53,9 +53,14 @@ The zolana notes above apply here, with their paths read under `zolana/`.
 
 ## Ring proof review
 
-Follow [Proof composition](docs/design/proof-composition.md) when changing ring circuits,
-statement builders, or their program bindings. Trace each predicate from its trusted source
-to its refusal test. Review shared output openings and gate derivation before capacity tuning.
+Follow [the specification](docs/spec.md#ring-proofs-and-public-inputs) and [design decisions](docs/design.md) when changing ring circuits, statement builders, or their program bindings. Trace each predicate from its trusted source to its refusal test. Review shared output openings and gate derivation before capacity tuning.
+
+To regenerate checked-in storage proof fixtures after a key rotation, run this command from `prover/`:
+
+```bash
+STORAGE_REGISTRY="$(jq -r .registry ../programs/storage/tests/proofs.json)" \
+REQUIRE_RING_KEYS=1 go test ./ring -run '^TestStorageFixtures$' -count=1
+```
 
 ## Common Commands
 

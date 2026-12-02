@@ -469,7 +469,7 @@ ring-localnet: check-custom-ring-keys build-test-programs zolana::build-cli ensu
     echo "run 'just ring-localnet-kms' in a second terminal"
     echo "use 'just ring-localnet-custody single-ring' for a writable ring or 'just ring-localnet-custody derived' for 'just ring-rpc-derived'"
 
-# Ring localnet, a test mint and a ring RPC for the demo, then `demo.env` by tools/demo-env.md.
+# Starts a ring localnet, a test mint, and a Ring RPC, then writes target/ring-localnet/demo.env.
 demo-localnet:
     tools/demo-localnet.sh
 

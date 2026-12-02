@@ -1,102 +1,44 @@
-# Custom rings
+# Custom Rings
 
-A custom ring is a Solana program that governs the zolana shielded notes
-tagged with its program id. The zolana shielded pool (SPP) moves a ring note
-only on an instruction the ring program signs. Every transfer proves that the
-ring's auditor can open it, and a policy ring also proves its rule table. A
-confidential ring hides assets and amounts. An anonymous ring also hides
-senders, and it hides a recipient whose payment takes a request tag, see
-[privacy](docs/design/privacy.md#anonymous-rings).
+A custom ring is a Solana program that enforces compliance rules and auditability on zolana shielded UTXOs tagged with its program ID. The Solana Privacy Program (SPP) moves a ring UTXO only on an instruction the ring program signs. Every ring transfer proves that the ring auditor opens every output, and policy rings prove their pinned rule table inside the same proof. Confidential mode conceals amounts and mints, and anonymous mode conceals senders and request-tagged recipients as well.
 
 ## Split with zolana
 
-- SPP holds the notes, vaults, trees and nullifiers and verifies its own
-  proofs. Its ring instructions require the ring's `ring_auth` PDA to sign.
-- The ring program checks the ring proofs, signers and controls, then invokes
-  SPP as `ring_auth`. It depends on zolana libraries, never on the SPP program.
-- The ring prover is the zolana prover built from the Go module `prover/`,
-  which holds the ring circuits.
-- zolana's Photon has no ring code. `services/ring-indexer` indexes the ring
-  state and forwards every other JSON-RPC call to Photon.
-- `zolana/` pins zolana. A change to both lands in zolana first, then
-  `just zolana-bump <commit>` moves the pin.
+- **SPP (`zolana/`).** Holds UTXOs, token vaults, state trees, and nullifiers, and verifies SPP proofs. Its ring instructions require `ring_auth` to sign.
+- **Ring program (`programs/custom-ring`).** Checks ring proofs, role signers, and co-signers, then calls SPP as `ring_auth`. It depends on zolana libraries without modifying audited SPP circuits.
+- **Storage program (`programs/storage`).** Maintains policy record trees, per-ring tracking registries, pending `EnrollmentIntent` PDAs, and `OwnerGrant` accounts.
+- **Ring prover (`prover/`).** Builds the zolana prover binary with the 24 custom-ring circuits registered alongside SPP circuits.
+- **Services (`services/`).** `ring-indexer` projects policy and tracking trees and forwards other JSON-RPC calls to Photon. `ring-rpc` holds `auditor_sk` and runs optional record writing, relay, co-signing, managed merges, and enrollment batching.
+- **Pin updates.** Changes spanning both repositories land in `zolana` first, then `just zolana-bump <commit>` advances the submodule pin.
 
-## Rings and rails
+## Documentation
 
-A ring may enforce a policy over member records or only require an audit proof.
-The owner rail uses the note owner's signature, the anonymous rail proves the
-owner's signature without publishing the owner, and the delegate rail lets an
-authorized delegate move a member's notes. See the [spec](docs/spec.md),
-[owner rails](docs/design/owner-rails.md) and [audit and recovery](docs/design/audit-and-recovery.md).
+- [Protocol specification](docs/spec.md) defines normative accounts, instruction layouts, cryptography, proofs, flows, and the privacy guarantee matrix.
+- [Design decisions and limitations](docs/design.md) explains architectural choices, rejected alternatives, and system boundaries.
+- [Ring RPC JSON-RPC reference](services/ring-rpc/README.md) documents JSON-RPC methods, KMS custody, rate limits, and error codes.
+- [TypeScript SDK](sdk-libs/ts/README.md) describes `@heliuslabs/zolana-custom-rings` setup and entry points.
 
-## Roles
-
-Five role keys govern a ring. The admin rotates the roles and appoints the
-delegate, the policy authority sets the policy and the lists, the pauser pauses
-the ring, the co-signer admin sets the co-signers and the enrollment writer
-sends the enrollment batches. The auditor opens ring
-activity, and members own notes and may write their own registry records. A curator supplies
-lists to another ring's policy. A delegate can move notes only through the
-ring's delegate checks; an authorized reader can query the ring RPC without
-holding the auditor key. See [records and roots](docs/design/records-and-roots.md) and the
-[ring RPC](services/ring-rpc/README.md).
-
-## How a transfer settles
-
-The wallet prepares the SPP settlement and the ring's required audit and policy
-proofs. The ring program checks its authorization and proofs, then signs its
-SPP call as `ring_auth`. SPP verifies its own proof and updates notes, trees and
-nullifiers. [Public inputs](docs/spec/crypto/public-inputs.md) lists the statements by operation.
-
-## Shapes
-
-Each proving key fixes an input and output width; a shape such as 2x4 has two
-inputs and four outputs. The available widths depend on the rail and proof
-family. See the pinned
-[key catalog](program-libs/interface/src/proof/key_catalog.rs).
-
-## Threat
-
-An auditor can open ring activity but cannot spend merely by holding the audit
-key. A delegate's separate authority is checked by the ring program. The
-upgrade authority can replace those checks; see [Limits](#limits) and
-[trust assumptions](docs/spec.md#trust-assumptions).
-
-## Setup
+## Build and test
 
 ```bash
 git clone --recursive https://github.com/helius-labs/zolana-custom-rings.git
+just fetch-custom-ring-keys
 just check-all && just test-hermetic
 ```
 
-The build needs the Rust and Solana toolchains zolana pins, Go at the version
-`prover/go.mod` names, and `just`. `just fetch-custom-ring-keys` downloads the
-proving keys the lockfiles pin. The `test-custom-ring-*` suites start a local
-validator, Photon, the ring indexer, the ring prover and
-`tools/localnet-kms.mjs`, a local KMS emulator. They need Node at the version
-`package.json` names, `jq` and `curl`.
+The build requires the Rust and Solana toolchains pinned by `zolana/`, the Go version in `prover/go.mod`, and `just`. Validator suites (`just test-custom-ring-validator`) also require the Node version in `package.json`, `jq`, and `curl`.
 
-## Use
+## Operator quickstart
 
-`zolana-ring new NAME --operator-manifest ./operator.json` creates the ring
-directory and `ring.toml`, and takes the program address from the manifest.
-`deploy` deploys the released program under the upgrade authority, or upgrades
-it in place. `init` creates the ring config with the auditor key, pins the
-policy and registers the ring with SPP.
+1. Provision one AWS KMS Ed25519 key per role (`program`, `upgrade_authority`, `admin`, `policy`, `pauser`, `cosign_admin`, `enrollment_writer`). Confirm the Ring RPC signing key out of band.
+2. Run `zolana-ring new <name> --operator-manifest ./operator.json` to create `ring.toml`.
+3. Fund `upgrade_authority` and run `zolana-ring deploy` to deploy the ring program.
+4. Fund `policy` and run `zolana-ring init` to create `RingPolicy`, bind `auditor_pubkey` and storage registries, pin the policy, and register with SPP.
+5. Transact through `zolana-ring`, `sdk-libs/client`, or `@heliuslabs/zolana-custom-rings`.
 
-Provision a separate AWS KMS Ed25519 key for each
-signer. Use `ring-rpc signer-ref` to populate the `program`, `upgrade_authority`,
-`admin`, `policy`, `pauser`, `cosign_admin` and `enrollment_writer` entries.
-Set `region` and `deployment`. Fund the upgrade authority for `deploy` and the
-policy authority for `init`. Confirm the service signing address out of band
-before accepting its auditor key. The ring fixes the auditor at initialization.
-See [Ring RPC custody](services/ring-rpc/README.md#keys).
+## Threat and limits
 
-Members pay with `zolana-ring transfer` and `merge`, or through the Rust and TypeScript
-SDKs.
-
-## Limits
-
-- The upgrade authority can replace every check of the ring program.
-- No instruction replaces the auditor key after `Initialize`.
-- A paused ring, or one SPP governance has not activated, moves no note.
+- The upgrade authority can replace every check in the ring program until operators make the binary immutable.
+- The auditor can open every ring UTXO and link enrolled spends, but cannot move funds without a separate delegate role.
+- `auditor_pubkey` is immutable after `Initialize` and cannot rotate on an existing ring.
+- A paused ring, or a ring that SPP governance has not activated, moves no UTXO.
