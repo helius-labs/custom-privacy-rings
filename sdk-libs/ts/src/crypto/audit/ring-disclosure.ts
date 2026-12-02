@@ -142,6 +142,14 @@ export function openSealedDisclosure(
   auditorPublicKey: X25519PublicKey,
   published: PublishedAudit,
 ): RingDisclosure {
+  const key = canonicalViewingKey(txViewingSecret.slice() as Bytes32);
+  try {
+    if (!key.publicKey().equals(published.message.ephemeralPublicKey)) {
+      throw new RingError("RING_AUDIT_KEY_MISMATCH");
+    }
+  } finally {
+    key.destroy();
+  }
   return readDisclosure(
     sealedAuditorSchedule(txViewingSecret, auditorPublicKey, published.salt),
     published,
@@ -158,16 +166,20 @@ export function encryptOutputSlot(
     payloadLength?: number;
   }>,
 ): Uint8Array {
-  const plaintext = concatBytes(
-    publishedOutputRecord(output.record, output.form),
-    ...(output.payload === undefined
-      ? []
-      : [encodeRecipientPayload(output.payload, output.payloadLength)]),
-  );
+  const record = publishedOutputRecord(output.record, output.form);
+  let payload: Uint8Array | undefined;
+  let plaintext: Uint8Array | undefined;
   try {
+    payload =
+      output.payload === undefined
+        ? undefined
+        : encodeRecipientPayload(output.payload, output.payloadLength);
+    plaintext = payload === undefined ? record : concatBytes(record, payload);
     return symmetricAuditApply(slotSecret, recordPosition(), plaintext);
   } finally {
-    plaintext.fill(0);
+    record.fill(0);
+    payload?.fill(0);
+    plaintext?.fill(0);
   }
 }
 
@@ -244,6 +256,18 @@ function readDisclosure(schedule: AuditSchedule, published: PublishedAudit): Rin
     )
       throw shapeError("disclosure");
     const envelope = decodeAuditEnvelope(plain(STREAM_FIRST_COUNTER, message.envelope), layout);
+    let txKey: ViewingKey | undefined;
+    try {
+      txKey = canonicalViewingKey(envelope.txViewingSecret.slice() as Bytes32);
+      if (!txKey.publicKey().equals(message.ephemeralPublicKey)) {
+        throw new RingError("RING_AUDIT_KEY_MISMATCH");
+      }
+    } catch (error) {
+      envelope.txViewingSecret.fill(0);
+      throw error;
+    } finally {
+      txKey?.destroy();
+    }
     const recipientKeys = message.recipientKeys.map(
       (key, slot) => schedule.apply(recipientKeyRegion(layout, slot).startCounter, key) as Bytes32,
     );

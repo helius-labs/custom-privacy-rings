@@ -9,13 +9,18 @@ import type { Bytes16, Bytes32 } from "@heliuslabs/spr/interface";
 
 import rangesJson from "../../../../../test-vectors/audit/ring-disclosure-ranges.json" with { type: "json" };
 import vectorJson from "../../../../../test-vectors/audit/audit-stream.json" with { type: "json" };
-import { parseAuditorMessage, sealSaltedAuditorStream } from "../../../src/crypto/audit/audit.js";
+import {
+  parseAuditorMessage,
+  sealedAuditorSchedule,
+  sealSaltedAuditorStream,
+} from "../../../src/crypto/audit/audit.js";
 import {
   ABSENT_PAYLOAD,
   decryptOutputSlot,
   decryptRingDisclosure,
   encryptOutputSlot,
   encryptRingDisclosure,
+  openSealedDisclosure,
   type RingDisclosure,
 } from "../../../src/crypto/audit/ring-disclosure.js";
 import { ringBlindingSeed, ringOutputBlinding } from "../../../src/crypto/derivation/blinding.js";
@@ -52,6 +57,7 @@ import {
   voucherRegion,
   RECIPIENT_KEY_LEN,
   RING_RECORD_LEN,
+  STREAM_FIRST_COUNTER,
   type AuditStreamLayout,
 } from "../../../src/protocol/codec/ring-disclosure-layout.js";
 import { vectorLayout, vectorRecord } from "../../helpers/vector-records.js";
@@ -575,5 +581,44 @@ describe("the stream codecs", () => {
     expect(bare).toEqual(body.subarray(0, TRANSFER_RECORD_LEN));
     expect(decryptOutputSlot(secret, bare, form)).toEqual({ record, payload: ABSENT_PAYLOAD });
     expect(() => decryptOutputSlot(secret, bare.subarray(1), form)).toThrow();
+  });
+
+  it("refuses a disclosure whose sealed viewing key disagrees with its ephemeral key", async () => {
+    await initializePoseidon();
+    const layout: AuditStreamLayout = {
+      key: { class: 2, entry: false },
+      inputs: 1,
+      outputs: 2,
+      capacity: 2,
+      vouched: false,
+      records: CLEAR_RECORD_FORM,
+    };
+    const auditor = X25519Keypair.generate();
+    const salt = new Uint8Array(16).fill(11) as Bytes16;
+    const txSecret = hexToBytes(vector.tx_viewing_sk) as Bytes32;
+    const forgedEphemeral = X25519Keypair.generate();
+    const schedule = sealedAuditorSchedule(
+      forgedEphemeral.secretBytes(),
+      auditor.publicKey(),
+      salt,
+    );
+    const envelopePlain = encodeAuditEnvelope({
+      txViewingSecret: txSecret,
+      realInputs: 1,
+      evidence: { kind: "none" },
+    });
+    const forgedEnvelope = schedule.apply(STREAM_FIRST_COUNTER, envelopePlain);
+    schedule.destroy();
+    const mismatched = {
+      ephemeralPublicKey: forgedEphemeral.publicKey(),
+      envelope: forgedEnvelope,
+      recipientKeys: [new Uint8Array(32), new Uint8Array(32)],
+    };
+    expect(() => decryptRingDisclosure(auditor, { layout, message: mismatched, salt })).toThrow(
+      expect.objectContaining({ code: "RING_AUDIT_KEY_MISMATCH" }),
+    );
+    expect(() =>
+      openSealedDisclosure(txSecret, auditor.publicKey(), { layout, message: mismatched, salt }),
+    ).toThrow(expect.objectContaining({ code: "RING_AUDIT_KEY_MISMATCH" }));
   });
 });

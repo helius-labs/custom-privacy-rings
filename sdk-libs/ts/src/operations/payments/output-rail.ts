@@ -309,12 +309,27 @@ export class RingOutputRail {
         ? spareSlot(proofOutputs)
         : -1;
     const ringProgramId = proofOutputs[spare]?.ringProgramId;
+    const isSpentNote = (spent: (typeof prepared.inputs)[number]) =>
+      !spent.isDummy() && !spent.isCompact() && !spent.isAddress();
+    const spentAsset =
+      (ringProgramId === undefined
+        ? undefined
+        : (prepared.inputs.find(
+            (spent) =>
+              isSpentNote(spent) &&
+              spent.utxo.amount > 0n &&
+              spent.utxo.ringProgramId === ringProgramId,
+          )?.utxo.asset ??
+          proofOutputs.find((output) => !output.isDummy() && output.ringProgramId === ringProgramId)
+            ?.asset)) ??
+      prepared.inputs.find((spent) => isSpentNote(spent) && spent.utxo.amount > 0n)?.utxo.asset ??
+      prepared.inputs.find(isSpentNote)?.utxo.asset;
     const zeroChange =
       ringProgramId === undefined
         ? undefined
         : createProofOutput({
             ownerAddress: sender,
-            asset: input.zeroChangeAsset ?? SOL_MINT,
+            asset: input.zeroChangeAsset ?? spentAsset ?? SOL_MINT,
             amount: 0n,
             ringProgramId,
           });

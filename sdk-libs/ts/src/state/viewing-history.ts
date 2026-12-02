@@ -464,7 +464,7 @@ export class ViewingHistory {
     return this.entries.find((entry) => entry.viewingPublicKey.equals(viewingPublicKey));
   }
 
-  withEntry(index: number, entry: RingViewingKeyEntry): ViewingHistory {
+  #withEntry(index: number, entry: RingViewingKeyEntry): ViewingHistory {
     if (this.entries[index] === undefined) throw invalid("names no viewing key at the index");
     return new ViewingHistory(
       VIEWING_HISTORY_TOKEN,
@@ -516,7 +516,7 @@ export class ViewingHistory {
     if (entry === undefined) throw invalid("names no entry for the viewing key");
     const stored = entry.ringPosition(ring);
     if (typeof stored === "bigint" && stored >= checkpoint) return this;
-    return this.withEntry(index, entryWithRingPosition(entry, ring, checkpoint));
+    return this.#withEntry(index, entryWithRingPosition(entry, ring, checkpoint));
   }
 
   #withTagPosition(keys: readonly X25519PublicKey[], afterSlot: bigint): ViewingHistory {
@@ -564,7 +564,7 @@ export class ViewingHistory {
   ): ViewingHistory {
     const at = this.entries.findIndex((entry) => entry.viewingPublicKey.equals(viewingPublicKey));
     const entry = this.entries[at];
-    return entry === undefined ? this : this.withEntry(at, entryFound(entry, stream, index));
+    return entry === undefined ? this : this.#withEntry(at, entryFound(entry, stream, index));
   }
 
   /** The sender tag of one transfer under the current key, a transfer built before `history` is stored can repeat it. */
@@ -651,7 +651,7 @@ export class ViewingHistory {
   }
 
   #withCurrent(entry: RingViewingKeyEntry): ViewingHistory {
-    return this.withEntry(this.entries.length - 1, entry);
+    return this.#withEntry(this.entries.length - 1, entry);
   }
 
   /** Every ring the wallet reads is unread under an added key. */

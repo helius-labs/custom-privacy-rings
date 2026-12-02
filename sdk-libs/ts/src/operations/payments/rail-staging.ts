@@ -301,7 +301,6 @@ export async function stageTransfer(
     )
   )
     throw new RingError("RING_RECIPIENT_KEY_NOT_CONTRIBUTORY");
-  const spent = prepared.inputs.find((input) => input.utxo.amount > 0n)?.utxo.asset;
   return sealOutputs(
     {
       key: await transactionKey(keys, sender, prepared, context),
@@ -316,8 +315,7 @@ export async function stageTransfer(
       assets: owner.assets,
       auditor: config.auditorPublicKey,
       instructionDiscriminator: InstructionTag.ringTransact,
-      zeroChangeAsset:
-        rail.kind === "publicOwners" && (planSalt ?? program) !== undefined ? spent : undefined,
+      zeroChangeAsset: undefined,
     },
     (outputs, encrypted) => {
       const proofInputs =

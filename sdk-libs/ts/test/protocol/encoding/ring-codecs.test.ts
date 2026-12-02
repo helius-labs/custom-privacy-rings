@@ -246,6 +246,15 @@ describe("ring status", () => {
     ["another ring", { ringProgramId: addressOf(8) }, "result.ringProgramId"],
     ["a malformed service address", { servicePubkey: "not-base58!" }, "result.servicePubkey"],
     [
+      "a low-order config auditor key",
+      {
+        configAuditorPubkey: Buffer.from(Uint8Array.of(4, ...new Uint8Array(32))).toString(
+          "base64",
+        ),
+      },
+      "result.configAuditorPubkey",
+    ],
+    [
       "a non-boolean pause flag",
       { activation: { activated: true, paused: 1 } },
       "result.activation.paused",

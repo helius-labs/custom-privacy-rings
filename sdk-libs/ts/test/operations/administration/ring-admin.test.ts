@@ -288,6 +288,17 @@ describe("ring account", () => {
       );
     }
   });
+
+  it("refuses a low-order auditor key in a RingPolicy account", () => {
+    const data = account();
+    data.set(Uint8Array.of(4, ...new Uint8Array(32)), CREATED_SLOT_OFFSET - 33);
+    expect(() => decodeRingPolicy(data)).toThrow(
+      expect.objectContaining({
+        code: "RING_POLICY_INVALID",
+        details: { field: "auditorPubkey" },
+      }),
+    );
+  });
 });
 
 describe("role writes", () => {
