@@ -120,6 +120,7 @@ impl ShapedSeal<'_> {
         }
         transaction.pad_utxos(shape, sender)?;
         let finalized = transaction.finalize(sender)?;
+        check_compact_suffix(finalized.output_utxos())?;
         let output_utxos = ordered_outputs(&finalized, &declared)?;
         let external_data = rail.seal_outputs(&finalized, &output_utxos)?;
         Ok(SppProofInputs {
@@ -455,14 +456,19 @@ pub(crate) fn record_of(
         .ok_or(RingRailError::RingOutputFraming { slot_index })
 }
 
-/// A ring slot holds its hashes in the record and application data in the body, nothing else may vanish from a note.
-fn check_carried(outputs: &[SppProofOutputUtxo]) -> Result<(), RingRailError> {
-    if let Some(index) = outputs
+fn check_compact_suffix(outputs: &[SppProofOutputUtxo]) -> Result<(), RingRailError> {
+    match outputs
         .windows(2)
         .position(|slots| slots[0].is_compact() && !slots[1].is_compact())
     {
-        return Err(TransactionError::OutputAfterCompactPadding { index: index + 1 }.into());
+        Some(index) => Err(TransactionError::OutputAfterCompactPadding { index: index + 1 }.into()),
+        None => Ok(()),
     }
+}
+
+/// A ring slot holds its hashes in the record and application data in the body, nothing else may vanish from a note.
+fn check_carried(outputs: &[SppProofOutputUtxo]) -> Result<(), RingRailError> {
+    check_compact_suffix(outputs)?;
     for (slot_index, output) in outputs.iter().enumerate() {
         if output.is_dummy() || output.ring_program_id.is_none() {
             continue;

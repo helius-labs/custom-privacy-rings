@@ -1,4 +1,4 @@
-import type { IndexerReader, IndexerRpcConfig } from "@heliuslabs/spr/client";
+import type { IndexerRpcConfig } from "@heliuslabs/spr/client";
 import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey, ShieldedAddress, ShieldedPublicKey } from "@heliuslabs/spr/keypair";
 import type {
@@ -8,10 +8,11 @@ import type {
   WalletUtxo,
 } from "@heliuslabs/spr/transaction";
 import type { ReplyClaim } from "../../protocol/codec/anonymous-delivery.js";
-import type { ScanLimits } from "../../rpc/history.js";
+import type { HistoryReads, ScanLimits } from "../../rpc/history.js";
 import type { AnonymousWallet } from "../anonymous-wallet.js";
 import type { RecoverySession } from "../recovery-session.js";
 import type { RingKeys } from "../ring-keys.js";
+import type { FinalizedHistorySource } from "../ring-sync.js";
 import { RingError } from "../../protocol/error.js";
 import type { ViewingHistory } from "../viewing-history.js";
 
@@ -89,14 +90,21 @@ export interface AnonymousScan extends AnonymousRecovery {
 }
 
 /** A scan a sync issued and no absorb took, no copy carries a position past its notes. */
-interface IssuedScan {
+export interface IssuedScan {
   readonly history: ViewingHistory;
   readonly wallet?: AnonymousWallet;
   readonly revision?: bigint;
   readonly coreRevision?: number;
   readonly session?: RecoverySession | null;
+  /** Issued with no read, an absorb leaves the wallet as stored. */
+  readonly unread?: true;
 }
 export const issuedScans = new WeakMap<AnonymousScan, IssuedScan>();
+
+/** @internal */
+export function isUnreadScan(scan: AnonymousScan): boolean {
+  return issuedScans.get(scan)?.unread === true;
+}
 
 /** @internal `AnonymousWallet.absorb` alone. */
 export function consumeScan(
@@ -122,12 +130,7 @@ export function consumeScan(
   return original.session;
 }
 
-export type AnonymousSyncClient = Pick<
-  IndexerReader,
-  | "getShieldedTransactionsByTags"
-  | "getEncryptedUtxosByTags"
-  | "getShieldedTransactionsByNullifiers"
->;
+export type AnonymousSyncClient = HistoryReads & FinalizedHistorySource;
 
 export type SyncKeys = ShieldedKeys & RingKeys;
 

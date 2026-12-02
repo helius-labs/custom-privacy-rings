@@ -5,7 +5,14 @@ import { describe, expect, it, vi } from "vitest";
 
 import { initializePoseidon } from "@heliuslabs/spr";
 import type { Bytes16, Bytes32 } from "@heliuslabs/spr/interface";
-import { randomSalt, ShieldedAddress, ViewingKey, type ViewTag } from "@heliuslabs/spr/keypair";
+import {
+  bytes16,
+  SALT_LENGTH,
+  randomSalt,
+  ShieldedAddress,
+  ViewingKey,
+  type ViewTag,
+} from "@heliuslabs/spr/keypair";
 import {
   encodeMergeOutputData,
   encryptMergeOutput,
@@ -37,6 +44,7 @@ import {
   ScanIndexer,
   ScanWallet,
   sealedNote,
+  CONTEXT_FLOOR,
 } from "../helpers/ring-scan.js";
 
 await initializePoseidon();
@@ -104,6 +112,25 @@ describe("full scan recovery", () => {
     expect(found(recovered)).toEqual([bytesToHex(output(wrong, 1))]);
     expect(recovered.found[0]?.stream).toEqual({ kind: "fullScan" });
     expect((await recover(alice, indexer)).utxos.map((note) => note.utxo.amount)).toEqual([70n]);
+  });
+
+  it("opens a payment and its sender record when Photon omits the zero salt", async () => {
+    const indexer = new ScanIndexer();
+    const alice = new ScanWallet(1);
+    const bob = new ScanWallet(2);
+    const confirmed = alice.seal(indexer, [{ to: bob.address, amount: 30n }], {
+      salt: bytes16(new Uint8Array(SALT_LENGTH)),
+    });
+    const { salt: _, ...indexed } = confirmed;
+    indexer.publish(indexed);
+    const client = {
+      ...indexer.client(),
+      finalizedHistory: async () => ({ slot: CONTEXT_FLOOR, verify: async () => confirmed }),
+    };
+    const scan = (wallet: ScanWallet) =>
+      AnonymousSync.create(wallet.keys, ASSETS).fullScan(client, wallet.fresh(), RING);
+    expect(found(await scan(bob))).toEqual([bytesToHex(output(confirmed, 1))]);
+    expect((await scan(alice)).sent.map((payment) => payment.amount)).toEqual([30n]);
   });
 
   it("recovers a body under a wrong tag, under a retired key too", async () => {
@@ -190,7 +217,7 @@ describe("full scan recovery", () => {
     expect(capped.history.current().ringPosition(RING)).toBeUndefined();
     const restarted = await recover(bob, indexer);
     expect(restarted.utxos.map((note) => note.utxo.amount)).toEqual([1n, 2n]);
-    expect(indexer.ringReads.at(-1)?.filters).toBeUndefined();
+    expect(indexer.ringReads.at(-1)?.filters).toEqual({ slot: { lte: CONTEXT_FLOOR } });
   });
 
   it("recovers the change of a frame that returns value and of one that returns none", async () => {

@@ -38,7 +38,8 @@ use crate::{
     origin::TransactionOrigin,
     tags::IndexerReads,
     viewing_history::{ViewingHistory, ViewingKeyEntry},
-    AnonymousError, AuditError,
+    wallet_sync::FinalizedWalletSources,
+    AnonymousError, AuditError, FinalizedTransactionOrigin, RingWalletSources,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,48 +285,46 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
     }
 
     /// An entry whose key the holder lacks stays as stored, a failed page moves nothing.
-    pub async fn fetch<I: AsyncRpc + ?Sized>(
+    pub async fn fetch<I: AsyncRpc + ?Sized, O: FinalizedTransactionOrigin + ?Sized>(
         &self,
-        indexer: &I,
+        sources: &RingWalletSources<'_, I, O>,
         history: &ViewingHistory,
     ) -> Result<AnonymousScan, AnonymousError> {
         let wallet = AnonymousWallet::new(history.clone());
-        let mut scan = self.recover_wallet(indexer, &wallet).await?;
+        let mut scan = self.fetch_wallet(sources, &wallet).await?;
         scan.expected_revision = None;
         Ok(scan)
     }
 
     /// Reads from the stored history of `wallet` with its notes held, their nullifiers find the merges and spends
     /// of stored notes.
-    pub async fn fetch_wallet<I: AsyncRpc + ?Sized>(
-        self,
-        indexer: &I,
+    pub async fn fetch_wallet<I: AsyncRpc + ?Sized, O: FinalizedTransactionOrigin + ?Sized>(
+        &self,
+        sources: &RingWalletSources<'_, I, O>,
         wallet: &AnonymousWallet,
     ) -> Result<AnonymousScan, AnonymousError> {
-        self.recover_wallet(indexer, wallet).await
+        let finalized = sources.finalized(self.config).await?;
+        self.recover_wallet(&finalized, wallet).await
     }
 
-    pub async fn full_scan<I: AsyncRpc + ?Sized>(
+    pub async fn full_scan<I: AsyncRpc + ?Sized, O: FinalizedTransactionOrigin + ?Sized>(
         &self,
-        indexer: &I,
+        sources: &RingWalletSources<'_, I, O>,
         history: &ViewingHistory,
         ring: Address,
     ) -> Result<AnonymousScan, AnonymousError> {
-        let wallet = AnonymousWallet::new(history.clone());
         let sync = Self {
             full_ring: Some(ring),
             ..*self
         };
-        let mut scan = sync.recover_wallet(indexer, &wallet).await?;
-        scan.expected_revision = None;
-        Ok(scan)
+        sync.fetch(sources, history).await
     }
 
-    fn scan<'s, 'r, I: AsyncRpc + ?Sized>(
+    fn scan<'s, 'r, I: AsyncRpc + ?Sized, O: FinalizedTransactionOrigin + ?Sized>(
         &'s self,
-        indexer: &'r I,
+        sources: &'r FinalizedWalletSources<'_, I, O>,
         history: &ViewingHistory,
-    ) -> Result<Scan<'s, 'a, 'r, I, K>, AnonymousError> {
+    ) -> Result<Scan<'s, 'a, 'r, I, O, K>, AnonymousError> {
         // A held key with no entry would read nothing and report nothing missed.
         if self
             .keys
@@ -338,7 +337,8 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         Ok(Scan {
             sync: self,
             address: self.keys.address()?,
-            reads: IndexerReads::configured(indexer, self.config),
+            reads: IndexerReads::configured(sources.indexer, self.config),
+            origin: sources.origin,
             starting_history: history.clone(),
             history: history.clone(),
             found: Vec::new(),
@@ -364,10 +364,11 @@ struct RingRead {
     entries: Vec<usize>,
 }
 
-struct Scan<'s, 'a, 'r, I: ?Sized, K: ?Sized> {
+struct Scan<'s, 'a, 'r, I: ?Sized, O: ?Sized, K: ?Sized> {
     sync: &'s AnonymousSync<'a, K>,
     address: ShieldedAddress,
     reads: IndexerReads<'r, I>,
+    origin: &'r O,
     starting_history: ViewingHistory,
     history: ViewingHistory,
     /// Notes whose rebuilt hash matched, before their nullifiers.
@@ -402,7 +403,20 @@ impl<'t> Body<'t> {
     }
 }
 
-impl<I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan<'_, '_, '_, I, K> {
+impl<
+        I: AsyncRpc + ?Sized,
+        O: FinalizedTransactionOrigin + ?Sized,
+        K: ShieldedKeys + RingKeys + ?Sized,
+    > Scan<'_, '_, '_, I, O, K>
+{
+    /// `false` for a row the finalized chain does not hold.
+    async fn finalized(&self, row: &mut ShieldedTransaction) -> Result<bool, AnonymousError> {
+        crate::origin::verify_finalized_event(self.origin, row)
+            .await
+            .map(|kind| kind.is_some())
+            .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))
+    }
+
     fn held_entries(&self) -> Vec<usize> {
         let held = self.sync.keys.viewing_public_keys();
         self.history
@@ -477,18 +491,25 @@ impl<I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan<'_, '_, '_,
         Ok(())
     }
 
+    /// `None` with no sender audit or under another key's transaction.
+    fn sending_key(
+        &self,
+        viewing_pubkey: X25519Pubkey,
+        tx: &ShieldedTransaction,
+    ) -> Result<Option<ViewingKey>, AnonymousError> {
+        match (self.sync.sender_audit, RingDeliveryContext::of(tx)) {
+            (Some(_), Some(context)) => self.own_transaction_key(viewing_pubkey, &context),
+            _ => Ok(None),
+        }
+    }
+
     /// Only the wallet's own transaction key reopens the auditor stream it sealed.
     async fn list_sent(
         &mut self,
-        index: usize,
         tx: &ShieldedTransaction,
+        tx_viewing_key: &ViewingKey,
     ) -> Result<(), AnonymousError> {
-        let (Some(frames), Some(context)) = (self.sync.sender_audit, RingDeliveryContext::of(tx))
-        else {
-            return Ok(());
-        };
-        let viewing_pubkey = self.history.entries()[index].viewing_pubkey();
-        let Some(tx_viewing_key) = self.own_transaction_key(viewing_pubkey, &context)? else {
+        let Some(frames) = self.sync.sender_audit else {
             return Ok(());
         };
         let keys = frames.frame(tx).await.and_then(|frame| {
@@ -499,7 +520,7 @@ impl<I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan<'_, '_, '_,
                         layout: frame.layout,
                         auditor_pk: &frame.auditor_pk,
                     }
-                    .open(&tx_viewing_key)
+                    .open(tx_viewing_key)
                 })
                 .transpose()
         });
@@ -524,7 +545,7 @@ impl<I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan<'_, '_, '_,
             let Some(body) = Body::of(tx, position) else {
                 continue;
             };
-            if let Some(sent) = self.sent_payment(&body, position, &recipient, &tx_viewing_key) {
+            if let Some(sent) = self.sent_payment(&body, position, &recipient, tx_viewing_key) {
                 self.sent.push(sent);
             }
         }
@@ -642,50 +663,60 @@ impl<I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan<'_, '_, '_,
         self.found.push(utxo);
     }
 
-    /// Keeps each nonzero key merge output the wallet's keys rebuild, except a note the caller passed.
-    fn open_ring_merges(&mut self, rows: Vec<ShieldedTransaction>) -> Result<(), AnonymousError> {
-        let viewing_pubkey = self.address.viewing_pubkey;
-        for tx in &rows {
-            let Some(merge) = OwnerMerge::read(tx) else {
-                continue;
-            };
-            if self.is_found(merge.commitment()) {
-                continue;
-            }
-            let first_nullifier = merge.first_nullifier;
-            let derived = self.sync.keys.derive(&[
-                DeriveRequest::MergeOutputKey { first_nullifier },
-                DeriveRequest::MergeOutputBlinding { first_nullifier },
-            ])?;
-            let [key, blinding] = <[[u8; 32]; 2]>::try_from(derived).map_err(|derived| {
-                TransactionError::IncompleteDerivation {
-                    got: derived.len(),
-                    want: 2,
-                }
-            })?;
-            let Some(mut note) = merge.output.rebuild(MergeKeys {
-                owner: self.address.signing_pubkey,
-                nullifier_pk: self.address.nullifier_pubkey,
-                key,
-                blinding,
-            })?
-            else {
-                continue;
-            };
-            match self.sync.assets.by_mint(&note.utxo.asset.asset) {
-                Some(asset) => {
-                    note.utxo.asset = asset;
-                    let utxo = published_note(tx, 0, note)?;
-                    self.keep(
-                        utxo,
-                        viewing_pubkey,
-                        AnonymousStream::Merge { first_nullifier },
-                    );
-                }
-                None => self.hold_back(tx, 0, note)?,
-            }
+    /// The nonzero key merge output the wallet's keys rebuild, `None` for a note found before.
+    fn rebuilt_merge(&self, tx: &ShieldedTransaction) -> Result<Option<OwnMerge>, AnonymousError> {
+        let Some(merge) = OwnerMerge::read(tx) else {
+            return Ok(None);
+        };
+        if self.is_found(merge.commitment()) {
+            return Ok(None);
         }
-        Ok(())
+        let first_nullifier = merge.first_nullifier;
+        let derived = self.sync.keys.derive(&[
+            DeriveRequest::MergeOutputKey { first_nullifier },
+            DeriveRequest::MergeOutputBlinding { first_nullifier },
+        ])?;
+        let [key, blinding] = <[[u8; 32]; 2]>::try_from(derived).map_err(|derived| {
+            TransactionError::IncompleteDerivation {
+                got: derived.len(),
+                want: 2,
+            }
+        })?;
+        let note = merge.output.rebuild(MergeKeys {
+            owner: self.address.signing_pubkey,
+            nullifier_pk: self.address.nullifier_pubkey,
+            key,
+            blinding,
+        })?;
+        Ok(note.map(|note| OwnMerge {
+            first_nullifier,
+            note,
+        }))
+    }
+
+    /// `tx` is a row the finalized chain holds.
+    fn keep_merge(
+        &mut self,
+        tx: &ShieldedTransaction,
+        merge: OwnMerge,
+    ) -> Result<(), AnonymousError> {
+        let OwnMerge {
+            first_nullifier,
+            mut note,
+        } = merge;
+        match self.sync.assets.by_mint(&note.utxo.asset.asset) {
+            Some(asset) => {
+                note.utxo.asset = asset;
+                let utxo = published_note(tx, 0, note)?;
+                self.keep(
+                    utxo,
+                    self.address.viewing_pubkey,
+                    AnonymousStream::Merge { first_nullifier },
+                );
+                Ok(())
+            }
+            None => self.hold_back(tx, 0, note),
+        }
     }
 
     /// A held back note carries its nullifier, an absorb stores it with the position past its row.
@@ -741,6 +772,11 @@ impl<I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan<'_, '_, '_,
     fn entry_mut(&mut self, index: usize) -> &mut ViewingKeyEntry {
         &mut self.history.entries_mut()[index]
     }
+}
+
+struct OwnMerge {
+    first_nullifier: [u8; 32],
+    note: OpenedNote,
 }
 
 /// Nothing of it is authentic until its commitment rebuilds.

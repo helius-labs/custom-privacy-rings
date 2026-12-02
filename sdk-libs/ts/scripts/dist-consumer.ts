@@ -42,7 +42,6 @@ export {
   createKitRingSubmissionTransport,
   listWrite,
   sealNullifierKey,
-  openNullifierKey,
   fetchRingSealedKey,
   openRingSealedKey,
   recoverRingMemberNotes,

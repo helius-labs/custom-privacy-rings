@@ -9,7 +9,12 @@ import { RingError } from "../protocol/error.js";
 import { invalidObjectField } from "../protocol/wire-primitives.js";
 import { unseen } from "./batch.js";
 import { mintBalances, noteState, type MintBalance, type NoteState } from "./exposed-notes.js";
-import { consumeScan, type AnonymousScan, type SenderClaim } from "./anonymous-sync.js";
+import {
+  consumeScan,
+  isUnreadScan,
+  type AnonymousScan,
+  type SenderClaim,
+} from "./anonymous-sync.js";
 import type { RingKeys, ViewTagStream } from "./ring-keys.js";
 import { RingWallet, type NoteCommit, type NoteDelta } from "./ring-wallet.js";
 import {
@@ -201,9 +206,11 @@ export class AnonymousWallet {
   /** Takes a scan's notes, spends, claims and progress together and consumes it. */
   async absorb(scan: AnonymousScan): Promise<void> {
     return this.wallet._withSyncLock(async () => {
+      const unread = isUnreadScan(scan);
       const recovery = consumeScan(scan, this.#history, this);
       if (recovery === undefined && this.#recovery !== null)
         throw new RingError("RING_SCAN_HISTORY_CHANGED");
+      if (unread) return;
       const claims = this.#withClaims(scan.senderClaims);
       const history = this.#history._withScanProgress(scan.history);
       this.#notes._absorb(

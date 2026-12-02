@@ -6,7 +6,7 @@ import {
   type GetByNullifiersRequest,
   type GetByTagsRequest,
 } from "@heliuslabs/spr/client";
-import { InstructionTag, type Bytes32 } from "@heliuslabs/spr/interface";
+import { InstructionTag, type Bytes16, type Bytes32 } from "@heliuslabs/spr/interface";
 import {
   ShieldedKeypair,
   SigningKey,
@@ -52,7 +52,8 @@ export const PAYER = randomAddress();
 export const SCAN_USDC = randomAddress();
 export const ASSETS = new AssetRegistry([[2n, SCAN_USDC]]);
 
-const CONTEXT_FLOOR = 1n << 40n;
+/** The finalized slot of a `ScanIndexer`, past every published row. */
+export const CONTEXT_FLOOR = 1n << 40n;
 const ZERO = new Uint8Array(32) as Bytes32;
 
 export function keypair(seed: number): ShieldedKeypair {
@@ -249,7 +250,7 @@ export class ScanWallet {
   seal(
     indexer: ScanIndexer,
     payments: readonly Pay[],
-    options: Readonly<{ compact?: boolean; slot?: bigint }> = {},
+    options: Readonly<{ compact?: boolean; slot?: bigint; salt?: Bytes16 }> = {},
   ): SealedTransfer {
     // An output to the sender reads as change, the plan holds no payment for it.
     const plan = payments
@@ -276,6 +277,8 @@ export class ScanWallet {
       this.keypair.transactionViewingKey(prepared.firstNullifier),
       prepared.firstNullifier,
       { kind: "anonymous", plan },
+      [],
+      options.salt,
     );
     const proof = rail.encrypt({
       prepared,

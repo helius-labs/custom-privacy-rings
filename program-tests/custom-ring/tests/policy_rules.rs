@@ -13,10 +13,11 @@ use custom_ring_test_validator::{
         owner_member, policy_registry, PolicyTransfer, RegistryWrite, RingNotes, DEPOSIT, RELEASED,
         TRANSFER_AMOUNT,
     },
+    ring_wallet::FinalizedChain,
     shared::{custom_ring_program_id, setup, RegisterRing, TestEnv, Tier, ACTOR_AIRDROP},
 };
 use solana_signer::Signer;
-use spr_client::{IndexerRpcConfig, Rpc, UtxoScan};
+use spr_client::UtxoScan;
 use spr_keypair::{ShieldedKeypair, X25519Keypair};
 use spr_transaction::Utxo;
 use zolana_ring_client::{
@@ -287,7 +288,8 @@ impl<'a> DemoRing<'a> {
     fn refused_transact(&self) -> Result<()> {
         let sender = self.project.demo_sender()?;
         let unspent = || -> Result<BTreeSet<[u8; 32]>> {
-            let config = IndexerRpcConfig::at_slot(self.env.client.rpc().get_slot()?);
+            let chain = FinalizedChain::wait(self.env)?;
+            let config = chain.config;
             let scan = UtxoScan::new(&sender, &self.env.assets)
                 .with_indexer_config(config)
                 .fetch(self.env.client.indexer())?;
@@ -295,15 +297,7 @@ impl<'a> DemoRing<'a> {
             let ring_notes = self.env.client.block_on(async {
                 RingConfidentialScan::new(&sender, &assets)
                     .with_indexer_config(config)
-                    .fetch(
-                        &zolana_ring_client::RingWalletSources {
-                            indexer: self.env.client.as_async().indexer(),
-                            origin: &zolana_ring_client::FinalizedRpcOrigin::from_blocking(
-                                self.env.client.as_async().rpc(),
-                            ),
-                        },
-                        &scan.history.transactions,
-                    )
+                    .fetch(&chain.sources(), &scan.history.transactions)
                     .await
                     .map_err(anyhow::Error::from)
             })?;

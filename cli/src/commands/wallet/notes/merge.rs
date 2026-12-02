@@ -69,6 +69,7 @@ pub fn run(ctx: &Context, args: MergeArgs) -> Result<()> {
     }
     .ensure(ctx)?;
     let signature = ctx.submit(merge, payer, &[])?;
+    ctx.wait_for_finalized(signature)?;
     ctx.wait_for_indexed(signature)?;
     let merged = scan()?;
     ensure!(

@@ -73,7 +73,7 @@ The sender's SDK pays a nonzero key to any owner, enrolled or not, since only th
 - The wallet then reads the spends of its unspent notes by nullifier and opens those transactions the same way. That read finds change under random bytes and a delegate's move.
 - A reply on a body the wallet rebuilt joins its pending claims, unauthenticated. The nullifier read collects no reply.
 - A deposit is found through its tag stream. A merge is found from its nullifiers, and the ring proof binds the ciphertext the wallet opens.
-- Full recovery reads a ring from its first row and tries every ring body without a tag. Rust uses `AnonymousSync::new(keys, assets).with_full_scan(ring).fetch_wallet(indexer, wallet)`. TypeScript uses `fullScanWallet(client, wallet, ring)`.
+- Full recovery reads a ring from its first row and tries every ring body without a tag. Rust uses `AnonymousSync::new(keys, assets).with_full_scan(ring).fetch_wallet(sources, wallet)`. TypeScript uses `fullScanWallet(client, wallet, ring)`.
 - The recovery scan reads each ring the wallet watches from that ring's stored position, and tries every ring body without a tag. It opens a note only when its body is sealed to a key the wallet holds. Rust runs it ahead of the tag read with `RingWalletSync::with_recovery_scan`, and the CLI with `balance --recover`.
 - A body a full scan leaves unopened stays in `auditor_recovery.unopened`, foreign notes and dummies among them.
 - A wallet rebuilds a ring note under its own nullifier key, or under the zero key the record's bit names, and reads no registry. A note under the wallet's key opens before that key is enrolled, and it spends only once the key is enrolled.
@@ -111,7 +111,7 @@ History-only calls do not preserve a wallet recovery session. A paused Rust `fet
 - Two devices on one seed keep separate counters and take the same indices. Equal sender tags then link their transfers in public, and both devices mint the same request tags. A sync finds every transfer under a repeated tag.
 - A wallet restored from its seed alone starts each counter at zero. Its sync stops at the first 64 unpaid requests in a row and finds no later one. `ViewingHistory::with_request_count` states how many requests the key minted, and the list then covers them. The CLI states that count with `address --request-count <n>`. The recovery scan finds the notes without it.
 - A member's bootstrap tag is public, so anyone can publish a slot under it. The wallet pays the trial opens of that transaction, each ring body under each held key.
-- Wallet sync verifies ring transfers and merges through one finalized slot. If a finalized block lists a transaction whose body the RPC cannot return, the wallet keeps its tag checkpoint. The indexer can omit events. Full-history scans trust the indexer.
+- Wallet sync verifies ring transfers and merges through one finalized slot. If a finalized block lists a transaction whose body the RPC cannot return, the wallet keeps its tag checkpoint. The indexer can omit events. A full-history scan keeps a note or a spend only from a row the finalized chain backs.
 - A transfer with the sender tag needs the wallet's stored counters, since the tag takes its index from them. A wallet that sends from stale counters repeats an index, as two devices do.
 
 ## Deposits and merges

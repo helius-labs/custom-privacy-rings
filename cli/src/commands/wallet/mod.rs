@@ -9,11 +9,12 @@ use std::{
 
 use anyhow::{ensure, Context as _, Result};
 use solana_address::Address;
-use spr_client::{BlockingIndexer, BlockingRpc, IndexerRpcConfig, Rpc};
+use spr_client::{BlockingIndexer, BlockingRpc, IndexerRpcConfig};
 use spr_keypair::X25519Pubkey;
 use spr_transaction::SpendableDecryptionResult;
 use zolana_ring_client::{
-    AnonymousError, AnonymousWallet, RecoveryStatus, RingWalletNotes, RingWalletSync,
+    AnonymousError, AnonymousWallet, AuditError, FinalizedTransactionOrigin, RecoveryStatus,
+    RingEventLocation, RingOrigin, RingWalletNotes, RingWalletSources, RingWalletSync,
     RingWalletSynced, TransferTags, ViewingHistory,
 };
 use zolana_ring_keys::RotatingRingKeys;
@@ -55,6 +56,11 @@ struct ScanAt<'a> {
 #[must_use]
 struct StoreLock {
     _file: fs::File,
+}
+
+struct PinnedOrigin<'a, O: ?Sized> {
+    origin: &'a O,
+    slot: u64,
 }
 
 impl StoreLocation<'_> {
@@ -154,9 +160,7 @@ impl WalletScan<'_> {
         let store = ctx.anonymous_wallet_store(self.keys.identity_viewing_pubkey());
         let rpc = ctx.rpc();
         let chain_assets = || crate::assets::ring_assets(rpc);
-        let sync = RingWalletSync::new(self.keys, self.assets)
-            .with_indexer_config(IndexerRpcConfig::at_slot(rpc.get_slot()?))
-            .with_chain_assets(&chain_assets);
+        let sync = RingWalletSync::new(self.keys, self.assets).with_chain_assets(&chain_assets);
         ScanAt {
             sync: match watch {
                 Some(_) => sync.with_recovery_scan(),
@@ -177,13 +181,22 @@ impl ScanAt<'_> {
     fn fetch<R: BlockingRpc, I: BlockingIndexer>(
         self,
         zolana: &Zolana<R, I>,
-        origin: &impl zolana_ring_client::FinalizedTransactionOrigin,
+        origin: &impl FinalizedTransactionOrigin,
     ) -> Result<RingWalletNotes> {
-        let sources = zolana_ring_client::RingWalletSources {
-            indexer: zolana.as_async().indexer(),
+        // One finalized slot read pins both the finality bound and the indexer floor.
+        let finalized = zolana.block_on(async { anyhow::Ok(origin.finalized_slot().await?) })?;
+        let pinned = PinnedOrigin {
             origin,
+            slot: finalized,
         };
-        let scanned = self.sync.scan(sources, zolana.runtime())?;
+        let sources = RingWalletSources {
+            indexer: zolana.as_async().indexer(),
+            origin: &pinned,
+        };
+        let scanned = self
+            .sync
+            .with_indexer_config(IndexerRpcConfig::at_slot(finalized))
+            .scan(sources, zolana.runtime())?;
         let synced = self.store.update(|wallet| {
             if let Some(ring) = self.watch {
                 let watched = wallet.history().clone().with_ring(ring, None);
@@ -195,6 +208,16 @@ impl ScanAt<'_> {
             RingWalletSynced::Notes(notes) => Ok(notes),
             RingWalletSynced::Paused => Err(AnonymousError::SyncIncomplete.into()),
         }
+    }
+}
+
+impl<O: FinalizedTransactionOrigin + ?Sized> FinalizedTransactionOrigin for PinnedOrigin<'_, O> {
+    async fn finalized_slot(&self) -> Result<u64, AuditError> {
+        Ok(self.slot)
+    }
+
+    async fn finalized_event(&self, location: RingEventLocation) -> Result<RingOrigin, AuditError> {
+        self.origin.finalized_event(location).await
     }
 }
 

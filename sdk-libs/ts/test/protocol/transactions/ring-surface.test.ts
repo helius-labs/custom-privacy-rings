@@ -68,6 +68,11 @@ describe("relayer-free wallet surface", () => {
     ])
       expect(entry, name).not.toHaveProperty(name);
   });
+
+  it("opens a sealed nullifier key only against its tracking record", () => {
+    expect(entry).not.toHaveProperty("openNullifierKey");
+    expect(typeof entry.openRingSealedKey).toBe("function");
+  });
 });
 
 describe("holder merge seal surface", () => {

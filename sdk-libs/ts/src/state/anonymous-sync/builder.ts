@@ -3,10 +3,11 @@ import { equalBytes } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 import type { ShieldedAddress } from "@heliuslabs/spr/keypair";
 import type { AssetRegistry, ShieldedKeys, WalletUtxo } from "@heliuslabs/spr/transaction";
-import { scanLimits } from "../../rpc/history.js";
+import { finalizedReads, scanLimits } from "../../rpc/history.js";
 import type { AnonymousWallet } from "../anonymous-wallet.js";
 import { isZeroKeyNote } from "../exposed-notes.js";
 import type { RingKeys } from "../ring-keys.js";
+import { finalizedHistoryOf, requireFinalized } from "../ring-sync.js";
 import { RingError } from "../../protocol/error.js";
 import { ViewingHistory } from "../viewing-history.js";
 import {
@@ -15,6 +16,7 @@ import {
   type AnonymousScan,
   RecoveryPaused,
   issuedScans,
+  type IssuedScan,
   type AuditorRecovery,
   type SyncKeys,
 } from "./scan-result.js";
@@ -76,7 +78,8 @@ export class AnonymousSync {
     history: ViewingHistory,
     context?: RequestContext,
   ): Promise<AnonymousScan> {
-    const scan = this.#scan(client, history, context);
+    const scan = await this.#scan(client, history, context);
+    if (scan.behindStoredPosition()) return unread(scan, { history });
     try {
       await scan.rings();
       await scan.merges();
@@ -123,16 +126,18 @@ export class AnonymousSync {
       throw new RingError("RING_VIEWING_HISTORY_INVALID", {
         details: { reason: "a held viewing key has no entry" },
       });
-    const scan = new Scan(fields, client, history, context);
-    const session = await scan.resume(original.session, ring);
-    const result = await scan.result();
-    issuedScans.set(result, {
+    const scan = new Scan(fields, await this.#finalized(client, context), history, context);
+    const issued = {
       history,
       wallet,
       revision: original.revision,
       coreRevision: original.coreRevision,
-      session,
-    });
+    };
+    // A paused read stays at its target, `resume` refuses a finalized slot below it.
+    if (original.session === null && scan.behindStoredPosition()) return unread(scan, issued);
+    const session = await scan.resume(original.session, ring);
+    const result = await scan.result();
+    issuedScans.set(result, { ...issued, session });
     return result;
   }
 
@@ -143,7 +148,8 @@ export class AnonymousSync {
     ring: Address,
     context?: RequestContext,
   ): Promise<AnonymousScan> {
-    const scan = this.#scan(client, history, context);
+    const scan = await this.#scan(client, history, context);
+    if (scan.behindStoredPosition()) return unread(scan, { history });
     try {
       await scan.recover(ring);
       await scan.merges();
@@ -154,17 +160,32 @@ export class AnonymousSync {
     return scan.result();
   }
 
-  #scan(
+  async #scan(
     client: AnonymousSyncClient,
     history: ViewingHistory,
     context: RequestContext | undefined,
-  ): Scan {
+  ): Promise<Scan> {
     if (this.#fields.keys.viewingPublicKeys().some((key) => history.entry(key) === undefined))
       throw new RingError("RING_VIEWING_HISTORY_INVALID", {
         details: { reason: "a held viewing key has no entry" },
       });
-    return new Scan(this.#fields, client, history, context);
+    return new Scan(this.#fields, await this.#finalized(client, context), history, context);
   }
+
+  async #finalized(client: AnonymousSyncClient, context: RequestContext | undefined) {
+    const chain = await finalizedHistoryOf(client, context);
+    requireFinalized(chain, this.#fields.config?.requireSlot);
+    return { client: finalizedReads(client, chain.slot), chain };
+  }
+}
+
+async function unread(
+  scan: Scan,
+  issued: Omit<IssuedScan, "session" | "unread">,
+): Promise<AnonymousScan> {
+  const result = await scan.result();
+  issuedScans.set(result, { ...issued, unread: true });
+  return result;
 }
 
 export interface RingFullScan {

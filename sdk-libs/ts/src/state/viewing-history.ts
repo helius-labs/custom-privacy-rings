@@ -197,8 +197,9 @@ export class ViewingKeyEntry {
     });
   }
 
-  /** @internal */
+  /** @internal A read behind the stored position covers less, the entry stays as stored. */
   _withTagPosition(afterSlot: bigint): ViewingKeyEntry {
+    if (this.tagPosition !== null && afterSlot < this.tagPosition) return this;
     return new ViewingKeyEntry({
       ...this.#fields(),
       tagPosition: afterSlot,

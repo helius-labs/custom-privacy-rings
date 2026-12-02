@@ -353,13 +353,11 @@ fn an_anonymous_ring_hides_owners_and_preserves_auditor_access() -> Result<()> {
     let empty_history =
         ViewingHistory::new(sender_keys.viewing_pubkey(), 0).with_ring(ring_program, None);
     let assets = zolana_ring_transaction::RingAssets::new([])?;
+    let chain = FinalizedChain::wait(&env)?;
     let recovered = env.client.block_on(async {
         zolana_ring_client::AnonymousSync::new(sender_keys, &assets)
-            .full_scan(
-                env.client.as_async().indexer(),
-                &empty_history,
-                ring_program,
-            )
+            .with_indexer_config(chain.config)
+            .full_scan(&chain.sources(), &empty_history, ring_program)
             .await
             .map_err(anyhow::Error::from)
     })?;

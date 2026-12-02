@@ -197,7 +197,11 @@ payment under a tag the wallet does not list.
 
 `AnonymousSync.fetch` and `AnonymousSync.fullScan` use no tag. `fetch` reads
 every Ring the `ViewingHistory` names from its stored position. `fullScan` reads
-one Ring from its start. Each tries every body under every held key. Add a
+one Ring from its start. Each tries every body under every held key. A scan
+keeps a note or a spend only once finalized Solana history holds its
+transaction, and it reads no slot past the finalized slot. Its client needs a
+history-capable `solanaRpc` or a `finalizedHistory`, as `syncRingWallet` does.
+A `requireSlot` past the finalized slot fails with `RING_FINALITY_BEHIND`. Add a
 Ring with `withRing` when a key enrolls. `AnonymousWallet` holds the notes,
 spends, reply claims, tag counters and scan positions in one document. Absorb a
 scan, then replace the stored `toJson` in one atomic write, so a position is

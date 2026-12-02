@@ -9,7 +9,12 @@ import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface
 import { X25519PublicKey, type ShieldedAddress } from "@heliuslabs/spr/keypair";
 import type { IndexedShieldedTransaction } from "@heliuslabs/spr/transaction";
 import { ringBodyOutput } from "../../protocol/transaction/output.js";
-import { HalvingPageLimit, readRingPages, TAGS_PER_REQUEST } from "../../rpc/history.js";
+import {
+  HalvingPageLimit,
+  readRingPages,
+  TAGS_PER_REQUEST,
+  type HistoryReads,
+} from "../../rpc/history.js";
 import {
   RECOVERY_DIAGNOSTIC_SAMPLES,
   type RecoverySession,
@@ -18,16 +23,24 @@ import {
 } from "../recovery-session.js";
 import { unseen } from "../batch.js";
 import { RingError } from "../../protocol/error.js";
+import type { FinalizedRingHistory } from "../../protocol/transaction/origin.js";
+import { requireFinalized } from "../ring-sync.js";
 import { ViewingHistory, type ViewingKeyEntry } from "../viewing-history.js";
 import {
   type SyncFields,
-  type AnonymousSyncClient,
   RecoveryPaused,
   type AnonymousScan,
   issuedScans,
   type BodyReads,
 } from "./scan-result.js";
-import { NoteLedger, maxSlot, keepRingMerges, openMerges, type MergeReads } from "./note-ledger.js";
+import {
+  NoteLedger,
+  maxSlot,
+  keepRingMerges,
+  noteBackedSpends,
+  openMerges,
+  type MergeReads,
+} from "./note-ledger.js";
 import {
   BodyRead,
   bodySecrets,
@@ -41,7 +54,9 @@ import { defined } from "../../protocol/defined.js";
 export class Scan {
   readonly #unopened = new Map<string, Bytes32>();
   readonly #sync: SyncFields;
-  readonly #client: AnonymousSyncClient;
+  readonly #client: HistoryReads;
+  readonly #chain: FinalizedRingHistory;
+  readonly #backed = new WeakMap<IndexedShieldedTransaction, Promise<boolean>>();
   readonly #context: RequestContext | undefined;
   readonly #address: ShieldedAddress;
   readonly #ledger: NoteLedger;
@@ -59,14 +74,16 @@ export class Scan {
   #queueHead = 0;
   #queued = new Set<string>();
 
+  /** `source.client` reads nothing past `source.chain.slot`. */
   constructor(
     sync: SyncFields,
-    client: AnonymousSyncClient,
+    source: Readonly<{ client: HistoryReads; chain: FinalizedRingHistory }>,
     history: ViewingHistory,
     context: RequestContext | undefined,
   ) {
     this.#sync = sync;
-    this.#client = client;
+    this.#client = source.client;
+    this.#chain = source.chain;
     this.#context = context;
     this.#address = sync.keys.address();
     this.#ledger = new NoteLedger(sync.keys, sync.held);
@@ -107,16 +124,7 @@ export class Scan {
         session.keys.includes(keyHex(entry.viewingPublicKey)),
       );
       if (first === undefined) throw new RingError("RING_SCAN_HISTORY_CHANGED");
-      const minimumSlot = this.#history.entries.reduce(
-        (floor, entry) =>
-          entry
-            .ringPositions()
-            .reduce(
-              (highest, position) => maxSlot(highest, position.afterSlot ?? 0n),
-              maxSlot(floor, entry.tagPosition ?? 0n),
-            ),
-        maxSlot(this.#sync.minimumSlot ?? 0n, this.#sync.config?.requireSlot ?? 0n),
-      );
+      const minimumSlot = maxSlot(this.#storedPosition(), this.#sync.config?.requireSlot ?? 0n);
       const probe = await this.#client.getEncryptedUtxosByTags(
         { tags: [first.viewingPublicKey.u()], limit: 1, minContextSlot: minimumSlot },
         { poll: this.#sync.config?.poll ?? DEFAULT_INDEXER_POLL_CONFIG, requireSlot: minimumSlot },
@@ -128,6 +136,7 @@ export class Scan {
     }
     if (session.targetSlot < (this.#sync.minimumSlot ?? 0n))
       throw new RingError("RING_SYNC_INCOMPLETE");
+    requireFinalized(this.#chain, session.targetSlot);
     while (remaining > 0) {
       await this.#ledger.assignNullifiers(this.#context);
       this.#enqueue(this.#ledger.takeNullifiers());
@@ -181,6 +190,24 @@ export class Scan {
     this.#pauseReason = complete ? null : (this.#pauseReason ?? "pageBudget");
     if (!complete) this.#history = this.#originalHistory;
     return complete ? null : session;
+  }
+
+  /** Rust `stored_position`, a scan from above the finalized slot has no slot to read. */
+  behindStoredPosition(): boolean {
+    return this.#storedPosition() > this.#chain.slot;
+  }
+
+  #storedPosition(): bigint {
+    return this.#history.entries.reduce(
+      (floor, entry) =>
+        entry
+          .ringPositions()
+          .reduce(
+            (highest, position) => maxSlot(highest, position.afterSlot ?? 0n),
+            maxSlot(floor, entry.tagPosition ?? 0n),
+          ),
+      this.#sync.minimumSlot ?? 0n,
+    );
   }
 
   #newSession(
@@ -307,7 +334,7 @@ export class Scan {
     const rows = response.data.flatMap((item) => item.events);
     await keepRingMerges(this.#mergeReads(), rows);
     await this.#ledger.assignNullifiers(this.#context);
-    this.#ledger.noteSpends(rows);
+    await noteBackedSpends(this.#mergeReads(), rows);
     active.token = response.paginationToken;
     active.workOffset = 0;
     const session = this.#session;
@@ -335,7 +362,7 @@ export class Scan {
     const fullScan = session.ring !== null;
     if (fullScan) await keepRingMerges(this.#mergeReads(), rows);
     await this.#ledger.assignNullifiers(this.#context);
-    this.#ledger.noteSpends(rows);
+    await noteBackedSpends(this.#mergeReads(), rows);
     if (fullScan) this.#diagnostics(rows);
     task.token = response.paginationToken;
     task.workOffset = 0;
@@ -438,8 +465,21 @@ export class Scan {
       assets: this.#sync.assets,
       ledger: this.#ledger,
       held: this.#heldHashes,
+      backs: (row) => this.#backs(row),
       context: this.#context,
     };
+  }
+
+  #backs(row: IndexedShieldedTransaction): Promise<boolean> {
+    const ring = row.ringProgramId;
+    if (ring === undefined) return Promise.resolve(false);
+    const known = this.#backed.get(row);
+    if (known !== undefined) return known;
+    const backed = this.#chain
+      .verify(row, ring, this.#context)
+      .then((verified) => verified !== undefined);
+    this.#backed.set(row, backed);
+    return backed;
   }
 
   /** Reads to a terminal page, only its `context.slot` becomes a position. */
@@ -466,7 +506,7 @@ export class Scan {
         // 2. A full scan reads every merge in its pages, any other read finds ring merges by nullifier.
         if (fullScan) await keepRingMerges(this.#mergeReads(), rows);
         await this.#ledger.assignNullifiers(this.#context);
-        this.#ledger.noteSpends(rows);
+        await noteBackedSpends(this.#mergeReads(), rows);
         if (fullScan) this.#diagnostics(rows);
       },
       this.#context,
@@ -498,7 +538,8 @@ export class Scan {
       for (const [tx, slot, txViewingKey] of sent) {
         const read = new BodyRead(reads);
         read.sentPayments(tx, slot, txViewingKey);
-        this.#ledger.absorb(viewingPublicKey, read);
+        if (read.sent.length > 0 && (await this.#backs(tx)))
+          this.#ledger.absorb(viewingPublicKey, read);
       }
     } finally {
       for (const [, , txViewingKey] of sent) txViewingKey.destroy();
@@ -513,7 +554,10 @@ export class Scan {
     await readBodies(reads, opened, async (open) => {
       const step = this.#workOffset++;
       if (this.#page !== undefined && step < this.#page.workOffset) return;
-      this.#ledger.absorb(viewingPublicKey, open());
+      const read = open();
+      const [note] = read.notes;
+      if (note !== undefined && (await this.#backs(note.body.tx)))
+        this.#ledger.absorb(viewingPublicKey, read);
       if (this.#page !== undefined) this.#page.workOffset = step + 1;
     });
   }

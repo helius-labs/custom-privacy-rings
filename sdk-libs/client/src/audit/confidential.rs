@@ -142,10 +142,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         wallet: &AnonymousWallet,
         transactions: &[ShieldedTransaction],
     ) -> Result<ScanCommit, AnonymousError> {
-        let finalized = sources
-            .finalized()
-            .await
-            .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))?;
+        let finalized = sources.finalized(self.config).await?;
         self.sync_finalized(&finalized, wallet, transactions).await
     }
 
@@ -158,9 +155,26 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         wallet: &AnonymousWallet,
         transactions: &[ShieldedTransaction],
     ) -> Result<ScanCommit, AnonymousError> {
+        let mut history = wallet.history().clone();
+        // A stored position above the finalized slot reads nothing and stays.
+        if history
+            .entries()
+            .iter()
+            .any(|entry| entry.tag_position() > Some(sources.slot))
+        {
+            return Ok(ScanCommit {
+                recovery: crate::anonymous::RecoveryUpdate::Keep,
+                starting_history: history.clone(),
+                history,
+                decrypted: DecryptionResult::default(),
+                pending: Vec::new(),
+                claims: Vec::new(),
+                retried: BTreeSet::new(),
+                unresolved: BTreeSet::new(),
+            });
+        }
         let mut reads =
             IndexerReads::configured(sources.indexer, self.config).through(sources.slot);
-        let mut history = wallet.history().clone();
         // 1. A tag read before returns only rows above its key's position and a tag never read
         // returns all its rows, the ledger holds what earlier rows opened.
         let tagged = self
@@ -374,7 +388,6 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             keys: self.keys,
             assets: self.assets,
         };
-        row.salt.get_or_insert_default();
         let openings = codec.opened(row, &self.keys.viewing_public_keys())?;
         if openings.is_empty() {
             return Ok(false);
@@ -577,9 +590,9 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
     }
 
     /// A wrong tag hides nothing here, every held key tries every site of `ring`.
-    pub async fn full_scan<I: AsyncRpc + ?Sized>(
+    pub async fn full_scan<I: AsyncRpc + ?Sized, O: FinalizedTransactionOrigin + ?Sized>(
         &self,
-        indexer: &I,
+        sources: &RingWalletSources<'_, I, O>,
         ring: Address,
     ) -> Result<RingFullScan, AnonymousError> {
         let history = self.unread_history()?.with_ring(ring, None);
@@ -588,7 +601,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             Some(config) => sync.with_indexer_config(config),
             None => sync,
         };
-        let scan = sync.full_scan(indexer, &history, ring).await?;
+        let scan = sync.full_scan(sources, &history, ring).await?;
         Ok(RingFullScan {
             owned: verify_ring_owned(self.keys, scan.decrypted())?,
             pending: scan.pending_notes().to_vec(),
@@ -1206,23 +1219,23 @@ mod tests {
             mint: Mint::SOL,
         }
         .sealed(&owner, [0; 16]);
-        let origin = WalletChain::new(vec![payment.clone()]);
+        let mut origin = WalletChain::new(vec![payment.clone()]);
+        origin.finalized = payment.slot;
         let indexer = Rows::of(vec![ShieldedTransaction {
             salt: None,
             ..payment
         }]);
-        let update = scan
-            .sync(
-                &RingWalletSources {
-                    indexer: &indexer,
-                    origin: &origin,
-                },
-                &ledger(&owner),
-                &[],
-            )
-            .await
-            .unwrap();
+        let sources = RingWalletSources {
+            indexer: &indexer,
+            origin: &origin,
+        };
+        let update = scan.sync(&sources, &ledger(&owner), &[]).await.unwrap();
         assert_eq!(update.decrypted().utxos.len(), 1);
+        let recovered = scan.full_scan(&sources, RING).await.unwrap();
+        let [note] = recovered.owned.owned.utxos.as_slice() else {
+            panic!("expected one recovered note");
+        };
+        assert_eq!(note.utxo_hash, update.decrypted().utxos[0].utxo_hash);
     }
 
     #[tokio::test]
@@ -1698,19 +1711,19 @@ mod tests {
                 AnonymousError::Transaction(TransactionError::Keypair(KeypairError::Poseidon(_)))
             )
         };
+        let mut origin = WalletChain::new(indexer.rows.clone());
+        origin.finalized = indexer.tip();
+        let sources = RingWalletSources {
+            indexer: &indexer,
+            origin: &origin,
+        };
         assert!(refused(
-            scan.fetch(
-                &RingWalletSources {
-                    indexer: &indexer,
-                    origin: &WalletChain::new(indexer.rows.clone())
-                },
-                core::slice::from_ref(&payment)
-            )
-            .await
-            .err()
-            .unwrap()
+            scan.fetch(&sources, core::slice::from_ref(&payment))
+                .await
+                .err()
+                .unwrap()
         ));
-        assert!(refused(scan.full_scan(&indexer, RING).await.err().unwrap()));
+        assert!(refused(scan.full_scan(&sources, RING).await.err().unwrap()));
     }
 
     #[test]
@@ -1777,5 +1790,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(notes.owned.utxos.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_default_ring_decoy_cannot_admit_an_unqueried_ring_sibling() {
+        let owner = wallet(7);
+        let assets = assets();
+        let scan = RingConfidentialScan::new(&owner, &assets);
+        let mut sibling = payment_event(&owner, 0);
+        sibling.output_slots[0].view_tag = [0x0a; 32];
+        let origin = WalletChain::new(vec![sibling.clone()]);
+        let mut decoy = payment_event(&wallet(8), 1);
+        decoy.ring_program_id = None;
+        decoy.output_slots[0].view_tag = bootstrap_slot_tag(owner.viewing_pubkey().u());
+        let indexer = Rows::of(vec![sibling, decoy]);
+        let update = scan
+            .sync(
+                &RingWalletSources {
+                    indexer: &indexer,
+                    origin: &origin,
+                },
+                &ledger(&owner),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(update.decrypted().utxos.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_required_slot_above_finality_is_refused() {
+        let owner = wallet(7);
+        let assets = assets();
+        let payment = Payment {
+            slot: 7,
+            event_index: 0,
+            mint: Mint::SOL,
+        }
+        .row(&owner);
+        let indexer = Rows::of(vec![payment.clone()]);
+        let mut origin = WalletChain::new(vec![payment]);
+        origin.finalized = 6;
+        let read = RingConfidentialScan::new(&owner, &assets)
+            .with_indexer_config(IndexerRpcConfig::at_slot(7))
+            .sync(
+                &RingWalletSources {
+                    indexer: &indexer,
+                    origin: &origin,
+                },
+                &ledger(&owner),
+                &[],
+            )
+            .await;
+        assert!(matches!(
+            read,
+            Err(AnonymousError::FinalityBehind {
+                required: 7,
+                finalized: 6
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_finalized_slot_below_the_stored_position_reads_nothing_and_keeps_the_position() {
+        let owner = wallet(7);
+        let assets = assets();
+        let scan = RingConfidentialScan::new(&owner, &assets);
+        let first = payment_event(&owner, 0);
+        let indexer = Rows::of(vec![first.clone()]);
+        let mut stored = ledger(&owner);
+        absorb_sync(&scan, &indexer, &mut stored).await;
+        assert_eq!(stored.history().current().tag_position(), Some(3));
+        indexer.take_served();
+        let mut origin = WalletChain::new(vec![first]);
+        origin.finalized = 2;
+        let update = scan
+            .sync(
+                &RingWalletSources {
+                    indexer: &indexer,
+                    origin: &origin,
+                },
+                &stored,
+                &[],
+            )
+            .await
+            .unwrap();
+        let before = stored.clone();
+        stored.absorb(update).unwrap();
+        assert_eq!(stored, before);
+        assert_eq!(indexer.take_served(), Served::default());
     }
 }

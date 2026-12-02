@@ -147,11 +147,6 @@ export function sealNullifierKeyWith(
   }
 }
 
-/** The pad alone does not authenticate the key against its tracking row. */
-export function openNullifierKey(sealed: SealedNullifierKey, auditor: X25519Keypair): NullifierKey {
-  return withOpenedKey(sealed, auditor, (secret) => NullifierKey.fromSecret(secret));
-}
-
 export function openListSalt(entry: RingSealedKeyEntry, auditor: X25519Keypair): Bytes32 {
   return withOpenedKey(
     entry.sealed,

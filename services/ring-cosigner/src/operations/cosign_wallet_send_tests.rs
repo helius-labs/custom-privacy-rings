@@ -92,7 +92,7 @@ fn transfer(owner: u8, amount: u64, nullifiers: &[[u8; 32]]) -> TransferRead {
         approval_bits: None,
         co_signers: Vec::new(),
         inputs: WalletInputs {
-            nullifiers: nullifiers.to_vec(),
+            nullifiers: nullifiers.iter().copied().collect(),
             ..WalletInputs::default()
         },
     }
@@ -452,4 +452,67 @@ async fn deposit_funders_share_one_wallet_reservation_on_postgres() {
     let store = Store::open(&url, 1).await.expect("store");
     clear_usage(&store).await;
     check_deposit_funder_reservations(&url).await;
+}
+
+fn reserved(result: &Result<CoSignDecision, RingCosignerError>) -> bool {
+    matches!(
+        result,
+        Err(RingCosignerError::CoSign(CoSignError::InputReserved))
+    )
+}
+
+/// The admission rows of disjoint assets serialize nothing, the input rows decide.
+async fn check_transfers_of_one_note_over_disjoint_assets(url: &str) {
+    let first = Wallet::open(url).await;
+    let second = Wallet::open(url).await;
+    for round in 0..8_u8 {
+        let notes = [[round; 32], [0x80 | round; 32]];
+        first.carry(transfer(7, 1, &notes));
+        let mut other_asset = transfer(7, 1, &[notes[1], notes[0]]);
+        other_asset.flows[0].flow.asset = Address::default();
+        second.carry(other_asset);
+        let (a, b) = tokio::join!(first.send(round, 500), second.send(0x80 | round, 500));
+        assert!(
+            matches!(
+                (&a, &b),
+                (Ok(CoSignDecision::Signed(_)), refused) | (refused, Ok(CoSignDecision::Signed(_)))
+                    if reserved(refused)
+            ),
+            "{a:?} {b:?}"
+        );
+    }
+    assert_eq!(first.rows().await, [8, 0, 0, 8, 16]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfers_of_one_note_over_disjoint_assets_hold_one_reservation_on_sqlite() {
+    let directory = ring_service_core::database::fixture::StoreDirectory::new("disjoint-assets");
+    check_transfers_of_one_note_over_disjoint_assets(&directory.url()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs RING_RPC_TEST_POSTGRES_URL"]
+async fn transfers_of_one_note_over_disjoint_assets_hold_one_reservation_on_postgres() {
+    let url = std::env::var("RING_RPC_TEST_POSTGRES_URL").expect("postgres url");
+    let store = Store::open(&url, 1).await.expect("store");
+    clear_usage(&store).await;
+    check_transfers_of_one_note_over_disjoint_assets(&url).await;
+}
+
+#[tokio::test]
+async fn a_reserved_funder_refuses_another_deposit_ahead_of_the_limit() {
+    let funder = Address::new_from_array([0x70; 32]);
+    let over_half = |note| {
+        let mut frame = deposit(ASSET, &[funder], note);
+        frame.spends_note = true;
+        frame.flows[0].flow.debit = (CAP / 2 + 1).into();
+        frame.flows[0].flow.charged_outflow = (CAP / 2 + 1).into();
+        frame
+    };
+    let wallet = Wallet::in_memory().await;
+    wallet.carry(over_half(NOTE));
+    wallet.signs(1, 500).await;
+
+    wallet.carry(over_half(OTHER_NOTE));
+    assert!(reserved(&wallet.send(2, 500).await));
 }

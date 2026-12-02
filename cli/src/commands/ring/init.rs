@@ -198,6 +198,18 @@ impl InitArgs {
         );
         discover()
     }
+
+    /// `None` when the run names no writer, the chain alone holds the registry's authority then.
+    fn rerun_writer(
+        &self,
+        manifest: Option<Address>,
+        discover: impl FnOnce() -> Result<Address>,
+    ) -> Result<Option<Address>> {
+        if self.storage_authority.is_none() && manifest.is_none() && !self.trust_ring_rpc {
+            return Ok(None);
+        }
+        self.storage_writer(manifest, discover).map(Some)
+    }
 }
 
 impl ConfigCreation<'_> {
@@ -207,7 +219,7 @@ impl ConfigCreation<'_> {
             .local_rpc_roles()?
             .and_then(|roles| roles.storage_authority.as_ref())
             .map(|pin| pin.address);
-        let writer = || args.storage_writer(local_writer, || ctx.ring_rpc()?.storage_authority());
+        let discover = || ctx.ring_rpc()?.storage_authority();
         if let Some(config) = self.existing {
             ensure!(
                 config.roles.policy == policy_key,
@@ -225,17 +237,17 @@ impl ConfigCreation<'_> {
                 "ring.toml selects the {} mode, the deployed config has another, redeploy is not a mode change",
                 self.mode
             );
-            if args.storage_authority.is_some() || local_writer.is_some() {
+            if let Some(writer) = args.rerun_writer(local_writer, discover)? {
                 RecordsPin {
                     address: config.account().records,
-                    expected: InitializeStorage::records(ctx.ring, writer()?),
+                    expected: InitializeStorage::records(ctx.ring, writer),
                 }
                 .require(ctx.rpc())?;
             }
             return Ok(PRESENT);
         }
         let deployer = self.deployer.context(NEEDS_UPGRADE_AUTHORITY)?;
-        let storage_authority = writer()?;
+        let storage_authority = args.storage_writer(local_writer, discover)?;
         let roles = ctx.kms_checked_roles()?;
         // The ring rpc pays every enrollment batch from the writer's balance.
         if ctx.config.target == Target::Localnet {
@@ -451,6 +463,14 @@ mod tests {
     use solana_account::Account;
     use zolana_ring_client::CustomRing;
 
+    struct Chain(Option<Account>);
+
+    impl Rpc for Chain {
+        fn get_account(&self, _: Address) -> Result<Option<Account>, spr_client::ClientError> {
+            Ok(self.0.clone())
+        }
+    }
+
     #[test]
     fn records_creation_requires_the_operator_writer_or_explicit_discovery() {
         let pin = Address::new_unique();
@@ -482,6 +502,50 @@ mod tests {
     }
 
     #[test]
+    fn a_rerun_checks_the_records_against_every_writer_it_names() {
+        let (ring, created_by) = (
+            CustomRing::new(Address::new_unique()),
+            Address::new_unique(),
+        );
+        let created = InitializeStorage::records(ring, created_by);
+        let instruction = created.instruction();
+        let data: &InitializeIxData = bytemuck::from_bytes(&instruction.data[1..]);
+        let chain = Chain(Some(Account {
+            owner: STORAGE_PROGRAM_ID,
+            data: bytemuck::bytes_of(&StorageRegistry::new(created_by, data)).to_vec(),
+            ..Account::default()
+        }));
+        let rerun = |flags: &[&str], manifest: Option<Address>, served: Address| {
+            let Command::Init(args) =
+                Cli::try_parse_from([&["zolana-ring", "init"], flags].concat())
+                    .unwrap()
+                    .command
+            else {
+                panic!("init")
+            };
+            match args.rerun_writer(manifest, || Ok(served))? {
+                Some(writer) => RecordsPin {
+                    address: created.registry(),
+                    expected: InitializeStorage::records(ring, writer),
+                }
+                .require(&chain),
+                None => Ok(()),
+            }
+        };
+        let other = Address::new_unique();
+        let pin = |writer: Address| ["--storage-authority".to_owned(), writer.to_string()];
+        assert!(rerun(&["--trust-ring-rpc"], None, created_by).is_ok());
+        assert!(rerun(&["--trust-ring-rpc"], None, other).is_err());
+        assert!(rerun(&[], Some(created_by), other).is_ok());
+        assert!(rerun(&[], Some(other), created_by).is_err());
+        let [flag, value] = pin(created_by);
+        assert!(rerun(&[&flag, &value], None, other).is_ok());
+        let [flag, value] = pin(other);
+        assert!(rerun(&[&flag, &value], None, created_by).is_err());
+        assert!(rerun(&[], None, other).is_ok(), "no writer named");
+    }
+
+    #[test]
     fn existing_records_match_the_signed_creation() {
         let writer = Address::new_unique();
         let expected = InitializeStorage::records(CustomRing::new(Address::new_unique()), writer);
@@ -489,12 +553,6 @@ mod tests {
             address: expected.registry(),
             expected,
         };
-        struct Chain(Option<Account>);
-        impl Rpc for Chain {
-            fn get_account(&self, _: Address) -> Result<Option<Account>, spr_client::ClientError> {
-                Ok(self.0.clone())
-            }
-        }
         let exists = |account| pinned.exists(&Chain(account));
         let account = |state: &StorageRegistry| Account {
             owner: STORAGE_PROGRAM_ID,

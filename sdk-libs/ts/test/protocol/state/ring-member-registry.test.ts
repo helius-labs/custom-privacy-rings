@@ -20,11 +20,12 @@ import { MEMBER_REGISTRY_EMPTY_ROOT } from "../../../src/protocol/membership/mem
 import { memberOfTag } from "../../../src/protocol/membership/policy.js";
 import {
   fetchRingSealedKey,
-  openNullifierKey,
   openRingSealedKey,
   openListSalt,
   sealNullifierKey,
   sealNullifierKeyWith,
+  type RingSealedKeyEntry,
+  type SealedNullifierKey,
 } from "../../../src/operations/management/register-key.js";
 import {
   TRACKING_SENTINEL,
@@ -190,10 +191,13 @@ describe("nullifier key envelope", () => {
     expect(envelope.nullifierPublicKey).toEqual(NULLIFIER_PK);
     expect(envelope.sealed.ephemeralPublicKey.toBytes()).toEqual(EPH_PK);
     expect(envelope.sealed.ciphertext).toEqual(CIPHERTEXT);
-    expect(openNullifierKey(envelope.sealed, AUDITOR).secretBytes()).toEqual(NULLIFIER_SECRET);
+    const record = { nullifierPk: NULLIFIER_PK, listTag: listTagOf(LIST_SALT) };
+    const opened = (sealed: SealedNullifierKey) =>
+      openRingSealedKey({ sealed, record } as RingSealedKeyEntry, AUDITOR).secretBytes();
+    expect(opened(envelope.sealed)).toEqual(NULLIFIER_SECRET);
     const fresh = sealNullifierKey(nullifierKey, LIST_SALT, AUDITOR.publicKey());
     expect(fresh.sealed.ciphertext).not.toEqual(CIPHERTEXT);
-    expect(openNullifierKey(fresh.sealed, AUDITOR).secretBytes()).toEqual(NULLIFIER_SECRET);
+    expect(opened(fresh.sealed)).toEqual(NULLIFIER_SECRET);
   });
 
   it("pins the sentinel-only root the registry starts from", () => {

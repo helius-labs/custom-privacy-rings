@@ -5,6 +5,8 @@ import {
   ClientError,
   type IndexerReader,
   type IndexerRpcConfig,
+  type Page,
+  type PageOptions,
   type PaginationToken,
 } from "@heliuslabs/spr/client";
 import { PAGE_LIMIT } from "@heliuslabs/spr/internal";
@@ -60,6 +62,66 @@ export function nextHistoryToken(
   if (token === null) return undefined;
   if (token === previous) throw new RingError("RING_HISTORY_PAGE_INVALID");
   return token;
+}
+
+function throughSlot<T extends PageOptions>(request: T, slot: bigint): T {
+  const asked = request.filters?.slot?.lte;
+  const lte = asked !== undefined && asked < slot ? asked : slot;
+  return { ...request, filters: { ...request.filters, slot: { ...request.filters?.slot, lte } } };
+}
+
+type PageGroup = Readonly<{
+  slot: bigint;
+  signature: string;
+  events?: readonly Readonly<{ slot: bigint; txSignature: string }>[];
+  outputs?: readonly Readonly<{ slot: bigint; txSignature: string }>[];
+}>;
+
+function finalizedPage<T extends PageGroup>(page: Page<T>, finalized: bigint): Page<T> {
+  const slot = page.context.slot < finalized ? page.context.slot : finalized;
+  for (const item of page.data) {
+    const mismatch = (entry: Readonly<{ slot: bigint; txSignature: string }>) =>
+      entry.slot !== item.slot || entry.txSignature !== item.signature;
+    if (item.slot > slot || item.events?.some(mismatch) || item.outputs?.some(mismatch))
+      throw new RingError("RING_HISTORY_PAGE_INVALID");
+  }
+  return { ...page, context: { ...page.context, slot } };
+}
+
+export type HistoryReads = Pick<
+  IndexerReader,
+  | "getShieldedTransactionsByTags"
+  | "getEncryptedUtxosByTags"
+  | "getShieldedTransactionsByNullifiers"
+>;
+
+/** A request whose floor reaches `slot` sends nothing and keeps its position at the floor. */
+async function readThrough<R extends PageOptions, T extends PageGroup>(
+  bound: Readonly<{ request: R; slot: bigint }>,
+  read: (capped: R) => Promise<Page<T>>,
+): Promise<Page<T>> {
+  const capped = throughSlot(bound.request, bound.slot);
+  const after = capped.filters?.slot?.gt;
+  if (after !== undefined && after >= bound.slot)
+    return { context: { slot: after, blockTime: 0n }, data: [], paginationToken: null };
+  return finalizedPage(await read(capped), bound.slot);
+}
+
+export function finalizedReads(client: HistoryReads, slot: bigint): HistoryReads {
+  return {
+    getShieldedTransactionsByTags: (request, config, context) =>
+      readThrough({ request, slot }, (capped) =>
+        client.getShieldedTransactionsByTags(capped, config, context),
+      ),
+    getEncryptedUtxosByTags: (request, config, context) =>
+      readThrough({ request, slot }, (capped) =>
+        client.getEncryptedUtxosByTags(capped, config, context),
+      ),
+    getShieldedTransactionsByNullifiers: (request, config, context) =>
+      readThrough({ request, slot }, (capped) =>
+        client.getShieldedTransactionsByNullifiers(capped, config, context),
+      ),
+  };
 }
 
 /** A limit outside its range is refused before any read. */

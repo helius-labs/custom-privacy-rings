@@ -175,13 +175,17 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         self
     }
 
-    pub(super) async fn recover_wallet<I: AsyncRpc + ?Sized>(
+    /// Every read ends at the session's target slot, the finalized slot of its first call.
+    pub(crate) async fn recover_wallet<
+        I: AsyncRpc + ?Sized,
+        O: FinalizedTransactionOrigin + ?Sized,
+    >(
         &self,
-        indexer: &I,
+        sources: &FinalizedWalletSources<'_, I, O>,
         wallet: &AnonymousWallet,
     ) -> Result<AnonymousScan, AnonymousError> {
         let full_scan = self.full_ring;
-        let mut scan = self.scan(indexer, wallet.history())?;
+        let mut scan = self.scan(sources, wallet.history())?;
         let held = scan.held_entries();
         let mut keys: Vec<_> = self
             .keys
@@ -242,11 +246,27 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
             .chain(wallet.pending_notes().iter().map(PendingNote::opening))
             .map(|note| note.slot)
             .max();
-        if session
-            .target_slot
-            .is_some_and(|target| scan.minimum_slot.is_some_and(|slot| slot > target))
-        {
-            return Err(AnonymousError::RecoveryScopeChanged);
+        match session.target_slot {
+            Some(target) if scan.minimum_slot.is_some_and(|slot| slot > target) => {
+                return Err(AnonymousError::RecoveryScopeChanged);
+            }
+            // A paused read stays at its slot, the caller waits for finality to reach it.
+            Some(required) if required > sources.slot => {
+                return Err(AnonymousError::FinalityBehind {
+                    required,
+                    finalized: sources.slot,
+                });
+            }
+            Some(_) => {}
+            None => {
+                // A stored position above the finalized slot reads nothing and stays.
+                if scan.stored_position() > Some(sources.slot) {
+                    let mut unread = scan.finish(self.keys)?;
+                    unread.expected_revision = Some(wallet.revision());
+                    return Ok(unread);
+                }
+                session.set_target(sources.slot);
+            }
         }
         scan.resolved_assets.extend(
             wallet
@@ -276,11 +296,6 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
             session.enqueue(nullifier);
         }
         let mut pages = 0;
-        if session.target_slot.is_none() && !session.complete() {
-            let target = scan.probe_target(&session).await?;
-            session.set_target(target);
-            pages += 1;
-        }
         while pages < self.page_budget && !session.complete() {
             if session.active.is_some() || !session.queue.is_empty() {
                 scan.recovery_spends(&mut session).await?;
@@ -324,10 +339,17 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
     }
 }
 
-impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan<'s, 'a, 'r, I, K> {
-    async fn probe_target(&mut self, session: &RecoverySession) -> Result<u64, AnonymousError> {
-        let floor = self
-            .history
+impl<
+        's,
+        'a,
+        'r,
+        I: AsyncRpc + ?Sized,
+        O: FinalizedTransactionOrigin + ?Sized,
+        K: ShieldedKeys + RingKeys + ?Sized,
+    > Scan<'s, 'a, 'r, I, O, K>
+{
+    fn stored_position(&self) -> Option<u64> {
+        self.history
             .entries()
             .iter()
             .flat_map(|entry| {
@@ -340,34 +362,6 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
             })
             .max()
             .max(self.minimum_slot)
-            .max(self.sync.config.and_then(|config| config.require_slot));
-        let mut window = RecoveryWindow {
-            after_slot: floor,
-            ..RecoveryWindow::default()
-        };
-        if let Some(DiscoveryTask::Ring { ring, .. }) = session.tasks.front() {
-            let (page, limit) = self.reads.recovery_ring_page(*ring, window).await?;
-            window
-                .advance(&page, limit)
-                .map_err(|_| AnonymousError::InvalidHistoryPage)?;
-            return Ok(page.context.slot);
-        }
-        let page = self
-            .reads
-            .recovery_spend_page(
-                session
-                    .queue
-                    .iter()
-                    .take(TAGS_PER_REQUEST)
-                    .copied()
-                    .collect(),
-                window,
-            )
-            .await?;
-        window
-            .advance(&page, PAGE_LIMIT)
-            .map_err(|_| AnonymousError::InvalidHistoryPage)?;
-        Ok(page.context.slot)
     }
 
     fn queue_found(&mut self, session: &mut RecoverySession) -> Result<(), AnonymousError> {
@@ -425,14 +419,23 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
         }) {
             return Err(AnonymousError::InvalidHistoryPage);
         }
-        let rows: Vec<_> = page.data.into_iter().flat_map(|item| item.events).collect();
-        self.decrypted.spent_nullifiers.extend(
-            rows.iter()
-                .flat_map(|tx| tx.nullifiers.iter())
-                .filter(|nf| session.known.contains(*nf))
-                .copied(),
-        );
-        self.open_ring_merges(rows)?;
+        for mut row in page.data.into_iter().flat_map(|item| item.events) {
+            let spent: Vec<[u8; 32]> = row
+                .nullifiers
+                .iter()
+                .filter(|nullifier| session.known.contains(*nullifier))
+                .copied()
+                .collect();
+            let merge = self.rebuilt_merge(&row)?;
+            // A spend or a merge output counts only on a row the finalized chain holds.
+            if (spent.is_empty() && merge.is_none()) || !self.finalized(&mut row).await? {
+                continue;
+            }
+            self.decrypted.spent_nullifiers.extend(spent);
+            if let Some(merge) = merge {
+                self.keep_merge(&row, merge)?;
+            }
+        }
         if done {
             session.checked.extend(active.nullifiers);
         } else {
@@ -452,6 +455,10 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
                 entries,
                 window,
             } => {
+                // A position at the target has no slot left to read.
+                if window.after_slot.is_some() && window.after_slot >= window.target_slot {
+                    return Ok(true);
+                }
                 let (page, limit) = self.reads.recovery_ring_page(*ring, *window).await?;
                 let mut next = *window;
                 let done = next
@@ -475,22 +482,40 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
                     keys: self.sync.keys,
                     assets: self.sync.assets,
                 };
-                for row in &rows {
+                for mut row in rows {
                     if entries
                         .iter()
                         .any(|entry| *entry >= self.history.entries().len())
                     {
                         return Err(AnonymousError::RecoveryScopeChanged);
                     }
+                    let mut openings = Vec::new();
+                    let mut sending = Vec::new();
                     for &entry in entries.iter() {
                         let key = self.history.entries()[entry].viewing_pubkey();
-                        for opened in codec.opened(row, &[key])? {
-                            self.open_recipient(row, opened)?;
+                        openings.extend(codec.opened(&row, &[key])?);
+                        sending.extend(self.sending_key(key, &row)?);
+                    }
+                    let merge = match session.scope.full_scan {
+                        Some(_) => self.rebuilt_merge(&row)?,
+                        None => None,
+                    };
+                    // A row a held key reads counts only on the finalized chain, any other row costs no chain read.
+                    if !(openings.is_empty() && sending.is_empty() && merge.is_none()) {
+                        if !self.finalized(&mut row).await? {
+                            continue;
                         }
-                        self.list_sent(entry, row).await?;
+                        for opened in openings {
+                            self.open_recipient(&row, opened)?;
+                        }
+                        for tx_viewing_key in &sending {
+                            self.list_sent(&row, tx_viewing_key).await?;
+                        }
+                        if let Some(merge) = merge {
+                            self.keep_merge(&row, merge)?;
+                        }
                     }
                     if session.scope.full_scan.is_some() {
-                        self.open_ring_merges(vec![row.clone()])?;
                         for slot in &row.output_slots {
                             let hash = slot.output_context.hash;
                             if ring_body_output(&slot.payload).is_some()

@@ -1066,6 +1066,29 @@ fn both_rails_refuse_a_published_note_after_compact_padding() {
 }
 
 #[test]
+fn both_rails_refuse_a_sender_note_declared_after_compact_padding() {
+    let owner = keypair(1);
+    let sender = address(&owner);
+    let (mut tx, key) = ring_transfer(&owner, true);
+    tx.add_empty_output_utxo().unwrap();
+    tx.transfer_sol(&sender, 10).unwrap();
+    for rail in [delivered(key.clone()), anonymous(key, AnonymousPlan::new())] {
+        let result = ShapedSeal {
+            rail: &rail,
+            shape: Shape::IN1_OUT4,
+            sender: &sender,
+        }
+        .encrypt(tx.clone());
+        assert!(matches!(
+            result,
+            Err(E::Transaction(
+                TransactionError::OutputAfterCompactPadding { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
 fn both_rails_preserve_spp_data_record_validation() {
     let owner = keypair(1);
     let recipient = address(&keypair(2));

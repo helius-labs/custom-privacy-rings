@@ -1,11 +1,12 @@
 //! A ring wallet kept in memory, synced by exact tag as the cli syncs its stored one.
 
 use anyhow::Result;
-use spr_client::{IndexerRpcConfig, Rpc};
+use spr_client::{Blocking, IndexerRpcConfig, Rpc, SprIndexer};
 use spr_keypair::ShieldedKeypair;
 use spr_transaction::{SpendableDecryptionResult, WalletUtxo};
 use zolana_ring_client::{
-    AnonymousError, AnonymousWallet, RingWalletSync, RingWalletSynced, TransferTags, ViewingHistory,
+    AnonymousError, AnonymousWallet, FinalizedRpcOrigin, FinalizedTransactionOrigin,
+    RingWalletSources, RingWalletSync, RingWalletSynced, TransferTags, ViewingHistory,
 };
 use zolana_ring_transaction::RingAssets;
 
@@ -16,6 +17,36 @@ pub struct RingWallet<'a> {
     assets: RingAssets,
     wallet: AnonymousWallet,
     spendable: SpendableDecryptionResult,
+}
+
+/// A wallet sync reads finalized slots alone, held once they reach the slot current at the wait.
+pub struct FinalizedChain<'a> {
+    env: &'a TestEnv,
+    origin: FinalizedRpcOrigin<'a>,
+    pub config: IndexerRpcConfig,
+}
+
+impl<'a> FinalizedChain<'a> {
+    pub fn wait(env: &'a TestEnv) -> Result<Self> {
+        let slot = env.client.rpc().get_slot()?;
+        let origin = FinalizedRpcOrigin::from_blocking(env.client.as_async().rpc());
+        crate::policy::wait_for_slot(slot, || {
+            env.client
+                .block_on(async { anyhow::Ok(origin.finalized_slot().await?) })
+        })?;
+        Ok(Self {
+            env,
+            origin,
+            config: IndexerRpcConfig::at_slot(slot),
+        })
+    }
+
+    pub fn sources(&self) -> RingWalletSources<'_, Blocking<SprIndexer>, FinalizedRpcOrigin<'a>> {
+        RingWalletSources {
+            indexer: self.env.client.as_async().indexer(),
+            origin: &self.origin,
+        }
+    }
 }
 
 impl<'a> RingWallet<'a> {
@@ -34,23 +65,10 @@ impl<'a> RingWallet<'a> {
     }
 
     pub fn sync(&mut self, env: &TestEnv) -> Result<()> {
-        let slot = env.client.rpc().get_slot()?;
-        let config = IndexerRpcConfig::at_slot(slot);
-        let indexer = env.client.as_async().indexer();
-        let origin =
-            zolana_ring_client::FinalizedRpcOrigin::from_blocking(env.client.as_async().rpc());
-        crate::policy::wait_for_slot(slot, || {
-            use zolana_ring_client::FinalizedTransactionOrigin;
-            env.client
-                .block_on(async { anyhow::Ok(origin.finalized_slot().await?) })
-        })?;
-        let sources = zolana_ring_client::RingWalletSources {
-            indexer,
-            origin: &origin,
-        };
+        let chain = FinalizedChain::wait(env)?;
         let scanned = RingWalletSync::new(self.keys, &self.assets)
-            .with_indexer_config(config)
-            .scan(sources, env.client.runtime())?;
+            .with_indexer_config(chain.config)
+            .scan(chain.sources(), env.client.runtime())?;
         let synced = env
             .client
             .block_on(async { anyhow::Ok(scanned.sync(&mut self.wallet).await?) })?;

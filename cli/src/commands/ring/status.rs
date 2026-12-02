@@ -5,10 +5,9 @@ use custom_ring_interface::{RingPolicy, RingRoles};
 use solana_address::Address;
 use spr_client::Rpc;
 use zolana_ring_client::{live_registry, RingError, RingMode};
-use zolana_ring_indexer::redact::redacted;
 
 use crate::{
-    config::{redact_url, RingConfig, RoleName, Target},
+    config::{redact_error, redact_url, RingConfig, RoleName, Target},
     controls, deploy, line,
     policy::{print_pinned, Pinned},
     release::RingProgram,
@@ -30,7 +29,10 @@ pub fn run(ctx: &Context) -> Result<()> {
     ] {
         match key {
             Ok(key) => line(label, key),
-            Err(error) => line(label, format_args!("unavailable ({error})")),
+            Err(error) => line(
+                label,
+                format_args!("unavailable ({})", redact_error(&error)),
+            ),
         }
     }
     let urls = config.urls();
@@ -50,7 +52,7 @@ pub fn run(ctx: &Context) -> Result<()> {
         Err(error) => line("release", error),
     }
     if let Err(error) = print_chain(ctx) {
-        let (rpc, error) = (redact_url(&urls.rpc), redacted(&error));
+        let (rpc, error) = (redact_url(&urls.rpc), redact_error(&error));
         line("chain", format_args!("unreachable at {rpc} ({error})"));
     }
     Ok(())
@@ -76,7 +78,7 @@ fn explorer_link(config: &RingConfig) -> String {
         Target::Devnet => "cluster=devnet".to_owned(),
         Target::Localnet => format!(
             "cluster=custom&customUrl={}",
-            percent_encode(&config.urls().rpc)
+            percent_encode(&redact_url(&config.urls().rpc))
         ),
     };
     format!("{EXPLORER}/{}?{cluster}", config.program_id)
@@ -211,7 +213,7 @@ fn program_state(ctx: &Context) -> Result<String> {
         data.upgrade_authority
             .map_or_else(|| "none (immutable)".to_owned(), |key| key.to_string()),
         configured.map_or_else(
-            |error| format!("unavailable ({error})"),
+            |error| format!("unavailable ({})", redact_error(&error)),
             |key| key.to_string()
         ),
         data.capacity
@@ -240,6 +242,18 @@ indexer = "i"
 prover = "p"
 ring_rpc = "r"
 "#;
+
+    #[test]
+    fn explorer_link_carries_no_rpc_credential() {
+        let mut config: RingConfig = toml::from_str(TOML).expect("parse");
+        config.target = Target::Localnet;
+        config.localnet.rpc =
+            "https://user:pass@rpc.example/path-credential?api-key=query-key".to_owned();
+        assert_eq!(
+            explorer_link(&config),
+            "https://explorer.solana.com/address/11111111111111111111111111111111?cluster=custom&customUrl=https%3A%2F%2Frpc.example"
+        );
+    }
 
     #[test]
     fn explorer_link_names_the_cluster() {

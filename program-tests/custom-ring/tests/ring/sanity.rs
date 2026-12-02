@@ -194,9 +194,11 @@ fn viewing_key_rotation_survives_restart_and_a_wallet_wipe() -> Result<()> {
         }
         .land(&env)?;
         if index == 0 {
+            let chain = FinalizedChain::wait(&env)?;
             let scan = env.client.block_on(async {
                 AnonymousSync::new(&original_keys, &assets)
-                    .fetch_wallet(env.client.as_async().indexer(), &wallet)
+                    .with_indexer_config(chain.config)
+                    .fetch_wallet(&chain.sources(), &wallet)
                     .await
                     .map_err(anyhow::Error::from)
             })?;
@@ -208,9 +210,11 @@ fn viewing_key_rotation_survives_restart_and_a_wallet_wipe() -> Result<()> {
     let mut restarted = AnonymousWallet::from_json(&stored)?;
     let restarted_keys =
         RotatingRingKeys::new(&rotated)?.with_retired(vec![recipient.viewing_key.clone()])?;
+    let chain = FinalizedChain::wait(&env)?;
     let scan = env.client.block_on(async {
         AnonymousSync::new(&restarted_keys, &assets)
-            .fetch_wallet(env.client.as_async().indexer(), &restarted)
+            .with_indexer_config(chain.config)
+            .fetch_wallet(&chain.sources(), &restarted)
             .await
             .map_err(anyhow::Error::from)
     })?;
@@ -227,7 +231,8 @@ fn viewing_key_rotation_survives_restart_and_a_wallet_wipe() -> Result<()> {
         .with_rotated_key(rotated.viewing_pubkey(), 1)?;
     let recovered = env.client.block_on(async {
         AnonymousSync::new(&restarted_keys, &assets)
-            .full_scan(env.client.as_async().indexer(), &empty, ring_program)
+            .with_indexer_config(chain.config)
+            .full_scan(&chain.sources(), &empty, ring_program)
             .await
             .map_err(anyhow::Error::from)
     })?;

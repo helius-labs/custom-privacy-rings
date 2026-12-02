@@ -85,6 +85,8 @@ pub enum AuditError {
     SettlementAccounts,
     #[error("trusted event index {0} is unavailable")]
     InvalidEventIndex(u16),
+    #[error("RPC response omits the transaction version")]
+    MissingTransactionVersion,
     #[error("confirmed SPP event cannot be reconstructed {0}")]
     InvalidConfirmedEvent(String),
     #[error("indexed event does not match the confirmed SPP instruction and event")]
@@ -175,7 +177,9 @@ impl AuditError {
     pub fn kind(&self) -> AuditFailureKind {
         match self {
             Self::Client(_) | Self::Indexer(_) => AuditFailureKind::Transport,
-            Self::Unavailable { .. } => AuditFailureKind::OriginUnavailable,
+            Self::Unavailable { .. } | Self::MissingTransactionVersion => {
+                AuditFailureKind::OriginUnavailable
+            }
             Self::InvalidStackHeight(_) => AuditFailureKind::InvalidStackHeight,
             Self::MissingAuditorMessage => AuditFailureKind::MissingAuditorMessage,
             Self::MissingEventIndex
@@ -255,6 +259,8 @@ pub enum AnonymousError {
     RecoveryScopeChanged,
     #[error("wallet recovery is incomplete")]
     SyncIncomplete,
+    #[error("finalized slot {finalized} is behind the required slot {required}")]
+    FinalityBehind { required: u64, finalized: u64 },
 
     #[error(transparent)]
     Client(#[from] ClientError),
@@ -296,6 +302,12 @@ pub enum AnonymousError {
     WalletOrigin(#[source] Box<AuditError>),
     #[error("the sender's auditor stream is unavailable")]
     SenderAudit(#[source] Box<AuditError>),
+}
+
+impl From<BlockingInsideRuntime> for AnonymousError {
+    fn from(error: BlockingInsideRuntime) -> Self {
+        Self::Client(error.into())
+    }
 }
 
 #[cfg(test)]

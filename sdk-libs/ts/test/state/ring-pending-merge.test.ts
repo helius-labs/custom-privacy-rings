@@ -158,6 +158,7 @@ describe("pending merge notes", () => {
     const second = publishMerge({ indexer, owner, spent: first, slot: 3n });
     const source = indexer.client();
     const client = {
+      ...source,
       getEncryptedUtxosByTags: async (
         ...args: Parameters<typeof source.getEncryptedUtxosByTags>
       ) => ({

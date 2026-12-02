@@ -414,6 +414,26 @@ pub(crate) fn redact_url(url: &str) -> String {
         .unwrap_or_else(|_| "invalid URL".to_owned())
 }
 
+/// Every URL of `error` keeps its scheme and authority alone, a provider path carries the credential.
+pub fn redact_error(error: &impl fmt::Display) -> String {
+    let text = zolana_ring_indexer::redact::redacted(error);
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some((before, after)) = rest.split_once("://") {
+        let url_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(after.len());
+        let (url, following) = after.split_at(url_end);
+        let (authority, path) = url.split_at(url.find(['/', '?', '#']).unwrap_or(url.len()));
+        // Punctuation closing the sentence around the URL is no part of its path.
+        let closing = path.trim_end_matches([')', ']', ':', ',', '.', ';']).len();
+        shown.extend([before, "://", authority, path.split_at(closing).1]);
+        rest = following;
+    }
+    shown.push_str(rest);
+    shown
+}
+
 pub(crate) fn read_tee_policy(path: &Path) -> Result<TeePolicy> {
     let json = file::read(path)?;
     TeePolicy::from_file_json(&json)
@@ -753,6 +773,31 @@ ring_rpc = "http://127.0.0.1:8785"
             "error sending request for url (https://x/?api-key=redacted&x=1): timeout"
         );
         assert_eq!(redacted("no key here"), "no key here");
+    }
+
+    #[test]
+    fn runtime_errors_keep_no_url_path_userinfo_or_query() {
+        for (error, shown) in [
+            (
+                "error sending request for url (https://rpc.example/v2/path-credential): connection refused",
+                "error sending request for url (https://rpc.example): connection refused",
+            ),
+            (
+                "get_slot: HTTPS://user:pass@rpc.example:8443/path-credential/?api-key=query-key#fragment-key",
+                "get_slot: HTTPS://redacted@rpc.example:8443",
+            ),
+            (
+                "tried \"wss://rpc.example/path-credential\", then https://rpc.example/path-credential.",
+                "tried \"wss://rpc.example\", then https://rpc.example.",
+            ),
+            (
+                "https://first.example/path-credential,https://second.example/path-credential",
+                "https://first.example",
+            ),
+            ("password=secret at 3 of 4", "password=redacted at 3 of 4"),
+        ] {
+            assert_eq!(redact_error(&error), shown);
+        }
     }
 
     #[test]
