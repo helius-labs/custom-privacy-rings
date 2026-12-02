@@ -4,16 +4,20 @@ Ring RPC holds a ring's auditor key (`auditor_sk`), serves decrypted audit histo
 
 ## Keys and startup
 
+Dynamic ring registration requires a persistent store. Without one, the applier serves the rings in `--enrollment-apply-ring`.
+
 Every signing key lives in AWS KMS (`ECC_NIST_EDWARDS25519`, `SIGN_VERIFY`, full ARN, never an alias). A symmetric KMS key wraps the auditor secret and optional database grant secret. Pass one custody manifest via `--custody` / `RING_RPC_CUSTODY` or `--custody-json` / `RING_RPC_CUSTODY_JSON`.
 
 ```bash
 set -eu -o noclobber
+export AWS_REGION="${AWS_REGION:?set the KMS region}"
 service="$(ring-rpc signer-ref --key-arn "$SERVICE_KEY_ARN")"
-auditor="$(ring-rpc provision --wrapping-key-arn "$WRAPPING_KEY_ARN" \
+auditor="$(ring-rpc provision --deployment "$DEPLOYMENT" --wrapping-key-arn "$WRAPPING_KEY_ARN" \
   --purpose auditor --genesis-hash "$GENESIS_HASH" --ring-program-id "$RING_RPC_RING_PROGRAM_ID")"
 jq -n --argjson service "$service" --argjson auditor "$auditor" \
   '{service:$service,auditor:$auditor}' > custody.json
-ring-rpc serve --custody custody.json --rpc-url "$SOLANA_RPC_URL" --indexer-url "$INDEXER_URL"
+ring-rpc serve --deployment "$DEPLOYMENT" --ring-program-id "$RING_RPC_RING_PROGRAM_ID" \
+  --custody custody.json --rpc-url "$SOLANA_RPC_URL" --indexer-url "$INDEXER_URL"
 ```
 
 - **Derived mode.** Provision `auditor-root` without `--ring-program-id` to serve multiple rings derived from one root secret. Replacing the root changes every derived auditor address.
@@ -60,7 +64,7 @@ All JSON fields use camelCase.
 | `coSignTransaction` | Serialized v1 `transaction` (+ optional `approvedTransfer` for CPI callers) | Co-signer signature over the message or `ApproveTransfer` |
 | `editCoSignList` | `ring`, policy authority auth, subject edit (`allow`/`block`/`frozen` operator lists) | Updated co-sign list state |
 | `getCoSignLists` | `ring`, policy authority auth, optional cursor | Paged operator co-sign list entries |
-| `prepareAuthorityTransfer` | `ring`, `delegate`, `sources`, `payments`, empty `exits`, `withdrawals`, auth | `signMessage` (ring delegate) or `signMintTransfer` + `inputOpenings` (mint delegate) |
+| `prepareAuthorityTransfer` | `ring`, `delegate`, `transfer` (`sources`, `payments`, empty `exits`, `withdrawals`), `txViewingKey`, auth | `signMessage` (ring delegate) or `signMintTransfer` + `inputOpenings` (mint delegate) |
 | `submitRecordUpdate` | `registry`, update entries, `validUntilSlot`, optional `awaitedLists`, signer auth | `updateId` (`CRRU` Poseidon digest) |
 | `getRecordUpdateStatus` | `updateId` | `pendingListApproval`, `queued`, `submitted`, `applied` (+ revision), or `refused` |
 | `getPendingListApprovals` | `ring`, `registry`, optional `cursor`, policy authority auth | Paged pending updates (`nextCursor` omitted on final page) |
@@ -70,7 +74,7 @@ All JSON fields use camelCase.
 
 ## Authentication and reader grants
 
-Signed requests bind cluster genesis hash, service pubkey (except `createAuditorKey` and `submitRecordUpdate`), ring, Unix timestamp within skew, and single-use per-ring nonce. Ed25519 keys sign raw attestation bytes. P-256 passkeys use WebAuthn with user verification and explicit allowed origin and RP ID (cross-origin assertions fail).
+Nonce-authenticated requests bind a Unix timestamp within skew and a single-use per-ring nonce. `submitRecordUpdate` signs the genesis hash, ring, registry, entries hash, `validUntilSlot`, and awaited lists. Resubmitting the same update returns the same ID. Ed25519 keys sign raw attestation bytes. P-256 passkeys use WebAuthn with user verification and explicit allowed origin and RP ID (cross-origin assertions fail).
 
 - **Self-read and `OwnerGrant`.** In both `--reader-grants` modes, an owner reading its own `wallet` needs no grant. Any reader with an active Storage `OwnerGrant` holds access to that owner's wallet reads.
 - **`tree` mode (default).** Ring RPC checks `Reader` list bits against the newest root of `RingPolicy.records` (owner identity or `hash_bytes(p256_reader)` for ring-wide reads, `Member::wallet_grant(wallet, reader)` for wallet reads). Ring RPC returns `-32130` when `RingPolicy.records` is zero, and `setReaderGrant` returns `-32131`.
@@ -102,6 +106,7 @@ Signed requests bind cluster genesis hash, service pubkey (except `createAuditor
 
 | Range / Code | Domain | Codes |
 | --- | --- | --- |
+| `-32009` | Service | Busy or waiting for tracking discovery |
 | `-32100..-32106` | Relay | Not relayed (`00`), quote payer (`01`), quote expired (`02`), quote window (`03`), bad proof inputs (`04`), ring mismatch (`05`), rail mismatch (`06`) |
 | `-32107..-32113` | Relay | Owner sig (`07`), refused transfer (`08`), co-signer refused (`09`), unknown relay (`10`), unexpected signer (`11`), signer sig (`12`), cluster refused (`13`) |
 | `-32130`, `-32131` | Reader grants | Missing records registry (`30`), `setReaderGrant` unavailable in `tree` mode (`31`) |
@@ -130,4 +135,4 @@ Signed requests bind cluster genesis hash, service pubkey (except `createAuditor
 - **Photon announcement and probes.** `--photon-registry-url` and `--public-url` announce active methods to Photon. `GET /health` reports identity, and `GET /ready` probes Photon, Solana RPC, and auditor/genesis binding (cached 1 second).
 - **Concurrency lanes.** `health` takes no lane. `Public` lane serves `ringStatus`, `getRecordUpdateStatus`, `getRelayQuote`, and `getRelayStatus`. `PagedRead` methods (`getDecryptedTransactions`, `getWalletActivity`, `getAuditedMerges`) authenticate on the `Authentication` lane, release it, and take a per-reader `Read` slot. All remaining 22 methods take the `Authentication` lane. `--max-connections` returns `503` with `retry-after`. Idle headers time out at 10 s and keep-alive at 60 s.
 - **Client rate limits.** A client key is TCP IP (IPv6 `/64` plus shared `/48` at 16x), rightmost non-trusted `x-forwarded-for` hop from `--trusted-proxy`, or `--api-key-sha256`. Each client holds three buckets for public reads, signed reads, and signed writes. Public reads are `health`, `ringStatus`, `getRecordUpdateStatus`, `getRelayQuote`, and `getRelayStatus`. Signed reads are `createAuditorKey`, `getDecryptedTransactions`, `getWalletActivity`, `getAuditedMerges`, `getAuditedUtxos`, `getWalletStatus`, `releaseWalletSnapshot`, `getSpendCoverage`, `getDelegateNotes`, `releaseDelegateSnapshot`, `getListSalt`, `getPendingListApprovals`, and `getCoSignLists`. All other methods are signed writes.
-- **Signer rate limits.** Successful signed writes with a declared signer (`coSignTransaction` fee payer, record updates, authority, delegate, merge, and wallet grant writes) also charge that signer's bucket (`-32253`). `prepareRelay`, `submitEnrollment`, and ring-wide `setReaderGrant` charge only the client bucket. Refusals return HTTP 429 with `Retry-After` and `data.retryAfterMs`.
+- **Signer rate limits.** Successful signed writes with a declared signer (`coSignTransaction` fee payer, `submitRelay` signer, record updates, authority, delegate, merge, and wallet grant writes) also charge that signer's bucket (`-32253`). `prepareRelay`, `submitEnrollment`, and ring-wide `setReaderGrant` charge only the client bucket. Refusals return HTTP 429 with `Retry-After` and `data.retryAfterMs`.

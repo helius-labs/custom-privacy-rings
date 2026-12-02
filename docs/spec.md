@@ -16,7 +16,7 @@
 
 ## Abstract
 
-The Solana Privacy Program (SPP) settles shielded UTXOs in the default ring without policy rules, mandatory auditability, or authority transfers. Regulated pools need programmable lists, outflow caps, co-signing, permanent delegation, immutable audit disclosure, and optional anonymity over unmodified SPP circuits.
+The Solana Privacy Program (SPP) settles shielded UTXOs in the default ring without policy rules, mandatory auditability, or authority transfers. Regulated pools need programmable lists, outflow caps, co-signing, revocable delegation, immutable audit disclosure, and optional anonymity over unmodified SPP circuits.
 
 Custom rings layer a per-ring Solana program, a shared Storage program, and a composed Groth16 proof ahead of SPP. The ring program verifies a ring proof over live roots on every transfer, authority move, and merge, then invokes SPP as `ring_auth`.
 
@@ -249,7 +249,7 @@ Transfer record (169 bytes, big-endian integers and canonical BN254 scalars):
 
 - **Non-exit framing (scheme `10`).** SPP output `data` is `0x01 || u32le(total_len) || 0x0a || u16le(body_len) || body || reply`. `body` is the `CRING/rcp` record prefix, followed inside that stream by `u16be(app_len) || app_bytes || zero_pad` when `RecordForm.data` is true. Optional `reply` uses `CRING/rpl` over `viewing_u[32] || owner_key[32] || nullifier_pk[32] || wincode(Data) || zero_pad` (`>= 97` B).
 - **Exit framing (scheme `3`).** SPP output `data` uses SPP's scheme `3` body, and the proven exit record travels in the auditor message.
-- **Merge record (169 B).** `head[105] || fe32be(nullifier_pk)[32] || fe32be(seed)[32]` under `CRING/mro`, where `seed` is the merge blinding seed (`TMOB(seed, n0)`, the enrolled `nullifier_secret`).
+- **Merge record (169 B).** `head[105] || fe32be(nullifier_pk)[32] || fe32be(seed)[32]` under `CRING/mro`, where `seed` is the enrolled nullifier secret padded on the left with zero. The output blinding is `TMOB(seed, n0)`.
 
 ### Auditor Stream Layout
 
