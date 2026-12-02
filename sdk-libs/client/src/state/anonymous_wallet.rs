@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use spr_keypair::{x25519::X25519_PUBKEY_LEN, X25519Pubkey};
 use spr_transaction::{DecryptionResult, Mint, WalletUtxo};
+use zeroize::Zeroizing;
 use zolana_ring_transaction::RingAssets;
 
 use crate::anonymous::{RecoverySession, RecoveryUpdate};
@@ -445,7 +446,7 @@ impl AnonymousWallet {
     }
 
     /// Its notes open the wallet's funds, store it as key material under one atomic replace.
-    pub fn to_json(&self) -> String {
+    pub fn to_json(&self) -> Result<Zeroizing<String>, AnonymousError> {
         let wallet = WalletJson {
             revision: self.revision,
             recovery: self.recovery.clone(),
@@ -466,7 +467,8 @@ impl AnonymousWallet {
             merge_retries: self.merge_retries.iter().map(hex::encode).collect(),
         };
         serde_json::to_string(&wallet)
-            .expect("a struct of strings, integers and vectors serializes")
+            .map(Zeroizing::new)
+            .map_err(unparsed)
     }
 
     pub fn from_json(text: &str) -> Result<Self, AnonymousError> {

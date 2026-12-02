@@ -826,6 +826,9 @@ impl CanonicalAccount<'_> {
     fn configuration(self) -> Result<RingConfiguration, ClientError> {
         let invalid = || ClientError::Rpc(INVALID_POLICY.to_owned());
         let config: RingPolicy = self.decode().ok_or_else(invalid)?;
+        if !custom_ring_interface::is_auditor_key(&config.auditor_pubkey) {
+            return Err(invalid());
+        }
         Ok(RingConfiguration {
             auditor_pubkey: X25519Pubkey::from_bytes(config.auditor_pubkey)
                 .map_err(|_| invalid())?,
@@ -979,6 +982,24 @@ mod tests {
             .salted_list_writers(ring)
             .await
             .expect_err("non-canonical bump must fail");
+        assert!(err.to_string().contains(INVALID_POLICY), "{err}");
+    }
+
+    #[test]
+    fn configuration_refuses_low_order_auditor_pubkey() {
+        let ring = Address::new_from_array([9; 32]);
+        let (_, bump) = Address::find_program_address(&[RING_POLICY_PDA_SEED], &ring);
+        let mut low_order = [0u8; 33];
+        low_order[0] = 4;
+        let low_order_account = config_account(ring, low_order, bump);
+        let Err(err) = CanonicalAccount {
+            account: &low_order_account,
+            ring,
+            bump,
+        }
+        .configuration() else {
+            panic!("low-order auditor key must fail");
+        };
         assert!(err.to_string().contains(INVALID_POLICY), "{err}");
     }
 }

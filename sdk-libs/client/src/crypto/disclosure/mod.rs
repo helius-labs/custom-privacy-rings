@@ -135,6 +135,9 @@ impl AuditStreamCiphertext<'_> {
         auditor_pk: &X25519Pubkey,
         layout: AuditStreamLayout,
     ) -> Result<DecryptedAudit, AuditError> {
+        if tx_viewing_key.pubkey().u() != self.eph_u {
+            return Err(AuditError::TxViewingKeyMismatch);
+        }
         let key = X25519Keypair::from_bytes(&tx_viewing_key.secret_bytes());
         let stream = salted_stream(
             &*encryption_secret(&key, auditor_pk)?,
@@ -156,9 +159,13 @@ impl AuditStreamCiphertext<'_> {
         let tx_viewing_key = ViewingKey::from_canonical_bytes(&envelope.tx_viewing_secret)
             .map_err(|_| AuditError::NonCanonicalViewingKey);
         envelope.tx_viewing_secret.zeroize();
+        let tx_viewing_key = tx_viewing_key?;
+        if tx_viewing_key.pubkey().u() != self.eph_u {
+            return Err(AuditError::TxViewingKeyMismatch);
+        }
         check_evidence(&envelope.evidence)?;
         Ok(DecryptedAudit {
-            tx_viewing_key: tx_viewing_key?,
+            tx_viewing_key,
             real_inputs: envelope.real_inputs,
             evidence: core::mem::replace(&mut envelope.evidence, AuditEvidence::None),
             layout,

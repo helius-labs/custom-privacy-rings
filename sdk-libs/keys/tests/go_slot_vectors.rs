@@ -48,6 +48,6 @@ fn a_retired_key_answers_the_slot_secret_of_its_body() {
     let secrets = keys
         .ring_delivery_secrets(&[request(vector.body_index), request(vector.body_index + 1)])
         .unwrap();
-    assert_eq!(hex::encode(secrets[0]), vector.body_slot_secret);
+    assert_eq!(hex::encode(*secrets[0]), vector.body_slot_secret);
     assert_ne!(secrets[1], secrets[0]);
 }

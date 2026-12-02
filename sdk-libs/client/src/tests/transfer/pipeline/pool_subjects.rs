@@ -81,7 +81,7 @@ fn a_subject_with_no_row_reads_no_salted_list() {
             salted: None,
         })
         .unwrap();
-    assert_eq!(entry.list_salt, [0; 32]);
+    assert_eq!(*entry.list_salt, [0; 32]);
     assert_eq!(plan.own.opened(), [public()]);
     assert_eq!(plan.lists(&OWNER, |_| 1, |_| 0).salted, 0);
 }
@@ -94,7 +94,7 @@ fn an_own_salted_source_opens_a_row_beside_the_public_one() {
     assert_eq!(plan.own.opened(), [public(), *key.as_bytes()]);
     assert_eq!(plan.curator.len(), 0);
     assert_eq!((entry.entry.own, entry.own_salted), (0, 1));
-    assert_eq!((entry.tracking, entry.list_salt), (2, SALT));
+    assert_eq!((entry.tracking, *entry.list_salt), (2, SALT));
     let block = ListId::PrivateBlock.record_bit();
     let own = |member: &[u8; 32]| if member == key.as_bytes() { block } else { 0 };
     assert_eq!(plan.lists(&OWNER, own, |_| 0).salted, block);

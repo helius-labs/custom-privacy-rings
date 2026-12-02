@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
-    net::{IpAddr, Ipv6Addr},
+    net::Ipv6Addr,
     num::NonZeroU32,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -113,13 +113,13 @@ pub struct ClientLimitArgs {
         default_value_t = DEFAULT_RATES.signed_writes.burst
     )]
     pub signed_write_burst: NonZeroU32,
-    /// A peer whose `x-forwarded-for` names the client, repeatable.
+    /// A peer IP or CIDR whose `x-forwarded-for` names the client, repeatable.
     #[arg(
         long = "trusted-proxy",
         env = "RING_RPC_TRUSTED_PROXIES",
         value_delimiter = ','
     )]
-    pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxies: Vec<ring_service_core::client_identity::TrustedProxy>,
     /// Lowercase hex SHA-256 of an `x-api-key` or `api-key` query value, repeatable.
     #[arg(
         long = "api-key-sha256",
@@ -705,6 +705,8 @@ fn unknown_api_key() -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
     use super::*;
 
     #[test]

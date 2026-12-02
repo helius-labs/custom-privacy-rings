@@ -313,15 +313,13 @@ impl MergeOutput {
         ring: Address,
         nullifiers: &[[u8; 32]],
     ) -> Result<MergeRecordOutput, AuditError> {
-        let MergeRecord {
-            record,
-            seed: secret,
-        } = decrypted;
+        let record = &decrypted.record;
         // A merge record carries its key.
-        let nullifier_pk = published_nullifier_pk(&record)
+        let nullifier_pk = published_nullifier_pk(record)
             .filter(|key| record.kind == RecordKind::Ring && is_canonical_bn254_scalar_be(key))
             .ok_or(AuditError::DisclosureField)?;
-        let seed = MergeSeed::from_bytes(secret).map_err(|_| AuditError::DisclosureField)?;
+        let seed =
+            MergeSeed::from_bytes(decrypted.seed).map_err(|_| AuditError::DisclosureField)?;
         let rebuilt = KnownUtxo {
             owner_key: record.owner_key,
             owner: UtxoOwner::Keyed { nullifier_pk },
@@ -541,7 +539,7 @@ mod tests {
         let decrypts = |spoiled: MergeRecord| {
             confirmed_merge(&row, 0, &encrypted_origin(&auditor, spoiled), &auditor)
         };
-        assert!(decrypts(record).is_ok());
+        assert!(decrypts(record.clone()).is_ok());
         type Spoil = fn(&mut MergeRecord);
         let spoils: [Spoil; 5] = [
             |decrypted| decrypted.record.amount += 1,
@@ -555,14 +553,14 @@ mod tests {
             |decrypted| decrypted.seed[31] ^= 1,
         ];
         for spoil in spoils {
-            let mut spoiled = record;
+            let mut spoiled = record.clone();
             spoil(&mut spoiled);
             assert!(matches!(
                 decrypts(spoiled),
                 Err(AuditError::MergeDisclosureMismatch)
             ));
         }
-        let mut exit = record;
+        let mut exit = record.clone();
         exit.record.kind = RecordKind::Exit;
         assert!(matches!(decrypts(exit), Err(AuditError::DisclosureField)));
         let mut unseeded = record;

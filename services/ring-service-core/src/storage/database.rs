@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use sea_orm::{
     sea_query::{Expr, Query},
@@ -196,22 +196,62 @@ async fn migrate<M: MigratorTrait>(db: &DatabaseConnection) -> Result<(), DbErr>
     transaction.commit().await
 }
 
-pub fn is_memory_url(url: &str) -> bool {
-    let Some(location) = url.strip_prefix("sqlite:") else {
-        return false;
-    };
-    let location = location.strip_prefix("//").unwrap_or(location);
-    let file = location.split_once('?').map_or(location, |(file, _)| file);
-    // sqlx percent-decodes the name it hands to SQLite.
-    let decodes_to_memory = url
-        .parse::<SqliteConnectOptions>()
-        .is_ok_and(|options| options.get_filename() == Path::new(":memory:"));
-    matches!(file, "" | ":memory:" | "file::memory:")
-        || decodes_to_memory
-        || reqwest::Url::parse(url).is_ok_and(|url| {
-            url.query_pairs()
-                .any(|(key, value)| key == "mode" && value == "memory")
+fn query_sets_memory_mode(query: &str) -> bool {
+    let has_memory = |raw: &str| {
+        reqwest::Url::parse(&format!("http://x/?{raw}")).is_ok_and(|parsed| {
+            parsed.query_pairs().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("mode") && v.eq_ignore_ascii_case("memory"))
+                    || (k.eq_ignore_ascii_case("vfs") && v.eq_ignore_ascii_case("memdb"))
+            })
         })
+    };
+    has_memory(query) || (query.contains('#') && has_memory(&query.replace('#', "%23")))
+}
+
+pub fn is_memory_url(url: &str) -> bool {
+    let mut rest = url;
+    let mut stripped = false;
+    loop {
+        if let Some(after) = rest
+            .get(..9)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("sqlite://"))
+            .map(|_| &rest[9..])
+        {
+            rest = after;
+            stripped = true;
+        } else if let Some(after) = rest
+            .get(..7)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("sqlite:"))
+            .map(|_| &rest[7..])
+        {
+            rest = after;
+            stripped = true;
+        } else {
+            break;
+        }
+    }
+    if !stripped {
+        return false;
+    }
+    let (file, query) = rest.split_once('?').unwrap_or((rest, ""));
+    if query_sets_memory_mode(query) {
+        return true;
+    }
+    let decoded_memory = format!("sqlite:{file}")
+        .parse::<SqliteConnectOptions>()
+        .is_ok_and(|options| {
+            let filename = options.get_filename().to_string_lossy();
+            filename.is_empty()
+                || filename.eq_ignore_ascii_case(":memory:")
+                || filename
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        });
+    matches!(file, "" | ":memory:")
+        || file
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        || decoded_memory
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -294,7 +334,30 @@ mod tests {
         ] {
             assert!(Store::open(url, 1).await.is_err(), "{url}");
         }
-        for url in ["sqlite://%3Amemory%3A", "sqlite::mem%6Fry:?mode=rwc"] {
+        for url in [
+            "sqlite://%3Amemory%3A",
+            "sqlite::mem%6Fry:?mode=rwc",
+            "SQLITE::memory:",
+            "SQLITE://%3Amemory%3A",
+            "Sqlite://named?MODE=MEMORY",
+            "sqlite://file:memdb?mode=memory",
+            "SQLITE://a:b?MODE=MEMORY",
+            "sqlite://sqlite://:memory:",
+            "sqlite:sqlite::memory:",
+            "sqlite://file:%3Amemory%3A",
+            "sqlite://file:db%3Fmode=memory",
+            "sqlite://file:db%3Fmode=mem%256fry",
+            "sqlite://file:db%3Fmode=memory#frag",
+            "sqlite://file::memory:#frag",
+            "sqlite://file:///:memory:",
+            "sqlite://file:?cache=shared",
+            "sqlite://%66ile:db%3Fmode=memory",
+            "sqlite://named?%6dode=mem%6fry",
+            "sqlite://named?vfs=memdb",
+            "sqlite://named?VFS=MEMDB",
+            "sqlite://named?vfs=x#&mode=memory",
+            "sqlite://named?#&mode=memory",
+        ] {
             assert!(is_memory_url(url), "{url}");
         }
         let directory = fixture::StoreDirectory::new("mode=memory");

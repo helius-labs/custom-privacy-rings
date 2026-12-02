@@ -154,7 +154,7 @@ impl Enroll<'_> {
             ring_id,
             member,
             nullifier_secret: Zeroizing::new(right_align(&key.secret())),
-            list_salt: self.list_salt,
+            list_salt: Zeroizing::new(self.list_salt),
             eph_sk: envelope.ephemeral_sk.clone(),
             auditor_pk,
         };

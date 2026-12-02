@@ -234,7 +234,7 @@ impl RecordPlan {
         Ok(OwnerEntry {
             entry,
             tracking,
-            list_salt: salted.map_or([0; 32], |salted| salted.list_salt),
+            list_salt: zeroize::Zeroizing::new(salted.map_or([0; 32], |salted| salted.list_salt)),
             own_salted: self.own.index(salted_key.filter(|_| gates.salted_own())),
             curator_salted: [self
                 .curator

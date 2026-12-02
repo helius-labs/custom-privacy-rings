@@ -1658,3 +1658,23 @@ fn anonymous_deposit_injects_no_zero_ring_change() {
         .iter()
         .all(|output| output.is_dummy()));
 }
+
+#[test]
+fn anonymous_exact_spend_in_ring_uses_spent_spl_asset_for_zero_change() {
+    let sender = keypair(1);
+    let recipient = address(&keypair(2));
+
+    let (mut spend, tx_key) = ring_spend(&sender, vec![input(&sender, USDC, 10, 1)], false);
+    spend
+        .transfer_with_ring(&recipient, USDC, 10, Some(RING))
+        .unwrap();
+    let rail = anonymous(
+        tx_key,
+        AnonymousPlan::new().with_payment(payment(&recipient)),
+    );
+    let proof = rail.encrypt(spend, &address(&sender)).unwrap();
+    assert_eq!(proof.output_utxos[0].amount, 0);
+    assert_eq!(proof.output_utxos[0].asset, USDC);
+    assert_eq!(proof.output_utxos[1].amount, 10);
+    assert_eq!(proof.output_utxos[1].asset, USDC);
+}

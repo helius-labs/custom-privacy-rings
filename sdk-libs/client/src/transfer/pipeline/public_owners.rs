@@ -155,15 +155,6 @@ impl PublicOwners<'_> {
             tags: self.tags.as_ref(),
         }
         .plan()?;
-        // A program circuit keeps its zero change in the asset it spent.
-        let spent = transaction
-            .inputs()
-            .iter()
-            .find(|input| input.utxo.amount > 0);
-        let plan = match program_salt.and(spent) {
-            Some(input) => plan.with_change_asset(input.utxo.asset),
-            None => plan,
-        };
         let shape = match self.owner.shape {
             Some(shape) => shape,
             None => canonical_shape(&transaction, sender)?,

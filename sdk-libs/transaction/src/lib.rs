@@ -108,9 +108,39 @@ impl OutputEncryptor<'_> {
                 })
                 .and_then(|padding| padding.ring_program_id);
             if let Some(ring) = ring {
+                let change_asset = plan
+                    .explicit_change_asset()
+                    .or_else(|| {
+                        transaction
+                            .inputs()
+                            .iter()
+                            .find(|input| {
+                                input.is_utxo()
+                                    && input.utxo.amount > 0
+                                    && input.utxo.ring_program_id == Some(ring)
+                            })
+                            .map(|input| input.utxo.asset)
+                    })
+                    .or_else(|| {
+                        declared
+                            .iter()
+                            .find(|output| {
+                                !output.is_dummy() && output.ring_program_id == Some(ring)
+                            })
+                            .map(|output| output.asset)
+                    })
+                    .or_else(|| {
+                        transaction
+                            .inputs()
+                            .iter()
+                            .find(|input| input.is_utxo() && input.utxo.amount > 0)
+                            .or_else(|| transaction.inputs().iter().find(|input| input.is_utxo()))
+                            .map(|input| input.utxo.asset)
+                    })
+                    .unwrap_or(Mint::SOL);
                 transaction.add_output_utxo(SppProofOutputUtxo {
                     owner_address: Some(*sender),
-                    asset: plan.change_asset(),
+                    asset: change_asset,
                     ring_program_id: Some(ring),
                     ..Default::default()
                 })?;

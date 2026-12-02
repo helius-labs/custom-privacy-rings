@@ -107,7 +107,8 @@ impl AnonymousWalletStore {
         let mut wallet = stored.clone();
         let outcome = change(&mut wallet)?;
         if wallet != stored || !self.path.exists() {
-            lock.replace(&self.path, wallet.to_json())?;
+            let json = wallet.to_json()?;
+            lock.replace(&self.path, json.as_bytes())?;
         }
         Ok(outcome)
     }
@@ -330,7 +331,11 @@ mod tests {
         let path = member.state_file();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let other = ViewingHistory::new(keypair(2).viewing_pubkey(), 1);
-        fs::write(&path, AnonymousWallet::new(other).to_json()).unwrap();
+        fs::write(
+            &path,
+            AnonymousWallet::new(other).to_json().unwrap().as_bytes(),
+        )
+        .unwrap();
         assert!(member.store.load().is_err(), "another viewing key");
         fs::write(&path, r#"{"ring":"x"}"#).unwrap();
         let refused = member.store.load().unwrap_err();

@@ -50,7 +50,7 @@ pub enum Command {
     SignerRef(SignerRefArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 #[command(group(
     ArgGroup::new("manifest").args(["custody", "custody_json"]).required(true)
 ))]
@@ -172,6 +172,64 @@ pub struct ServeArgs {
     pub client_limits: ClientLimitArgs,
 }
 
+impl std::fmt::Debug for ServeArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use zolana_ring_indexer::redact::redacted;
+        f.debug_struct("ServeArgs")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("indexer_url", &redacted(&self.indexer_url))
+            .field("rpc_url", &redacted(&self.rpc_url))
+            .field("secrets", &self.secrets)
+            .field("custody", &self.custody)
+            .field(
+                "custody_json",
+                &self.custody_json.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ring_program_id", &self.ring_program_id)
+            .field("co_signer_approve", &self.co_signer_approve)
+            .field("co_signer_exit_caps", &self.co_signer_exit_caps)
+            .field("allow_origins", &self.allow_origins)
+            .field("webauthn_rp_id", &self.webauthn_rp_id)
+            .field("max_connections", &self.max_connections)
+            .field("wallet_snapshots", &self.wallet_snapshots)
+            .field(
+                "wallet_snapshots_per_principal",
+                &self.wallet_snapshots_per_principal,
+            )
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("upstream_timeout_secs", &self.upstream_timeout_secs)
+            .field(
+                "photon_registry_url",
+                &self.photon_registry_url.as_ref().map(redacted),
+            )
+            .field("public_url", &self.public_url.as_ref().map(redacted))
+            .field("relay_budget_lamports", &self.relay_budget_lamports)
+            .field(
+                "relay_signer_budget_lamports",
+                &self.relay_signer_budget_lamports,
+            )
+            .field("store_url", &self.store_url.as_ref().map(|_| "<redacted>"))
+            .field("max_db_connections", &self.max_db_connections)
+            .field("replica_id", &self.replica_id)
+            .field("prover_url", &self.prover_url.as_ref().map(redacted))
+            .field(
+                "enrollment_budget_lamports",
+                &self.enrollment_budget_lamports,
+            )
+            .field(
+                "enrollment_ring_budget_lamports",
+                &self.enrollment_ring_budget_lamports,
+            )
+            .field("enrollment_max_rings", &self.enrollment_max_rings)
+            .field("enrollment_apply_rings", &self.enrollment_apply_rings)
+            .field("insecure_public_bind", &self.insecure_public_bind)
+            .field("reader_grants", &self.reader_grants)
+            .field("client_limits", &self.client_limits)
+            .finish()
+    }
+}
+
 #[derive(Debug, Args)]
 struct SecretArgs {
     #[command(flatten)]
@@ -258,6 +316,10 @@ pub enum CustodyConfigError {
     SharedAddress,
     #[error("the grant rows secret matches the auditor secret")]
     SharedSecret,
+    #[error(transparent)]
+    RootSecret(#[from] ring_service_core::keys::RootSecretError),
+    #[error(transparent)]
+    GrantRowsSecret(#[from] ring_service_core::keys::GrantRowsSecretError),
     #[error(transparent)]
     Kms(#[from] CustodyError),
 }
@@ -360,16 +422,19 @@ impl ServeArgs {
                 if bool::from(secret.as_slice().ct_eq(grant.as_slice())) {
                     return Err(CustodyConfigError::SharedSecret);
                 }
-                Some(GrantRowsSecret::unwrapped(grant))
+                Some(GrantRowsSecret::unwrapped(grant)?)
             }
             None => None,
         };
         let auditor = match self.ring_program_id {
-            Some(ring) => KeySource::Local {
-                ring,
-                auditor: X25519Keypair::from_bytes(&secret),
-            },
-            None => KeySource::Derived(RootSecret::unwrapped(secret)),
+            Some(ring) => {
+                let checked = RootSecret::unwrapped(secret)?;
+                KeySource::Local {
+                    ring,
+                    auditor: X25519Keypair::from_bytes(checked.as_bytes()),
+                }
+            }
+            None => KeySource::Derived(RootSecret::unwrapped(secret)?),
         };
         let (service, storage_authority, co_signer, fee_payer, enrollment_applier) = tokio::try_join!(
             kms.signer(&manifest.service),
@@ -1028,5 +1093,31 @@ mod tests {
             &custody(&[]),
         )
         .is_err());
+    }
+
+    #[test]
+    fn serve_args_debug_redacts_secrets_and_credentials() {
+        let manifest = custody(&[("storage_authority", 2)]);
+        let args = serve(
+            &[
+                &AWS_KMS[..],
+                &[
+                    "--store-url",
+                    "postgres://ring_rpc:supersecretpw@db.example/ring_rpc",
+                    "--rpc-url",
+                    "https://rpc.example/?api-key=secret-rpc-key",
+                    "--prover-url",
+                    "http://127.0.0.1:3001/?token=secret-prover-tok",
+                ],
+            ]
+            .concat(),
+            &manifest,
+        )
+        .expect("serve args");
+        let rendered = format!("{args:?}");
+        assert!(!rendered.contains("supersecretpw"), "{rendered}");
+        assert!(!rendered.contains("secret-rpc-key"), "{rendered}");
+        assert!(!rendered.contains("secret-prover-tok"), "{rendered}");
+        assert!(!rendered.contains("ciphertext"), "{rendered}");
     }
 }

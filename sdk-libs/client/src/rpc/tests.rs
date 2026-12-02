@@ -1959,3 +1959,23 @@ fn write_decrypted_page_vectors() {
     )
     .expect("vector");
 }
+
+#[test]
+fn auditor_pubkey_decoders_refuse_low_order_keys() {
+    let mut low_order = [0u8; 33];
+    low_order[0] = 4;
+    assert!(matches!(
+        AuditorPubkey::try_from(Base64String(low_order.to_vec())),
+        Err(AuditorPubkeyError::InvalidKey)
+    ));
+    let dir = std::env::temp_dir().join(format!("ring-low-order-auditor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("auditor.pub");
+    std::fs::write(&path, hex::encode(low_order)).expect("write key");
+    assert!(matches!(
+        read_auditor_pubkey(&path),
+        Err(KeyFileError::PubkeyEncoding)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

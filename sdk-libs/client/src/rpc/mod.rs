@@ -1190,17 +1190,28 @@ impl From<AuditorPubkey> for Base64String {
     }
 }
 
+#[derive(Debug, Error)]
+pub enum AuditorPubkeyError {
+    #[error("auditor public key length is invalid")]
+    InvalidLength,
+    #[error("auditor public key is invalid")]
+    InvalidKey,
+}
+
 impl TryFrom<Base64String> for AuditorPubkey {
-    type Error = &'static str;
+    type Error = AuditorPubkeyError;
 
     fn try_from(encoded: Base64String) -> Result<Self, Self::Error> {
-        let bytes = encoded
+        let bytes: [u8; 33] = encoded
             .0
             .try_into()
-            .map_err(|_| "auditor public key length is invalid")?;
+            .map_err(|_| AuditorPubkeyError::InvalidLength)?;
+        if !custom_ring_interface::is_auditor_key(&bytes) {
+            return Err(AuditorPubkeyError::InvalidKey);
+        }
         X25519Pubkey::from_bytes(bytes)
             .map(Self)
-            .map_err(|_| "auditor public key is invalid")
+            .map_err(|_| AuditorPubkeyError::InvalidKey)
     }
 }
 
@@ -1243,6 +1254,7 @@ pub fn read_auditor_pubkey(path: &Path) -> Result<X25519Pubkey, KeyFileError> {
     let bytes = hex::decode(text.trim())
         .ok()
         .and_then(|bytes| <[u8; 33]>::try_from(bytes).ok())
+        .filter(custom_ring_interface::is_auditor_key)
         .ok_or(KeyFileError::PubkeyEncoding)?;
     Ok(X25519Pubkey::from_bytes(bytes)?)
 }

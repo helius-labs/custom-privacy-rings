@@ -126,7 +126,7 @@ impl RecordKey {
 
 /// One slot's record, the proof holds a dummy's plaintext to zero.
 /// SPP commits the owner key and the mint as hashes no reader inverts, so the record carries the raw values.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct OutputRecord {
     pub kind: RecordKind,
     pub amount: u64,
@@ -140,6 +140,14 @@ pub struct OutputRecord {
     /// Zero on an exit.
     pub ring_data_hash: [u8; 32],
 }
+
+impl Drop for OutputRecord {
+    fn drop(&mut self) {
+        self.blinding.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OutputRecord {}
 
 crate::redacted_debug!(OutputRecord {
     shown: [
@@ -161,7 +169,7 @@ impl OutputRecord {
         if self.kind == RecordKind::Dummy {
             return out;
         }
-        out[..RING_RECORD_LEN].copy_from_slice(&self.encode_head());
+        self.write_head(&mut out[..RING_RECORD_LEN]);
         let (first, second) = match self.kind {
             RecordKind::Exit => (self.key.encoded_bytes(), self.data_hash),
             RecordKind::Dummy | RecordKind::Ring if form.data => {
@@ -177,7 +185,10 @@ impl OutputRecord {
 
     /// The bytes a slot publishes before encryption.
     pub fn published(&self, form: RecordForm) -> Vec<u8> {
-        self.encode(form)[..self.published_len(form)].to_vec()
+        let mut encoded = self.encode(form);
+        let published = encoded[..self.published_len(form)].to_vec();
+        encoded.zeroize();
+        published
     }
 
     pub const fn published_len(&self, form: RecordForm) -> usize {
@@ -199,28 +210,24 @@ impl OutputRecord {
             };
             let data_hash = hash(form.data)?;
             let ring_data_hash = hash(form.ring_data && !exit)?;
-            let record = head.with_key(carried)?;
+            let mut record = head.with_key(carried)?;
             if record.kind == RecordKind::Dummy && (data_hash, ring_data_hash) != ([0; 32], [0; 32])
             {
                 return Err(CustomRingError::RingTransactLength);
             }
-            Ok(Self {
-                data_hash,
-                ring_data_hash,
-                ..record
-            })
+            record.data_hash = data_hash;
+            record.ring_data_hash = ring_data_hash;
+            Ok(record)
         })
     }
 
-    fn encode_head(&self) -> [u8; RING_RECORD_LEN] {
-        let mut out = [0; RING_RECORD_LEN];
+    fn write_head(&self, out: &mut [u8]) {
         out[0] = self.kind as u8
             | (u8::from(self.key.encoded_bytes() == ZERO_NULLIFIER_PUBKEY) * RECORD_ZERO_KEY_BIT);
         out[1..9].copy_from_slice(&self.amount.to_be_bytes());
         out[9..41].copy_from_slice(&self.owner_key);
         out[41..73].copy_from_slice(&self.mint);
-        out[73..].copy_from_slice(&self.blinding);
-        out
+        out[73..RING_RECORD_LEN].copy_from_slice(&self.blinding);
     }
 }
 
@@ -253,7 +260,7 @@ impl RecordHead {
     }
 
     /// A dummy carries no byte and no key, every other key follows the zero key bit.
-    fn with_key(self, carried: Option<[u8; 32]>) -> Result<OutputRecord, CustomRingError> {
+    fn with_key(mut self, carried: Option<[u8; 32]>) -> Result<OutputRecord, CustomRingError> {
         if self.record.kind == RecordKind::Dummy {
             return if self.record == OutputRecord::default()
                 && !self.zero_key
@@ -264,19 +271,25 @@ impl RecordHead {
                 Err(CustomRingError::RingTransactLength)
             };
         }
-        Ok(OutputRecord {
-            key: RecordKey::read(self.zero_key, carried)?,
-            ..self.record
-        })
+        self.record.key = RecordKey::read(self.zero_key, carried)?;
+        Ok(self.record)
     }
 }
 
 /// A merge output's record, its seed rebuilds the blinding with no viewing secret.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MergeRecord {
     pub record: OutputRecord,
     pub seed: [u8; 32],
 }
+
+impl Drop for MergeRecord {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MergeRecord {}
 
 crate::redacted_debug!(MergeRecord {
     shown: [record],
@@ -288,7 +301,7 @@ impl MergeRecord {
     pub fn encode(&self) -> [u8; MERGE_RECORD_LEN] {
         let mut out = [0; MERGE_RECORD_LEN];
         if self.record.kind != RecordKind::Dummy {
-            out[..RING_RECORD_LEN].copy_from_slice(&self.record.encode_head());
+            self.record.write_head(&mut out[..RING_RECORD_LEN]);
             out[RING_RECORD_LEN..EXIT_RECORD_LEN].copy_from_slice(&self.record.key.encoded_bytes());
         }
         out[EXIT_RECORD_LEN..].copy_from_slice(&self.seed);
@@ -557,5 +570,18 @@ fn read_all<'a, T>(
         Ok(value)
     } else {
         Err(CustomRingError::RingTransactLength)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn secret_records_implement_zeroize_on_drop() {
+        assert_zeroize_on_drop::<OutputRecord>();
+        assert_zeroize_on_drop::<MergeRecord>();
     }
 }

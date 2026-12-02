@@ -705,20 +705,21 @@ impl Relay {
             blockhash,
             last_valid_block_height,
         } = self.chain.latest_blockhash().await?;
+        let slot = self.chain.slot().await?;
+        let tree_fees = proven.tree_fees;
         instructions.push(proven.instruction.clone());
         let message = compile_message(&fee_payer, &instructions, blockhash, proven.budget)?;
-        // 2. Every lamport the message can cost is held before the send, landed rent stays charged.
-        self.hold(lease, &message, setup_rent.saturating_add(proven.tree_fees))
-            .await?;
         let pending = CoSignStep {
             payload: &payload,
             proven,
             named: &parties.co_signers,
         }
         .plan(self.co_signer.as_ref())?;
-        // The decoded secrets zeroize before the store and send awaits.
+        // The decoded secrets zeroize before the hold, store and send awaits.
         drop(payload);
-        let slot = self.chain.slot().await?;
+        // 2. Every lamport the message can cost is held before the send, landed rent stays charged.
+        self.hold(lease, &message, setup_rent.saturating_add(tree_fees))
+            .await?;
         let record = RelayRecord {
             state: self.initial_state(&message, pending).await?,
             message,
@@ -999,18 +1000,18 @@ impl Relay {
         if self.relays().get(&relay_id).await?.is_some() {
             return Ok(relay_id);
         }
+        let slot = self.chain.slot().await?;
         let claim = self
             .admit(Admit {
                 key: domain_hash(MERGE_KEY_DOMAIN, &relay_id.0 .0),
                 relay_id: &relay_id,
                 signer: owner,
-                slot: self.chain.slot().await?,
+                slot,
             })
             .await?;
         let lease = claim.lease;
         let staged = async {
             self.hold(lease, &message, proven.tree_fees).await?;
-            let slot = self.chain.slot().await?;
             // A merge awaits no wallet signer and demands no co-signer.
             let finalizing = FinalizingRelay {
                 co_signature: None,
