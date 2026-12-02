@@ -67,7 +67,6 @@ use ring_cosigner::{
         CoSignSettlement, RefusingCoSigner, RequestDigest, Sender,
     },
     cosigner::DirectCoSign,
-    transfer_debits::deposit_flows,
 };
 
 pub(crate) const QUOTE_SLOTS: u64 = LEASE_SLOTS;
@@ -719,8 +718,8 @@ impl Relay {
         // The decoded secrets zeroize before the hold, store and send awaits.
         drop(payload);
         // 2. Every lamport the message can cost is held before the send, landed rent stays charged.
-        self.hold(lease, &message, setup_rent.saturating_add(tree_fees))
-            .await?;
+        let landing_rent = setup_rent.saturating_add(tree_fees);
+        self.hold(lease, &message, landing_rent).await?;
         let record = RelayRecord {
             state: self.initial_state(&message, pending).await?,
             message,
@@ -733,6 +732,7 @@ impl Relay {
                 lease,
                 relay_id: &relay_id,
                 record: &record,
+                landing_rent,
                 slot,
                 hold: None,
             })
@@ -769,6 +769,7 @@ impl Relay {
             lease,
             relay_id,
             record,
+            landing_rent,
             slot,
             hold,
         } = staged;
@@ -793,6 +794,7 @@ impl Relay {
                     lease,
                     relay_id,
                     fee: message_fee(&record.message),
+                    landing_rent,
                     slot,
                 })
                 .await?;
@@ -971,6 +973,7 @@ impl Relay {
         &self,
         merge: OwnerMerge<'_>,
     ) -> Result<RelayId, RingRelayError> {
+        self.require_budget()?;
         let OwnerMerge {
             ring,
             owner,
@@ -990,16 +993,21 @@ impl Relay {
             nullifier_key: nullifier_key.clone(),
             inputs,
         });
-        let proven = self
-            .prover
-            .prove(RelayProofRequest {
-                ring,
-                parties: self.parties(&[]),
-                payload: &payload,
-                owner_signature: None,
-                salt_resolver: None,
-            })
-            .await?;
+        let proven = {
+            let _proof = self
+                .proofs
+                .try_acquire()
+                .map_err(|_| RingRelayError::RelayProverBusy)?;
+            self.prover
+                .prove(RelayProofRequest {
+                    ring,
+                    parties: self.parties(&[]),
+                    payload: &payload,
+                    owner_signature: None,
+                    salt_resolver: None,
+                })
+                .await?
+        };
         // The decoded secret zeroizes before the store and send awaits.
         drop(payload);
         let LatestBlockhash {
@@ -1027,7 +1035,8 @@ impl Relay {
             .await?;
         let lease = claim.lease;
         let staged = async {
-            self.hold(lease, &message, proven.tree_fees).await?;
+            let landing_rent = proven.tree_fees;
+            self.hold(lease, &message, landing_rent).await?;
             // A merge awaits no wallet signer and demands no co-signer.
             let finalizing = FinalizingRelay {
                 co_signature: None,
@@ -1047,6 +1056,7 @@ impl Relay {
                 lease,
                 relay_id: &relay_id,
                 record: &record,
+                landing_rent,
                 slot,
                 hold: Some(HoldInputs {
                     ring: &ring,
@@ -1571,6 +1581,7 @@ struct StagedAttempt<'a> {
     lease: Lease,
     relay_id: &'a RelayId,
     record: &'a RelayRecord,
+    landing_rent: u64,
     slot: u64,
     hold: Option<HoldInputs<'a>>,
 }
@@ -1621,15 +1632,11 @@ impl CoSignStep<'_> {
         let own = co_signer
             .signer()
             .filter(|signer| proven.co_signers.contains(signer));
-        let co_sign = own
-            .map(|signer| {
-                Ok::<_, RingRelayError>(PendingCoSign {
-                    signer,
-                    ring: payload.ring_program_id(),
-                    flows: payload.flows()?,
-                })
-            })
-            .transpose()?;
+        let co_sign = own.map(|signer| PendingCoSign {
+            signer,
+            ring: payload.ring_program_id(),
+            flows: payload.flows(),
+        });
         let others = proven
             .co_signers
             .into_iter()
@@ -1854,19 +1861,11 @@ impl RelayPayload {
         }
     }
 
-    /// A transfer's debits come from the frame the co-signer signs.
-    fn flows(&self) -> Result<CoSignFlows, RelayError> {
-        Ok(match self {
-            Self::Transfer(_) => CoSignFlows::Frame,
-            Self::Deposit(inputs) => CoSignFlows::Published(
-                deposit_flows(
-                    inputs.ring_program_id,
-                    &inputs.external_data.interface_transfers,
-                )
-                .map_err(|error| RelayError::Proof(error.to_string()))?,
-            ),
+    fn flows(&self) -> CoSignFlows {
+        match self {
+            Self::Transfer(_) | Self::Deposit(_) => CoSignFlows::Frame,
             Self::Merge(_) => CoSignFlows::Published(Vec::new()),
-        })
+        }
     }
 }
 
@@ -2711,5 +2710,131 @@ mod tests {
             ),
             "{forged_collected:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_merge_gates_proving_on_budget_and_proof_permits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMergeProver {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl RelayProver for CountingMergeProver {
+            async fn prove(
+                &self,
+                request: RelayProofRequest<'_>,
+            ) -> Result<ProvenRelay, RingRelayError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ProvenRelay {
+                    instruction: Instruction {
+                        program_id: request.ring,
+                        accounts: vec![AccountMeta::new(request.parties.fee_payer, true)],
+                        data: vec![1],
+                    },
+                    budget: ComputeBudgetConfig::new(200_000),
+                    co_signers: Vec::new(),
+                    signers: Vec::new(),
+                    tree_fees: 0,
+                })
+            }
+
+            async fn encrypt_delegate(
+                &self,
+                _delegate: EncryptedDelegate<'_>,
+                _parties: RelayParties,
+            ) -> Result<RelayProofInputs, RingRelayError> {
+                unreachable!("unused")
+            }
+        }
+
+        struct MergeChain;
+
+        #[async_trait]
+        impl ChainSubmit for MergeChain {
+            async fn slot(&self) -> Result<u64, ServiceError> {
+                Ok(10)
+            }
+            async fn latest_blockhash(&self) -> Result<LatestBlockhash, ServiceError> {
+                Ok(LatestBlockhash {
+                    blockhash: solana_hash::Hash::new_from_array([5; 32]),
+                    last_valid_block_height: 200,
+                })
+            }
+            async fn block_height(&self) -> Result<u64, ServiceError> {
+                Ok(10)
+            }
+            async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {
+                Ok(0)
+            }
+            async fn send(
+                &self,
+                _transaction: &solana_transaction::versioned::VersionedTransaction,
+            ) -> Result<(), ServiceError> {
+                Ok(())
+            }
+            async fn outcome(
+                &self,
+                _signature: solana_signature::Signature,
+            ) -> Result<Option<ChainOutcome>, ServiceError> {
+                Ok(None)
+            }
+            async fn simulate(
+                &self,
+                _message: &VersionedMessage,
+            ) -> Result<ring_service_core::landing::Simulation, ServiceError> {
+                unreachable!("unused")
+            }
+        }
+
+        let store = Store::in_memory().await.expect("store");
+        let prover = Arc::new(CountingMergeProver {
+            calls: AtomicUsize::new(0),
+        });
+        let relay = Relay::new(
+            RelayParts {
+                store,
+                prover: prover.clone(),
+                fee_payer: Arc::new(solana_keypair::Keypair::new_from_array([7; 32])),
+                chain: Arc::new(MergeChain),
+            },
+            ServiceTarget {
+                cluster: [2; 32],
+                service: Address::new_from_array([3; 32]),
+            },
+        );
+        let nullifier_key = spr_keypair::NullifierKey::from_secret([1; 31]);
+        let merge = || OwnerMerge {
+            ring: Address::new_from_array([9; 32]),
+            owner: Address::new_from_array([4; 32]),
+            nullifier_key: &nullifier_key,
+            inputs: Vec::new(),
+        };
+
+        assert!(matches!(
+            relay.send_merge(merge()).await,
+            Err(RingRelayError::Relay(RelayError::BudgetUnset))
+        ));
+        assert_eq!(prover.calls.load(Ordering::Relaxed), 0);
+
+        let relay = relay.with_budget(RelayBudget {
+            total_lamports: 1_000_000,
+            signer_lamports: 1_000_000,
+        });
+        let held = relay
+            .proofs
+            .try_acquire_many(MAX_CONCURRENT_PROOFS as u32)
+            .expect("all permits");
+        assert!(matches!(
+            relay.send_merge(merge()).await,
+            Err(RingRelayError::RelayProverBusy)
+        ));
+        assert_eq!(prover.calls.load(Ordering::Relaxed), 0);
+
+        drop(held);
+        relay.send_merge(merge()).await.expect("merge succeeds");
+        assert_eq!(prover.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(relay.proofs.available_permits(), MAX_CONCURRENT_PROOFS);
     }
 }

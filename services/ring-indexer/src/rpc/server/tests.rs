@@ -239,3 +239,84 @@ async fn websocket_upgrade_is_refused() {
     handle.stop().unwrap();
     handle.stopped().await;
 }
+
+#[tokio::test]
+async fn local_ring_methods_abort_at_the_outer_request_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use custom_ring_interface::MEMBER_REGISTRY_EMPTY_ROOT;
+    use spr_indexer_api::Hash;
+    use zolana_ring_indexer::rpc::GetStorageMemberRecordsRequest;
+
+    let stall = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall.local_addr().unwrap();
+    let stall_hits = Arc::new(AtomicUsize::new(0));
+    let stall_hits_task = Arc::clone(&stall_hits);
+    let _stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stall.accept().await {
+            stall_hits_task.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+    let (db, state, mut cursor) = crate::tests::fixture().await;
+    cursor.tip = Some(crate::block::BlockMetadata {
+        slot: 1,
+        ..crate::block::BlockMetadata::default()
+    });
+    cursor.resume(&db).await.unwrap();
+    let (address, handle) = Server {
+        db: Arc::new(db),
+        rpc: Arc::new(SolanaRpc::new(format!("http://{stall_addr}"))),
+        photon: "http://127.0.0.1:1".parse().unwrap(),
+        readiness: Readiness::default(),
+        max_connections: 16,
+    }
+    .start_with_timeout("127.0.0.1:0".parse().unwrap(), Duration::from_millis(100))
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let health = client
+        .get(format!("http://{address}/health"))
+        .send()
+        .await
+        .expect("health request must reach the server");
+    assert_eq!(health.status(), StatusCode::OK);
+    let params = GetStorageMemberRecordsRequest {
+        registry: solana_address::Address::new_from_array(state.registry).into(),
+        expected_root: Hash(MEMBER_REGISTRY_EMPTY_ROOT),
+        start_index: 1,
+        limit: 1,
+    };
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": GetStorageMemberRecords::NAME,
+        "params": params,
+    })
+    .to_string();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        client
+            .post(format!("http://{address}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send(),
+    )
+    .await
+    .expect("outer timeout must abort a stalled local ring method");
+    if let Ok(resp) = response {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        assert!(
+            status.is_server_error(),
+            "stalled request must not succeed: status={status} body={body}"
+        );
+    }
+    assert!(
+        stall_hits.load(Ordering::SeqCst) >= 1,
+        "local ring method must reach the stalled upstream RPC before timing out"
+    );
+    handle.stop().unwrap();
+    handle.stopped().await;
+}

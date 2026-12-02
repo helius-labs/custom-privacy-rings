@@ -16,7 +16,7 @@ use solana_sdk_ids::sysvar;
 use spr_hasher::primitives::hash_bytes;
 use spr_interface::SOL_ASSET_FIELD;
 use spr_interface::{instruction::InterfaceTransfer, pda, PROGRAM_ID_PUBKEY};
-use spr_transaction::{instructions::transact::SettlementTransfer, SOL_MINT};
+use spr_transaction::SOL_MINT;
 use tokio::sync::OnceCell;
 use zolana_ring_client::{
     located_layout, AuditedTransaction, CoSignerPairs, CustomRing, FramedRow, OutputOpening,
@@ -459,41 +459,15 @@ impl<'m> RingFrame<'m> {
                     let [_, source] = leg.asset_and_user(&self.accounts).ok_or_else(unavailable)?;
                     accounts.funding_accounts.extend([*signer, *source]);
                 }
-                None => accounts
-                    .withdrawals
-                    .extend_from_slice(self.window(leg.accounts)?),
+                None => {
+                    let [_, destination] =
+                        leg.asset_and_user(&self.accounts).ok_or_else(unavailable)?;
+                    accounts.withdrawals.push(*destination);
+                }
             }
         }
         Ok(accounts)
     }
-}
-
-/// The rows of a relayed deposit, the frame the relay proves from these legs carries the same.
-pub fn deposit_flows(
-    ring: Address,
-    transfers: &[SettlementTransfer],
-) -> Result<Vec<OwnerFlow>, RingCosignerError> {
-    let public = fold_public_flows(transfers.iter().map(|transfer| {
-        let mint = match transfer {
-            SettlementTransfer::Spl { mint, .. } => Some(*mint),
-            SettlementTransfer::Sol { .. } => None,
-        };
-        (transfer.interface_transfer(), mint)
-    }))?;
-    OwnerFlows {
-        inputs: &[],
-        outputs: &[],
-        owner_signers: &[],
-        public: &public,
-        no_spend_owner: Member::owner_tag(ring.as_array()).map_err(|_| unavailable())?,
-    }
-    .rows(|asset| {
-        public
-            .iter()
-            .find(|flow| flow.asset == *asset)
-            .map(|flow| flow.mint)
-            .ok_or_else(unavailable)
-    })
 }
 
 /// The program's fold bounds each net to a u64 magnitude, a gross past `u64::MAX` stays exact.
@@ -759,9 +733,11 @@ impl FrameFlows<'_> {
     }
 
     fn mint_of(&self, asset: &[u8; 32]) -> Result<Address, RingCosignerError> {
-        self.assets
-            .by_field(asset)
-            .map(|mint| mint.asset)
+        self.public
+            .iter()
+            .find(|public| public.asset == *asset)
+            .map(|public| public.mint)
+            .or_else(|| self.assets.by_field(asset).map(|mint| mint.asset))
             .ok_or_else(unavailable)
     }
 }
@@ -1091,13 +1067,13 @@ mod tests {
                 let funder = pinned["funder"].as_u64().map(|funder| funder as usize);
                 assert_eq!(leg.accounts, range(&pinned["accounts"]), "{}", case.name);
                 assert_eq!(leg.funder, funder, "{}", case.name);
+                let user =
+                    range(&pinned["accounts"]).start + if leg.transfer.is_spl() { 3 } else { 1 };
                 match funder {
                     Some(index) => {
-                        let user = range(&pinned["accounts"]).start
-                            + if leg.transfer.is_spl() { 3 } else { 1 };
                         funding_accounts.extend([case.accounts[index], case.accounts[user]]);
                     }
-                    None => withdrawn.extend_from_slice(&case.accounts[range(&pinned["accounts"])]),
+                    None => withdrawn.push(case.accounts[user]),
                 }
             }
             let accounts = frame
@@ -1812,5 +1788,109 @@ mod tests {
             data: vec![9],
         };
         refuses_scope(&[unrelated]);
+    }
+
+    #[test]
+    fn destination_lists_screen_only_withdrawal_recipients_for_sol_and_spl() {
+        use std::collections::HashSet;
+
+        use crate::{
+            cosign::CoSignRefusal,
+            cosigner::{ApprovalDecision, List, ListDecision, ListEntry, Lists, Subject},
+        };
+
+        let sol_pool = Address::new_from_array([0x10; 32]);
+        let sol_dest = Address::new_from_array([0x11; 32]);
+        let spl_interface = Address::new_from_array([0x20; 32]);
+        let spl_mint = Address::new_from_array([0x21; 32]);
+        let spl_vault = Address::new_from_array([0x22; 32]);
+        let spl_dest = Address::new_from_array([0x23; 32]);
+        let token_program = Address::new_from_array([0x24; 32]);
+        let infra = [sol_pool, spl_interface, spl_mint, spl_vault, token_program];
+
+        let accounts = vec![
+            sol_pool,
+            sol_dest,
+            spl_interface,
+            spl_mint,
+            spl_vault,
+            spl_dest,
+            token_program,
+        ];
+        let transfers = [
+            InterfaceTransfer::SolWithdrawal { amount: 50 },
+            InterfaceTransfer::SplWithdrawal {
+                amount: 75,
+                spl_interface_bump: 255,
+            },
+        ];
+        let layout = TransferLayout {
+            settlement: 0..accounts.len(),
+            ..TransferLayout::default()
+        };
+        let frame = RingFrame {
+            tag: tag::TRANSFER,
+            data: &[],
+            accounts,
+            approvers: Vec::new(),
+            funded_outside: false,
+        };
+        let settled = frame.settlements(&layout, &transfers).expect("settlements");
+        assert_eq!(settled.withdrawals, [sol_dest, spl_dest]);
+        for account in &infra {
+            assert!(!settled.withdrawals.contains(account));
+        }
+
+        let parties = Parties {
+            destinations: settled.withdrawals,
+            ..Parties::default()
+        };
+        let decide = |entries: &[(List, Address)]| {
+            let lists = Lists {
+                entries: entries
+                    .iter()
+                    .map(|(list, address)| ListEntry {
+                        list: *list,
+                        subject: Subject::destination(*address),
+                    })
+                    .collect(),
+                allowing: entries
+                    .iter()
+                    .filter(|(list, _)| *list == List::Allow)
+                    .map(|_| zolana_ring_client::rpc::CoSignSubjectKind::Destination)
+                    .collect::<HashSet<_>>(),
+            };
+            ListDecision {
+                parties: &parties,
+                lists: &lists,
+            }
+            .evaluate()
+        };
+
+        assert_eq!(
+            decide(&[(List::Allow, sol_dest), (List::Allow, spl_dest)]),
+            ApprovalDecision::Allowed
+        );
+        assert_eq!(
+            decide(&[(List::Allow, sol_dest)]),
+            ApprovalDecision::Refused(CoSignRefusal::NotAllowed)
+        );
+        assert_eq!(
+            decide(&[(List::Allow, spl_dest)]),
+            ApprovalDecision::Refused(CoSignRefusal::NotAllowed)
+        );
+        assert_eq!(
+            decide(&[(List::Block, sol_dest)]),
+            ApprovalDecision::Refused(CoSignRefusal::Blocked)
+        );
+        assert_eq!(
+            decide(&[(List::Block, spl_dest)]),
+            ApprovalDecision::Refused(CoSignRefusal::Blocked)
+        );
+        let blocked_infra: Vec<_> = infra
+            .iter()
+            .map(|account| (List::Block, *account))
+            .collect();
+        assert_eq!(decide(&blocked_infra), ApprovalDecision::Allowed);
     }
 }

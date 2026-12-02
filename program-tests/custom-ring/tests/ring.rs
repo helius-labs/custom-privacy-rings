@@ -973,18 +973,43 @@ fn expect_foreign_ring(result: Result<ProvenRingTransfer, RingError>, ring: Addr
     }
 }
 
+struct PdaNote {
+    utxo: Utxo,
+    data_hash: Option<[u8; 32]>,
+    ring_data_hash: Option<[u8; 32]>,
+}
+
+impl PdaNote {
+    fn indexed(self, env: &TestEnv) -> Result<WalletUtxo> {
+        let tree_id = env.tree_id(env.tree)?;
+        let zero_key = zero_nullifier_key();
+        let hash = self.utxo.hash(
+            &zero_key.pubkey()?,
+            &self.data_hash.unwrap_or_default(),
+            &self.ring_data_hash.unwrap_or_default(),
+            tree_id,
+        )?;
+        let state = wait_for_merkle_proof(env.client.indexer(), env.tree, hash);
+        spr_test_utils::utxo::wallet(
+            self.utxo,
+            &zero_key,
+            tree_id,
+            state.leaf_index,
+            self.data_hash,
+            self.ring_data_hash,
+        )
+    }
+}
+
 /// A PDA's note proven by the indexer under the zero key.
+#[cfg(feature = "proofs")]
 fn pda_note(env: &TestEnv, utxo: Utxo, data_hash: Option<[u8; 32]>) -> Result<WalletUtxo> {
-    let tree_id = env.tree_id(env.tree)?;
-    let zero_key = zero_nullifier_key();
-    let hash = utxo.hash(
-        &zero_key.pubkey()?,
-        &data_hash.unwrap_or_default(),
-        &[0; 32],
-        tree_id,
-    )?;
-    let state = wait_for_merkle_proof(env.client.indexer(), env.tree, hash);
-    spr_test_utils::utxo::wallet(utxo, &zero_key, tree_id, state.leaf_index, data_hash, None)
+    PdaNote {
+        utxo,
+        data_hash,
+        ring_data_hash: None,
+    }
+    .indexed(env)
 }
 
 /// `output` as the note its PDA `holder` spends.
@@ -993,9 +1018,8 @@ fn pda_output(
     output: &SppProofOutputUtxo,
     holder: &ShieldedAddress,
 ) -> Result<WalletUtxo> {
-    pda_note(
-        env,
-        Utxo {
+    PdaNote {
+        utxo: Utxo {
             owner: holder.signing_pubkey,
             asset: output.asset,
             amount: output.amount,
@@ -1003,8 +1027,10 @@ fn pda_output(
             ring_program_id: output.ring_program_id,
             data: output.data.clone(),
         },
-        output.data_hash,
-    )
+        data_hash: output.data_hash,
+        ring_data_hash: output.ring_data_hash,
+    }
+    .indexed(env)
 }
 
 /// The ring keys of a PDA, its notes sealed to the operator's viewing key.

@@ -471,11 +471,9 @@ fn decrypt_enrollment_secrets(
     let nullifier_key = encrypted
         .decrypt(auditor)
         .map_err(|_| TrackingRefusal::Sealed)?;
-    let list_salt = Zeroizing::new(
-        encrypted
-            .decrypt_list_salt(auditor)
-            .map_err(|_| TrackingRefusal::Sealed)?,
-    );
+    let list_salt = encrypted
+        .decrypt_list_salt(auditor)
+        .map_err(|_| TrackingRefusal::Sealed)?;
     if nullifier_key.pubkey().ok().as_ref() != Some(nullifier_pk)
         || domain::list_tag(&list_salt).ok().as_ref() != Some(list_tag)
     {

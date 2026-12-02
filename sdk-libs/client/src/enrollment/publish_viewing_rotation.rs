@@ -36,6 +36,7 @@ impl RotateViewingKey<'_> {
         if self.history.current().viewing_pubkey() != address.viewing_pubkey {
             return Err(RingError::ViewingHistoryNotCurrent);
         }
+        crate::scan::wallet_scan::held_history_entries(self.keys, self.history)?;
         // 2. A leaf key the wallet never held is another copy's, publishing over it strands its payments.
         let owner = self.owner;
         let tracking_registry = self

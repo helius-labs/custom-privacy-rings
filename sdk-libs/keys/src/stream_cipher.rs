@@ -107,4 +107,11 @@ mod audit_stream_tests {
             }
         }
     }
+
+    #[test]
+    fn aes_ctr_schedule_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<aes::Aes256>();
+        assert_zeroize_on_drop::<ctr::Ctr32BE<aes::Aes256>>();
+    }
 }

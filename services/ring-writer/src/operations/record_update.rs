@@ -281,11 +281,15 @@ impl RecordUpdateCheck<'_> {
             }),
             _ => return Err(RecordUpdateRefusal::InvalidAwaitedLists),
         };
-        if awaited.is_some()
-            && request.update.valid_until_slot
+        if awaited.is_some() {
+            if entries.len() >= APPLY_BATCH {
+                return Err(RecordUpdateRefusal::ListApprovalBatch);
+            }
+            if request.update.valid_until_slot
                 > context.slot.saturating_add(MAX_LIST_APPROVAL_WINDOW_SLOTS)
-        {
-            return Err(RecordUpdateRefusal::ListApprovalWindow);
+            {
+                return Err(RecordUpdateRefusal::ListApprovalWindow);
+            }
         }
         let writes = entries
             .iter()

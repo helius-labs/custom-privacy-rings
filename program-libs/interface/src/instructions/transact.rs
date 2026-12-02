@@ -1199,6 +1199,7 @@ pub mod transact_flag {
 
 /// Byte 1, the index into `SPP_SUPPORTED_SHAPES` below these flags.
 pub mod shape_flag {
+    pub const BYTE: usize = 1;
     pub const DEFAULT_OWNER_TAG: u8 = 1 << 6;
     pub const PUBLIC_OWNERS: u8 = 1 << 7;
 }

@@ -20,7 +20,9 @@ use spr_transaction::SOL_MINT;
 
 use crate::{AuditError, RowDisposition};
 #[cfg(any(test, feature = "solana-rpc"))]
-use custom_ring_interface::{tag as ring_tag, transact_flag, CustomRingMergeIxDataRef, NamedRoots};
+use custom_ring_interface::{
+    shape_flag, tag as ring_tag, transact_flag, CustomRingMergeIxDataRef, NamedRoots,
+};
 use custom_ring_interface::{
     AuditStreamLayout, CustomRingError, InstructionTag, ParsedTransact, RailAuthorization,
     RingMode, RingRail, RingTransactData, TransferLayout,
@@ -359,13 +361,15 @@ fn parse_frame(mode: RingMode, frame: &[u8]) -> Result<ParsedTransact<'_>, Audit
     RingTransactData::parse(data, rail).map_err(invalid)
 }
 
-/// An in-proof confidential frame forwards `AnonymousRingEddsa`, only its `OWNER_IN_PROOF` flag names the rail.
+/// Frame flags override the SPP circuit when both modes share one SPP rail.
 #[cfg(any(test, feature = "solana-rpc"))]
 fn forwarded_mode(spp: &TransactIxDataRef<'_>, frame: &[u8]) -> RingMode {
-    let in_proof = frame
-        .get(1 + transact_flag::BYTE)
-        .is_some_and(|flags| flags & transact_flag::OWNER_IN_PROOF != 0);
-    if spp.circuit.is_anonymous() && !in_proof {
+    let flags = frame.get(1 + transact_flag::BYTE).copied().unwrap_or(0);
+    let shape = frame.get(1 + shape_flag::BYTE).copied().unwrap_or(0);
+    let in_proof = flags & transact_flag::OWNER_IN_PROOF != 0;
+    let anonymous_frame = flags & transact_flag::REPLY_METADATA != 0
+        || shape & (shape_flag::PUBLIC_OWNERS | shape_flag::DEFAULT_OWNER_TAG) != 0;
+    if !in_proof && (spp.circuit.is_anonymous() || anonymous_frame) {
         RingMode::Anonymous
     } else {
         RingMode::Confidential

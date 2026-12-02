@@ -1,6 +1,12 @@
+use std::{
+    collections::HashSet,
+    sync::{Mutex, PoisonError},
+};
+
 use solana_address::Address;
 use solana_signer::Signer;
-use spr_client::{AsyncRpc, ReservedKeys, RingTransferRequest, RingTransfers};
+use spr_client::{AsyncRpc, ReservedKeys, RingPayment, RingTransferRequest, RingTransfers};
+use spr_keypair::viewing_key::ViewTag;
 use spr_transaction::instructions::transact::ConfidentialTransaction;
 use zolana_ring_keys::{RingAddress, RingPaymentRequest};
 use zolana_ring_policy::Member;
@@ -32,10 +38,129 @@ pub struct OwnerRingTransfers<'a, R, I>(pub RingProving<'a, R, I>);
 
 /// Core's owner signs inside the proof, a public signer under its key is refused.
 pub struct AnonymousRingTransfers<'a, R, I> {
-    pub proving: RingProving<'a, R, I>,
-    pub payees: &'a [RingPaymentRequest],
-    /// The wallet's sender tag, core spends no ring note to find its change by.
-    pub tags: &'a TransferTags,
+    proving: RingProving<'a, R, I>,
+    payees: &'a [RingPaymentRequest],
+    tags: SenderTags<'a>,
+}
+
+enum SenderTags<'a> {
+    Once(Mutex<Option<TransferTags>>),
+    Fresh {
+        next: &'a (dyn Fn() -> Result<TransferTags, RingError> + Sync),
+        seen: Mutex<HashSet<ViewTag>>,
+    },
+}
+
+impl<'a, R, I> AnonymousRingTransfers<'a, R, I> {
+    /// Reserves one fresh sender tag per payment.
+    pub fn new(
+        proving: RingProving<'a, R, I>,
+        next_tags: &'a (dyn Fn() -> Result<TransferTags, RingError> + Sync),
+    ) -> Self {
+        Self {
+            proving,
+            payees: &[],
+            tags: SenderTags::Fresh {
+                next: next_tags,
+                seen: Mutex::new(HashSet::new()),
+            },
+        }
+    }
+
+    /// Consumes one explicit sender tag at most once.
+    pub fn single_use(proving: RingProving<'a, R, I>, tags: TransferTags) -> Self {
+        Self {
+            proving,
+            payees: &[],
+            tags: SenderTags::Once(Mutex::new(Some(tags))),
+        }
+    }
+
+    #[must_use = "use the updated transfers"]
+    pub fn with_payees(mut self, payees: &'a [RingPaymentRequest]) -> Self {
+        self.payees = payees;
+        self
+    }
+
+    fn transfer<'r>(
+        &self,
+        request: &'r RingTransferRequest<'_>,
+    ) -> Result<AnonymousTransfer<'r>, RingError> {
+        let owner = request
+            .authorizer
+            .owner()
+            .ok_or(RingError::MissingAnonymousSigner)?;
+        let payment = &request.payment;
+        let payee = self.resolve_payee(payment)?;
+        let mut transfer = self
+            .proving
+            .transfer(&request.keys, request.transaction.clone())
+            .with_anonymous_owner(OwnerSource::Authorized {
+                authorizer: &request.authorizer,
+                owner,
+            })
+            .with_payment(AnonymousPayment {
+                to: payee.address().clone(),
+                asset: payment.asset,
+                amount: payment.amount,
+                reply: None,
+                data: UtxoData::default(),
+                request_tag: payee.tag,
+            })?;
+        if let Some(list_salt) = payee.list_salt().copied() {
+            let member =
+                Member::from_bytes(payment.recipient.signing_pubkey.owner_proof_input_hash()?)?;
+            transfer = transfer.with_list_salt(member, list_salt);
+        }
+        Ok(transfer.with_tags(self.tags.take()?))
+    }
+
+    fn resolve_payee(&self, payment: &RingPayment) -> Result<RingPaymentRequest, RingError> {
+        let ring_program_id = self.proving.ring.program_id();
+        let mut for_recipient = self
+            .payees
+            .iter()
+            .filter(|payee| {
+                payee.address().recipient == payment.recipient
+                    && payee.address().ring_program_id == ring_program_id
+            })
+            .peekable();
+        if for_recipient.peek().is_none() {
+            return Ok(RingPaymentRequest::new(RingAddress {
+                recipient: payment.recipient,
+                ring_program_id,
+            }));
+        }
+        let mut matched = for_recipient.filter(|payee| {
+            payee.mint.is_none_or(|mint| mint == payment.asset.asset)
+                && payee.amount.is_none_or(|amount| amount == payment.amount)
+        });
+        let Some(first) = matched.next() else {
+            return Err(RingError::PaymentRequestMismatch);
+        };
+        if matched.next().is_some() {
+            return Err(RingError::AmbiguousPaymentRequest);
+        }
+        Ok(first.clone())
+    }
+}
+
+impl<R: AsyncRpc + SignatureHistory, I: RingIndexerBackend> RingTransfers
+    for AnonymousRingTransfers<'_, R, I>
+{
+    type Error = RingError;
+    type Prepared = RingSubmission<'static>;
+
+    fn ring_program_id(&self) -> Address {
+        self.proving.ring.program_id()
+    }
+
+    async fn prepare(
+        &self,
+        request: RingTransferRequest<'_>,
+    ) -> Result<RingSubmission<'static>, RingError> {
+        self.proving.prove(self.transfer(&request)?).await
+    }
 }
 
 impl<R, I> RingProving<'_, R, I> {
@@ -110,67 +235,22 @@ impl<R: AsyncRpc + SignatureHistory, I: RingIndexerBackend> RingTransfers
     }
 }
 
-impl<R, I> AnonymousRingTransfers<'_, R, I> {
-    fn transfer<'r>(
-        &self,
-        request: &'r RingTransferRequest<'_>,
-    ) -> Result<AnonymousTransfer<'r>, RingError> {
-        let owner = request
-            .authorizer
-            .owner()
-            .ok_or(RingError::MissingAnonymousSigner)?;
-        let payment = &request.payment;
-        let ring_program_id = self.proving.ring.program_id();
-        let known = self.payees.iter().find(|payee| {
-            payee.address().recipient == payment.recipient
-                && payee.address().ring_program_id == ring_program_id
-        });
-        let payee = match known {
-            Some(payee) => payee.clone(),
-            None => RingPaymentRequest::new(RingAddress {
-                recipient: payment.recipient,
-                ring_program_id,
-            }),
-        };
-        let mut transfer = self
-            .proving
-            .transfer(&request.keys, request.transaction.clone())
-            .with_anonymous_owner(OwnerSource::Authorized {
-                authorizer: &request.authorizer,
-                owner,
-            })
-            .with_tags(self.tags.clone())
-            .with_payment(AnonymousPayment {
-                to: payee.address().clone(),
-                asset: payment.asset,
-                amount: payment.amount,
-                reply: None,
-                data: UtxoData::default(),
-                request_tag: payee.tag,
-            })?;
-        if let Some(list_salt) = payee.list_salt().copied() {
-            let member =
-                Member::from_bytes(payment.recipient.signing_pubkey.owner_proof_input_hash()?)?;
-            transfer = transfer.with_list_salt(member, list_salt);
+impl SenderTags<'_> {
+    fn take(&self) -> Result<TransferTags, RingError> {
+        match self {
+            Self::Once(slot) => slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or(RingError::SenderTagReused),
+            Self::Fresh { next, seen } => {
+                let tags = next()?;
+                let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                if !seen.insert(tags.sender()) {
+                    return Err(RingError::SenderTagReused);
+                }
+                Ok(tags)
+            }
         }
-        Ok(transfer)
-    }
-}
-
-impl<R: AsyncRpc + SignatureHistory, I: RingIndexerBackend> RingTransfers
-    for AnonymousRingTransfers<'_, R, I>
-{
-    type Error = RingError;
-    type Prepared = RingSubmission<'static>;
-
-    fn ring_program_id(&self) -> Address {
-        self.proving.ring.program_id()
-    }
-
-    async fn prepare(
-        &self,
-        request: RingTransferRequest<'_>,
-    ) -> Result<RingSubmission<'static>, RingError> {
-        self.proving.prove(self.transfer(&request)?).await
     }
 }

@@ -251,6 +251,7 @@ Source: [anonymous rail](../src/transfer/pipeline/anonymous.rs), [viewing histor
 | INV-CLIENT-ANON-39 | pre / H | The stored history refuses an empty key list, a repeated viewing key, and keys whose `created_at` does not increase strictly. `viewing_history::stored::deserialize`, `TryFrom<HistoryJson> for ViewingHistory`. | [x] `src/state/viewing_history.rs::a_stored_history_holds_at_least_one_key_each_once_and_oldest_first` (no key, a repeated key, an equal and a lower `created_at`). |
 | INV-CLIENT-ANON-40 | post / H | A key added by `with_rotated_key` or `with_imported_key` starts with no position on every watched ring. Every existing entry keeps its positions. `ViewingHistory::unread_entry`, `with_ring`. | [x] `src/state/viewing_history.rs::an_added_key_reads_every_watched_ring_from_its_start`, `::watching_a_ring_fills_absent_positions_and_preserves_existing_ones`, `anonymous_sync.rs::an_imported_key_finds_the_notes_below_the_wallets_position`. |
 | INV-CLIENT-ANON-41 | pre / H | `with_imported_key` refuses with `ImportedKeyNotOlder` a key not older than the current key, a `created_at` that another entry holds, and a held key. `with_rotated_key` refuses with `RotatedKeyNotNewer` a key not newer than the current key and a held key. `with_imported_key`, `with_rotated_key`. | [ ] Partial: `src/state/viewing_history.rs::an_import_newer_than_the_current_key_or_repeated_is_refused` covers newer, equal and repeated imports. Missing: the taken `created_at` case and both `with_rotated_key` refusals. |
+| INV-CLIENT-ANON-42 | pre / H | `AnonymousRingTransfers` matches `payees` uniquely on `(recipient, ring_program_id, mint, amount)` (refusing mismatched invoice terms with `PaymentRequestMismatch` and duplicate matches with `AmbiguousPaymentRequest`) and emits a fresh sender `TransferTags` per payment, refusing tag reuse with `SenderTagReused`. `transfer/wallet_payment.rs` `AnonymousRingTransfers::transfer`, `resolve_payee`, `SenderTags::take`. | [x] `src/tests/transfer/wallet_payment.rs::each_invoice_binds_its_own_request_tag_and_fresh_sender_change_tag`, `::ambiguous_invoices_and_reused_sender_tags_are_refused`. |
 
 ## Wallet sync and recovery
 
@@ -391,10 +392,6 @@ Source: [types](../src/types.rs), [rpc](../src/rpc/mod.rs), [wallet status](../s
 - INSUFFICIENT_INFO: `RingDepositBatch::legs` adds output amounts with `saturating_add`
   (`src/transfer/deposit.rs:391`). No test shows which check refuses a batch whose outputs of one
   asset source pass `u64::MAX`.
-- `AnonymousRingTransfers` applies one `TransferTags` value to every payment it prepares
-  (`src/transfer/wallet_payment.rs:38,145`), so two payments publish one sender tag and link to
-  each other. `ViewingHistory::select` reserves the next index only when the caller stores the
-  history it returns.
 - The delegate check skips a slot whose record opens as a dummy. Only the ring proof binds that
   record to the dummy commitment of its slot.
 - INV-CLIENT-RELAY-46 reads only the notes the caller passes in `OwnerApproval::known_notes`. A

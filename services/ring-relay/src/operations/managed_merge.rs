@@ -1367,14 +1367,27 @@ pub(crate) mod tests {
     /// A merge with no tree fee still spends the fee payer's signature fee.
     #[tokio::test]
     async fn a_managed_merge_sends_nothing_at_a_zero_budget() {
-        let store = Store::in_memory().await.expect("store");
-        let fixture = Fixture::budgeted(store, RelayBudget::default()).await;
-        let wallet = Keypair::new_from_array([11; 32]);
-        fixture.escrow_utxos(&wallet, 3).await;
-        fixture.settle(&wallet, 1).await;
+        for budget in [
+            RelayBudget::default(),
+            RelayBudget {
+                total_lamports: 1_000_000,
+                signer_lamports: 0,
+            },
+            RelayBudget {
+                total_lamports: 0,
+                signer_lamports: 1_000_000,
+            },
+        ] {
+            let store = Store::in_memory().await.expect("store");
+            let fixture = Fixture::budgeted(store, budget).await;
+            let wallet = Keypair::new_from_array([11; 32]);
+            fixture.escrow_utxos(&wallet, 3).await;
+            fixture.settle(&wallet, 1).await;
 
-        assert!(fixture.merge_due().await.is_empty());
-        assert_eq!(*fixture.chain.sent.lock().expect("sent"), 0);
-        assert!(fixture.held().await.is_empty());
+            assert!(fixture.merge_due().await.is_empty());
+            assert!(fixture.prover.owners.lock().expect("owners").is_empty());
+            assert_eq!(*fixture.chain.sent.lock().expect("sent"), 0);
+            assert!(fixture.held().await.is_empty());
+        }
     }
 }

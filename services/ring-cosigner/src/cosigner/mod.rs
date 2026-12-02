@@ -33,6 +33,8 @@ use async_trait::async_trait;
 use solana_address::Address;
 use zolana_operator_custody::SigningIdentity;
 
+#[cfg(test)]
+pub(crate) use self::lists::{List, ListDecision, ListEntry, Lists, Subject};
 pub use self::{
     direct::DirectCoSign,
     lists::{co_sign_lists, edit_co_sign_list},

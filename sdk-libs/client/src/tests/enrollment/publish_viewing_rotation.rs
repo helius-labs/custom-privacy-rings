@@ -138,3 +138,32 @@ async fn an_owner_repairs_a_nonzero_low_order_viewing_key() {
         }
     );
 }
+
+#[tokio::test]
+async fn a_rotation_refuses_a_history_missing_a_held_viewing_key() {
+    let identity = keypair(3);
+    let address = identity.shielded_address().unwrap();
+    let v2 = ViewingKey::new();
+    let keys = RotatingRingKeys::new(&identity)
+        .unwrap()
+        .rotate(v2.clone())
+        .unwrap();
+    let partial_history = ViewingHistory::new(v2.pubkey(), 1);
+    let client = chain(&[ServedLeaf::of(&address, [0x06; 32])]);
+    assert!(matches!(
+        rotation(&identity, &keys, &partial_history)
+            .prepare(&client)
+            .await,
+        Err(RingError::Anonymous(
+            crate::AnonymousError::HeldKeyNotInHistory
+        ))
+    ));
+    assert!(matches!(
+        ViewingRotation {
+            keys,
+            history: partial_history,
+        }
+        .rotate(ViewingKey::new(), 2),
+        Err(crate::AnonymousError::HeldKeyNotInHistory)
+    ));
+}

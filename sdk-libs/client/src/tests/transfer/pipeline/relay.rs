@@ -5812,4 +5812,98 @@ mod request_fixtures {
         let (_, circuit) = pinned("relayed-anonymous-entry", &relayed);
         check(&relayed, circuit);
     }
+
+    #[tokio::test]
+    async fn relayed_delegate_refuses_delivery_plan_mismatching_ring_mode() {
+        use crate::rpc::RelayRail;
+
+        let (source, payee) = (keypair(1), keypair(2));
+        let delegate = Address::new_from_array([0x5a; 32]);
+        let fee_payer = Address::new_from_array([0x44; 32]);
+        let note = ring_utxo(&source, Mint::SOL, 10, 0);
+        let assets = spr_transaction::AssetRegistry::default();
+        let make_inputs = |mode: RingMode| {
+            let client = Chain::ring(RingSettings {
+                delegate: Some(delegate),
+                ..RingSettings::new(mode)
+            })
+            .with_records(Registry::new(&[(&source, 0), (&payee, 0)]))
+            .client();
+            let (source, payee) = (&source, &payee);
+            let note = note.clone();
+            let assets = assets.clone();
+            async move {
+                let transfer = crate::DelegateTransfer::new(crate::DelegateTransferInput {
+                    ring: ring(),
+                    delegate,
+                    payer: fee_payer,
+                    source: source.shielded_address().unwrap(),
+                    source_nullifier_key: &source.nullifier_key,
+                    inputs: vec![note],
+                    outputs: vec![crate::DelegateOutput {
+                        recipient: payee.shielded_address().unwrap(),
+                        asset: Mint::SOL.asset,
+                        amount: 4,
+                        tag: None,
+                    }],
+                })
+                .with_assets(&assets)
+                .with_shape(spr_interface::shape::Shape::new(2, 2))
+                .unwrap();
+                let inputs = transfer.relay_proof_inputs(client.spr()).await.unwrap();
+                (client, inputs)
+            }
+        };
+
+        let (confidential_client, mut confidential_inputs) =
+            make_inputs(RingMode::Confidential).await;
+        let (anonymous_client, mut anonymous_inputs) = make_inputs(RingMode::Anonymous).await;
+
+        assert!(RingTransfer::relayed(RelayedTransferInput {
+            ring: ring(),
+            proof_inputs: &confidential_inputs,
+            fee_payer,
+        })
+        .assemble(&confidential_client)
+        .await
+        .is_ok());
+        assert!(RingTransfer::relayed(RelayedTransferInput {
+            ring: ring(),
+            proof_inputs: &anonymous_inputs,
+            fee_payer,
+        })
+        .assemble(&anonymous_client)
+        .await
+        .is_ok());
+
+        confidential_inputs.rail = RelayRail::Delegate {
+            delegate,
+            plan: Some(Box::default()),
+        };
+        assert!(matches!(
+            RingTransfer::relayed(RelayedTransferInput {
+                ring: ring(),
+                proof_inputs: &confidential_inputs,
+                fee_payer,
+            })
+            .assemble(&confidential_client)
+            .await,
+            Err(RingError::NotAnonymousRing)
+        ));
+
+        anonymous_inputs.rail = RelayRail::Delegate {
+            delegate,
+            plan: None,
+        };
+        assert!(matches!(
+            RingTransfer::relayed(RelayedTransferInput {
+                ring: ring(),
+                proof_inputs: &anonymous_inputs,
+                fee_payer,
+            })
+            .assemble(&anonymous_client)
+            .await,
+            Err(RingError::AnonymousDelegateUntagged)
+        ));
+    }
 }

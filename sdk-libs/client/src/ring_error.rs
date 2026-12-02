@@ -253,6 +253,14 @@ pub enum RingError {
     ExitProofUnavailable,
     #[error("a deposit to an anonymous ring pays a ring address")]
     AnonymousDepositUntagged,
+    #[error("an anonymous delegate transfer carries no delivery plan")]
+    AnonymousDelegateUntagged,
+    #[error("no payment request matches the payment mint and amount")]
+    PaymentRequestMismatch,
+    #[error("multiple payment requests match the payment terms")]
+    AmbiguousPaymentRequest,
+    #[error("sender tag was already consumed by an earlier payment")]
+    SenderTagReused,
     #[error(
         "an entry spend needs its wallet's sender tag, no ring note leads the wallet to its change"
     )]

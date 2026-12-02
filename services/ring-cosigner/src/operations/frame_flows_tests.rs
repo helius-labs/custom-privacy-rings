@@ -643,3 +643,28 @@ fn an_owner_exits_the_smaller_of_its_charge_and_what_leaves_its_asset() {
         assert_eq!(moved.exiting(), expected);
     }
 }
+
+#[tokio::test]
+async fn a_deposit_frame_resolves_its_public_spl_mint_without_cached_assets() {
+    let no_mints = RingAssets::new([]).expect("assets");
+    let transaction = audited(Vec::new(), vec![ring_slot(0, BOB, 25)]);
+    let decoded = DecodedFrame {
+        ring: RING,
+        input_utxos: HashMap::new(),
+        assets: no_mints,
+        audited: transaction,
+        co_signers: Vec::new(),
+        owner_signers: Vec::new(),
+        public: vec![public(0, 25)],
+        settlements: PublicAccounts::default(),
+        approval_bits: 0,
+        hidden_sender: true,
+    };
+    let parties = decoded.parties().expect("parties");
+    assert_eq!(parties.recipients, [member(owner_identity(&BOB)).unwrap()]);
+    assert!(parties.assets.contains(&mint_of_asset()));
+    let read = decoded.flows().expect("flows");
+    assert_eq!(read.flows.len(), 1);
+    assert_eq!(read.flows[0].flow.asset, mint_of_asset());
+    assert_eq!(read.flows[0].flow.deposited, 25);
+}

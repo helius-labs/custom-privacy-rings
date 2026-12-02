@@ -29,13 +29,13 @@ pub(crate) fn shared_secret(
     ephemeral: &X25519Pubkey,
     auditor: &X25519Pubkey,
 ) -> Result<Zeroizing<[u8; 32]>> {
-    let [dh0, dh1] = pack_be(dh);
+    let dh = Zeroizing::new(pack_be::<32, 2>(dh));
     let [eph0, eph1] = pack_be(ephemeral.as_bytes());
     let [aud0, aud1] = pack_be(auditor.as_bytes());
     Ok(Zeroizing::new(Poseidon::hashv(&[
         &domain::field(domain::AUDIT_SHARED_SECRET),
-        &dh0,
-        &dh1,
+        &dh[0],
+        &dh[1],
         &eph0,
         &eph1,
         &aud0,
@@ -125,11 +125,15 @@ impl EncryptedNullifierKey {
         Ok(NullifierKey::from_secret(*secret))
     }
 
-    pub fn decrypt_list_salt(&self, auditor: &X25519Keypair) -> Result<[u8; 32]> {
+    pub fn decrypt_list_salt(&self, auditor: &X25519Keypair) -> Result<Zeroizing<[u8; 32]>> {
         let plaintext = self.plaintext(auditor)?;
-        plaintext[32..]
-            .try_into()
-            .map_err(|_| AuditError::NullifierPad)
+        let bytes = plaintext
+            .get(32..)
+            .filter(|bytes| bytes.len() == 32)
+            .ok_or(AuditError::NullifierPad)?;
+        let mut salt = Zeroizing::new([0u8; 32]);
+        salt.copy_from_slice(bytes);
+        Ok(salt)
     }
 
     fn plaintext(
@@ -211,7 +215,7 @@ mod tests {
             .expect("encrypt");
         let recovered = envelope.sealed.decrypt(&auditor).expect("decrypt");
         assert_eq!(
-            envelope.sealed.decrypt_list_salt(&auditor).expect("salt"),
+            *envelope.sealed.decrypt_list_salt(&auditor).expect("salt"),
             LIST_SALT
         );
         assert_eq!(

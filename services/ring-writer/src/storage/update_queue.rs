@@ -1,5 +1,8 @@
 use custom_ring_interface::{RecordWriteData, APPLY_BATCH};
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, QueryResult, TransactionTrait, Value};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, IsolationLevel, QueryResult,
+    TransactionTrait, Value,
+};
 use solana_address::Address;
 use solana_signature::Signature;
 use zolana_ring_client::rpc::{RecordUpdateStatus, SubmitRecordUpdateRequest};
@@ -81,6 +84,13 @@ pub(crate) struct PendingApprovalPage {
     pub limit: usize,
 }
 
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsertOutcome {
+    Inserted,
+    PendingApprovalFull,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchOutcome {
     Applied,
@@ -103,7 +113,7 @@ impl<'a> UpdateQueue<'a> {
     }
 
     /// A resubmitted update keeps its first row.
-    pub(crate) async fn insert(&self, new: NewUpdate<'_>) -> Result<(), DbErr> {
+    pub(crate) async fn insert(&self, new: NewUpdate<'_>) -> Result<InsertOutcome, DbErr> {
         let request =
             serde_json::to_string(new.request).map_err(|error| DbErr::Custom(error.to_string()))?;
         let id = bytes(&new.update.id.0 .0);
@@ -115,16 +125,36 @@ impl<'a> UpdateQueue<'a> {
             ),
             None => (QUEUED, 0, Value::Bytes(None)),
         };
-        let transaction = self.db.begin().await?;
+        let postgres = self.db.get_database_backend() == DatabaseBackend::Postgres;
+        let transaction = if new.update.awaited.is_some() && postgres {
+            self.db
+                .begin_with_config(Some(IsolationLevel::ReadCommitted), None)
+                .await?
+        } else {
+            self.db.begin().await?
+        };
+        let registry = bytes(new.request.registry.0.as_array());
+        let ring = bytes(new.request.update.ring.0.as_array());
+        if let Some(awaited) = new.update.awaited {
+            if postgres {
+                sql::Query::new(
+                    "SELECT pg_advisory_xact_lock(\
+                     hashtext('records_updates_pending'), \
+                     hashtext(encode($1, 'hex') || ':' || encode($2, 'hex') || ':' || encode($3, 'hex')))",
+                    vec![ring.clone(), registry.clone(), bytes(&awaited.member)],
+                )
+                .execute(&transaction)
+                .await?;
+            }
+        }
         let sql = "INSERT INTO records_updates(id,registry,ring,request,writes,signer,role,\
                    queued_slot,valid_until_slot,status,awaited,member,unregistered) \
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) \
                    ON CONFLICT(id) DO NOTHING RETURNING seq";
-        let registry = bytes(new.request.registry.0.as_array());
         let values = vec![
             id.clone(),
             registry.clone(),
-            bytes(new.request.update.ring.0.as_array()),
+            ring.clone(),
             request.into(),
             bytemuck::cast_slice::<RecordWriteData, u8>(&new.update.writes)
                 .to_vec()
@@ -145,8 +175,42 @@ impl<'a> UpdateQueue<'a> {
             .transpose()?;
         // A resubmit that lost the insert race joins nothing.
         let Some(seq) = inserted else {
-            return transaction.commit().await;
+            transaction.commit().await?;
+            return Ok(InsertOutcome::Inserted);
         };
+        if let Some(awaited) = new.update.awaited {
+            if new.update.writes.len() >= APPLY_BATCH {
+                transaction.rollback().await?;
+                return Ok(InsertOutcome::PendingApprovalFull);
+            }
+            let total_bytes: i64 = sql::Query::new(
+                "SELECT CAST(COALESCE(SUM(LENGTH(writes)), 0) AS BIGINT) AS bytes \
+                 FROM records_updates \
+                 WHERE ring=$1 AND registry=$2 AND status=$3 AND member=$4 \
+                 AND valid_until_slot >= $5",
+                vec![
+                    ring.clone(),
+                    registry.clone(),
+                    PENDING_APPROVAL.into(),
+                    bytes(&awaited.member),
+                    integer(new.queued_slot)?,
+                ],
+            )
+            .one(&transaction)
+            .await?
+            .ok_or_else(|| corrupt("pending writes"))?
+            .try_get("", "bytes")?;
+            let write_size = std::mem::size_of::<RecordWriteData>();
+            let total_bytes = usize::try_from(total_bytes).map_err(|_| corrupt("writes"))?;
+            if total_bytes % write_size != 0 {
+                transaction.rollback().await?;
+                return Err(corrupt("writes"));
+            }
+            if total_bytes / write_size >= APPLY_BATCH {
+                transaction.rollback().await?;
+                return Ok(InsertOutcome::PendingApprovalFull);
+            }
+        }
         // 1. Each record the update writes, the planner finds an earlier update on it by index.
         let members = new.update.written_members();
         for member in &members {
@@ -165,7 +229,7 @@ impl<'a> UpdateQueue<'a> {
                 bytes(pending),
                 PENDING_APPROVAL.into(),
                 registry.clone(),
-                bytes(new.request.update.ring.0.as_array()),
+                ring.clone(),
             ];
             let joined = sql::Query::new(sql, values).execute(&transaction).await?;
             if joined != 1 {
@@ -179,7 +243,8 @@ impl<'a> UpdateQueue<'a> {
                        FROM records_updates WHERE id=$1 OR joined=$1) WHERE id=$1";
             sql::Query::new(sql, vec![id]).execute(&transaction).await?;
         }
-        transaction.commit().await
+        transaction.commit().await?;
+        Ok(InsertOutcome::Inserted)
     }
 
     pub(crate) async fn status(&self, id: &[u8; 32]) -> Result<Option<RecordUpdateStatus>, DbErr> {
@@ -775,12 +840,21 @@ mod tests {
             &self,
             queue: &UpdateQueue<'_>,
             approves: &[[u8; 32]],
-        ) -> Result<(), DbErr> {
+        ) -> Result<InsertOutcome, DbErr> {
+            self.insert_at(queue, 0, approves).await
+        }
+
+        async fn insert_at(
+            &self,
+            queue: &UpdateQueue<'_>,
+            queued_slot: u64,
+            approves: &[[u8; 32]],
+        ) -> Result<InsertOutcome, DbErr> {
             queue
                 .insert(NewUpdate {
                     request: &self.request,
                     update: &self.update,
-                    queued_slot: 0,
+                    queued_slot,
                     approves,
                 })
                 .await
@@ -788,10 +862,13 @@ mod tests {
     }
 
     async fn insert(queue: &UpdateQueue<'_>, index: u32, signer: UpdateSigner) {
-        UpdateFixture::new(index, signer)
-            .insert(queue, &[])
-            .await
-            .expect("insert");
+        assert_eq!(
+            UpdateFixture::new(index, signer)
+                .insert(queue, &[])
+                .await
+                .expect("insert"),
+            InsertOutcome::Inserted
+        );
     }
 
     #[tokio::test]
@@ -799,7 +876,10 @@ mod tests {
         let store = Store::in_memory().await.expect("store");
         let queue = UpdateQueue::new(store.connection());
         let pending = UpdateFixture::pending(0);
-        pending.insert(&queue, &[]).await.expect("pending");
+        assert_eq!(
+            pending.insert(&queue, &[]).await.expect("pending"),
+            InsertOutcome::Inserted
+        );
         let approval = UpdateFixture::new(
             1,
             UpdateSigner::PolicyAuthority(Address::new_from_array([2; 32])),
@@ -834,15 +914,21 @@ mod tests {
         let store = Store::in_memory().await.expect("store");
         let queue = UpdateQueue::new(store.connection());
         let pending = UpdateFixture::pending(0);
-        pending.insert(&queue, &[]).await.expect("pending");
+        assert_eq!(
+            pending.insert(&queue, &[]).await.expect("pending"),
+            InsertOutcome::Inserted
+        );
         let approval = UpdateFixture::new(
             1,
             UpdateSigner::PolicyAuthority(Address::new_from_array([2; 32])),
         );
-        approval
-            .insert(&queue, &[pending.update.id.0 .0])
-            .await
-            .expect("approval");
+        assert_eq!(
+            approval
+                .insert(&queue, &[pending.update.id.0 .0])
+                .await
+                .expect("approval"),
+            InsertOutcome::Inserted
+        );
         let batch = queue.plan(REGISTRY, 0).await.expect("plan").expect("batch");
         sql::Query::new(
             "UPDATE records_updates SET registry=$1 WHERE id=$2",
@@ -889,15 +975,21 @@ mod tests {
             let queue = UpdateQueue::new(store.connection());
             let mut pending = UpdateFixture::pending(0);
             pending.request.update.valid_until_slot = 10;
-            pending.insert(&queue, &[]).await.expect("pending");
+            assert_eq!(
+                pending.insert(&queue, &[]).await.expect("pending"),
+                InsertOutcome::Inserted
+            );
             let approval = UpdateFixture::new(
                 1,
                 UpdateSigner::PolicyAuthority(Address::new_from_array([2; 32])),
             );
-            approval
-                .insert(&queue, &[pending.update.id.0 .0])
-                .await
-                .expect("approval");
+            assert_eq!(
+                approval
+                    .insert(&queue, &[pending.update.id.0 .0])
+                    .await
+                    .expect("approval"),
+                InsertOutcome::Inserted
+            );
             let batch = queue.plan(REGISTRY, 0).await.expect("plan").expect("batch");
             if expiry_first {
                 queue.expire(REGISTRY, 11).await.expect("expire");
@@ -968,17 +1060,23 @@ mod tests {
             pending.request.registry = registry.into();
             pending.request.update.valid_until_slot = 10;
             pending.update.id = RecordUpdateId(Hash(rand::random()));
-            pending.insert(&queue, &[]).await.expect("pending");
+            assert_eq!(
+                pending.insert(&queue, &[]).await.expect("pending"),
+                InsertOutcome::Inserted
+            );
             let mut approval = UpdateFixture::new(
                 1,
                 UpdateSigner::PolicyAuthority(Address::new_from_array([2; 32])),
             );
             approval.request.registry = registry.into();
             approval.update.id = RecordUpdateId(Hash(rand::random()));
-            approval
-                .insert(&queue, &[pending.update.id.0 .0])
-                .await
-                .expect("approval");
+            assert_eq!(
+                approval
+                    .insert(&queue, &[pending.update.id.0 .0])
+                    .await
+                    .expect("approval"),
+                InsertOutcome::Inserted
+            );
             let batch = queue.plan(registry, 0).await.expect("plan").expect("batch");
             let contender_pid = backend_pid(contender_store.connection()).await;
             let transaction = winner_store
@@ -1139,12 +1237,22 @@ mod tests {
         let queue = UpdateQueue::new(store.connection());
         let backlog = 3 * EXPIRY_HEADS_PER_STATUS;
         for index in 0..backlog {
+            let slot = (index / (APPLY_BATCH - 1)) as u64;
             let mut pending = UpdateFixture::pending(index as u32);
-            pending.request.update.valid_until_slot = 10;
-            pending.insert(&queue, &[]).await.expect("expired pending");
+            pending.request.update.valid_until_slot = slot;
+            assert_eq!(
+                pending
+                    .insert_at(&queue, slot, &[])
+                    .await
+                    .expect("expired pending"),
+                InsertOutcome::Inserted
+            );
         }
         let live = UpdateFixture::pending(backlog as u32);
-        live.insert(&queue, &[]).await.expect("live pending");
+        assert_eq!(
+            live.insert_at(&queue, 11, &[]).await.expect("live pending"),
+            InsertOutcome::Inserted
+        );
         queue.expire(REGISTRY, 11).await.expect("bounded expiry");
         assert_eq!(
             member_rows(&queue).await,
@@ -1173,6 +1281,114 @@ mod tests {
             queue.expire(REGISTRY, 11).await.expect("drain expiry");
         }
         assert_eq!(member_rows(&queue).await, 1);
+    }
+
+    #[tokio::test]
+    async fn pending_approval_writes_cap_at_one_less_than_apply_batch() {
+        let store = Store::in_memory().await.expect("store");
+        let queue = UpdateQueue::new(store.connection());
+        let mut oversized = UpdateFixture::pending(100);
+        oversized.update.writes = vec![
+            RecordWriteData {
+                member: member(0),
+                ..RecordWriteData::default()
+            };
+            APPLY_BATCH
+        ];
+        assert_eq!(
+            oversized.insert(&queue, &[]).await.expect("oversized"),
+            InsertOutcome::PendingApprovalFull
+        );
+        assert!(!queue
+            .contains(&oversized.update.id.0 .0)
+            .await
+            .expect("lookup"));
+        assert_eq!(member_rows(&queue).await, 0);
+
+        for index in 0..(APPLY_BATCH - 1) as u32 {
+            let pending = UpdateFixture::pending(index);
+            assert_eq!(
+                pending.insert(&queue, &[]).await.expect("within cap"),
+                InsertOutcome::Inserted
+            );
+        }
+        let sixteenth = UpdateFixture::pending(APPLY_BATCH as u32);
+        assert_eq!(
+            sixteenth.insert(&queue, &[]).await.expect("over cap"),
+            InsertOutcome::PendingApprovalFull
+        );
+        assert!(!queue
+            .contains(&sixteenth.update.id.0 .0)
+            .await
+            .expect("lookup"));
+        assert_eq!(member_rows(&queue).await, (APPLY_BATCH - 1) as i64);
+
+        let resubmit = UpdateFixture::pending(0);
+        assert_eq!(
+            resubmit.insert(&queue, &[]).await.expect("resubmit"),
+            InsertOutcome::Inserted
+        );
+
+        let mut other_member = UpdateFixture::pending(200);
+        other_member.update.awaited = Some(AwaitedLists {
+            lists: ListSet::single(ListId::Allow),
+            member: member(99),
+        });
+        assert_eq!(
+            other_member.insert(&queue, &[]).await.expect("other"),
+            InsertOutcome::Inserted
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs RING_RPC_TEST_POSTGRES_URL"]
+    async fn concurrent_pending_approval_inserts_stay_within_apply_batch_on_postgres() {
+        let url = std::env::var("RING_RPC_TEST_POSTGRES_URL").expect("postgres url");
+        let store = Store::open(&url, 8).await.expect("store");
+        let registry = Address::new_from_array(rand::random());
+        let target = rand::random::<[u8; 32]>();
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..8u32 {
+            let store = store.clone();
+            tasks.spawn(async move {
+                let queue = UpdateQueue::new(store.connection());
+                let mut pending = UpdateFixture::pending(index);
+                pending.request.registry = registry.into();
+                pending.update.id = RecordUpdateId(Hash(rand::random()));
+                pending.update.awaited = Some(AwaitedLists {
+                    lists: ListSet::single(ListId::Allow),
+                    member: target,
+                });
+                pending.update.writes = vec![
+                    RecordWriteData {
+                        member: target,
+                        ..RecordWriteData::default()
+                    };
+                    4
+                ];
+                pending.insert(&queue, &[]).await.expect("insert")
+            });
+        }
+        let outcomes = tasks.join_all().await;
+        let inserted = outcomes
+            .iter()
+            .filter(|outcome| **outcome == InsertOutcome::Inserted)
+            .count();
+        let full = outcomes
+            .iter()
+            .filter(|outcome| **outcome == InsertOutcome::PendingApprovalFull)
+            .count();
+        assert_eq!(inserted, 3);
+        assert_eq!(full, 5);
+        for sql in [
+            "DELETE FROM records_update_members WHERE registry=$1",
+            "DELETE FROM records_updates WHERE registry=$1",
+        ] {
+            sql::Query::new(sql, vec![bytes(registry.as_array())])
+                .execute(store.connection())
+                .await
+                .expect("cleanup");
+        }
     }
 
     #[tokio::test]

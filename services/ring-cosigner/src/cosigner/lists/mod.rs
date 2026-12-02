@@ -8,7 +8,7 @@ use async_trait::async_trait;
 
 pub use self::admin::{co_sign_lists, edit_co_sign_list};
 #[cfg(test)]
-pub(crate) use self::decision::{List, ListEntry};
+pub(crate) use self::decision::{List, ListEntry, Lists};
 pub(crate) use self::{
     decision::{ListDecision, Parties, Subject},
     store::StoredLists,

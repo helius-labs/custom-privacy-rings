@@ -71,6 +71,14 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) async fn start(self, address: SocketAddr) -> Result<(SocketAddr, ServerHandle)> {
+        self.start_with_timeout(address, PHOTON_TIMEOUT).await
+    }
+
+    async fn start_with_timeout(
+        self,
+        address: SocketAddr,
+        timeout: Duration,
+    ) -> Result<(SocketAddr, ServerHandle)> {
         let Self {
             db,
             rpc,
@@ -85,6 +93,7 @@ impl Server {
         // Below the forwarder, forwarded calls keep Photon's own path check.
         let middleware = tower::ServiceBuilder::new()
             .layer(cors)
+            .layer(tower::timeout::TimeoutLayer::new(timeout))
             .layer(tower::layer::layer_fn(move |inner| Probes {
                 inner,
                 readiness: readiness.clone(),
@@ -93,7 +102,7 @@ impl Server {
                 Photon(photon),
                 ForwardLimits {
                     request_bytes: MAX_BODY_BYTES as usize,
-                    timeout: PHOTON_TIMEOUT,
+                    timeout,
                     concurrent: max_connections as usize,
                 },
             )?)

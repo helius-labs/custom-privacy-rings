@@ -1263,6 +1263,95 @@ async fn a_wallet_update_pending_list_approval_lands_with_its_allow_entry() {
     ));
 }
 
+#[tokio::test]
+async fn pending_approval_writes_per_member_fit_one_approval_batch() {
+    use custom_ring_interface::APPLY_BATCH;
+
+    let records = Records::new().await;
+    records.serves_own(ListId::Allow);
+    let wallet = Keypair::new();
+    let member = Hash(
+        *owner_record_key(wallet.pubkey().as_array())
+            .expect("member")
+            .as_bytes(),
+    );
+    let viewing = ListId::RingViewing.record_bit();
+    let entry = RecordUpdateEntry::Write(RingListWriteView {
+        mint_policy: None,
+        member: member.clone(),
+        mask: viewing,
+        value: viewing,
+    });
+
+    let oversized = signed_update(
+        &wallet,
+        RecordUpdate {
+            genesis_hash: Hash(GENESIS),
+            ring: RING.into(),
+            entries: vec![entry.clone(); APPLY_BATCH],
+            valid_until_slot: NOW + 1_000,
+            awaited_lists: ListId::Allow.record_bit(),
+        },
+    );
+    assert_eq!(
+        refusal(records.submit(oversized).await),
+        RecordUpdateRefusal::ListApprovalBatch.code()
+    );
+
+    let mut pending_ids = Vec::new();
+    for offset in 0..(APPLY_BATCH - 1) as u64 {
+        let request = signed_update(
+            &wallet,
+            RecordUpdate {
+                genesis_hash: Hash(GENESIS),
+                ring: RING.into(),
+                entries: vec![entry.clone()],
+                valid_until_slot: NOW + 1_000 + offset,
+                awaited_lists: ListId::Allow.record_bit(),
+            },
+        );
+        let submitted = records.submit(request).await.expect("within pending cap");
+        assert_eq!(
+            records.status(&submitted).await,
+            RecordUpdateStatus::PendingListApproval
+        );
+        pending_ids.push(submitted);
+    }
+
+    let sixteenth = signed_update(
+        &wallet,
+        RecordUpdate {
+            genesis_hash: Hash(GENESIS),
+            ring: RING.into(),
+            entries: vec![entry],
+            valid_until_slot: NOW + 1_000 + APPLY_BATCH as u64,
+            awaited_lists: ListId::Allow.record_bit(),
+        },
+    );
+    assert_eq!(
+        refusal(records.submit(sixteenth).await),
+        RecordUpdateRefusal::ListApprovalBatch.code()
+    );
+
+    records
+        .submit(signed(
+            &authority(),
+            vec![list_write(member.0, ListId::Allow)],
+        ))
+        .await
+        .expect("approval fits in one batch");
+    let flushed = records.flushed().await;
+    assert_eq!(flushed.writes.len(), APPLY_BATCH);
+    *records.chain.outcome.lock().unwrap() = Some(ChainOutcome::Confirmed { slot: NOW });
+    records.writer.flush().await.expect("settle");
+    for pending in &pending_ids {
+        assert!(matches!(
+            records.status(pending).await,
+            RecordUpdateStatus::Applied { .. }
+        ));
+    }
+}
+
 /// The owner behind `SALTED_KEY`, proven under the tracking root at `TRACKING_REVISION`.
 #[derive(Default)]
 struct HeldOwner {

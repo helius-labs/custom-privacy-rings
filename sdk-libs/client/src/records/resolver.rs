@@ -243,7 +243,8 @@ impl TrackingLeaf {
     /// The auditor's opening of the seal, accepted only when its secrets derive the leaf's nullifier key and list tag.
     pub fn nullifier_key(&self, auditor: &X25519Keypair) -> Result<NullifierKey, AuditError> {
         let key = self.seal.decrypt(auditor)?;
-        let list_tag = domain::list_tag(&self.seal.decrypt_list_salt(auditor)?)?;
+        let list_salt = self.seal.decrypt_list_salt(auditor)?;
+        let list_tag = domain::list_tag(&list_salt)?;
         if key.pubkey()? != self.record.nullifier_pk || list_tag != self.record.list_tag {
             return Err(AuditError::NullifierKeyMismatch);
         }

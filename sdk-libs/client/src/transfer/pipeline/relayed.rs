@@ -202,6 +202,15 @@ impl Relayed<'_> {
                 }
             }
             RelayRail::Delegate { delegate, plan } => {
+                let ring_rail = RingRail::delegate(config.mode);
+                let anonymous_plan = match (config.mode, plan) {
+                    (RingMode::Anonymous, Some(plan)) => Some(plan),
+                    (RingMode::Confidential, None) => None,
+                    (RingMode::Anonymous, None) => {
+                        return Err(RingError::AnonymousDelegateUntagged);
+                    }
+                    (RingMode::Confidential, Some(_)) => return Err(RingError::NotAnonymousRing),
+                };
                 let mint = DelegateSigner {
                     config,
                     delegate: *delegate,
@@ -213,11 +222,10 @@ impl Relayed<'_> {
                 }
                 .mint(client)
                 .await?;
-                let ring_rail = RingRail::delegate(config.mode);
                 if !Shape::new(proof_inputs.input_utxos.len(), n_outputs).is_ring_authority() {
                     return Err(RingError::ShapeUnkeyed { rail: ring_rail });
                 }
-                let delivery = match plan {
+                let delivery = match anonymous_plan {
                     Some(plan) => RingDelivery::Anonymous(plan.clone()),
                     None => delivered_rail(n_outputs, ring_rail)?,
                 };

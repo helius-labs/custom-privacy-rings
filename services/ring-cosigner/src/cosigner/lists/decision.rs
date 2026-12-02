@@ -23,7 +23,6 @@ pub(crate) struct ListEntry {
 pub(crate) struct Parties {
     pub(crate) senders: Vec<Member>,
     pub(crate) recipients: Vec<Member>,
-    /// Every account of a public withdrawal leg.
     pub(crate) destinations: Vec<Address>,
     pub(crate) assets: Vec<Address>,
 }

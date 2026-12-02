@@ -1,6 +1,6 @@
 //! The relay co-signs within its asset's window caps, sends once a second approver signed, and refuses an outflow beyond them, a proof naming a co-signer the run left out, or a ring whose auditor key it does not hold, and keeps a reservation while a stored relay holds it.
 
-use custom_ring_interface::TransferApproval;
+use custom_ring_interface::{RingRail, RingTransactData, TransferApproval};
 use jsonrpsee::RpcModule;
 use ring_cosigner::cosign::CoSignError;
 use ring_relay::relay::{RelayError, RelayParts, RelayPayload};
@@ -15,6 +15,7 @@ use solana_signer::null_signer::NullSigner;
 use solana_transaction::versioned::VersionedTransaction;
 use spr_client::{compile_message, ComputeBudgetConfig};
 use spr_keypair::{ShieldedKeypair, SigningKey};
+use spr_transaction::instructions::transact::SettlementTransfer;
 use zolana_operator_custody::{CustodyError, OperatorSigner};
 use zolana_ring_client::{
     rpc::{
@@ -25,7 +26,7 @@ use zolana_ring_client::{
         RelayStatus, RelayStep, SubmitRelayRequest, CO_SIGN_TRANSACTION, EDIT_CO_SIGN_LIST,
         GET_CO_SIGN_LISTS, GET_RELAY_QUOTE, GET_RELAY_STATUS, PREPARE_RELAY, SUBMIT_RELAY,
     },
-    ApprovalEncode, CustomRing,
+    ApprovalEncode, CustomRing, FrameEncode,
 };
 use zolana_ring_policy::{AssetLimits, MintPolicy};
 
@@ -62,7 +63,12 @@ fn sender_fields(amount: u64) -> UtxoFields {
 
 impl FramedProver {
     /// The ring account and its tracking registry, `[record, signer]` per co-signer, then SPP's transact list.
-    fn accounts(ring: Address, fee_payer: Address, named: &[Address]) -> Vec<AccountMeta> {
+    fn accounts(
+        ring: Address,
+        fee_payer: Address,
+        named: &[Address],
+        settlement: &[AccountMeta],
+    ) -> Vec<AccountMeta> {
         let prefix = [CustomRing::new(ring).policy_pda(), Address::default()]
             .map(|account| AccountMeta::new_readonly(account, false));
         let pairs = named
@@ -80,6 +86,7 @@ impl FramedProver {
                 AccountMeta::new(spr_interface::pda::tree(TREE_ID), false),
                 AccountMeta::new(Address::new_from_array([0x61; 32]), false),
             ])
+            .chain(settlement.iter().cloned())
             .collect()
     }
 
@@ -128,6 +135,69 @@ impl FramedProver {
             rail: Rail::Delivered,
         })
     }
+
+    fn deposit_frame(&self, inputs: &RelayProofInputs) -> (Vec<u8>, Vec<AccountMeta>) {
+        let credited = &inputs.outputs[0];
+        let fields = UtxoFields {
+            owner_key: credited
+                .owner_address
+                .expect("output owner")
+                .signing_pubkey
+                .as_ed25519()
+                .expect("ed25519"),
+            nullifier_pk: credited
+                .owner_address
+                .expect("output owner")
+                .nullifier_pubkey,
+            asset_address: SOL_MINT,
+            amount: credited.amount,
+            ..UtxoFields::default()
+        };
+        let outputs = [paid(fields, x25519_u(0x50)), Output::Dummy];
+        let transfer = spending(inputs.blinding_seed[0], &[inputs.inputs[0].nullifier]);
+        let mut disclosure = transfer.disclosure(Rail::Delivered, &outputs);
+        disclosure.real_inputs = 0;
+        let tx = transfer.publish(Publish {
+            slots: transfer
+                .slots(&outputs)
+                .into_iter()
+                .map(|slot| slot.output)
+                .collect(),
+            disclosure: &disclosure,
+            auditor: &self.auditor,
+        });
+        let raw = transfer.frame(TransferFrame {
+            tx: &tx,
+            disclosure: &disclosure,
+            rail: Rail::Delivered,
+        });
+        let parsed = RingTransactData::parse(&raw[1..], RingRail::Confidential).expect("frame");
+        let mut frame = parsed.into_data();
+        frame.interface_transfers = inputs
+            .external_data
+            .interface_transfers
+            .iter()
+            .copied()
+            .map(SettlementTransfer::interface_transfer)
+            .collect();
+        let mut data = vec![raw[0]];
+        data.extend(frame.encode().expect("encode deposit frame"));
+        let settlement = inputs
+            .external_data
+            .interface_transfers
+            .iter()
+            .flat_map(|leg| match leg {
+                SettlementTransfer::Sol {
+                    user_sol_account, ..
+                } => vec![
+                    AccountMeta::new(spr_interface::pda::sol_interface(), false),
+                    AccountMeta::new(*user_sol_account, true),
+                ],
+                SettlementTransfer::Spl { .. } => unreachable!("sol deposit fixture"),
+            })
+            .collect();
+        (data, settlement)
+    }
 }
 
 #[async_trait::async_trait]
@@ -135,13 +205,15 @@ impl RelayProver for FramedProver {
     async fn prove(&self, request: RelayProofRequest<'_>) -> Result<ProvenRelay, RingRelayError> {
         let (ring, fee_payer) = (request.ring, request.parties.fee_payer);
         let framed = match &request.payload {
-            RelayPayload::Transfer(inputs) => Some(self.frame(inputs)),
-            RelayPayload::Deposit(_) | RelayPayload::Merge(_) => None,
+            RelayPayload::Transfer(inputs) => Some((self.frame(inputs), Vec::new())),
+            RelayPayload::Deposit(inputs) => Some(self.deposit_frame(inputs)),
+            RelayPayload::Merge(_) => None,
         };
         let mut proven = self.inner.prove(request).await?;
-        if let Some(data) = framed {
+        if let Some((data, settlement)) = framed {
             proven.instruction.data = data;
-            proven.instruction.accounts = Self::accounts(ring, fee_payer, &proven.co_signers);
+            proven.instruction.accounts =
+                Self::accounts(ring, fee_payer, &proven.co_signers, &settlement);
         }
         Ok(proven)
     }
@@ -1186,6 +1258,70 @@ async fn an_allow_list_and_a_blocked_asset_bind_the_transfer() {
         .await
         .expect("blocked asset");
     assert_eq!(refusal(relay.pays(3).await), CoSignError::Blocked.code());
+}
+
+#[tokio::test]
+async fn a_relayed_deposit_enforces_owner_block_and_allow_lists() {
+    let deposit_recipient = wallet(&owner().shielded_address().expect("recipient"));
+
+    let blocked_relay = CappedRelay::naming(anonymous_rail, None, deposit_capped()).await;
+    blocked_relay
+        .edit_list(
+            &authority(),
+            listing(
+                CoSignList::Block,
+                CoSignSubjectKind::Owner,
+                deposit_recipient,
+            ),
+        )
+        .await
+        .expect("blocked owner");
+    let blocked_deposit = blocked_relay.deposit(&depositor(61), 100).await;
+    assert_eq!(
+        refusal(blocked_relay.submit(&blocked_deposit).await),
+        CoSignError::Blocked.code()
+    );
+    assert!(blocked_relay.chain.sent().is_empty());
+
+    let allow_relay = CappedRelay::naming(anonymous_rail, None, deposit_capped()).await;
+    allow_relay
+        .edit_list(
+            &authority(),
+            listing(
+                CoSignList::Allow,
+                CoSignSubjectKind::Owner,
+                wallet(&recipient()),
+            ),
+        )
+        .await
+        .expect("allow other owner");
+    let unlisted_deposit = allow_relay.deposit(&depositor(62), 100).await;
+    assert_eq!(
+        refusal(allow_relay.submit(&unlisted_deposit).await),
+        CoSignError::NotAllowed.code()
+    );
+    assert!(allow_relay.chain.sent().is_empty());
+
+    allow_relay
+        .edit_list(
+            &authority(),
+            listing(
+                CoSignList::Allow,
+                CoSignSubjectKind::Owner,
+                deposit_recipient,
+            ),
+        )
+        .await
+        .expect("allow deposit recipient");
+    let allowed_deposit = allow_relay.deposit(&depositor(63), 100).await;
+    let landed = allow_relay
+        .submit(&allowed_deposit)
+        .await
+        .expect("allowed recipient");
+    assert!(
+        matches!(landed, RelayStatus::Confirmed { .. }),
+        "{landed:?}"
+    );
 }
 
 #[tokio::test]

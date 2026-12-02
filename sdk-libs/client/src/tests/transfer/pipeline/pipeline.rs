@@ -5139,6 +5139,139 @@ async fn a_committed_transfer_stages_its_program_plan_on_both_public_rails() {
 }
 
 #[tokio::test]
+async fn a_program_state_update_with_nonzero_ring_data_hash_stages_and_assembles() {
+    use crate::tests::support::keypair;
+    use custom_ring_interface::RecordForm;
+
+    let owner = ProgramOwner::of(pda(0x51), keypair(1));
+    let paid = ring_address(&keypair(2));
+    let ring_data_hash = {
+        let mut bytes = [0u8; 32];
+        bytes[31] = 73;
+        bytes
+    };
+    let data_hash = {
+        let mut bytes = [0u8; 32];
+        bytes[31] = 19;
+        bytes
+    };
+    let token = zero_key(owner.note(0));
+    let mut state = zero_key(owner.note(1));
+    let prev_data_hash = {
+        let mut bytes = [0u8; 32];
+        bytes[31] = 18;
+        bytes
+    };
+    state.utxo.amount = 0;
+    state.data_hash = Some(prev_data_hash);
+    state.ring_data_hash = Some(ring_data_hash);
+    state.utxo_hash = state
+        .utxo
+        .hash(
+            &state.nullifier_pubkey,
+            &prev_data_hash,
+            &ring_data_hash,
+            state.tree_id,
+        )
+        .unwrap();
+    state.nullifier = zolana_ring_keys::zero_nullifier_key()
+        .nullifier(&state.utxo_hash, &state.utxo.blinding)
+        .unwrap();
+
+    let transfer = |output_ring_data: Option<[u8; 32]>| {
+        let mut tx = ring_transaction(vec![token.clone(), state.clone()]);
+        tx.add_output_utxo(SppProofOutputUtxo {
+            owner_address: Some(owner.address),
+            asset: Mint::SOL,
+            amount: 6,
+            ring_program_id: Some(ring().program_id()),
+            ..Default::default()
+        })
+        .unwrap();
+        CustomRingTransfer::new(CustomRingTransferInput {
+            ring: ring(),
+            sender: &owner,
+            nullifier_key: Some(&owner.keys.nullifier_key),
+            transaction: tx,
+        })
+        .spend_public(pda(0x51))
+        .with_payment(AnonymousPayment {
+            to: RingAddress {
+                recipient: owner.address,
+                ring_program_id: ring().program_id(),
+            },
+            asset: Mint::SOL,
+            amount: 0,
+            reply: None,
+            data: UtxoData {
+                ring_data_hash: output_ring_data,
+                application: Some(ApplicationData {
+                    hash: data_hash,
+                    bytes: vec![1, 0, 0, 0, 0, 0, 0, 0],
+                }),
+            },
+            request_tag: None,
+        })
+        .unwrap()
+        .with_payment(payment(&paid, 4))
+        .unwrap()
+    };
+
+    for mode in [RingMode::Confidential, RingMode::Anonymous] {
+        let chain = Chain::ring(RingSettings::new(mode));
+        let config = ring().require_config(&chain).await.unwrap();
+        let plan = transfer(Some(ring_data_hash))
+            .program_plan(&config)
+            .unwrap();
+        assert_eq!(
+            plan.outputs[1].ring_data_hash,
+            Some(ring_data_hash),
+            "{mode:?}"
+        );
+        assert_eq!(plan.outputs[1].data_hash, Some(data_hash), "{mode:?}");
+
+        let dropped = transfer(None).with_program(plan.commitment());
+        assert!(
+            matches!(
+                dropped.prepare(&chain).await,
+                Err(RingError::ProgramCommitmentMismatch { .. })
+            ),
+            "{mode:?}"
+        );
+
+        let assembled = transfer(Some(ring_data_hash))
+            .with_program(plan.commitment())
+            .assemble(&chain.clone().client())
+            .await
+            .ok()
+            .unwrap();
+        assert!(assembled.frame.parts.has_data, "{mode:?}");
+        assert!(assembled.frame.parts.ring_data, "{mode:?}");
+        assert_eq!(
+            assembled.frame.parts.data().unwrap().audit_layout().records,
+            RecordForm {
+                data: true,
+                ring_data: true,
+            },
+            "{mode:?}"
+        );
+        let request = assembled.request().unwrap();
+        assert_eq!(
+            request.body.inputs[1].ring_data_hash, ring_data_hash,
+            "{mode:?}"
+        );
+        assert_eq!(
+            request.body.outputs[1].output.ring_data_hash, ring_data_hash,
+            "{mode:?}"
+        );
+        assert_eq!(
+            request.body.outputs[1].output.data_hash, data_hash,
+            "{mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_program_commitment_is_refused_where_an_owner_signs_inside_a_proof() {
     use crate::tests::support::keypair;
     let sender = keypair(1);

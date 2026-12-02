@@ -75,6 +75,45 @@ pub fn replace(path: &Path, bytes: &[u8], visibility: Visibility) -> Result<(), 
     })
 }
 
+/// Opens an owner-only regular lock file without following symlinks.
+pub fn open_private_lock(path: &Path) -> Result<File, SecretFileError> {
+    #[cfg(not(unix))]
+    return Err(SecretFileError::AccessCheckUnavailable {
+        path: path.to_path_buf(),
+    });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let failed = |source| SecretFileError::Write {
+            path: path.to_path_buf(),
+            source,
+        };
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            create_dir_all_private(parent).map_err(failed)?;
+        }
+        let mut options = OpenOptions::new();
+        options
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+        let file = options.open(path).map_err(failed)?;
+        let metadata = file.metadata().map_err(failed)?;
+        if !metadata.is_file() {
+            return Err(SecretFileError::NotRegular {
+                path: path.to_path_buf(),
+            });
+        }
+        check_access(path, &metadata, Access::OwnerOnly)?;
+        Ok(file)
+    }
+}
+
 fn publish(
     path: &Path,
     bytes: &[u8],

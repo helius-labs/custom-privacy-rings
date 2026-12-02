@@ -15,6 +15,7 @@ pub struct ViewingRotation {
 impl ViewingRotation {
     /// `next` becomes current in both, every earlier key stays held and scanned.
     pub fn rotate(self, next: ViewingKey, rotated_at: i64) -> Result<Self, AnonymousError> {
+        crate::scan::wallet_scan::held_history_entries(&self.keys, &self.history)?;
         let history = self.history.with_rotated_key(next.pubkey(), rotated_at)?;
         let keys = self.keys.rotate(next)?;
         Ok(Self { keys, history })

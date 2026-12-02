@@ -188,3 +188,60 @@ fn replace_swaps_the_bytes_and_leaves_no_part_file() {
     assert_eq!(fs::read_dir(&dir).expect("dir").count(), 1);
     fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[cfg(unix)]
+#[test]
+fn open_private_lock_refuses_symlinks_fifos_and_shared_modes() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let dir = temp_dir("lock");
+    let nested = dir.join("nested").join("wallet.lock");
+    let lock = open_private_lock(&nested).expect("lock");
+    assert_eq!(
+        fs::metadata(nested.parent().expect("parent"))
+            .expect("dir")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        lock.metadata().expect("meta").permissions().mode() & 0o777,
+        0o600
+    );
+    drop(lock);
+
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o644)).expect("chmod");
+    assert!(matches!(
+        open_private_lock(&nested),
+        Err(SecretFileError::Shared { .. })
+    ));
+
+    let link = dir.join("link.lock");
+    std::os::unix::fs::symlink(&nested, &link).expect("symlink");
+    assert!(matches!(
+        open_private_lock(&link),
+        Err(SecretFileError::Write { .. })
+    ));
+
+    let fifo = dir.join("fifo.lock");
+    let name = CString::new(fifo.as_os_str().as_bytes()).expect("path");
+    // SAFETY: name is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (sent, read) = mpsc::channel();
+    let path = fifo.clone();
+    thread::spawn(move || sent.send(open_private_lock(&path)));
+    assert!(matches!(
+        read.recv_timeout(Duration::from_secs(5)),
+        Ok(Err(
+            SecretFileError::NotRegular { .. } | SecretFileError::Write { .. }
+        ))
+    ));
+    fs::remove_dir_all(dir).expect("cleanup");
+}

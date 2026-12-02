@@ -11,13 +11,17 @@ use zolana_ring_keys::ListSaltHolder;
 use super::*;
 
 /// `examples/enrollment-vault`, its manager moves the notes of its `owner` PDA.
-const VAULT_PROGRAM: Address = Address::new_from_array([0x63; 32]);
+pub(super) const VAULT_PROGRAM: Address = Address::new_from_array([0x63; 32]);
 const DEPOSITED: u64 = 1_000_000;
 const PAID: u64 = 600_000;
 const SPENT: u64 = 250_000;
 
 /// `transfer` forwarded by the vault, its PDA signs the inner call.
-fn through_vault(mut transfer: Instruction, manager: Address, vault: Address) -> Instruction {
+pub(super) fn through_vault(
+    mut transfer: Instruction,
+    manager: Address,
+    vault: Address,
+) -> Instruction {
     let ring_program = transfer.program_id;
     for meta in &mut transfer.accounts {
         if meta.pubkey == vault {

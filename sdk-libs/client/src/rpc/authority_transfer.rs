@@ -251,3 +251,14 @@ impl PrepareAuthorityTransferRequest {
         relay_id(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MintInputOpening;
+
+    #[test]
+    fn mint_input_opening_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<MintInputOpening>();
+    }
+}

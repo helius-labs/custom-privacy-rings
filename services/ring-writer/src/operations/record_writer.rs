@@ -53,8 +53,8 @@ use crate::{
     },
     storage_chain::{ring_policy, storage_registry, StorageChain},
     update_queue::{
-        ApprovalCandidates, ApprovalScope, BatchOutcome, NewBatch, NewUpdate, OpenBatch,
-        PendingApprovalPage, UpdateQueue,
+        ApprovalCandidates, ApprovalScope, BatchOutcome, InsertOutcome, NewBatch, NewUpdate,
+        OpenBatch, PendingApprovalPage, UpdateQueue,
     },
 };
 
@@ -243,14 +243,18 @@ impl RecordWriter {
                 .await?,
         }
         .decide()?;
-        queue
+        if queue
             .insert(NewUpdate {
                 request: &request,
                 update: &update,
                 queued_slot: slot,
                 approves: &approves,
             })
-            .await?;
+            .await?
+            == InsertOutcome::PendingApprovalFull
+        {
+            return Err(RecordUpdateRefusal::ListApprovalBatch.into());
+        }
         Ok(SubmitRecordUpdateResponse {
             update_id: update.id,
         })

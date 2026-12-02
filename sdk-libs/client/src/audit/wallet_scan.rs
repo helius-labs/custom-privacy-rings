@@ -7,6 +7,7 @@ use spr_transaction::{
     instructions::merge::MergeOutputPlaintext, DecryptionResult, DeriveRequest, Mint,
     OutputContext, ShieldedKeys, ShieldedTransaction, TransactionError, WalletUtxo,
 };
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zolana_ring_keys::{ring_body_output, RingKeys};
 use zolana_ring_transaction::{decrypt_sender_memo, DecryptedUtxo, RingAssets};
 
@@ -106,6 +107,15 @@ pub(crate) struct MergeKeys {
     pub(crate) blinding: [u8; 32],
 }
 
+impl Drop for MergeKeys {
+    fn drop(&mut self) {
+        self.key.zeroize();
+        self.blinding.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MergeKeys {}
+
 impl MergeOutput<'_> {
     /// `None` under another wallet's secrets, only the commitment authenticates the cipher.
     pub(crate) fn rebuild(
@@ -182,21 +192,22 @@ impl<'t> CandidateMerge<'t> {
         address: &ShieldedAddress,
     ) -> Result<Option<RebuiltMerge>, AnonymousError> {
         let first_nullifier = self.first_nullifier;
-        let derived = keys.derive(&[
+        let derived = Zeroizing::new(keys.derive(&[
             DeriveRequest::MergeOutputKey { first_nullifier },
             DeriveRequest::MergeOutputBlinding { first_nullifier },
-        ])?;
-        let [key, blinding] = <[[u8; 32]; 2]>::try_from(derived).map_err(|derived| {
-            TransactionError::IncompleteDerivation {
+        ])?);
+        if derived.len() != 2 {
+            return Err(TransactionError::IncompleteDerivation {
                 got: derived.len(),
                 want: 2,
             }
-        })?;
+            .into());
+        }
         let utxo = self.output.rebuild(MergeKeys {
             owner: address.signing_pubkey,
             nullifier_pk: address.nullifier_pubkey,
-            key,
-            blinding,
+            key: derived[0],
+            blinding: derived[1],
         })?;
         Ok(utxo.map(|utxo| RebuiltMerge {
             first_nullifier,
