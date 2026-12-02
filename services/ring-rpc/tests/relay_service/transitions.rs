@@ -10,6 +10,8 @@ use ring_service_core::landing::{ChainOutcome, ChainSubmit, FinalizedTip, Latest
 use tokio::sync::Notify;
 use zolana_ring_client::rpc::RelayId;
 
+use solana_account::Account;
+
 use super::*;
 
 /// Bounds a hang only, the gates decide each outcome.
@@ -93,8 +95,8 @@ impl ChainSubmit for WorkerChain {
         }
     }
 
-    async fn account_data(&self, address: Address) -> Result<Option<Vec<u8>>, ServiceError> {
-        self.chain.account_data(address).await
+    async fn get_account(&self, address: Address) -> Result<Option<Account>, ServiceError> {
+        self.chain.get_account(address).await
     }
 
     async fn rent_exempt_lamports(&self, data_len: usize) -> Result<u64, ServiceError> {

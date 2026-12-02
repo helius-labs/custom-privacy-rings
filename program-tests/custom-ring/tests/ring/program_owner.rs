@@ -182,7 +182,7 @@ fn a_program_pda_enrolls_cancels_and_applies_through_vault_cpi() -> Result<()> {
                 owner: vault,
                 nullifier_key: &vault_keys.nullifier_key,
                 viewing_pubkey: vault_keys.viewing_pubkey(),
-                list_salt,
+                list_salt: *list_salt,
             }
             .prove(env.client.ring_client()),
         ) {

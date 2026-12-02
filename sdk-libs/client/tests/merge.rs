@@ -152,13 +152,16 @@ fn the_merge_record_is_a_transfer_record_and_its_seed() {
     assert_eq!(encoded[73..105], [0xa5; 32]);
     assert_eq!(encoded[105..137], [0xa3; 32]);
     assert_eq!(encoded[137..], [0xa4; 32]);
-    assert_eq!(MergeRecord::decode(&encoded).unwrap(), merged);
+    assert_eq!(MergeRecord::decode(encoded.as_slice()).unwrap(), merged);
     assert!(MergeRecord::decode(&encoded[..168]).is_err());
     let envelope = MergeEnvelope {
         eph_sk: [1; 32],
         recipient_u: [2; 32],
     };
-    assert_eq!(MergeEnvelope::decode(&envelope.encode()).unwrap(), envelope);
+    assert_eq!(
+        MergeEnvelope::decode(envelope.encode().as_slice()).unwrap(),
+        envelope
+    );
     assert_eq!(MERGE_RECORD_LABEL, b"CRING/mrg");
     assert_eq!(MERGE_OUTPUT_LABEL, b"CRING/mro");
 }

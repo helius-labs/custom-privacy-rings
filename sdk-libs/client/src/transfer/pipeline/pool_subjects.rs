@@ -2,6 +2,8 @@
 
 use custom_ring_interface::{domain, key_catalog::RecordPools};
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 use zolana_ring_member_registry::{RecordPool, TrackingRecord};
 use zolana_ring_policy::{Member, RecordLists, SourceMap};
 
@@ -128,9 +130,8 @@ pub(crate) struct KnownSalts {
     owners: Vec<SubjectListSalt>,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct SaltedKey {
-    pub list_salt: [u8; 32],
+    pub list_salt: Zeroizing<[u8; 32]>,
     pub key: [u8; 32],
 }
 
@@ -142,7 +143,7 @@ impl KnownSalts {
     pub(crate) fn has_salt(&self, member: &[u8; 32]) -> bool {
         self.owners
             .iter()
-            .any(|salt| salt.member == *member && salt.list_salt != [0; 32])
+            .any(|salt| salt.member == *member && bool::from(!salt.list_salt.ct_eq(&[0; 32])))
     }
 
     pub(crate) fn push(&mut self, salt: SubjectListSalt) {
@@ -161,14 +162,14 @@ impl KnownSalts {
         let mut known = self
             .owners
             .iter()
-            .filter(|salt| salt.member == *member && salt.list_salt != [0; 32])
+            .filter(|salt| salt.member == *member && bool::from(!salt.list_salt.ct_eq(&[0; 32])))
             .peekable();
-        let Some(first) = known.peek().map(|salt| salt.list_salt) else {
+        let Some(first) = known.peek().map(|salt| &salt.list_salt) else {
             return Err(RingError::ListSaltUnknown { member: *member });
         };
         // An address and an explicit salt that differ for one member are refused, neither wins.
         let list_salt = known
-            .all(|salt| salt.list_salt == first)
+            .all(|salt| bool::from(salt.list_salt.ct_eq(first)))
             .then_some(first)
             .filter(|salt| domain::list_tag(salt).is_ok_and(|tag| tag == row.list_tag))
             .ok_or(RingError::ListSaltMismatch { member: *member })?;
@@ -177,10 +178,10 @@ impl KnownSalts {
 }
 
 impl SaltedKey {
-    fn from_member_salt(member: &[u8; 32], list_salt: [u8; 32]) -> Result<Self, RingError> {
-        let key = Member::salted(&Member::from_bytes(*member)?, &list_salt)?;
+    fn from_member_salt(member: &[u8; 32], list_salt: &[u8; 32]) -> Result<Self, RingError> {
+        let key = Member::salted(&Member::from_bytes(*member)?, list_salt)?;
         Ok(Self {
-            list_salt,
+            list_salt: Zeroizing::new(*list_salt),
             key: *key.as_bytes(),
         })
     }
@@ -227,14 +228,14 @@ impl RecordPlan {
             own: self.own.index(Some(public)),
             curator: [self.curator.index(gates.public_foreign().then_some(public))],
         };
-        let salted_key = salted.map(|key| key.key);
+        let salted_key = salted.as_ref().map(|key| key.key);
         if let Some(key) = salted_key {
             self.salted_keys.push((member, key));
         }
         Ok(OwnerEntry {
             entry,
             tracking,
-            list_salt: zeroize::Zeroizing::new(salted.map_or([0; 32], |salted| salted.list_salt)),
+            list_salt: salted.map(|entry| entry.list_salt).unwrap_or_default(),
             own_salted: self.own.index(salted_key.filter(|_| gates.salted_own())),
             curator_salted: [self
                 .curator

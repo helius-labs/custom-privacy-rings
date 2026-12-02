@@ -158,7 +158,11 @@ impl RingNotes<'_> {
             amount: self.amount,
             cosigner: None,
             // The salt the owner enrolled under, a salted list refuses an enrolled recipient with none.
-            list_salt: self.owner.list_salt(&self.ring.program_id()).ok(),
+            list_salt: self
+                .owner
+                .list_salt(&self.ring.program_id())
+                .ok()
+                .map(|salt| *salt),
             tags: None,
         }
     }
@@ -493,7 +497,7 @@ impl EnrollOwners<'_> {
                             owner: owner.pubkey(),
                             nullifier_key: &owner.nullifier_key,
                             viewing_pubkey: owner.viewing_pubkey(),
-                            list_salt,
+                            list_salt: *list_salt,
                         }
                         .prove(env.client.ring_client()),
                     );
@@ -578,7 +582,7 @@ impl PrivateListWrites<'_> {
             salted.push(SaltedOwnerWrite {
                 write_index: u8::try_from(index)?,
                 owner: owner.pubkey(),
-                list_salt,
+                list_salt: *list_salt,
             });
         }
         StorageRecords { ring, writes, env }.send_with_owners(&salted)

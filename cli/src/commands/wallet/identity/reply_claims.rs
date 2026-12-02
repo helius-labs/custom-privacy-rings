@@ -29,7 +29,7 @@ pub(crate) fn run(ctx: &Context, args: ReplyClaimsArgs) -> Result<()> {
             .ok()
             .and_then(|bytes| bytes.try_into().ok())
             .context("--confirm takes a viewing key as 33 hex bytes")?;
-        let sender = X25519Pubkey::from_bytes(bytes)?;
+        let sender = zolana_ring_keys::checked_viewing_key(X25519Pubkey::from_bytes(bytes)?)?;
         store.update(|wallet| Ok(wallet.confirm_claim(sender)?))?;
         line("confirmed by you", claimed);
     }

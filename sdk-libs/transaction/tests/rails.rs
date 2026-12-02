@@ -306,7 +306,7 @@ fn a_delivered_output_opens_only_for_the_key_its_owner_tag_names() {
     assert_eq!(proof.external_data.salt, rail.salt());
     assert_eq!(
         proof.blinding_seed,
-        ring_blinding_seed(&tx_key.secret_bytes(), &rail.salt()).unwrap()
+        *ring_blinding_seed(&tx_key.secret_bytes(), &rail.salt()).unwrap()
     );
     assert_ne!(
         delivered(tx_key).salt(),
@@ -882,7 +882,7 @@ fn change_outputs_past_the_output_count_are_refused_before_any_proof() {
     }
     let rail = anonymous(tx_key, AnonymousPlan::new());
     let mut tx = tx
-        .with_blinding_seed(rail.blinding_seed().unwrap())
+        .with_blinding_seed(*rail.blinding_seed().unwrap())
         .unwrap();
     assert!(matches!(
         tx.pad_utxos(Shape::IN1_OUT2, &address(&sender)).err(),
@@ -1072,7 +1072,7 @@ fn a_delivered_rail_omits_compact_padding_from_the_frame() {
     let (tx, tx_key) = ring_transfer(&sender, true);
     let rail = delivered(tx_key);
     let mut tx = tx
-        .with_blinding_seed(rail.blinding_seed().unwrap())
+        .with_blinding_seed(*rail.blinding_seed().unwrap())
         .unwrap();
     tx.transfer_sol(&recipient, 3).unwrap();
     let proof = OutputEncryptor {
@@ -1317,7 +1317,7 @@ fn a_dataless_delivered_slot_takes_the_plain_body_length() {
     let (tx, tx_key) = ring_transfer(&sender, false);
     let rail = delivered(tx_key);
     let mut tx = tx
-        .with_blinding_seed(rail.blinding_seed().unwrap())
+        .with_blinding_seed(*rail.blinding_seed().unwrap())
         .unwrap();
     tx.transfer_sol(&recipient, 3).unwrap();
     let proof = OutputEncryptor {
@@ -1544,21 +1544,40 @@ fn anonymous_deposit_injects_no_zero_ring_change() {
 }
 
 #[test]
-fn anonymous_exact_spend_in_ring_uses_spent_spl_asset_for_zero_change() {
+fn anonymous_exact_spend_uses_the_ring_payment_asset_for_zero_change() {
     let sender = keypair(1);
     let recipient = address(&keypair(2));
-
-    let (mut spend, tx_key) = ring_spend(&sender, vec![input(&sender, USDC, 10, 1)], false);
-    spend
-        .transfer_with_ring(&recipient, USDC, 10, Some(RING))
+    let outside = address(&keypair(3));
+    let delisted = Mint {
+        asset: Address::new_from_array([8; 32]),
+        asset_id: 3,
+    };
+    for assets in [[delisted, USDC], [USDC, delisted]] {
+        let inputs = assets
+            .into_iter()
+            .enumerate()
+            .map(|(i, mint)| input(&sender, mint, 10, i as u64))
+            .collect();
+        let (mut spend, tx_key) = ring_spend(&sender, inputs, false);
+        spend
+            .transfer_with_ring(&outside, delisted, 10, None)
+            .unwrap();
+        spend
+            .transfer_with_ring(&recipient, USDC, 10, Some(RING))
+            .unwrap();
+        let rail = anonymous(
+            tx_key,
+            AnonymousPlan::new().with_payment(payment(&recipient)),
+        );
+        let proof = OutputEncryptor {
+            rail: &rail,
+            shape: Shape::new(2, 4),
+            sender: &address(&sender),
+        }
+        .encrypt(spend)
         .unwrap();
-    let rail = anonymous(
-        tx_key,
-        AnonymousPlan::new().with_payment(payment(&recipient)),
-    );
-    let proof = rail.encrypt(spend, &address(&sender)).unwrap();
-    assert_eq!(proof.output_utxos[0].amount, 0);
-    assert_eq!(proof.output_utxos[0].asset, USDC);
-    assert_eq!(proof.output_utxos[1].amount, 10);
-    assert_eq!(proof.output_utxos[1].asset, USDC);
+        let change = &proof.output_utxos[0];
+        assert_eq!(change.owner_address, Some(address(&sender)));
+        assert_eq!((change.asset, change.amount), (USDC, 0));
+    }
 }

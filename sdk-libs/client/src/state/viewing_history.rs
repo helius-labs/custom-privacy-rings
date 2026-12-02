@@ -525,7 +525,11 @@ fn pubkey(name: &str, text: &str) -> Result<X25519Pubkey, AnonymousError> {
     hex::decode(text)
         .ok()
         .and_then(|bytes| <[u8; X25519_PUBKEY_LEN]>::try_from(bytes).ok())
-        .and_then(|bytes| X25519Pubkey::from_bytes(bytes).ok())
+        .and_then(|bytes| {
+            X25519Pubkey::from_bytes(bytes)
+                .and_then(zolana_ring_keys::checked_viewing_key)
+                .ok()
+        })
         .ok_or_else(|| {
             invalid(&format!(
                 "{name} holds a key that is not a tagged X25519 key"

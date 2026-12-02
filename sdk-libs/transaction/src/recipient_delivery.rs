@@ -6,9 +6,8 @@
 
 use custom_ring_interface::{RecordForm, RecordKind};
 use solana_address::Address;
-use spr_hasher::primitives::is_canonical_x25519_public_key;
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
-use spr_keypair::{ShieldedAddress, X25519Keypair, X25519Pubkey};
+use spr_keypair::{ShieldedAddress, X25519Pubkey};
 use spr_transaction::{
     derive_output_blinding_seed, utxo::derive_transact_output_blinding, Blinding, Data, DataRecord,
     Mint, SppProofOutputUtxo, Utxo,
@@ -80,9 +79,9 @@ impl SenderMemo {
     /// A nonzero padding byte or a zero or non-canonical `viewing_u` opens nothing, as enrollment refuses it.
     fn decode(bytes: &[u8]) -> Option<Self> {
         let (viewing_u, rest) = bytes.split_first_chunk::<32>()?;
-        if *viewing_u == [0; 32] || !is_canonical_x25519_public_key(viewing_u) {
-            return None;
-        }
+        let viewing_key = X25519Pubkey::from_u(*viewing_u)
+            .ok()
+            .filter(is_contributory)?;
         let (owner_key, rest) = rest.split_first_chunk::<32>()?;
         let (nullifier_pk, rest) = rest.split_first_chunk::<32>()?;
         let data: Data = wincode::deserialize(rest).ok()?;
@@ -92,7 +91,7 @@ impl SenderMemo {
             return None;
         }
         Some(Self {
-            viewing_key: X25519Pubkey::from_u(*viewing_u).ok()?,
+            viewing_key,
             owner_key: *owner_key,
             nullifier_pk: *nullifier_pk,
             data,
@@ -159,11 +158,14 @@ pub struct RecipientOutput<'a> {
 impl RecipientOutput<'_> {
     /// One slot secret keys one body.
     pub fn encrypt(self, slot_secret: &SlotSecret) -> Result<Vec<u8>, RingRailError> {
-        let mut buffer = Zeroizing::new(self.record.published(self.form));
-        if let Some((payload, width)) = self.payload {
-            let encoded = Zeroizing::new(payload.encode_padded(width)?);
-            buffer.extend_from_slice(&encoded);
-        }
+        let record = self.record.published(self.form);
+        let mut buffer = match self.payload {
+            Some((payload, width)) => {
+                let encoded = Zeroizing::new(payload.encode_padded(width)?);
+                Zeroizing::new([record.as_slice(), encoded.as_slice()].concat())
+            }
+            None => record,
+        };
         symmetric_apply_audit(slot_secret.as_bytes(), RECIPIENT_BODY_LABEL, &mut buffer)?;
         Ok(core::mem::take(&mut *buffer))
     }
@@ -390,9 +392,7 @@ impl OutputBlindings {
 
 /// False for a low-order transaction key, every clamped secret refuses the same keys.
 pub fn is_contributory(tx_viewing_pk: &X25519Pubkey) -> bool {
-    X25519Keypair::from_bytes(&[0; 32])
-        .ecdh(tx_viewing_pk)
-        .is_ok()
+    custom_ring_interface::is_contributory_viewing_u(&tx_viewing_pk.u())
 }
 
 #[cfg(test)]

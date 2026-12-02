@@ -85,7 +85,7 @@ impl OutputEncryptor<'_> {
             shape,
             sender,
         } = self;
-        let mut transaction = transaction.with_blinding_seed(rail.blinding_seed()?)?;
+        let mut transaction = transaction.with_blinding_seed(*rail.blinding_seed()?)?;
         let declared = transaction.outputs().to_vec();
         if matches!(rail.delivery, RingDelivery::Anonymous(_)) {
             let mut padded = transaction.clone();
@@ -96,48 +96,21 @@ impl OutputEncryptor<'_> {
                 .iter()
                 .any(|output| is_change(output, sender));
             let spends_note = transaction.inputs().iter().any(ClassifiedInput::is_utxo);
-            let pays_ring = declared
-                .iter()
-                .any(|output| !output.is_dummy() && output.ring_program_id.is_some());
-            // The last slot is padding whenever one is spare, it names the transaction's ring.
-            let ring = padded
+            let change_payment = padded
                 .outputs()
                 .last()
-                .filter(|_| {
-                    !returns && spends_note && pays_ring && declared.len() < shape.n_outputs()
-                })
-                .and_then(|padding| padding.ring_program_id);
-            if let Some(ring) = ring {
-                let change_asset = transaction
-                    .inputs()
-                    .iter()
-                    .find(|input| {
-                        input.is_utxo()
-                            && input.utxo.amount > 0
-                            && input.utxo.ring_program_id == Some(ring)
-                    })
-                    .map(|input| input.utxo.asset)
-                    .or_else(|| {
-                        declared
-                            .iter()
-                            .find(|output| {
-                                !output.is_dummy() && output.ring_program_id == Some(ring)
-                            })
-                            .map(|output| output.asset)
-                    })
-                    .or_else(|| {
-                        transaction
-                            .inputs()
-                            .iter()
-                            .find(|input| input.is_utxo() && input.utxo.amount > 0)
-                            .or_else(|| transaction.inputs().iter().find(|input| input.is_utxo()))
-                            .map(|input| input.utxo.asset)
-                    })
-                    .unwrap_or(Mint::SOL);
+                .filter(|_| !returns && spends_note && declared.len() < shape.n_outputs())
+                .and_then(|padding| padding.ring_program_id)
+                .and_then(|ring| {
+                    declared
+                        .iter()
+                        .find(|output| !output.is_dummy() && output.ring_program_id == Some(ring))
+                });
+            if let Some(payment) = change_payment {
                 transaction.add_output_utxo(SppProofOutputUtxo {
                     owner_address: Some(*sender),
-                    asset: change_asset,
-                    ring_program_id: Some(ring),
+                    asset: payment.asset,
+                    ring_program_id: payment.ring_program_id,
                     ..Default::default()
                 })?;
             }
@@ -213,7 +186,7 @@ impl RingOutputRail {
         .encrypt(transaction)
     }
 
-    pub fn blinding_seed(&self) -> Result<[u8; 32], RingRailError> {
+    pub fn blinding_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, RingRailError> {
         Ok(ring_blinding_seed(
             &self.tx_viewing_key.secret_bytes(),
             &self.salt,

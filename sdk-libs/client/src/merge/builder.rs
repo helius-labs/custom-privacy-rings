@@ -25,7 +25,6 @@ use spr_transaction::{
     utxo::SppProofInputUtxo,
     ShieldedKeys, SppProofOutputUtxo, WalletUtxo,
 };
-use zeroize::Zeroizing;
 use zolana_ring_keys::MergeRecord;
 use zolana_ring_keys::OutputRecord;
 use zolana_ring_transaction::MergeSeed;
@@ -331,7 +330,7 @@ impl PreparedCustomRingMerge {
                     key: zolana_ring_transaction::carried_key(merged_owner.nullifier_pubkey),
                     ..OutputRecord::default()
                 },
-                seed: seed.to_bytes(),
+                seed: *seed.to_bytes(),
             },
             recipient: merged_owner.viewing_pubkey,
             first_nullifier,
@@ -372,7 +371,7 @@ impl PreparedCustomRingMerge {
                 .owner_address
                 .map(|owner| owner.nullifier_pubkey)
                 .unwrap_or_default(),
-            seed: Zeroizing::new(seed.to_bytes()),
+            seed: seed.to_bytes(),
             output_tree_id: tree_id_field(inner.output_tree_id),
             output_ring_data_hash: output.ring_data_hash.unwrap_or_default(),
             output_ciphertext_salt: right_align(&inner.output_ciphertext_salt),

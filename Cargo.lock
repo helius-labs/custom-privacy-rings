@@ -10851,6 +10851,7 @@ dependencies = [
  "spr-interface",
  "spr-keypair",
  "spr-transaction",
+ "subtle",
  "thiserror 2.0.20",
  "zeroize",
 ]
@@ -10920,6 +10921,7 @@ dependencies = [
  "solana-signature",
  "solana-signer",
  "solana-transaction",
+ "spl-token-2022-interface 2.1.0",
  "spr-client",
  "spr-event",
  "spr-hasher",
@@ -10961,6 +10963,7 @@ dependencies = [
  "spr-interface",
  "spr-keypair",
  "spr-transaction",
+ "subtle",
  "thiserror 2.0.20",
  "wincode",
  "zeroize",

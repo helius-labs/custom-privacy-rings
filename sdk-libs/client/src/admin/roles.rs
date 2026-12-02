@@ -132,6 +132,7 @@ struct TablePayload {
 
 impl Initialize<'_> {
     pub fn instruction(self) -> Result<Instruction, RingError> {
+        zolana_ring_keys::checked_viewing_key(self.auditor_pubkey)?;
         let ring = self.ring;
         let mut accounts = vec![
             AccountMeta::new(self.payer, true),

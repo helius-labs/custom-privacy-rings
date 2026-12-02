@@ -188,7 +188,7 @@ fn register(ctx: &Context, member: &ShieldedKeypair) -> Result<()> {
             owner: member.pubkey(),
             nullifier_key: &member.nullifier_key,
             viewing_pubkey,
-            list_salt,
+            list_salt: *list_salt,
         }
         .prove(ctx.ring_client()),
     )?;

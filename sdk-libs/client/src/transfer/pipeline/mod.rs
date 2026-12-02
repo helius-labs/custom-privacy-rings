@@ -140,7 +140,10 @@ impl<T: ShieldedKeys + Send + Sync + ?Sized> RingSender for T {}
 #[async_trait::async_trait]
 pub trait ListSaltResolver: Send + Sync {
     /// Returns the enrolled owner's list salt for `member`, or `None` when absent.
-    async fn list_salt(&self, member: [u8; 32]) -> Result<Option<[u8; 32]>, RingError>;
+    async fn list_salt(
+        &self,
+        member: [u8; 32],
+    ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, RingError>;
 }
 
 /// `Authorized` asks core again for each attempt's final proof inputs.

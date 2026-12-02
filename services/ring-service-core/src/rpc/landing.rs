@@ -9,6 +9,7 @@ pub fn signature_fees(signatures: usize) -> u64 {
 use std::str::FromStr;
 
 use async_trait::async_trait;
+use solana_account::Account;
 use solana_address::Address;
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_hash::Hash;
@@ -40,7 +41,9 @@ pub trait ChainSubmit: Send + Sync {
     /// Finalized height, pending signatures cannot expire against a newer fork.
     async fn block_height(&self) -> Result<u64, ServiceError>;
 
-    async fn account_data(&self, address: Address) -> Result<Option<Vec<u8>>, ServiceError>;
+    async fn get_account(&self, _address: Address) -> Result<Option<Account>, ServiceError> {
+        Err(ServiceError::StateUnavailable)
+    }
 
     async fn rent_exempt_lamports(&self, data_len: usize) -> Result<u64, ServiceError>;
 
@@ -190,12 +193,8 @@ impl From<AsyncSolanaRpc> for SolanaChain {
 
 #[async_trait]
 impl ChainSubmit for SolanaChain {
-    async fn account_data(&self, address: Address) -> Result<Option<Vec<u8>>, ServiceError> {
-        Ok(self
-            .rpc
-            .get_account(address)
-            .await?
-            .map(|account| account.data))
+    async fn get_account(&self, address: Address) -> Result<Option<Account>, ServiceError> {
+        Ok(self.rpc.get_account(address).await?)
     }
 
     async fn rent_exempt_lamports(&self, data_len: usize) -> Result<u64, ServiceError> {
@@ -351,7 +350,6 @@ fn finalized_outcome(status: TransactionStatus) -> Option<ChainOutcome> {
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixture {
     use async_trait::async_trait;
-    use solana_address::Address;
     use solana_message::VersionedMessage;
     use solana_signature::Signature;
     use solana_transaction::versioned::VersionedTransaction;
@@ -372,10 +370,6 @@ pub mod fixture {
         }
 
         async fn block_height(&self) -> Result<u64, ServiceError> {
-            unreachable!("unused chain")
-        }
-
-        async fn account_data(&self, _address: Address) -> Result<Option<Vec<u8>>, ServiceError> {
             unreachable!("unused chain")
         }
 
@@ -418,13 +412,6 @@ mod tests {
             _message: &solana_message::VersionedMessage,
         ) -> Result<Simulation, ServiceError> {
             Ok(Simulation::Passed { calls: Vec::new() })
-        }
-
-        async fn account_data(
-            &self,
-            _address: solana_address::Address,
-        ) -> Result<Option<Vec<u8>>, ServiceError> {
-            Ok(None)
         }
 
         async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {

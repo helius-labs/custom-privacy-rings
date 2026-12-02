@@ -63,7 +63,7 @@ pub enum TrackingRefusal {
 }
 
 /// Opened once at admission, the secrets never stay in the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HeldEnrollment {
     pub owner_key: [u8; 32],
     pub(crate) owner_hash: [u8; 32],
@@ -75,6 +75,11 @@ pub struct HeldEnrollment {
     /// `Member::salted(member, list_salt)`, the key a salted list writes for the owner.
     pub(crate) list_key: [u8; 32],
 }
+
+zolana_ring_keys::redacted_debug!(HeldEnrollment {
+    shown: [owner_key, owner_hash, member, nullifier_pk, list_tag, eph_u],
+    hidden: [list_key, ciphertext],
+});
 
 /// The seal's two secrets, each checked against the public value its row binds.
 pub struct EnrollmentSecrets {

@@ -91,7 +91,7 @@ impl AuditStreamEncryptor<'_> {
         }
         Ok(EncryptedAuditStream {
             eph_u: tx_viewing_key.pubkey().u(),
-            envelope,
+            envelope: core::mem::take(&mut *envelope),
             keys,
         })
     }

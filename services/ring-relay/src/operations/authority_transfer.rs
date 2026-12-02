@@ -330,7 +330,7 @@ pub async fn list_salt<S: TransactionSource>(
     .await?;
     let list_salt = service.enrolled_list_salt(&owner.to_bytes()).await?;
     Ok(GetListSaltResponse {
-        list_salt: list_salt.map(Hash),
+        list_salt: list_salt.map(|salt| Hash(*salt)),
     })
 }
 

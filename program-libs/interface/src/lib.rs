@@ -93,7 +93,7 @@ pub use audit_stream::{
     MERGE_RECORD_LEN, MIN_REPLY_LEN, RECIPIENT_PAYLOAD_LENGTH_LEN, RING_RECORD_LEN,
     SEALED_KEY_BLOCKS, SEALED_KEY_LEN, STREAM_BLOCK_LEN, STREAM_FIRST_COUNTER, TRANSFER_RECORD_LEN,
 };
-pub use auditor_key::is_auditor_key;
+pub use auditor_key::{is_auditor_key, is_contributory_viewing_u, is_nonzero_low_order_viewing_u};
 pub use disclosure::{AuditLayout, SealedKeys, TRANSFER_OUTPUT_CAPACITIES};
 pub use enrollment_intent::{EnrollmentIntent, NewEnrollmentIntent};
 pub use error::CustomRingError;

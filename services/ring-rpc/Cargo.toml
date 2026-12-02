@@ -63,6 +63,7 @@ solana-message = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-signer = { workspace = true }
 solana-transaction = { workspace = true }
+spl-token-2022-interface = { workspace = true }
 spr-event = { workspace = true }
 spr-hasher = { workspace = true }
 spr-indexer-api = { workspace = true }

@@ -22,7 +22,7 @@ pub struct GetListSaltRequest {
     pub signature: SerializableSignature,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GetListSaltResponse {
     /// Absent while the owner has no tracking row.
@@ -33,6 +33,14 @@ pub struct GetListSaltResponse {
 zolana_ring_keys::redacted_debug!(GetListSaltResponse {
     present: [list_salt],
 });
+
+impl PartialEq for GetListSaltResponse {
+    fn eq(&self, other: &Self) -> bool {
+        super::same_secret(&self.list_salt, &other.list_salt)
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for GetListSaltResponse {}
 
 impl Drop for GetListSaltResponse {
     fn drop(&mut self) {

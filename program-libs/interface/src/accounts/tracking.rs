@@ -231,6 +231,7 @@ impl EnrollIxData {
     /// A zero key has no secret to seal, a program owner stays unenrolled instead.
     pub fn check(&self) -> Result<(), StorageError> {
         check_viewing_key(&self.viewing_u)?;
+        check_viewing_key(&self.eph_u)?;
         if self.nullifier_pk == ZERO_NULLIFIER_PUBKEY {
             return Err(StorageError::ZeroNullifierKey);
         }
@@ -243,8 +244,14 @@ impl EnrollIxData {
     }
 }
 
-/// A sender seals to the key, a zero u seals no secret and a noncanonical u re-encodes a canonical one.
 pub(crate) fn check_viewing_key(viewing_u: &[u8; 32]) -> Result<(), StorageError> {
+    if !crate::is_contributory_viewing_u(viewing_u) {
+        return Err(StorageError::NonCanonicalViewingKey);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_prior_viewing_u(viewing_u: &[u8; 32]) -> Result<(), StorageError> {
     if *viewing_u == [0; 32] || !is_canonical_x25519_public_key(viewing_u) {
         return Err(StorageError::NonCanonicalViewingKey);
     }

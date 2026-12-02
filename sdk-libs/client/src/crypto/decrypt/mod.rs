@@ -296,7 +296,7 @@ impl Transfer {
             first_nullifier,
             seed_out: derive_output_blinding_seed(
                 &first_nullifier,
-                &ring_blinding_seed(&tx_key.secret_bytes(), salt)?,
+                &*ring_blinding_seed(&tx_key.secret_bytes(), salt)?,
             )?,
         })
     }

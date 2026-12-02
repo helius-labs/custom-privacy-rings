@@ -24,8 +24,8 @@ pub use blinding::ring_blinding_seed;
 pub use dummy_key::dummy_recipient_key;
 pub use error::RingKeyError;
 pub use keys::{
-    resolve_nullifier_key, zero_nullifier_key, RingDeliveryRequest, RingKeys, RotatingRingKeys,
-    ViewTagRequest, ViewTagStream,
+    checked_viewing_key, resolve_nullifier_key, zero_nullifier_key, RingDeliveryRequest, RingKeys,
+    RotatingRingKeys, ViewTagRequest, ViewTagStream,
 };
 pub use labels::{
     AUDIT_STREAM_LABEL, MERGE_OUTPUT_LABEL, MERGE_RECORD_LABEL, RECIPIENT_BODY_LABEL,

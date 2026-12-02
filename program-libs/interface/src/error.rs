@@ -41,7 +41,7 @@ ring_errors! {
     DelegateDisabled = 8150 => "the ring has no delegate",
     UnauthorizedDelegate = 8151 => "the delegate must sign",
     DelegatePublicLeg = 8152 => "a delegate move takes no deposit leg",
-    DelegateAlreadySet = 8153 => "the delegate is permanent",
+    DelegateAlreadySet = 8153 => "revoke the active delegate first",
     MissingFundingSigner = 8173 => "forwarded funding account must sign on entry",
     InvalidRingMode = 8174 => "the ring mode is unknown",
     InvalidMergeDisclosure = 8179 =>

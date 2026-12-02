@@ -6,6 +6,9 @@
 #[cfg(test)]
 extern crate self as zolana_ring_client;
 
+#[path = "codec/secret_json.rs"]
+mod secret_json;
+
 #[cfg(feature = "operations")]
 #[path = "state/ring_accounts.rs"]
 mod account;
@@ -178,7 +181,7 @@ pub use crate::storage_accounts::{
 pub use crate::storage_data::{AuthorityWriteEntry, ListWriteData, StorageUpdateCodec};
 pub use crate::transfer_accounts::{
     located_layout, AnonymousExitDestination, AnonymousExitRefusal, ApprovalEncode, CoSignerPairs,
-    KnownPrefix, ListRegistry, PolicySources, WithdrawalLeg,
+    KnownPrefix, ListRegistry, PolicySources, WithdrawalLeg, WithdrawalTokenAccount,
 };
 pub use crate::viewing_history::{
     AdvancedTag, HistoryUpdate, TransferTags, ViewingHistory, ViewingKeyEntry, TAG_WINDOW,
@@ -230,8 +233,6 @@ pub use custom_ring_interface::{CoSignScope, InstructionTag, RingKind, RingMode}
 pub use spr_program::instruction::{DepositAsset, DepositSplAccounts};
 
 pub(crate) use crate::exposed_notes::is_zero_key;
-#[cfg(feature = "operations")]
-pub use crate::prover::secret_json_body;
 #[cfg(feature = "operations")]
 pub(crate) use crate::resolver::{RecipientResolver, ResolvedRecipient};
 #[cfg(feature = "operations")]
@@ -307,6 +308,8 @@ pub use crate::{
     trees::{tree_id, written_tree_fees},
     wallet_payment::{AnonymousRingTransfers, OwnerRingTransfers, RingProving},
 };
+#[cfg(feature = "operations")]
+pub use prover::secret_json_body;
 
 /// The answer to a one-item request, a holder that answers more or less is refused.
 pub(crate) fn exactly_one<T>(answers: Vec<T>) -> Result<T, spr_transaction::TransactionError> {

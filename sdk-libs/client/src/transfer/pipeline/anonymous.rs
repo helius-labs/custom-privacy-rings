@@ -5,12 +5,11 @@ use core::fmt;
 use custom_ring_interface::{
     key_catalog::{RecordPools, TransferSpend},
     stream::slot_tag,
-    RingMode, RingRail, TokenAccountControl, TokenAccountState,
+    RingMode, RingRail, TokenAccountControl,
 };
-use solana_account::Account;
 use solana_address::Address;
 use spr_client::{AsyncRpc, Shape};
-use spr_interface::{pda, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID};
+use spr_interface::pda;
 use spr_keypair::{viewing_key::ViewTag, NullifierKey, PublicKey, ShieldedAddress, SigningKey};
 use spr_transaction::{
     instructions::transact::{
@@ -34,8 +33,9 @@ use super::{
 };
 use crate::{
     client::{RingClient, RingIndexerBackend},
+    transfer_accounts::is_token_program,
     viewing_history::TransferTags,
-    AnonymousExitDestination, CustomRing, CustomRingConfig, RingError,
+    AnonymousExitDestination, CustomRing, CustomRingConfig, RingError, WithdrawalTokenAccount,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,12 +195,12 @@ impl RingPayment {
     /// The request's amount when it names one.
     pub fn to_request(request: &RingPaymentRequest, amount: u64) -> Self {
         Self {
-            to: request.address.clone(),
+            to: request.address().clone(),
             amount: request.amount.unwrap_or(amount),
             data: UtxoData::default(),
             reply: None,
             request_tag: request.tag,
-            list_salt: request.list_salt,
+            list_salt: request.list_salt().copied(),
         }
     }
 
@@ -903,7 +903,7 @@ impl AnonymousExits<'_> {
             mint,
             token_account,
         } = exit;
-        let ResolvedSplToken {
+        let WithdrawalTokenAccount {
             control,
             token_program,
         } = SplTokenAccount {
@@ -937,56 +937,33 @@ pub(super) struct SplTokenAccount {
     pub named_owner: Option<Address>,
 }
 
-pub(super) struct ResolvedSplToken {
-    pub control: TokenAccountControl,
-    pub token_program: Address,
-}
-
 impl SplTokenAccount {
     pub(super) async fn resolve<R: AsyncRpc + ?Sized>(
         self,
         client: &R,
-    ) -> Result<ResolvedSplToken, RingError> {
+    ) -> Result<WithdrawalTokenAccount, RingError> {
         let invalid = || RingError::AnonymousExitTokenAccountInvalid(self.token_account);
-        match client.get_account(self.token_account).await? {
-            Some(account) => Ok(ResolvedSplToken {
-                control: token_account_state(&account, &self.mint)
-                    .ok_or_else(invalid)?
-                    .control,
-                token_program: account.owner,
-            }),
-            // The associated token program creates it with the named owner and no other authority.
-            None => {
-                let owner = self.named_owner.ok_or_else(invalid)?;
-                let token_program = client
-                    .get_account(self.mint)
-                    .await?
-                    .map(|mint| mint.owner)
-                    .filter(is_token_program)
-                    .ok_or_else(invalid)?;
-                if pda::associated_token_address_with_program(&owner, &self.mint, &token_program)
-                    != self.token_account
-                {
-                    return Err(invalid());
-                }
-                Ok(ResolvedSplToken {
-                    control: TokenAccountControl::SoleOwner(owner.to_bytes()),
-                    token_program,
-                })
-            }
+        let account = client.get_account(self.token_account).await?;
+        if let Some(stored) =
+            WithdrawalTokenAccount::read(account.as_ref(), &self.mint).map_err(|_| invalid())?
+        {
+            return Ok(stored);
         }
+        let owner = self.named_owner.ok_or_else(invalid)?;
+        let token_program = client
+            .get_account(self.mint)
+            .await?
+            .map(|mint| mint.owner)
+            .filter(is_token_program)
+            .ok_or_else(invalid)?;
+        if pda::associated_token_address_with_program(&owner, &self.mint, &token_program)
+            != self.token_account
+        {
+            return Err(invalid());
+        }
+        Ok(WithdrawalTokenAccount {
+            control: TokenAccountControl::SoleOwner(owner.to_bytes()),
+            token_program,
+        })
     }
-}
-
-fn token_account_state(account: &Account, mint: &Address) -> Option<TokenAccountState> {
-    if !is_token_program(&account.owner) {
-        return None;
-    }
-    TokenAccountState::unpack(&account.data)
-        .ok()
-        .filter(|state| state.mint == mint.to_bytes())
-}
-
-fn is_token_program(program: &Address) -> bool {
-    [SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID].contains(program.as_array())
 }

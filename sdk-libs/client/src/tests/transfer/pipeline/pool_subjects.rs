@@ -206,7 +206,7 @@ fn output_and_settlement_subjects_fit_the_wide_record_pools() {
             member: owner,
             tracking: tracking.index(Some(owner)),
             salted: Some(SaltedKey {
-                list_salt: SALT,
+                list_salt: SALT.into(),
                 key: *key.as_bytes(),
             }),
         })

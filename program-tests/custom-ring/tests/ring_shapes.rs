@@ -1630,7 +1630,7 @@ impl ShapeRing<'_> {
                         .signing_pubkey
                         .owner_proof_input_hash()?,
                 )?;
-                Ok(transfer.with_list_salt(member, owner.list_salt(&program)?))
+                Ok(transfer.with_list_salt(member, *owner.list_salt(&program)?))
             })
     }
 

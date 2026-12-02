@@ -19,6 +19,12 @@ use zeroize::Zeroizing;
 
 use crate::RingKeyError;
 
+pub fn checked_viewing_key(key: X25519Pubkey) -> Result<X25519Pubkey, KeypairError> {
+    custom_ring_interface::is_contributory_viewing_u(&key.u())
+        .then_some(key)
+        .ok_or(KeypairError::NonContributoryKey)
+}
+
 pub fn zero_nullifier_key() -> NullifierKey {
     NullifierKey::from_secret([0u8; BLINDING_LEN])
 }

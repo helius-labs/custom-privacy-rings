@@ -44,7 +44,10 @@ pub(crate) fn run(ctx: &Context, args: AddressArgs) -> Result<()> {
         .list_salt
         .then(|| member.list_salt(&ctx.ring.program_id()))
         .transpose()?;
-    println!("{}", args.request(address, tag, list_salt));
+    println!(
+        "{}",
+        args.request(address, tag, list_salt.as_deref().copied())?
+    );
     Ok(())
 }
 
@@ -54,14 +57,15 @@ impl AddressArgs {
         address: RingAddress,
         tag: Option<ViewTag>,
         list_salt: Option<[u8; 32]>,
-    ) -> RingPaymentRequest {
-        RingPaymentRequest {
-            address,
-            amount: self.amount,
-            mint: self.mint.map(|mint| mint.0),
-            label: self.label,
-            tag,
-            list_salt,
+    ) -> Result<RingPaymentRequest> {
+        let mut request = RingPaymentRequest::new(address);
+        request.amount = self.amount;
+        request.mint = self.mint.map(|mint| mint.0);
+        request.label = self.label;
+        request.tag = tag;
+        match list_salt {
+            Some(salt) => Ok(request.with_list_salt(salt)?),
+            None => Ok(request),
         }
     }
 }
@@ -147,7 +151,7 @@ mod tests {
             let parsed = parse(&flags);
             assert_eq!(parsed.list_salt, list_salt.is_some());
             assert_eq!(
-                parsed.request(address, tag, list_salt).to_string(),
+                parsed.request(address, tag, list_salt).unwrap().to_string(),
                 case.uri,
                 "{}",
                 case.name

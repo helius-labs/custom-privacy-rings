@@ -127,12 +127,21 @@ fn token_account(state: PodAccount) -> solana_account::Account {
 
 #[tokio::test]
 async fn an_anonymous_spl_exit_names_neither_the_hidden_owner_nor_a_second_key() {
+    for program in [
+        SPL_TOKEN_PROGRAM_ID,
+        spr_interface::SPL_TOKEN_2022_PROGRAM_ID,
+    ] {
+        check_spl_exit(Address::new_from_array(program)).await;
+    }
+}
+
+async fn check_spl_exit(token_program: Address) {
     let sender = &crate::tests::support::keypair(1);
     let hidden = Address::new_from_array(sender.signing_pubkey().as_ed25519().unwrap());
     let mint = Address::new_from_array([0x31; 32]);
     let stranger = Address::new_from_array([0x32; 32]);
     let other = Address::new_from_array([0x35; 32]);
-    let token_program = Address::new_from_array(SPL_TOKEN_PROGRAM_ID);
+    let stored = |state| account(token_program, &state);
     let destination = pda::associated_token_address_with_program(&stranger, &mint, &token_program);
     let associated = pda::associated_token_address_with_program(&hidden, &mint, &token_program);
     let chain = || Chain::ring(anonymous());
@@ -156,12 +165,7 @@ async fn an_anonymous_spl_exit_names_neither_the_hidden_owner_nor_a_second_key()
         (hidden, stranger),
         (associated, stranger),
     ] {
-        let refused = stage(
-            to,
-            None,
-            chain().with(to, token_account(token_state(mint, owner))),
-        )
-        .await;
+        let refused = stage(to, None, chain().with(to, stored(token_state(mint, owner)))).await;
         assert!(
             matches!(refused, Err(RingError::AnonymousExitLinksOwner(exit)) if exit == to),
             "{to} owned by {owner}"
@@ -179,23 +183,23 @@ async fn an_anonymous_spl_exit_names_neither_the_hidden_owner_nor_a_second_key()
         },
     ] {
         assert!(matches!(
-            stage(destination, None, chain().with(destination, token_account(state))).await,
+            stage(destination, None, chain().with(destination, stored(state))).await,
             Err(RingError::AnonymousExit(AnonymousExitRefusal::TokenAccountShared(exit))) if exit == destination
         ));
     }
-    let foreign_mint = chain().with(destination, token_account(token_state(stranger, stranger)));
+    let foreign_mint = chain().with(destination, stored(token_state(stranger, stranger)));
     assert!(matches!(
         stage(destination, None, foreign_mint).await,
         Err(RingError::AnonymousExitTokenAccountInvalid(exit)) if exit == destination
     ));
     let keypair_address = Address::new_from_array([0x33; 32]);
     assert!(keypair_address.is_on_curve());
-    let on_curve = chain().with(keypair_address, token_account(token_state(mint, stranger)));
+    let on_curve = chain().with(keypair_address, stored(token_state(mint, stranger)));
     assert!(matches!(
         stage(keypair_address, None, on_curve).await,
         Err(RingError::AnonymousExit(AnonymousExitRefusal::TokenAccountOnCurve(exit))) if exit == keypair_address
     ));
-    let existing = || chain().with(destination, token_account(token_state(mint, stranger)));
+    let existing = || chain().with(destination, stored(token_state(mint, stranger)));
     for named in [None, Some(stranger)] {
         stage(destination, named, existing()).await.unwrap();
     }
@@ -207,7 +211,13 @@ async fn an_anonymous_spl_exit_names_neither_the_hidden_owner_nor_a_second_key()
     // The transaction creates the associated token account before SPP reads it.
     let minted = || chain().with(mint, empty(token_program));
     stage(destination, Some(stranger), minted()).await.unwrap();
+    let prefunded = || minted().with(destination, empty(solana_sdk_ids::system_program::ID));
+    stage(destination, Some(stranger), prefunded())
+        .await
+        .unwrap();
     for (named, chain) in [
+        (None, prefunded()),
+        (Some(other), prefunded()),
         (None, minted()),
         (Some(other), minted()),
         (Some(stranger), chain()),
@@ -5090,7 +5100,7 @@ async fn a_committed_transfer_stages_its_program_plan_on_both_public_rails() {
         let staged = &prepared.pipeline.staged;
         assert_eq!(staged.rail.salt(), plan.salt, "{mode:?}");
         assert_eq!(
-            staged.rail.blinding_seed().unwrap(),
+            *staged.rail.blinding_seed().unwrap(),
             plan.blinding_seed,
             "{mode:?}"
         );
@@ -5763,8 +5773,11 @@ async fn salted_public_rails_require_known_or_resolved_recipient_salts() {
 
     #[async_trait::async_trait]
     impl ListSaltResolver for StaticSaltResolver {
-        async fn list_salt(&self, member: [u8; 32]) -> Result<Option<[u8; 32]>, RingError> {
-            Ok((member == self.member).then_some(self.salt))
+        async fn list_salt(
+            &self,
+            member: [u8; 32],
+        ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, RingError> {
+            Ok((member == self.member).then(|| zeroize::Zeroizing::new(self.salt)))
         }
     }
 

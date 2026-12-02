@@ -154,9 +154,10 @@ impl SubjectLookup<'_> {
 
     fn resolve_salted(&self, salted: &SaltedOwner) -> Result<ResolvedSalted> {
         let (owner, explicit_salt) = match salted {
-            SaltedOwner::Request(request) => {
-                (self.ring_owner(&request.address)?, request.list_salt)
-            }
+            SaltedOwner::Request(request) => (
+                self.ring_owner(request.address())?,
+                request.list_salt().copied(),
+            ),
             SaltedOwner::Address(address) => (self.ring_owner(address)?, None),
             SaltedOwner::Key(owner) => (*owner, None),
         };
@@ -414,7 +415,7 @@ impl EntryArgs {
     fn check_salted_addresses(&self, ctx: &Context) -> Result<()> {
         for salted in &self.members.salted_owners {
             let (address, list_salt) = match salted {
-                SaltedOwner::Request(request) => (&request.address, request.list_salt),
+                SaltedOwner::Request(request) => (request.address(), request.list_salt().copied()),
                 SaltedOwner::Address(address) => (address.as_ref(), None),
                 SaltedOwner::Key(_) => continue,
             };
@@ -642,7 +643,7 @@ mod tests {
         .unwrap();
         let address = RingAddress::enrolled(&wallet, RING).unwrap();
         let list_salt = wallet.list_salt(&RING).unwrap();
-        (address, list_salt)
+        (address, *list_salt)
     }
 
     fn owner_of(address: &RingAddress) -> Address {
@@ -714,7 +715,9 @@ mod tests {
             SaltedOwner::Address(Box::new(address.clone())),
             SaltedOwner::Request(Box::new(RingPaymentRequest::new(address.clone()))),
             SaltedOwner::Request(Box::new(
-                RingPaymentRequest::new(address.clone()).with_list_salt(list_salt),
+                RingPaymentRequest::new(address.clone())
+                    .with_list_salt(list_salt)
+                    .unwrap(),
             )),
         ]
     }
@@ -737,7 +740,9 @@ mod tests {
         }
         // A payment request carrying its list salt writes without reading Ring RPC.
         let with_request_salt = SaltedOwner::Request(Box::new(
-            RingPaymentRequest::new(address.clone()).with_list_salt(salt),
+            RingPaymentRequest::new(address.clone())
+                .with_list_salt(salt)
+                .unwrap(),
         ));
         let no_rpc_salt = World {
             list_tag: Some(list_tag(&salt)),
@@ -880,7 +885,9 @@ mod tests {
             }
         }
         let wrong_request = SaltedOwner::Request(Box::new(
-            RingPaymentRequest::new(address.clone()).with_list_salt([0x1d; 32]),
+            RingPaymentRequest::new(address.clone())
+                .with_list_salt([0x1d; 32])
+                .unwrap(),
         ));
         assert!(committed()
             .subjects(&wrong_request, ListId::PrivateBlock, ListChange::Clear)
@@ -892,7 +899,9 @@ mod tests {
     fn salted_owner_parses_request_address_or_key() {
         let (address, salt) = enrolled(11);
         let owner = owner_of(&address);
-        let request = RingPaymentRequest::new(address.clone()).with_list_salt(salt);
+        let request = RingPaymentRequest::new(address.clone())
+            .with_list_salt(salt)
+            .unwrap();
         assert_eq!(
             parse_salted_owner(&request.to_string()),
             Ok(SaltedOwner::Request(Box::new(request)))

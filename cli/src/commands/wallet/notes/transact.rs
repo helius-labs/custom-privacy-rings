@@ -221,7 +221,7 @@ struct Sent {
 
 fn sender_list_salt(sender: &ShieldedKeypair, ring: Address) -> Result<(Member, [u8; 32])> {
     let member = Member::from_bytes(sender.signing_pubkey().owner_proof_input_hash()?)?;
-    Ok((member, sender.list_salt(&ring)?))
+    Ok((member, *sender.list_salt(&ring)?))
 }
 
 pub(crate) fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
@@ -235,7 +235,7 @@ pub(crate) fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
     let to = match config.mode {
         RingMode::Anonymous => Recipient::Ring(Box::new(
             RingPaymentRequest::new(RingAddress::enrolled(&recipient, program)?)
-                .with_list_salt(recipient.list_salt(&program)?),
+                .with_list_salt(*recipient.list_salt(&program)?)?,
         )),
         RingMode::Confidential => Recipient::Shielded(recipient.shielded_address()?),
     };
@@ -583,12 +583,12 @@ impl<'a> PaymentPlan<'a> {
                 for recipient in self.recipients {
                     match recipient {
                         Recipient::Ring(request) => {
-                            in_ring(&request.address, ring)?;
-                            if let Some(list_salt) = request.list_salt {
+                            in_ring(request.address(), ring)?;
+                            if let Some(list_salt) = request.list_salt().copied() {
                                 list_salts.push((
                                     Member::from_bytes(
                                         request
-                                            .address
+                                            .address()
                                             .recipient
                                             .signing_pubkey
                                             .owner_proof_input_hash()?,
@@ -1061,7 +1061,7 @@ impl Deposit<'_> {
             cosigner: public_cosigner
                 .as_ref()
                 .map(|key| key as &(dyn Signer + Sync)),
-            list_salt: Some(self.sender.list_salt(&ctx.ring.program_id())?),
+            list_salt: Some(*self.sender.list_salt(&ctx.ring.program_id())?),
             tags: selected.as_ref(),
         };
         let prepared = ctx.block(deposit.prepare(ctx.chain()))?;
@@ -1732,7 +1732,8 @@ mod tests {
                 recipient: member.shielded_address().unwrap(),
                 ring_program_id: RING,
             })
-            .with_list_salt([7; 32]),
+            .with_list_salt([7; 32])
+            .unwrap(),
         ));
         let anonymous = PaymentPlan::new(&[salted])
             .resolve(RingMode::Anonymous, RING)

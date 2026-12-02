@@ -451,3 +451,12 @@ async fn a_forked_enrollment_never_enters_the_store_and_the_canonical_one_surviv
     );
     assert_eq!(enrollment(&restarted, &forked.member).await, None);
 }
+
+#[test]
+fn enrollment_debug_hides_the_private_list_association() {
+    let (_, rows) = served(&X25519Keypair::new(), &[7]);
+    let row = rows[0];
+    let text = format!("{:?}", OwnerEnrollment::Held(Box::new(row)));
+    assert!(!text.contains(&format!("{:?}", row.list_key)));
+    assert!(!text.contains(&format!("{:?}", row.ciphertext)));
+}

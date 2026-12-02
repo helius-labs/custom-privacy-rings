@@ -78,14 +78,12 @@ fn a_merge_envelope_prints_no_ephemeral_secret() {
 
 #[test]
 fn a_payment_request_prints_neither_its_list_salt_nor_its_tag() {
-    let request = RingPaymentRequest {
-        address: address(),
-        amount: None,
-        mint: None,
-        label: None,
-        tag: Some([SECRET; 32]),
-        list_salt: Some([SECRET; 32]),
-    };
-    assert_redacted(&request.address);
+    let mut salt = [SECRET; 32];
+    salt[0] = 0;
+    let mut request = RingPaymentRequest::new(address())
+        .with_list_salt(salt)
+        .unwrap();
+    request.tag = Some([SECRET; 32]);
+    assert_redacted(request.address());
     assert_redacted(&request);
 }

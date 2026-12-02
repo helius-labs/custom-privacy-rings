@@ -191,7 +191,10 @@ impl PolicyRead<'_> {
                     .is_some_and(|row| row.nullifier_pk != ZERO_NULLIFIER_PUBKEY)
                 {
                     if let Some(list_salt) = resolver.list_salt(member).await? {
-                        self.salts.push(SubjectListSalt { member, list_salt });
+                        self.salts.push(SubjectListSalt {
+                            member,
+                            list_salt: *list_salt,
+                        });
                     }
                 }
             }

@@ -54,11 +54,13 @@ impl RotateViewingKey<'_> {
         if enrolled.ix.nullifier_pk != address.nullifier_pubkey {
             return Err(RingError::AlreadyEnrolled { owner });
         }
+        let prior = &enrolled.ix.viewing_u;
         if !self
             .keys
             .viewing_public_keys()
             .iter()
-            .any(|key| key.u() == enrolled.ix.viewing_u)
+            .any(|key| key.u() == *prior)
+            && !custom_ring_interface::is_nonzero_low_order_viewing_u(prior)
         {
             return Err(RingError::ViewingKeyNotHeld { owner });
         }

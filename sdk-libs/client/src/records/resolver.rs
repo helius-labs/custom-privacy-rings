@@ -162,7 +162,9 @@ impl RecipientResolver<'_> {
         else {
             return Ok(ResolvedRecipient {
                 nullifier_pk,
-                viewing_pubkey: address.recipient.viewing_pubkey,
+                viewing_pubkey: zolana_ring_keys::checked_viewing_key(
+                    address.recipient.viewing_pubkey,
+                )?,
                 list_tag: None,
             });
         };
@@ -180,7 +182,9 @@ impl RecipientResolver<'_> {
         };
         Ok(ResolvedRecipient {
             nullifier_pk,
-            viewing_pubkey: X25519Pubkey::from_u(viewing_u)?,
+            viewing_pubkey: zolana_ring_keys::checked_viewing_key(X25519Pubkey::from_u(
+                viewing_u,
+            )?)?,
             list_tag: Some(list_tag),
         })
     }
@@ -214,7 +218,9 @@ impl TrackingLeafCheck<'_> {
             return Err(ResolveError::ViewingKeyMismatch);
         }
         let seal = EncryptedNullifierKey {
-            eph_pk: X25519Pubkey::from_bytes(fixed(&served.eph_pk.0)?)?,
+            eph_pk: zolana_ring_keys::checked_viewing_key(X25519Pubkey::from_bytes(fixed(
+                &served.eph_pk.0,
+            )?)?)?,
             ciphertext: fixed(&served.ciphertext.0)?,
         };
         let owner = served.owner.0;
@@ -638,7 +644,7 @@ mod tests {
         let address = enrolled(&owner);
         let served = Served::new(&[(&owner, ViewingKey::new().pubkey())]);
         assert!(served
-            .resolve_with_salt(&address, Some(owner.list_salt(&RING).unwrap()))
+            .resolve_with_salt(&address, Some(*owner.list_salt(&RING).unwrap()))
             .await
             .is_ok());
         assert!(matches!(

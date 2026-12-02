@@ -24,6 +24,7 @@ mod co_sign;
 mod delegate_read;
 mod enrollment;
 mod list_salt_read;
+
 mod merge_settings;
 mod policy_authority;
 mod reader_grant;
@@ -1262,6 +1263,34 @@ fn base64(bytes: &[u8]) -> String {
 /// Empty for a ring-wide read, its attestation keeps the bytes the TypeScript twin signs.
 fn wallet_line(wallet: Option<Address>) -> String {
     wallet.map_or_else(String::new, |wallet| format!("\nwallet: {wallet}"))
+}
+
+macro_rules! wipe_blinding {
+    ($($note:ty),+ $(,)?) => {$(
+        impl Drop for $note {
+            fn drop(&mut self) {
+                zeroize::Zeroize::zeroize(&mut self.blinding.0);
+            }
+        }
+
+        impl zeroize::ZeroizeOnDrop for $note {}
+    )+};
+}
+
+wipe_blinding!(
+    MintInputOpening,
+    DecryptedUtxo,
+    DecryptedKnownUtxo,
+    WalletNote
+);
+
+fn same_secret(left: &Option<Hash>, right: &Option<Hash>) -> bool {
+    use subtle::ConstantTimeEq;
+    match (left, right) {
+        (Some(left), Some(right)) => left.0.ct_eq(&right.0).into(),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -122,8 +122,8 @@ impl<R, I> AnonymousRingTransfers<'_, R, I> {
         let payment = &request.payment;
         let ring_program_id = self.proving.ring.program_id();
         let known = self.payees.iter().find(|payee| {
-            payee.address.recipient == payment.recipient
-                && payee.address.ring_program_id == ring_program_id
+            payee.address().recipient == payment.recipient
+                && payee.address().ring_program_id == ring_program_id
         });
         let payee = match known {
             Some(payee) => payee.clone(),
@@ -141,14 +141,14 @@ impl<R, I> AnonymousRingTransfers<'_, R, I> {
             })
             .with_tags(self.tags.clone())
             .with_payment(AnonymousPayment {
-                to: payee.address.clone(),
+                to: payee.address().clone(),
                 asset: payment.asset,
                 amount: payment.amount,
                 reply: None,
                 data: UtxoData::default(),
                 request_tag: payee.tag,
             })?;
-        if let Some(list_salt) = payee.list_salt {
+        if let Some(list_salt) = payee.list_salt().copied() {
             let member =
                 Member::from_bytes(payment.recipient.signing_pubkey.owner_proof_input_hash()?)?;
             transfer = transfer.with_list_salt(member, list_salt);

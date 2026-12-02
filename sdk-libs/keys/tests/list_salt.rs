@@ -37,7 +37,7 @@ fn compute_vector() -> ListVector {
             .to_string(),
         signing_secret: hex::encode([7; 32]),
         ring_program_id: hex::encode(RING.as_array()),
-        list_salt: hex::encode(list_salt),
+        list_salt: hex::encode(list_salt.as_slice()),
         list_tag: hex::encode(domain::list_tag(&list_salt).unwrap()),
     }
 }
@@ -60,7 +60,7 @@ fn write_list_salt_vector() {
 fn a_salt_is_nonzero_and_canonical() {
     let salt = wallet(7).list_salt(&RING).unwrap();
     assert_eq!(salt[0], 0);
-    assert_ne!(salt, [0; 32]);
+    assert_ne!(*salt, [0; 32]);
     assert!(is_canonical_bn254_scalar_be(&salt));
 }
 

@@ -109,12 +109,18 @@ impl EnrollmentIntent {
 
     pub fn tracking_entry(&self) -> Result<TrackingEntry, StorageError> {
         match self.body().ok_or(StorageError::InvalidInstructionData)? {
-            EnrollmentIntentBody::Enroll(ix) => TrackingEntry::from_enroll(&self.owner, ix),
+            EnrollmentIntentBody::Enroll(ix) => {
+                ix.check()?;
+                TrackingEntry::from_enroll(&self.owner, ix)
+            }
             EnrollmentIntentBody::Rotate {
                 viewing_u,
                 prior_viewing_u,
                 prior_seq,
-            } => TrackingEntry::from_rotation(&self.owner, viewing_u, prior_viewing_u, prior_seq),
+            } => {
+                crate::tracking::check_viewing_key(viewing_u)?;
+                TrackingEntry::from_rotation(&self.owner, viewing_u, prior_viewing_u, prior_seq)
+            }
         }
     }
 }

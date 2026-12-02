@@ -600,7 +600,12 @@ fn the_solved_go_stream_reads_back_under_the_rust_layout() {
             hex::encode(audit_ciphertext.tx_viewing_secret),
             vector.tx_viewing_sk
         );
-        assert_eq!(audit_ciphertext.encode(), plaintext, "{}", case.name);
+        assert_eq!(
+            audit_ciphertext.encode().as_slice(),
+            plaintext,
+            "{}",
+            case.name
+        );
         let keys: Vec<[u8; 32]> = case
             .recipient_keys
             .iter()
@@ -639,7 +644,7 @@ fn the_solved_go_stream_reads_back_under_the_rust_layout() {
         for (record, ciphertext) in case.records.iter().zip(&ciphertexts) {
             let bytes = unhex(record);
             let decoded = OutputRecord::decode(&bytes, layout.records).unwrap();
-            assert_eq!(decoded.published(layout.records), bytes);
+            assert_eq!(decoded.published(layout.records).as_slice(), bytes);
             outputs.push(RingOutput {
                 hash: &[0; 32],
                 owner_tag: [0; 32],
@@ -663,7 +668,7 @@ fn the_solved_go_stream_reads_back_under_the_rust_layout() {
 fn a_ring_body_opens_with_its_record() {
     use zolana_ring_keys::encode_ring_body_output;
     use zolana_ring_keys::ring_body_output;
-    let body = [record().published(PLAIN), vec![0x55; 5]].concat();
+    let body = [record().published(PLAIN).as_slice(), &[0x55; 5]].concat();
     let data = encode_ring_body_output(&body, &[0x66; 97]).unwrap();
     let (read, reply) = ring_body_output(&data).unwrap();
     assert_eq!(read, &body[..]);

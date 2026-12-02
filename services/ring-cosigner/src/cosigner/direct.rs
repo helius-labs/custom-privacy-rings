@@ -215,10 +215,6 @@ mod tests {
             unreachable!("a direct co-sign tracks no landing")
         }
 
-        async fn account_data(&self, _address: Address) -> Result<Option<Vec<u8>>, ServiceError> {
-            unreachable!("a direct co-sign reads no account")
-        }
-
         async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {
             unreachable!("a direct co-sign pays no rent")
         }

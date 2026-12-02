@@ -253,7 +253,7 @@ impl Transfer {
     }
 
     pub fn blinding_seed(&self) -> [u8; 32] {
-        ring_blinding_seed(&self.tx_key.secret_bytes(), &self.salt).unwrap()
+        *ring_blinding_seed(&self.tx_key.secret_bytes(), &self.salt).unwrap()
     }
 
     pub fn seed_out(&self) -> [u8; 32] {

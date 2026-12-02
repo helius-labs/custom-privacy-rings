@@ -5,6 +5,7 @@ use solana_address::Address;
 use solana_signer::Signer;
 use spr_indexer_api::{Base64String, Hash, SerializablePubkey, SerializableSignature};
 use spr_keypair::{KeypairError, ShieldedAddress, ViewingKey};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::{
@@ -65,12 +66,6 @@ zolana_ring_keys::redacted_debug!(MintInputOpening {
     hidden: [amount, blinding, ring_data_hash],
 });
 
-impl Drop for MintInputOpening {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.blinding.0);
-    }
-}
-
 impl AuthorityTransfer {
     #[cfg(feature = "operations")]
     pub fn check_ring_outputs(&self) -> Result<(), crate::RingError> {
@@ -91,7 +86,7 @@ impl AuthorityTransfer {
 }
 
 /// The delegate picks the transaction key, the frame's proof binds each record to it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct TxViewingSecret(Zeroizing<[u8; 32]>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,16 +130,22 @@ impl core::fmt::Debug for TxViewingSecret {
     }
 }
 
+impl PartialEq for TxViewingSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&*other.0).into()
+    }
+}
+
 impl Serialize for TxViewingSecret {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Base64String(self.0.to_vec()).serialize(serializer)
+        super::relay::serialize_secret(&*self.0, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for TxViewingSecret {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Base64String::deserialize(deserializer)?;
-        <[u8; 32]>::try_from(bytes.0.as_slice())
+        let bytes = super::relay::deserialize_secret(deserializer)?;
+        <[u8; 32]>::try_from(bytes.as_slice())
             .map(|secret| Self(Zeroizing::new(secret)))
             .map_err(|_| D::Error::custom("a transaction key is 32 bytes"))
     }

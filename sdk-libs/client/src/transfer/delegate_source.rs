@@ -279,10 +279,8 @@ impl MintInputCheck<'_> {
             .map(|(output, _)| *output.hash)
             .collect();
         let key = self.expected.tx_viewing_key.key().map_err(|_| refused)?;
-        let seed = zeroize::Zeroizing::new(
-            zolana_ring_keys::ring_blinding_seed(&key.secret_bytes(), self.frame.salt)
-                .map_err(|_| refused)?,
-        );
+        let seed = zolana_ring_keys::ring_blinding_seed(&key.secret_bytes(), self.frame.salt)
+            .map_err(|_| refused)?;
         let blinding = zeroize::Zeroizing::new(
             derive_private_tx_blinding(self.frame.first_nullifier().map_err(|_| refused)?, &seed)
                 .map_err(|_| refused)?,

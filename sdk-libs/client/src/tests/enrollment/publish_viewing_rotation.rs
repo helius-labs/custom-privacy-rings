@@ -110,3 +110,31 @@ async fn a_rotation_refuses_an_unenrolled_owner_and_a_leaf_key_the_wallet_never_
         Err(RingError::ViewingKeyNotHeld { .. })
     ));
 }
+
+#[tokio::test]
+async fn an_owner_repairs_a_nonzero_low_order_viewing_key() {
+    let identity = keypair(3);
+    let address = identity.shielded_address().unwrap();
+    let keys = RotatingRingKeys::new(&identity).unwrap();
+    let history = ViewingHistory::new(identity.viewing_pubkey(), 0);
+    let mut prior = [0; 32];
+    prior[0] = 1;
+    let historical = ServedLeaf {
+        viewing_u: prior,
+        seq: 3,
+        ..ServedLeaf::of(&address, [0x06; 32])
+    };
+    let repair = rotation(&identity, &keys, &history)
+        .prepare(&chain(&[historical]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        repair.change,
+        OwnedChange::Rotate {
+            viewing_u: address.viewing_pubkey.u(),
+            prior_viewing_u: prior,
+            prior_seq: 3u64.to_le_bytes(),
+        }
+    );
+}

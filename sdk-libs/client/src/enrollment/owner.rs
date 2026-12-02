@@ -18,7 +18,7 @@ use solana_sdk_ids::system_program;
 use spr_client::AsyncRpc;
 use spr_hasher::primitives::{right_align, solana_owner_identity};
 use spr_keypair::{NullifierKey, X25519Pubkey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     client::{RingClient, RingIndexerBackend},
@@ -44,6 +44,14 @@ pub struct Enroll<'a> {
     /// `ListSaltHolder::list_salt` of the ring.
     pub list_salt: [u8; 32],
 }
+
+impl Drop for Enroll<'_> {
+    fn drop(&mut self) {
+        self.list_salt.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Enroll<'_> {}
 
 /// One owner's write for one tracking registry, signed only when it goes to the writer.
 #[must_use]

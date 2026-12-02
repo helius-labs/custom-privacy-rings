@@ -97,13 +97,6 @@ impl ChainSubmit for StubChain {
         Ok(ring_service_core::landing::Simulation::Passed { calls: Vec::new() })
     }
 
-    async fn account_data(
-        &self,
-        _address: solana_address::Address,
-    ) -> Result<Option<Vec<u8>>, ServiceError> {
-        Ok(None)
-    }
-
     async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {
         Ok(0)
     }

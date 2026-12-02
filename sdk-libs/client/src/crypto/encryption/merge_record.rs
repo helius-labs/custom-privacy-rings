@@ -53,20 +53,18 @@ impl MergeRecordEncryptor {
         ephemeral: X25519Keypair,
         auditor_pk: &X25519Pubkey,
     ) -> Result<EncryptedMergeOpening> {
-        let mut envelope = Zeroizing::new(
-            MergeEnvelope {
-                eph_sk: *ephemeral.secret_bytes(),
-                recipient_u: self.recipient.u(),
-            }
-            .encode(),
-        );
+        let mut envelope = MergeEnvelope {
+            eph_sk: *ephemeral.secret_bytes(),
+            recipient_u: self.recipient.u(),
+        }
+        .encode();
         RingStream::new(
             &*encryption_secret(&ephemeral, auditor_pk)?,
             MERGE_RECORD_LABEL,
         )?
         .apply_at(STREAM_FIRST_COUNTER, &mut *envelope);
         let secret = record_secret(&ephemeral, &self.recipient, &self.first_nullifier)?;
-        let mut record = Zeroizing::new(self.record.encode());
+        let mut record = self.record.encode();
         symmetric_apply_audit(secret.as_bytes(), MERGE_OUTPUT_LABEL, &mut *record)?;
         Ok(EncryptedMergeOpening {
             eph_pk: ephemeral.pubkey(),

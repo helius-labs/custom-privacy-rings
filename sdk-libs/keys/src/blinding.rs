@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 pub fn ring_blinding_seed(
     tx_viewing_secret: &[u8; 32],
     salt: &[u8; 16],
-) -> Result<[u8; 32], HasherError> {
+) -> Result<Zeroizing<[u8; 32]>, HasherError> {
     let packed = Zeroizing::new(pack_be::<32, 2>(tx_viewing_secret));
     Poseidon::hashv(&[
         &domain::field(domain::BLINDING_SEED),
@@ -21,4 +21,5 @@ pub fn ring_blinding_seed(
         &packed[1],
         &right_align(salt),
     ])
+    .map(Zeroizing::new)
 }

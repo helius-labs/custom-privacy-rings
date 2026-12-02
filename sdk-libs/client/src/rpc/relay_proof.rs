@@ -9,8 +9,8 @@ use spr_interface::{
     pda, ZERO_NULLIFIER_PUBKEY,
 };
 use spr_keypair::{
-    constants::BLINDING_LEN, KeypairError, NullifierKey, ShieldedAddress, ViewingKey,
-    X25519Keypair, X25519Pubkey, SHIELDED_ADDRESS_LEN,
+    constants::BLINDING_LEN, KeypairError, NullifierKey, ShieldedAddress, ViewingKey, X25519Pubkey,
+    SHIELDED_ADDRESS_LEN,
 };
 use spr_transaction::{
     instructions::transact::{CacheAccounts, ExternalData, SettlementTransfer, SppProofInputs},
@@ -115,6 +115,8 @@ pub enum RelayProofInputsError {
 
 #[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 pub enum TokenAccountSetupError {
+    #[error("invalid associated token account {address}")]
+    InvalidAccount { address: Address },
     #[error("token account setup {index} names no withdrawal into its associated account")]
     NoWithdrawal { index: usize },
     #[error("token account setup {index} repeats an earlier account")]
@@ -645,9 +647,7 @@ impl ProofInputsWire {
             outputs: Vec::with_capacity(self.outputs.len()),
             sender,
             nullifier_key,
-            tx_viewing_key: ViewingKey::from_secret_key(X25519Keypair::from_bytes(
-                &self.tx_viewing_secret,
-            )),
+            tx_viewing_key: ViewingKey::from_canonical_bytes(&self.tx_viewing_secret)?,
             external_data: ExternalData {
                 instruction_discriminator: external.instruction_discriminator,
                 expiry_unix_ts: external.expiry_unix_ts,
@@ -746,7 +746,10 @@ impl PlanWire {
         Ok(AnonymousPlan::from_recipients(
             self.recipients
                 .iter()
-                .map(|recipient| X25519Pubkey::from_bytes(*recipient))
+                .map(|recipient| {
+                    X25519Pubkey::from_bytes(*recipient)
+                        .and_then(zolana_ring_keys::checked_viewing_key)
+                })
                 .collect::<Result<Vec<_>, KeypairError>>()?,
         ))
     }

@@ -16,7 +16,7 @@ use crate::{
     instruction::{list_and_mint_entry, write_count},
     member_registry::{RecordWrite, APPLY_BATCH},
     storage::{RegistryId, Revision, StorageError},
-    tracking::{check_viewing_key, next_viewing_seq, TrackingEntry},
+    tracking::{check_prior_viewing_u, check_viewing_key, next_viewing_seq, TrackingEntry},
     ApplyRecordsIxData, CustomRingProof, ReaderKeyBytes, RecordWriteData,
     REGISTER_KEY_CIPHERTEXT_LEN, TAGGED_X25519_KEY_LEN,
 };
@@ -291,7 +291,7 @@ impl<'a> SubmitEnrollmentIntentRequest<'a> {
                 prior_seq,
             } => {
                 check_viewing_key(viewing_u)?;
-                check_viewing_key(prior_viewing_u)?;
+                check_prior_viewing_u(prior_viewing_u)?;
                 next_viewing_seq(u64::from_le_bytes(*prior_seq))
                     .ok_or(StorageError::InvalidInstructionData)?;
                 Ok(())

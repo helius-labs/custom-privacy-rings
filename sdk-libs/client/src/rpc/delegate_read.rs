@@ -34,7 +34,7 @@ pub struct GetDelegateNotesRequest {
     pub signature: SerializableSignature,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GetDelegateNotesResponse {
     /// Right aligned, absent while the owner holds no registration or its seal is unread.
@@ -47,6 +47,15 @@ zolana_ring_keys::redacted_debug!(GetDelegateNotesResponse {
     shown: [status],
     present: [nullifier_secret],
 });
+
+impl PartialEq for GetDelegateNotesResponse {
+    fn eq(&self, other: &Self) -> bool {
+        super::same_secret(&self.nullifier_secret, &other.nullifier_secret)
+            && self.status == other.status
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for GetDelegateNotesResponse {}
 
 impl Drop for GetDelegateNotesResponse {
     fn drop(&mut self) {

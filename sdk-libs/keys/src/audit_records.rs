@@ -10,7 +10,7 @@ use custom_ring_interface::{
     TRANSFER_RECORD_LEN,
 };
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Set in the kind byte exactly when a live record's key is `ZERO_NULLIFIER_PUBKEY`.
 pub const RECORD_ZERO_KEY_BIT: u8 = 4;
@@ -161,11 +161,9 @@ crate::redacted_debug!(OutputRecord {
 
 impl OutputRecord {
     /// The bytes a slot publishes before encryption.
-    pub fn published(&self, form: RecordForm) -> Vec<u8> {
-        let mut encoded = self.encode(form);
-        let published = encoded[..self.published_len(form)].to_vec();
-        encoded.zeroize();
-        published
+    pub fn published(&self, form: RecordForm) -> Zeroizing<Vec<u8>> {
+        let encoded = Zeroizing::new(self.encode(form));
+        Zeroizing::new(encoded[..self.published_len(form)].to_vec())
     }
 
     /// Refuses bytes off the published length of the kind under `form`.
@@ -294,8 +292,8 @@ crate::redacted_debug!(MergeRecord {
 
 impl MergeRecord {
     /// The full record form, the merge output's key travels with its seed.
-    pub fn encode(&self) -> [u8; MERGE_RECORD_LEN] {
-        let mut out = [0; MERGE_RECORD_LEN];
+    pub fn encode(&self) -> Zeroizing<[u8; MERGE_RECORD_LEN]> {
+        let mut out = Zeroizing::new([0; MERGE_RECORD_LEN]);
         if self.record.kind != RecordKind::Dummy {
             self.record.write_head(&mut out[..RING_RECORD_LEN]);
             out[RING_RECORD_LEN..EXIT_RECORD_LEN].copy_from_slice(&self.record.key.encoded_bytes());
@@ -337,8 +335,8 @@ impl Drop for MergeEnvelope {
 impl ZeroizeOnDrop for MergeEnvelope {}
 
 impl MergeEnvelope {
-    pub fn encode(&self) -> [u8; MERGE_ENVELOPE_LEN] {
-        let mut out = [0; MERGE_ENVELOPE_LEN];
+    pub fn encode(&self) -> Zeroizing<[u8; MERGE_ENVELOPE_LEN]> {
+        let mut out = Zeroizing::new([0; MERGE_ENVELOPE_LEN]);
         out[..self.eph_sk.len()].copy_from_slice(&self.eph_sk);
         out[self.eph_sk.len()..].copy_from_slice(&self.recipient_u);
         out
@@ -422,14 +420,14 @@ impl ZeroizeOnDrop for AuditCiphertext {}
 
 impl AuditCiphertext {
     /// Writes the raw fields, use `decode` to check the counts and the zero records.
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
         let evidence_len = match &self.evidence {
             AuditEvidence::None => 0,
             AuditEvidence::Entry { inputs, .. } => {
                 DEFAULT_INPUT_BITS_LEN + ENTRY_RECORD_LEN * inputs.len()
             }
         };
-        let mut out = Vec::with_capacity(ENVELOPE_HEAD_LEN + evidence_len);
+        let mut out = Zeroizing::new(Vec::with_capacity(ENVELOPE_HEAD_LEN + evidence_len));
         out.extend_from_slice(&self.tx_viewing_secret);
         out.push(self.real_inputs);
         if let AuditEvidence::Entry {
@@ -448,7 +446,7 @@ impl AuditCiphertext {
         // 1. The selected layout bounds both counts, read_all refuses bytes after its final record.
         layout.checked()?;
         read_all(plaintext, |bytes| {
-            let tx_viewing_secret = *bytes.array()?;
+            let tx_viewing_secret = bytes.array()?;
             let real_inputs = bytes.byte()?;
             let evidence = if layout.key.entry {
                 AuditEvidence::Entry {
@@ -485,7 +483,7 @@ impl AuditCiphertext {
                 }
             }
             Ok(Self {
-                tx_viewing_secret,
+                tx_viewing_secret: *tx_viewing_secret,
                 real_inputs,
                 evidence,
             })

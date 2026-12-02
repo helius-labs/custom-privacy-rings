@@ -1162,6 +1162,17 @@ fn relay_proof_inputs_refuse_forged_bytes() {
             .expect("refused"),
         RelayProofInputsError::Decode(_)
     ));
+    let canonical = inputs.tx_viewing_key.secret_bytes();
+    for (byte, bit) in [(0, 1), (31, 0x40), (31, 0x80)] {
+        let mut alias = canonical.clone();
+        alias[byte] ^= bit;
+        assert!(matches!(
+            RelayProofInputs::decode(&swapped(&canonical[..], &alias[..])),
+            Err(RelayProofInputsError::Keypair(
+                spr_keypair::KeypairError::InvalidSecretKey
+            ))
+        ));
+    }
     let other_key = swapped(
         &inputs.nullifier_key.secret()[..],
         &co_owner_keys().nullifier_key.secret()[..],

@@ -12,7 +12,8 @@ use spr_keypair::{
     viewing_key::ViewTag,
 };
 use spr_transaction::ShieldedKeys;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use subtle::ConstantTimeEq;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::RingKeyError;
 
@@ -84,8 +85,10 @@ impl RingAddress {
         let program: &[u8; 32] = program
             .try_into()
             .map_err(|_| RingKeyError::InvalidRingAddressLength)?;
+        let recipient = ShieldedAddress::from_bytes(recipient)?;
+        crate::checked_viewing_key(recipient.viewing_pubkey)?;
         Ok(Self {
-            recipient: ShieldedAddress::from_bytes(recipient)?,
+            recipient,
             ring_program_id: Address::new_from_array(*program),
         })
     }
@@ -116,15 +119,15 @@ fn checksum(body: &[u8]) -> [u8; CHECKSUM_LEN] {
 }
 
 /// `zolana:<address>?amount=&mint=&label=&tag=&list_salt=`, query parameters are unauthenticated.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct RingPaymentRequest {
-    pub address: RingAddress,
+    address: RingAddress,
     pub amount: Option<u64>,
     pub mint: Option<Address>,
     pub label: Option<String>,
     /// The recipient's request view tag, whoever reads it finds the payment.
     pub tag: Option<ViewTag>,
-    pub list_salt: Option<[u8; 32]>,
+    list_salt: Option<Zeroizing<[u8; 32]>>,
 }
 
 crate::redacted_debug!(RingPaymentRequest {
@@ -132,9 +135,18 @@ crate::redacted_debug!(RingPaymentRequest {
     hidden: [tag, list_salt],
 });
 
-impl Drop for RingPaymentRequest {
-    fn drop(&mut self) {
-        self.list_salt.zeroize();
+impl PartialEq for RingPaymentRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.amount == other.amount
+            && self.mint == other.mint
+            && self.label == other.label
+            && self.tag == other.tag
+            && match (self.list_salt(), other.list_salt()) {
+                (Some(left), Some(right)) => left.ct_eq(right).into(),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -152,10 +164,19 @@ impl RingPaymentRequest {
         }
     }
 
-    #[must_use]
-    pub fn with_list_salt(mut self, list_salt: [u8; 32]) -> Self {
-        self.list_salt = Some(list_salt);
-        self
+    pub const fn address(&self) -> &RingAddress {
+        &self.address
+    }
+
+    pub fn list_salt(&self) -> Option<&[u8; 32]> {
+        self.list_salt.as_deref()
+    }
+
+    pub fn with_list_salt(mut self, list_salt: [u8; 32]) -> Result<Self, RingKeyError> {
+        let salt = Zeroizing::new(list_salt);
+        Self::check_list_salt(&self.address.recipient, &salt)?;
+        self.list_salt = Some(salt);
+        Ok(self)
     }
 
     pub fn check_list_salt(
@@ -163,7 +184,7 @@ impl RingPaymentRequest {
         list_salt: &[u8; 32],
     ) -> Result<(), RingKeyError> {
         (recipient.nullifier_pubkey != ZERO_NULLIFIER_PUBKEY
-            && *list_salt != [0; LIST_SALT_LEN]
+            && bool::from(!list_salt.ct_eq(&[0; LIST_SALT_LEN]))
             && is_canonical_bn254_scalar_be(list_salt))
         .then_some(())
         .ok_or(RingKeyError::InvalidRingAddressListSalt)
@@ -195,7 +216,7 @@ impl fmt::Display for RingPaymentRequest {
         if let Some(tag) = &self.tag {
             write("tag", format_args!("{}", bs58::encode(tag).into_string()))?;
         }
-        if let Some(list_salt) = &self.list_salt {
+        if let Some(list_salt) = self.list_salt() {
             let encoded = Zeroizing::new(bs58::encode(list_salt).into_string());
             write("list_salt", format_args!("{}", *encoded))?;
         }
@@ -238,7 +259,7 @@ impl FromStr for RingPaymentRequest {
             mint,
             label,
             tag,
-            list_salt: list_salt.map(|salt| *salt),
+            list_salt,
         })
     }
 }
@@ -328,12 +349,8 @@ mod tests {
     }
 
     #[test]
-    fn payment_request_implements_zeroize_on_drop_and_clears_list_salt() {
+    fn payment_request_clears_its_list_salt_on_drop() {
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<RingPaymentRequest>();
-
-        let mut salt = Some([0x5au8; 32]);
-        salt.zeroize();
-        assert_eq!(salt, None);
     }
 }

@@ -17,7 +17,7 @@ use spl_token_2022_interface::{
 };
 use spr_client::compile_message;
 use spr_instruction::instruction::CreateAssociatedTokenAccount;
-use spr_interface::{SPL_TOKEN_ACCOUNT_LEN, SPL_TOKEN_PROGRAM_ID};
+use spr_interface::{SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_ACCOUNT_LEN, SPL_TOKEN_PROGRAM_ID};
 use spr_keypair::{PublicKey, ShieldedAddress, ViewingKey};
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -32,6 +32,7 @@ use zolana_ring_client::{
         TokenAccountSetupError,
     },
     AuditRow, FitError, FitSigners, ListSaltResolver, RingError, TransactionFit,
+    WithdrawalTokenAccount,
 };
 use zolana_ring_transaction::ClassifiedInput;
 
@@ -155,7 +156,7 @@ pub trait ServedRings: Send + Sync {
         &self,
         _ring: Address,
         _member: [u8; 32],
-    ) -> Result<Option<[u8; 32]>, RingRelayError> {
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, RingRelayError> {
         Ok(None)
     }
 }
@@ -167,7 +168,7 @@ struct RingListSaltResolver {
 
 #[async_trait]
 impl ListSaltResolver for RingListSaltResolver {
-    async fn list_salt(&self, member: [u8; 32]) -> Result<Option<[u8; 32]>, RingError> {
+    async fn list_salt(&self, member: [u8; 32]) -> Result<Option<Zeroizing<[u8; 32]>>, RingError> {
         self.rings
             .list_salt(self.ring, member)
             .await
@@ -347,7 +348,7 @@ impl<S: TransactionSource + 'static> ServedRings for SharedRings<S> {
         &self,
         ring: Address,
         member: [u8; 32],
-    ) -> Result<Option<[u8; 32]>, RingRelayError> {
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, RingRelayError> {
         Ok(self
             .0
             .service(Some(ring))?
@@ -837,7 +838,7 @@ impl Relay {
         .map(drop)
     }
 
-    /// Only a missing account takes a create, the row reserves its rent alone.
+    /// Reserve full rent until submission because the destination can close.
     async fn missing_setup(
         &self,
         setup: &[CreateAssociatedTokenAccount],
@@ -845,19 +846,34 @@ impl Relay {
         let mut instructions = Vec::new();
         let mut rent = 0u64;
         for create in setup {
-            if self.chain.account_data(create.address()).await?.is_some() {
+            let address = create.address();
+            let invalid = || {
+                RelayError::TokenAccountSetup(TokenAccountSetupError::InvalidAccount { address })
+            };
+            let account = self.chain.get_account(address).await?;
+            if let Some(stored) = WithdrawalTokenAccount::read(account.as_ref(), &create.mint)
+                .map_err(|_| invalid())?
+            {
+                if stored.token_program != create.token_program
+                    || stored.control.owner() != create.owner.as_array()
+                {
+                    return Err(invalid().into());
+                }
                 continue;
             }
             instructions.push(create.instruction());
+            let mint = self
+                .chain
+                .get_account(create.mint)
+                .await?
+                .ok_or_else(invalid)?;
+            if mint.owner != create.token_program {
+                return Err(invalid().into());
+            }
             let data_len = match create.token_program.to_bytes() {
                 SPL_TOKEN_PROGRAM_ID => SPL_TOKEN_ACCOUNT_LEN,
-                _ => token_2022_account_len(
-                    &self
-                        .chain
-                        .account_data(create.mint)
-                        .await?
-                        .ok_or(RingRelayError::Service(ServiceError::StateUnavailable))?,
-                )?,
+                SPL_TOKEN_2022_PROGRAM_ID => token_2022_account_len(&mint.data)?,
+                _ => return Err(invalid().into()),
             };
             rent = rent.saturating_add(self.chain.rent_exempt_lamports(data_len).await?);
         }
@@ -2123,12 +2139,6 @@ mod tests {
             async fn block_height(&self) -> Result<u64, ServiceError> {
                 Ok(self.block_height.load(std::sync::atomic::Ordering::Relaxed))
             }
-            async fn account_data(
-                &self,
-                _address: Address,
-            ) -> Result<Option<Vec<u8>>, ServiceError> {
-                Ok(None)
-            }
             async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {
                 Ok(0)
             }
@@ -2296,12 +2306,6 @@ mod tests {
             }
             async fn block_height(&self) -> Result<u64, ServiceError> {
                 Ok(100)
-            }
-            async fn account_data(
-                &self,
-                _address: Address,
-            ) -> Result<Option<Vec<u8>>, ServiceError> {
-                Ok(None)
             }
             async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {
                 Ok(0)

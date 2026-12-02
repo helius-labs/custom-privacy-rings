@@ -307,19 +307,19 @@ impl<S: TransactionSource> AuditService<S> {
     pub async fn enrolled_list_salt(
         &self,
         owner_key: &[u8; 32],
-    ) -> Result<Option<[u8; 32]>, RingAuditError> {
+    ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, RingAuditError> {
         Ok(self
             .scanned_secrets(owner_key)
             .await?
-            .map(|secrets| *secrets.list_salt))
+            .map(|secrets| secrets.list_salt))
     }
 
     pub async fn enrolled_list_salt_by_member(
         &self,
         member: &[u8; 32],
-    ) -> Result<Option<[u8; 32]>, RingAuditError> {
+    ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, RingAuditError> {
         let held = self.scanned(EnrollmentKey::Member, member).await?.known()?;
-        held.map(|held| Ok(*held.secrets(&self.auditor)?.list_salt))
+        held.map(|held| Ok(held.secrets(&self.auditor)?.list_salt))
             .transpose()
     }
 

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use spr_keypair::{x25519::X25519_PUBKEY_LEN, X25519Pubkey};
 use spr_transaction::{DecryptionResult, Mint, WalletUtxo};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use zolana_ring_transaction::RingAssets;
 
 use crate::anonymous::{RecoverySession, RecoveryUpdate};
@@ -44,6 +44,17 @@ pub struct AnonymousWallet {
     claims: Vec<PendingClaim>,
     /// Spent by a merge whose output named an unregistered mint, each confidential sync reads the spend again.
     merge_retries: BTreeSet<[u8; 32]>,
+}
+
+fn wipe_opening(note: &mut WalletUtxo) {
+    note.utxo.blinding.zeroize();
+    note.tx_viewing_key.zeroize();
+}
+
+impl Drop for AnonymousWallet {
+    fn drop(&mut self) {
+        self.notes.iter_mut().for_each(wipe_opening);
+    }
 }
 
 zolana_ring_keys::redacted_debug!(AnonymousWallet {
@@ -103,6 +114,8 @@ mod sealed {
                     .is_some_and(|revision| revision != stored.revision())
                 || (self.expected_revision().is_none() && stored.recovery_session().is_some())
             {
+                let (_, mut decrypted, _, _) = self.into_stored();
+                decrypted.utxos.iter_mut().for_each(super::wipe_opening);
                 return None;
             }
             let recovery = self.take_recovery();
@@ -122,7 +135,7 @@ mod sealed {
     }
 
     impl Sealed for ScanCommit {
-        fn commit_on(self, stored: &AnonymousWallet) -> Option<ScanCommit> {
+        fn commit_on(mut self, stored: &AnonymousWallet) -> Option<ScanCommit> {
             let compatible = stored.recovery_session().is_none_or(|session| {
                 self.history == *stored.history()
                     && session.target_slot.is_some_and(|target| {
@@ -133,7 +146,15 @@ mod sealed {
                                 .all(|note| note.opening().slot <= target)
                     })
             });
-            (self.starting_history == *stored.history() && compatible).then_some(self)
+            if self.starting_history == *stored.history() && compatible {
+                Some(self)
+            } else {
+                self.decrypted
+                    .utxos
+                    .iter_mut()
+                    .for_each(super::wipe_opening);
+                None
+            }
         }
     }
 }
@@ -142,6 +163,12 @@ mod sealed {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PendingNote(WalletUtxo);
+
+impl Drop for PendingNote {
+    fn drop(&mut self) {
+        wipe_opening(&mut self.0);
+    }
+}
 
 impl core::fmt::Debug for PendingNote {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -170,8 +197,15 @@ impl PendingNote {
         &self.0
     }
 
+    fn into_opening(mut self) -> WalletUtxo {
+        let data = std::mem::take(&mut self.0.utxo.data);
+        let mut note = self.0.clone();
+        note.utxo.data = data;
+        note
+    }
+
     fn into_registered(self, asset: Mint) -> WalletUtxo {
-        let mut note = self.0;
+        let mut note = self.into_opening();
         note.utxo.asset = asset;
         note
     }
@@ -205,14 +239,14 @@ zolana_ring_keys::redacted_debug!(PendingClaim {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct WalletJson {
+struct WalletJson<N, P> {
     revision: WalletRevision,
     recovery: Option<RecoverySession>,
     #[serde(with = "crate::viewing_history::stored")]
     history: ViewingHistory,
-    notes: Vec<WalletUtxo>,
+    notes: N,
     spent_nullifiers: Vec<String>,
-    pending_notes: Vec<PendingNote>,
+    pending_notes: P,
     claims: Vec<ClaimJson>,
     merge_retries: Vec<String>,
 }
@@ -362,10 +396,14 @@ impl AnonymousWallet {
         let mut changed = self.history != scan.history;
         let mut held: HashSet<[u8; 32]> = self.notes.iter().map(|note| note.utxo_hash).collect();
         self.notes
-            .extend(scan.decrypted.utxos.into_iter().filter(|note| {
-                let inserted = held.insert(note.utxo_hash);
-                changed |= inserted;
-                inserted
+            .extend(scan.decrypted.utxos.into_iter().filter_map(|mut note| {
+                if held.insert(note.utxo_hash) {
+                    changed = true;
+                    Some(note)
+                } else {
+                    wipe_opening(&mut note);
+                    None
+                }
             }));
         self.pending.retain(|note| {
             let retained = !held.contains(&note.utxo_hash());
@@ -451,9 +489,9 @@ impl AnonymousWallet {
             revision: self.revision,
             recovery: self.recovery.clone(),
             history: self.history.clone(),
-            notes: self.notes.clone(),
+            notes: &self.notes,
             spent_nullifiers: self.spent_nullifiers.iter().map(hex::encode).collect(),
-            pending_notes: self.pending.clone(),
+            pending_notes: &self.pending,
             claims: self
                 .claims
                 .iter()
@@ -466,13 +504,12 @@ impl AnonymousWallet {
                 .collect(),
             merge_retries: self.merge_retries.iter().map(hex::encode).collect(),
         };
-        serde_json::to_string(&wallet)
-            .map(Zeroizing::new)
-            .map_err(unparsed)
+        crate::secret_json::encode(&wallet).map_err(unparsed)
     }
 
     pub fn from_json(text: &str) -> Result<Self, AnonymousError> {
-        let wallet: WalletJson = serde_json::from_str(text).map_err(unparsed)?;
+        let wallet: WalletJson<Vec<PendingNote>, Vec<PendingNote>> =
+            serde_json::from_str(text).map_err(unparsed)?;
         let spent_nullifiers = wallet
             .spent_nullifiers
             .iter()
@@ -489,6 +526,7 @@ impl AnonymousWallet {
                 Ok(PendingClaim {
                     utxo_hash: field(&claim.utxo_hash)?,
                     claimed_viewing_key: X25519Pubkey::from_bytes(key)
+                        .and_then(zolana_ring_keys::checked_viewing_key)
                         .map_err(|_| invalid("a claimed viewing key is not tagged"))?,
                     claimed_owner_key: field(&claim.claimed_owner_key)?,
                     claimed_nullifier_pk: field(&claim.claimed_nullifier_pk)?,
@@ -507,7 +545,11 @@ impl AnonymousWallet {
             revision: wallet.revision,
             recovery: wallet.recovery,
             history: wallet.history,
-            notes: wallet.notes,
+            notes: wallet
+                .notes
+                .into_iter()
+                .map(PendingNote::into_opening)
+                .collect(),
             spent_nullifiers,
             pending: wallet.pending_notes,
             claims,
