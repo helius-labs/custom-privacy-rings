@@ -202,13 +202,6 @@ impl StubChain {
 
 #[async_trait]
 impl ChainSubmit for StubChain {
-    async fn account_data(
-        &self,
-        _address: solana_address::Address,
-    ) -> Result<Option<Vec<u8>>, ServiceError> {
-        Ok(None)
-    }
-
     async fn rent_exempt_lamports(&self, _data_len: usize) -> Result<u64, ServiceError> {
         Ok(0)
     }
@@ -358,13 +351,15 @@ async fn parts(chain: &Arc<StubChain>) -> EnrollmentApplierParts {
         rings: vec![RING, UNINITIALIZED_RING],
         budget_lamports: u64::MAX,
         ring_budget_lamports: u64::MAX,
-        max_rings: 2,
-        store: Store::in_memory().await.expect("store"),
+        registrations: Some(EnrollmentRegistrations {
+            store: Store::in_memory().await.expect("store"),
+            max_rings: 2,
+        }),
     }
 }
 
 async fn applier(chain: &Arc<StubChain>) -> EnrollmentApplier {
-    parts(chain).await.applier().await.expect("applier")
+    parts(chain).await.applier()
 }
 
 async fn budgeted(chain: &Arc<StubChain>, budget_lamports: u64) -> EnrollmentApplier {
@@ -374,8 +369,6 @@ async fn budgeted(chain: &Arc<StubChain>, budget_lamports: u64) -> EnrollmentApp
         ..parts(chain).await
     }
     .applier()
-    .await
-    .expect("applier")
 }
 
 fn payer() -> Keypair {

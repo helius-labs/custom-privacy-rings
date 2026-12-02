@@ -310,6 +310,8 @@ pub enum CustodyConfigError {
     RelayBudget,
     #[error("enrollment options require an enrollment applier")]
     Enrollment,
+    #[error("dynamic enrollment registration requires a durable store")]
+    EnrollmentStore,
     #[error("database reader grants require a wrapped grant rows secret")]
     GrantRows,
     #[error("each signing role requires a distinct address")]
@@ -364,8 +366,12 @@ impl ServeArgs {
     }
 
     pub fn enrollment_max_rings(&self) -> usize {
-        self.enrollment_max_rings
-            .unwrap_or(DEFAULT_ENROLLMENT_MAX_RINGS)
+        if self.store_url.is_some() {
+            self.enrollment_max_rings
+                .unwrap_or(DEFAULT_ENROLLMENT_MAX_RINGS)
+        } else {
+            0
+        }
     }
 
     pub fn origin_transport(&self) -> OriginTransport {
@@ -521,6 +527,9 @@ impl ServeArgs {
                 || self.enrollment_max_rings.is_some())
         {
             return Err(CustodyConfigError::Enrollment);
+        }
+        if !store && self.enrollment_max_rings.is_some_and(|limit| limit > 0) {
+            return Err(CustodyConfigError::EnrollmentStore);
         }
         if self.reader_grants == ReaderGrantStore::Database && manifest.grant_rows.is_none() {
             return Err(CustodyConfigError::GrantRows);
@@ -841,12 +850,8 @@ mod tests {
         checked_on_aws(&budgeted, &applier).expect("an applier without a store");
         let defaults = serve(&budgeted, &applier).expect("flags");
         assert_eq!(defaults.enrollment_ring_budget(), 100);
-        assert_eq!(
-            defaults.enrollment_max_rings(),
-            DEFAULT_ENROLLMENT_MAX_RINGS
-        );
-
-        let stated = [
+        assert_eq!(defaults.enrollment_max_rings(), 0);
+        let flags = [
             &budgeted[..],
             &[
                 "--enrollment-ring-budget-lamports",
@@ -856,9 +861,16 @@ mod tests {
             ],
         ]
         .concat();
-        let stated = serve(&stated, &applier).expect("flags");
-        assert_eq!(stated.enrollment_ring_budget(), 7);
-        assert_eq!(stated.enrollment_max_rings(), 3);
+        assert!(matches!(
+            checked_on_aws(&flags, &applier),
+            Err(CustodyConfigError::EnrollmentStore)
+        ));
+        let durable = custody(&[("enrollment_applier", 5), ("storage_authority", 2)]);
+        let flags = [&flags[..], &["--store-url", "sqlite://audit"]].concat();
+        checked_on_aws(&flags, &durable).expect("durable registrations");
+        let configured = serve(&flags, &durable).expect("flags");
+        assert_eq!(configured.enrollment_ring_budget(), 7);
+        assert_eq!(configured.enrollment_max_rings(), 3);
 
         for (budget, expected) in [("0", 0), ("1", 1), ("9", 1), ("10", 1)] {
             let small = [&prover[..], &["--enrollment-budget-lamports", budget]].concat();

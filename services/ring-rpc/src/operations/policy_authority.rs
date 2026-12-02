@@ -124,7 +124,9 @@ mod tests {
         keys::RootSecret,
         upstream::{ChainSource, Upstreams},
     };
-    use ring_writer::enrollment_applier::{EnrollmentApplier, EnrollmentApplierParts};
+    use ring_writer::enrollment_applier::{
+        EnrollmentApplier, EnrollmentApplierParts, EnrollmentRegistrations,
+    };
     use solana_keypair::Keypair;
     use solana_signer::Signer;
     use zolana_ring_client::{rpc::ReadTarget, CustomRing};
@@ -178,12 +180,12 @@ mod tests {
             rings: Vec::new(),
             budget_lamports: u64::MAX,
             ring_budget_lamports: u64::MAX,
-            max_rings: 2,
-            store: Store::in_memory().await.expect("store"),
+            registrations: Some(EnrollmentRegistrations {
+                store: Store::in_memory().await.expect("store"),
+                max_rings: 2,
+            }),
         }
         .applier()
-        .await
-        .expect("applier")
     }
 
     async fn hub() -> Hub<ChainSource> {

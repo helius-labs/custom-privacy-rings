@@ -13,7 +13,7 @@ use ring_service_core::database::{ServiceStore, Store};
 use ring_service_core::keys::KeySource;
 use ring_service_core::origins::OriginPolicy;
 use ring_service_core::upstream::{TransactionSource, Upstreams};
-use ring_writer::enrollment_applier::EnrollmentApplierParts;
+use ring_writer::enrollment_applier::{EnrollmentApplierParts, EnrollmentRegistrations};
 use ring_writer::record_writer::RECORD_FLUSH_INTERVAL;
 use ring_writer::storage_chain::LiveStorageChain;
 use zolana_ring_client::rpc::KeyMode;
@@ -163,12 +163,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
                 rings: args.enrollment_apply_rings.clone(),
                 budget_lamports: args.enrollment_budget_lamports,
                 ring_budget_lamports: enrollment_ring_budget,
-                max_rings: enrollment_max_rings,
-                store: store.store().clone(),
+                registrations: store.durable().map(|store| EnrollmentRegistrations {
+                    store: store.clone(),
+                    max_rings: enrollment_max_rings,
+                }),
             }
-            .applier()
-            .await
-            .context("loading the registered enrollment rings")?,
+            .applier(),
         );
         info!("enrollment writer {}", applier.payer());
         if args.enrollment_budget_lamports == 0 {

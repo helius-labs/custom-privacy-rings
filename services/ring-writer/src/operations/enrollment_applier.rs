@@ -70,9 +70,7 @@ pub struct EnrollmentApplier {
     payer: SigningIdentity,
     /// Served without a registration and never dropped.
     named: Vec<Address>,
-    registered: Mutex<HashSet<Address>>,
-    max_rings: usize,
-    store: Store,
+    registrations: Option<EnrollmentRegistrations>,
     budget: EnrollmentBudget,
     queued_enrollments: Mutex<HashMap<Address, Arc<AsyncMutex<RingState>>>>,
 }
@@ -84,10 +82,12 @@ pub struct EnrollmentApplierParts {
     pub rings: Vec<Address>,
     pub budget_lamports: u64,
     pub ring_budget_lamports: u64,
-    /// Registered rings, the named rings stay outside it.
-    pub max_rings: usize,
-    /// A durable store keeps the registered rings across a restart.
+    pub registrations: Option<EnrollmentRegistrations>,
+}
+
+pub struct EnrollmentRegistrations {
     pub store: Store,
+    pub max_rings: usize,
 }
 
 /// Charged at send over the process life, a batch that never lands keeps its charge.
@@ -161,25 +161,19 @@ struct RingPass<'a> {
 }
 
 impl EnrollmentApplierParts {
-    /// Loads the registered rings from the store.
-    pub async fn applier(self) -> Result<EnrollmentApplier, WriterError> {
-        let registered = EnrollmentRingStore::new(self.store.connection(), self.payer.address())
-            .rings()
-            .await?;
-        Ok(EnrollmentApplier {
+    pub fn applier(self) -> EnrollmentApplier {
+        EnrollmentApplier {
             chain: self.chain,
             payer: self.payer,
             named: self.rings,
-            registered: Mutex::new(registered.into_iter().collect()),
-            max_rings: self.max_rings,
-            store: self.store,
+            registrations: self.registrations,
             budget: EnrollmentBudget {
                 total: self.budget_lamports,
                 per_ring: self.ring_budget_lamports,
                 spent: Mutex::default(),
             },
             queued_enrollments: Mutex::default(),
-        })
+        }
     }
 }
 
@@ -285,21 +279,7 @@ impl EnrollmentApplier {
         if self.named.contains(&ring) {
             return Ok(());
         }
-        {
-            let mut registered = self.registered();
-            if registered.contains(&ring) {
-                return Ok(());
-            }
-            if registered.len() >= self.max_rings {
-                return Err(EnrollmentRefusal::RingsFull.into());
-            }
-            registered.insert(ring);
-        }
-        if let Err(error) = self.ring_store().insert(ring).await {
-            self.registered().remove(&ring);
-            return Err(error);
-        }
-        Ok(())
+        self.registration(ring)?.insert().await
     }
 
     /// Serves the ring once its policy role signed and its policy names the payer as `EnrollmentWriter`.
@@ -316,7 +296,7 @@ impl EnrollmentApplier {
         let ring = request.ring.0;
         let owner = request.owner.0;
         let named = self.named.contains(&ring);
-        if !named && !self.registered().contains(&ring) {
+        if !named && !self.registration(ring)?.contains().await? {
             return Err(EnrollmentRefusal::NotServed.into());
         }
         if !self.budget.holds(ring, EnrollmentBudget::batch_fee()) {
@@ -327,7 +307,7 @@ impl EnrollmentApplier {
             .ok_or(EnrollmentRefusal::RingMissing)?;
         if tracking.writer != self.payer.address() {
             if !named {
-                self.unregister(ring).await;
+                self.unregister(ring).await?;
             }
             return Err(EnrollmentRefusal::RingMissing.into());
         }
@@ -396,7 +376,7 @@ impl EnrollmentApplier {
             .run_periodic(
                 interval,
                 move || {
-                    let rings = lookup.served();
+                    let rings = lookup.queued_rings();
                     async move { rings }
                 },
                 move |ring| {
@@ -410,42 +390,40 @@ impl EnrollmentApplier {
     /// One pass over the served rings in turn, a failing ring never holds up another.
     #[cfg(test)]
     pub(crate) async fn flush(&self) {
-        for ring in self.served() {
+        for ring in self.queued_rings() {
             self.apply_logged(ring).await;
         }
     }
 
-    fn served(&self) -> Vec<Address> {
-        let mut rings = self.named.clone();
-        rings.extend(
-            self.registered()
-                .iter()
-                .filter(|ring| !self.named.contains(ring)),
-        );
-        rings
+    fn queued_rings(&self) -> Vec<Address> {
+        let mut queues = lock_unpoisoned(&self.queued_enrollments);
+        queues.retain(|_, state| {
+            Arc::get_mut(state).is_none_or(|state| {
+                let state = state.get_mut();
+                !state.queued.is_empty() || state.in_flight.is_some()
+            })
+        });
+        queues.keys().copied().collect()
     }
 
-    fn registered(&self) -> MutexGuard<'_, HashSet<Address>> {
-        lock_unpoisoned(&self.registered)
+    fn registration(&self, ring: Address) -> Result<EnrollmentRingStore<'_>, EnrollmentRefusal> {
+        let registrations = self
+            .registrations
+            .as_ref()
+            .ok_or(EnrollmentRefusal::NotServed)?;
+        Ok(EnrollmentRingStore {
+            db: registrations.store.connection(),
+            writer: self.payer.address(),
+            ring,
+            max_rings: registrations.max_rings,
+        })
     }
 
-    fn ring_store(&self) -> EnrollmentRingStore<'_> {
-        EnrollmentRingStore::new(self.store.connection(), self.payer.address())
-    }
-
-    /// Drops a registered ring and its queued writes, a failed delete drops it again after a restart.
-    async fn unregister(&self, ring: Address) {
-        if !self.registered().remove(&ring) {
-            return;
-        }
+    async fn unregister(&self, ring: Address) -> Result<(), WriterError> {
+        self.registration(ring)?.remove().await?;
         lock_unpoisoned(&self.queued_enrollments).remove(&ring);
         warn!("enrollment writer dropped ring {ring}, its policy names another writer");
-        if let Err(error) = self.ring_store().remove(ring).await {
-            warn!(
-                "enrollment writer kept the row of ring {ring} because {}",
-                redacted(&error)
-            );
-        }
+        Ok(())
     }
 
     async fn apply_logged(&self, ring: Address) {
@@ -464,13 +442,16 @@ impl EnrollmentApplier {
         };
         let role = pass.run().await;
         drop(state);
-        match role {
-            Ok(WriterRole::Held) => {}
+        let result = match role {
+            Ok(WriterRole::Held) => Ok(()),
             Ok(WriterRole::Moved) => self.unregister(ring).await,
-            Err(error) => warn!(
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            warn!(
                 "enrollment batch of ring {ring} failed because {}",
                 redacted(&error)
-            ),
+            );
         }
     }
 
