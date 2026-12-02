@@ -5,7 +5,12 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { initializePoseidon } from "@heliuslabs/spr";
 import { poseidon, ZERO_32, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
-import { ShieldedAddress, ShieldedKeypair, SigningKey } from "@heliuslabs/spr/keypair";
+import {
+  ShieldedAddress,
+  ShieldedKeypair,
+  SigningKey,
+  X25519PublicKey,
+} from "@heliuslabs/spr/keypair";
 
 import { RingAddress } from "../../src/crypto/keys/ring-address.js";
 import { readOutputKeys } from "../../src/operations/workflow/ring-reads.js";
@@ -21,8 +26,13 @@ import {
   type TrackingOpening,
   type TrackingRecord,
 } from "../../src/protocol/membership/tracking.js";
-import { resolveRingRecipient, type RingRecipientClient } from "../../src/rpc/tracking-resolver.js";
-import { trackingRegistryAccount } from "../helpers/ring-accounts.js";
+import { ringPolicyPda } from "../../src/protocol/pda/index.js";
+import {
+  newestTrackingRoot,
+  resolveRingRecipient,
+  type RingRecipientClient,
+} from "../../src/rpc/tracking-resolver.js";
+import { ownedAccount, ringPolicyData, trackingRegistryAccount } from "../helpers/ring-accounts.js";
 
 const RING = address("9vyTbYGyh3cwxkAQpjjFQGXmdJP6p9B6YcQ5pNuXPNbh");
 const REGISTRY = address("Stor111111111111111111111111111111111111111");
@@ -50,16 +60,21 @@ function chain(
   let root = trackingRecordHash(leaf);
   for (const level of siblings) root = poseidon([root, ...level]) as Bytes32;
   const registry = trackingRegistryAccount({
+    ringProgramId: RING,
     root,
     revision: 0n,
     nextIndex: 1n,
-    auditorPubkey: new Uint8Array(33),
   });
   const path = { index: 0, siblings };
   const opening: TrackingOpening =
     kind === "present" ? { kind, record: leaf, path } : { kind, low: leaf, path };
   return {
-    getAccount: async (read: Address) => (read === REGISTRY ? registry : undefined),
+    getAccount: async (read: Address) => {
+      if (read === REGISTRY) return registry;
+      const [policy, bump] = await ringPolicyPda(RING);
+      if (read === policy) return ownedAccount(RING, ringPolicyData({ bump, tracking: REGISTRY }));
+      return undefined;
+    },
     getTrackingOpenings: async () => ({
       slot: 1n,
       root,
@@ -102,6 +117,67 @@ async function addressed() {
 beforeAll(initializePoseidon);
 
 describe("resolveRingRecipient", () => {
+  it.each(["registry", "ringId"] as const)(
+    "rejects a mismatched %s before asking the indexer",
+    async (reason) => {
+      const { to, row, seal } = await addressed();
+      const honest = chain(row, "present", seal);
+      const foreign = address("Cura111111111111111111111111111111111111111");
+      const trackingRegistry = reason === "registry" ? foreign : REGISTRY;
+      const client: RingRecipientClient = {
+        getAccount: async (key) => {
+          if (key !== trackingRegistry) return honest.getAccount(key);
+          const registry = await honest.getAccount(REGISTRY);
+          if (registry === undefined) throw new Error("missing fixture");
+          if (reason === "ringId") registry.data.fill(0, 33, 65);
+          return registry;
+        },
+        getTrackingOpenings: async () => {
+          throw new Error("queried the wrong registry");
+        },
+      };
+      for (const read of [
+        () => newestTrackingRoot({ client, ring: RING, trackingRegistry }),
+        () => resolveRingRecipient({ client, to, trackingRegistry }),
+      ])
+        await expect(read()).rejects.toMatchObject({
+          code: "RING_TRACKING_INVALID",
+          details: { reason },
+        });
+    },
+  );
+
+  it("rejects low-order address keys absent from the registry", async () => {
+    const { to } = await addressed();
+    const viewingKey = X25519PublicKey.fromBytes(Uint8Array.of(4, 1, ...new Uint8Array(31)));
+    for (const nullifier of [to.recipient.nullifierPublicKey, ZERO_NULLIFIER_PK]) {
+      const recipient = ShieldedAddress.fromPublicKeys(
+        to.recipient.signingPublicKey,
+        nullifier as Bytes32,
+        viewingKey,
+      );
+      await expect(
+        resolveRingRecipient({
+          client: chain(TRACKING_SENTINEL, "absent"),
+          trackingRegistry: REGISTRY,
+          to: new RingAddress({ ringProgramId: RING, recipient }),
+        }),
+      ).rejects.toMatchObject({ code: "RING_NONCANONICAL_VIEWING_KEY" });
+    }
+  });
+
+  it("rejects an enrolled low-order viewing key whose hash matches the leaf", async () => {
+    const { to, listSalt } = await addressed();
+    const { row, seal } = enrolledLeaf(
+      to,
+      listSalt,
+      Uint8Array.of(1, ...new Uint8Array(31)) as Bytes32,
+    );
+    await expect(
+      resolveRingRecipient({ client: chain(row, "present", seal), trackingRegistry: REGISTRY, to }),
+    ).rejects.toMatchObject({ code: "RING_NONCANONICAL_VIEWING_KEY" });
+  });
+
   it("returns the row's key, tag and viewing key, never a salt", async () => {
     const { to, listSalt, row, seal } = await addressed();
     const resolved = await resolveRingRecipient({

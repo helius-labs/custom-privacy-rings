@@ -17,31 +17,27 @@ import type {
   RequestContext,
   Signature,
 } from "@heliuslabs/spr/interface";
-import { type ViewingKey, type X25519Keypair, type X25519PublicKey } from "@heliuslabs/spr/keypair";
+import { ViewingKey, type X25519Keypair, type X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { IndexedShieldedTransaction, OutputContext } from "@heliuslabs/spr/transaction";
 import {
-  decodeAuditEnvelope,
   namedNullifierPk,
   RecordKind,
   type AuditEnvelope,
   type EntryRecord,
 } from "../../protocol/codec/audit-stream.js";
 import {
-  recipientKeyRegion,
-  voucherRegion,
-  STREAM_FIRST_COUNTER,
   type AuditStreamLayout,
   type RecordForm,
 } from "../../protocol/codec/ring-disclosure-layout.js";
 import {
-  saltedAuditorSchedule,
   auditorViewTag,
   parseAuditorMessage,
   type AuditorMessage,
 } from "../../crypto/audit/audit.js";
 import {
   ABSENT_PAYLOAD,
-  canonicalViewingKey,
+  decryptRingDisclosure,
+  type PublishedAudit,
   openExitRecord,
   decryptOutputSlot,
   type OpenedOutput,
@@ -354,24 +350,18 @@ export function decryptRingTransfer(input: TransactionAuditInput): OpenedRingAud
     layout,
     exits.filter(Boolean).length,
   );
-  const schedule = saltedAuditorSchedule(auditor, message.ephemeralPublicKey, salt);
-  const envelopePlain = schedule.apply(STREAM_FIRST_COUNTER, message.envelope);
-  let envelope: AuditEnvelope | undefined;
+  const { envelope, recipientKeys, voucher } = openTransferDisclosure(input, {
+    layout,
+    message,
+    salt,
+  });
+  const outputs: AuditedRingOutput[] = [];
   let txKey: ViewingKey | undefined;
   let blindingSeed: Bytes32 | undefined;
   try {
-    envelope = decodedEnvelope(envelopePlain, layout);
-    const { realInputs } = envelope;
     checkEnvelope(envelope, input.noSpend);
-    txKey = canonicalViewingKey(envelope.txViewingSecret.slice() as Bytes32);
-    // The proof binds the envelope to the published key, a mismatch is a forged message.
-    if (!txKey.publicKey().equals(txViewingPublicKey))
-      throw new RingError("RING_AUDIT_KEY_MISMATCH", {
-        details: { transactionId: transaction.txSignature },
-      });
-    blindingSeed = ringBlindingSeed(envelope.txViewingSecret, salt);
-    const seed = blindingSeed;
-    const key = txKey;
+    const key = (txKey = ViewingKey.fromBytes(envelope.txViewingSecret));
+    const seed = (blindingSeed = ringBlindingSeed(envelope.txViewingSecret, salt));
     const exitRecords = message.exitRecords[Symbol.iterator]();
     const reader: SlotReader = {
       ringId: ringIdField(ring),
@@ -379,13 +369,10 @@ export function decryptRingTransfer(input: TransactionAuditInput): OpenedRingAud
       // `V_i` from the stream, `CRDS_i` from `tx_viewing_sk`, the record from the slot data or, on
       // an exit, from the auditor message in slot order.
       open: (slot, payload) => {
-        const recipientKey = schedule.apply(
-          recipientKeyRegion(layout, slot).startCounter,
-          message.recipientKeys[slot] ?? EMPTY,
-        ) as Bytes32;
+        const recipientKey = recipientKeys[slot];
         const exit = exits[slot] === true;
         const body = exit ? exitRecords.next().value : ringBodyOutput(payload)?.body;
-        return body === undefined
+        return body === undefined || recipientKey === undefined
           ? undefined
           : openedSlot({
               txKey: key,
@@ -401,7 +388,6 @@ export function decryptRingTransfer(input: TransactionAuditInput): OpenedRingAud
       dummyBlinding: (outputIndex) =>
         ringOutputBlinding({ firstNullifier, blindingSeed: seed, outputIndex }),
     };
-    const outputs: AuditedRingOutput[] = [];
     const payloadErrors: OutputPayloadError[] = [];
     transaction.outputSlots.forEach((output, slotIndex) => {
       const opened = openSlot(reader, slotIndex, output);
@@ -424,12 +410,8 @@ export function decryptRingTransfer(input: TransactionAuditInput): OpenedRingAud
     );
     const entries = entryInputs(envelope);
     const sender = senderOf(input.rail, envelope, entries, inputs, input.knownUtxos);
-    const voucher =
-      message.voucher === undefined
-        ? undefined
-        : (schedule.apply(voucherRegion(layout).startCounter, message.voucher) as Bytes32);
     return Object.freeze({
-      realInputs,
+      realInputs: envelope.realInputs,
       audited: Object.freeze({
         signature: transaction.txSignature,
         slot: transaction.slot,
@@ -445,12 +427,15 @@ export function decryptRingTransfer(input: TransactionAuditInput): OpenedRingAud
         ...defined({ voucher }),
       }),
     });
+  } catch (error) {
+    voucher?.fill(0);
+    for (const { opening } of outputs) if (opening.kind !== "dummy") opening.utxo.blinding.fill(0);
+    throw error;
   } finally {
-    envelopePlain.fill(0);
-    envelope?.txViewingSecret.fill(0);
+    envelope.txViewingSecret.fill(0);
+    for (const recipientKey of recipientKeys) recipientKey.fill(0);
     blindingSeed?.fill(0);
     txKey?.destroy();
-    schedule.destroy();
   }
 }
 
@@ -678,12 +663,21 @@ function indexOutputs(known: KnownUtxoIndex, audited: AuditedRingTransaction): v
   for (const { commitment, utxo } of auditedUtxos(audited)) known.insert(commitment, utxo);
 }
 
-/** A count off the input map, a default bit off a note or an opening off a default bit. */
-function decodedEnvelope(plaintext: Uint8Array, layout: AuditStreamLayout): AuditEnvelope {
+function openTransferDisclosure(input: TransactionAuditInput, published: PublishedAudit) {
+  const { transaction, auditor } = input;
+  const mismatch = () =>
+    new RingError("RING_AUDIT_KEY_MISMATCH", {
+      details: { transactionId: transaction.txSignature },
+    });
+  if (!transaction.txViewingPublicKey?.equals(published.message.ephemeralPublicKey))
+    throw mismatch();
   try {
-    return decodeAuditEnvelope(plaintext, layout);
+    return decryptRingDisclosure(auditor, published);
   } catch (cause) {
-    throw new RingError("RING_AUDIT_MESSAGE", { details: { reason: "envelope" }, cause });
+    if (cause instanceof RingError && cause.code === "RING_AUDIT_KEY_MISMATCH") throw mismatch();
+    if (cause instanceof RingError && cause.code === "RING_TRANSACT_DATA_INVALID")
+      throw new RingError("RING_AUDIT_MESSAGE", { details: { reason: "envelope" }, cause });
+    throw cause;
   }
 }
 
@@ -775,11 +769,18 @@ function openSlot(
   const opened = reader.open(slot, output.payload);
   if (opened === undefined) return DISCLOSURE;
   const { record } = opened;
+  if (opened.payload.kind === "opened") opened.payload.payload.data.fill(0);
   // 1. A dummy's zero record opens no note, its derived hash alone confirms the slot.
-  if (record.kind === RecordKind.dummy)
-    return equalBytes(dummyUtxoHash(treeId, reader.dummyBlinding(slot)), context.hash)
-      ? Object.freeze({ ok: true, opening: DUMMY, payload: true })
-      : COMMITMENT;
+  if (record.kind === RecordKind.dummy) {
+    const blinding = reader.dummyBlinding(slot);
+    try {
+      return equalBytes(dummyUtxoHash(treeId, blinding), context.hash)
+        ? Object.freeze({ ok: true, opening: DUMMY, payload: true })
+        : COMMITMENT;
+    } finally {
+      blinding.fill(0);
+    }
+  }
   // 2. An exit carries its key and a ring output's bit names the zero key. `resolveRingOwners`
   // applies any other key after decryption.
   const { key } = record;
@@ -788,8 +789,10 @@ function openSlot(
   if (
     ![record.blinding, record.dataHash, record.ringDataHash].every(isCanonicalField) ||
     (key.kind === "carried" && !isCanonicalField(key.nullifierPk))
-  )
+  ) {
+    record.blinding.fill(0);
     throw auditRefusal("record field");
+  }
   const fields = {
     ownerKey: record.ownerKey,
     asset: hashBytes(addressBytes(record.mint, "mint")) as Bytes32,

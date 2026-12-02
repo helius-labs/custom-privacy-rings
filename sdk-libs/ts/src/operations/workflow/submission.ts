@@ -39,7 +39,7 @@ import type {
 import { fetchRingPolicy, fetchStorageRegistry } from "../../protocol/membership/config.js";
 import { RingError, RingProgramError } from "../../protocol/error.js";
 import { signsLast } from "../../rpc/ring-rpc-co-signer.js";
-import { fetchTrackingRegistry } from "../../rpc/tracking-resolver.js";
+import { readTrackingRegistry } from "../../rpc/tracking-resolver.js";
 import { ringComputeUnitLimit } from "../management/admin.js";
 import type { OwnerDebit } from "../../protocol/membership/owner-debits.js";
 import { checkSpendCoverage } from "./selection.js";
@@ -398,7 +398,7 @@ export class RingTransactionSubmission {
     const chain = this.#registry;
     if (chain === undefined) return false;
     if (trackingRoot !== undefined) {
-      const tracking = await fetchTrackingRegistry(chain, trackingRoot.registry, context);
+      const { account: tracking } = await readTrackingRegistry(chain, trackingRoot, context);
       const held = tracking.roots.some(
         (root) =>
           root?.revision === trackingRoot.revision && equalBytes(root.hash, trackingRoot.root),

@@ -128,6 +128,7 @@ async function ring(who: ReturnType<typeof enrolled>, seal: TrackingSeal | null 
     [
       TRACKING,
       trackingRegistryAccount({
+        ringProgramId: RING,
         root,
         revision: REVISION,
         nextIndex: 2n,

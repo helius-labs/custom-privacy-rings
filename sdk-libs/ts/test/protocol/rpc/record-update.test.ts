@@ -6,7 +6,10 @@ import { describe, expect, it } from "vitest";
 import type { Address, Bytes32, Bytes33 } from "@heliuslabs/spr/interface";
 import { addressBytes, indexerScalars } from "@heliuslabs/spr/internal";
 import { P256ReaderKey, readerKeyMember } from "../../../src/protocol/membership/reader-access.js";
-import { WalletRecordUpdate } from "../../../src/operations/management/record-updates.js";
+import {
+  AuthorityRecordUpdate,
+  WalletRecordUpdate,
+} from "../../../src/operations/management/record-updates.js";
 import { listWrite } from "../../../src/protocol/membership/record-writes.js";
 import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
 import { ListId, memberOfTag, recordBit } from "../../../src/protocol/membership/policy.js";
@@ -105,6 +108,32 @@ describe("submitRecordUpdate", () => {
   });
 });
 
+describe("mint policy admission", () => {
+  it("binds a validated snapshot of cap and window pairs before signing", async () => {
+    const wallet = await createKeyPairSignerFromPrivateKeyBytes(new Uint8Array(32).fill(7));
+    const member = memberOfTag(addressBytes(wallet.address));
+    const patch = new AuthorityRecordUpdate({
+      authority: wallet.address,
+      ringProgramId: filled(1),
+      registry: filled(2),
+      genesisHash: new Uint8Array(32).fill(3) as Bytes32,
+      validUntilSlot: 4242n,
+    });
+    const limits = { ...EMPTY_MINT_POLICY.limits, depositCap: 1n, depositWindowSlots: 5n };
+    const policy = { ...EMPTY_MINT_POLICY, limits };
+    const accepted = patch.withMintPolicy(member, policy);
+    const expected = recordUpdateStatementHash(update(wallet.address, accepted.entries()));
+    limits.depositWindowSlots = 0n;
+    expect(() => patch.withMintPolicy(member, policy)).toThrow();
+    expect(recordUpdateStatementHash(update(wallet.address, accepted.entries()))).toEqual(expected);
+    const entry = accepted.entries()[0];
+    if (entry?.kind !== "write") throw new Error("expected write");
+    await expect(
+      signRecordUpdate(update(wallet.address, [{ ...entry, mintPolicy: policy }]), wallet),
+    ).rejects.toThrow();
+  });
+});
+
 describe("exact u64", () => {
   it("sends a mint policy cap and limit past 2^53 in their exact digits", async () => {
     const u64Max = (1n << 64n) - 1n;
@@ -119,7 +148,7 @@ describe("exact u64", () => {
           mintPolicy: {
             ...EMPTY_MINT_POLICY,
             cap: u64Max,
-            limits: { ...EMPTY_MINT_POLICY.limits, volumeCap: u64Max },
+            limits: { ...EMPTY_MINT_POLICY.limits, volumeCap: u64Max, volumeWindowSlots: 1n },
           },
         },
       ]),
@@ -138,7 +167,7 @@ describe("exact u64", () => {
     });
     await rpc.submitRecordUpdate(signed);
     expect(bodies[0]).toContain('"threshold":0,"cap":18446744073709551615,"cosignAbove":0,');
-    expect(bodies[0]).toContain('"volumeCap":18446744073709551615,"volumeWindowSlots":0,');
+    expect(bodies[0]).toContain('"volumeCap":18446744073709551615,"volumeWindowSlots":1,');
   });
 });
 

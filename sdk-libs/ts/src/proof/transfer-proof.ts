@@ -145,12 +145,6 @@ export function transferProofRequest(
   return Object.freeze({
     kind: "transfer",
     publicInputHash: input.publicInputHash,
-    ...auditEnvelope({
-      rail: input.rail,
-      sealed: input.sealed,
-      firstNullifier: proofInputs.firstNullifier(),
-      auditor: input.auditor,
-    }),
     approvalMask: policy.approvalMask,
     approvalTotals: input.approval?.digest ?? ZERO_32,
     approvalBlinder: input.approval?.opening.blinder ?? ZERO_32,
@@ -193,5 +187,11 @@ export function transferProofRequest(
           ),
         ]
       : Array.from({ length: ANONYMOUS_PARTIES }, () => ZERO_32),
+    ...auditEnvelope({
+      rail: input.rail,
+      sealed: input.sealed,
+      firstNullifier: proofInputs.firstNullifier(),
+      auditor: input.auditor,
+    }),
   });
 }

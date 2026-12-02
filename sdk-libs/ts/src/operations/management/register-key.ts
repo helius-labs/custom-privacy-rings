@@ -10,7 +10,8 @@ import {
   rightAlign,
   waitForProjection,
 } from "@heliuslabs/spr/internal";
-import type { Bytes31, Bytes32, Bytes33, Bytes64, RequestContext } from "@heliuslabs/spr/interface";
+import type { Bytes31, Bytes32, Bytes64, RequestContext } from "@heliuslabs/spr/interface";
+import { checkedViewingKey } from "../../crypto/keys/x25519.js";
 import { NullifierKey, X25519Keypair, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { QuadPath } from "../../protocol/membership/member-registry.js";
 import {
@@ -21,7 +22,6 @@ import {
 import { STREAM_FIRST_COUNTER } from "../../protocol/codec/ring-disclosure-layout.js";
 
 import { RingError } from "../../protocol/error.js";
-import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import { listTagOf } from "../../crypto/keys/list-salt.js";
 import { memberOfTag } from "../../protocol/membership/policy.js";
 import { verifyTrackingOpening, type TrackingRecord } from "../../protocol/membership/tracking.js";
@@ -59,9 +59,8 @@ export function fetchEncryptedNullifierKey(
   const { client, ringProgramId, member } = input;
   return waitForProjection(
     async (attempt) => {
-      const { tracking } = await fetchRingPolicy(client, ringProgramId, attempt);
-      const { root } = await newestTrackingRoot(
-        { client, trackingRegistry: tracking, ring: ringProgramId },
+      const { root, registry: tracking } = await newestTrackingRoot(
+        { client, ring: ringProgramId },
         attempt,
       );
       const { openings } = await client.getTrackingOpenings(
@@ -203,7 +202,7 @@ function boundSeal(seal: TrackingSeal, record: TrackingRecord): RingSealedKey {
 
 function ephemeralKey(bytes: Uint8Array): X25519PublicKey {
   try {
-    return X25519PublicKey.fromBytes(bytes as Bytes33);
+    return checkedViewingKey(bytes);
   } catch (cause) {
     throw new RingError("RING_KEY_ENVELOPE_INVALID", { cause });
   }

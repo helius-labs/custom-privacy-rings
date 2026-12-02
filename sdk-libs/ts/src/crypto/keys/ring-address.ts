@@ -1,4 +1,5 @@
 /** Mirrors Rust `zolana_ring_keys::ring_address`, pinned by `test-vectors/wallet/ring_address.json`. */
+import { contributoryViewingKey } from "./x25519.js";
 import { equalBytes } from "@noble/ciphers/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
@@ -75,8 +76,10 @@ export class RingAddress {
     const body = bytes.subarray(0, BODY_LENGTH);
     if (!equalBytes(bytes.subarray(BODY_LENGTH), checksum(body)))
       throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_CHECKSUM");
+    const recipient = ShieldedAddress.fromBytes(body.subarray(0, PROGRAM_OFFSET));
+    contributoryViewingKey(recipient.viewingPublicKey);
     return new RingAddress({
-      recipient: ShieldedAddress.fromBytes(body.subarray(0, PROGRAM_OFFSET)),
+      recipient,
       ringProgramId: addressDecoder.decode(body.subarray(PROGRAM_OFFSET)),
     });
   }

@@ -1,6 +1,6 @@
 import { getBase58Decoder, type Signature } from "@solana/kit";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import auditVector from "../../../../../test-vectors/audit/audit-stream.json" with { type: "json" };
 import mergeVector from "../../../../../test-vectors/merge/merge.json" with { type: "json" };
@@ -29,7 +29,7 @@ import type { IndexedShieldedTransaction } from "@heliuslabs/spr/transaction";
 
 import { readFileSync } from "node:fs";
 
-import { saltedAuditorSchedule } from "../../../src/crypto/audit/audit.js";
+import { AuditSchedule, saltedAuditorSchedule } from "../../../src/crypto/audit/audit.js";
 import {
   decodeRingMergeRequest,
   decryptMergeRecord,
@@ -117,6 +117,7 @@ function layoutOf(entry: Case): AuditStreamLayout {
 }
 
 interface StreamEdits {
+  readonly header?: Uint8Array;
   readonly envelope?: Uint8Array;
   /** Record plaintext by slot, resealed under the slot's own secret. */
   readonly records?: ReadonlyMap<number, Uint8Array>;
@@ -165,7 +166,7 @@ function audited(entry: Case, edits: StreamEdits = {}, rest: Partial<Transaction
     (record) => vectorRecord(hex(record), layout.records).record.kind === RecordKind.exit,
   );
   const message = concatBytes(
-    txViewingKey.toBytes(),
+    edits.header ?? txViewingKey.toBytes(),
     envelope,
     keys,
     ...records.filter((_, slot) => exit[slot]),
@@ -341,6 +342,57 @@ describe("the transfer reader", () => {
     expect(() => audited(entry, { envelope: noReal }, { noSpend: false })).toThrow(
       refusal("no spend"),
     );
+  });
+
+  it("checks the message header against the transaction before opening the envelope", () => {
+    const key = ViewingKey.generate();
+    const apply = vi.spyOn(AuditSchedule.prototype, "apply");
+    try {
+      expect(() => audited(caseNamed("compact"), { header: key.publicKey().toBytes() })).toThrow(
+        expect.objectContaining({ code: "RING_AUDIT_KEY_MISMATCH" }),
+      );
+      expect(apply).not.toHaveBeenCalled();
+    } finally {
+      key.destroy();
+      apply.mockRestore();
+    }
+  });
+
+  it("destroys the disclosure schedule when the first read fails", () => {
+    const failed = new Error("read failed");
+    const apply = vi.spyOn(AuditSchedule.prototype, "apply").mockImplementationOnce(() => {
+      throw failed;
+    });
+    const destroy = vi.spyOn(AuditSchedule.prototype, "destroy");
+    try {
+      expect(() => audited(caseNamed("compact"))).toThrow(failed);
+      expect(destroy).toHaveBeenCalledOnce();
+    } finally {
+      apply.mockRestore();
+      destroy.mockRestore();
+    }
+  });
+
+  it("clears partial openings when a later recipient read fails", () => {
+    const failed = new Error("read failed");
+    const decrypt = AuditSchedule.prototype.apply;
+    const plaintexts: Uint8Array[] = [];
+    const apply = vi
+      .spyOn(AuditSchedule.prototype, "apply")
+      .mockImplementation(function (this: AuditSchedule, counter, bytes) {
+        if (plaintexts.length === 2) throw failed;
+        const result = decrypt.call(this, counter, bytes);
+        plaintexts.push(result);
+        return result;
+      });
+    try {
+      expect(() => audited(caseNamed("plain_with_exit_and_dummy"))).toThrow(failed);
+      expect(plaintexts).toHaveLength(2);
+      for (const plaintext of plaintexts)
+        expect(plaintext.every((value) => value === 0)).toBe(true);
+    } finally {
+      apply.mockRestore();
+    }
   });
 
   it("names the key a forged envelope seals", () => {

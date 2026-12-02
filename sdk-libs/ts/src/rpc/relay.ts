@@ -9,7 +9,8 @@ import {
 } from "@solana/kit";
 
 import type { RequestContext } from "@heliuslabs/spr/interface";
-import { concatBytes, indexerScalars, sha256 } from "@heliuslabs/spr/internal";
+import { indexerScalars } from "@heliuslabs/spr/internal";
+import { sha256 } from "@noble/hashes/sha2.js";
 import type { indexerTypes } from "@heliuslabs/spr/internal";
 
 import { RingError } from "../protocol/error.js";
@@ -28,7 +29,7 @@ import type {
   RelayStep,
 } from "../protocol/ring-rpc/ring-rpc-types.js";
 import {
-  checkRelayMessage,
+  RelayMessageBytes,
   expectedPublicOwner,
   type RelayFunderTerms,
   type RelayTransferTerms,
@@ -64,10 +65,14 @@ export function relayId(request: PrepareRelayRequest): Hash {
 
 function wireRelayId(wire: Readonly<Record<string, unknown>>): Hash {
   const bytes = new TextEncoder().encode(JSON.stringify(wire));
-  return indexerScalars.checkedHash(
-    base58.decode(sha256(concatBytes(RELAY_DOMAIN, bytes))),
-    "relayId",
-  );
+  const hash = sha256.create();
+  try {
+    const digest = hash.update(RELAY_DOMAIN).update(bytes).digest();
+    return indexerScalars.checkedHash(base58.decode(digest), "relayId");
+  } finally {
+    bytes.fill(0);
+    hash.destroy();
+  }
 }
 
 const UNSIGNED_RELAY_TOKEN = Symbol("UnsignedRelay");
@@ -105,7 +110,7 @@ export class UnsignedRelay {
     if (token !== UNSIGNED_RELAY_TOKEN)
       throw new TypeError("UnsignedRelay constructor is internal");
     this.#signer = input.signer;
-    this.#messageHash = input.messageHash.slice();
+    this.#messageHash = new Uint8Array(input.messageHash);
     this.#request = input.request;
     this.#expected = input.expected;
     Object.freeze(this);
@@ -121,7 +126,7 @@ export class UnsignedRelay {
   }
 
   async sign(context?: RequestContext): Promise<PreparedRelay> {
-    const signature = await this.#signer.sign(this.#messageHash, context);
+    const signature = await this.#signer.sign(this.#messageHash.slice(), context);
     if (!(signature instanceof Uint8Array) || signature.length !== 64)
       throw new RingError("RING_RELAY_OWNER_SIGNATURE", {
         details: { length: signature instanceof Uint8Array ? signature.length : -1 },
@@ -282,7 +287,7 @@ export function submittedRelay(sent: RelaySent): Hash {
 export class PendingRelaySignature {
   readonly step = "signMessage";
   readonly relayId: Hash;
-  readonly #message: Uint8Array;
+  readonly #message: RelayMessageBytes;
   readonly #expected: ExpectedRelayMessage | undefined;
 
   private constructor(
@@ -294,7 +299,7 @@ export class PendingRelaySignature {
     if (token !== PENDING_RELAY_SIGNATURE_TOKEN)
       throw new TypeError("PendingRelaySignature constructor is internal");
     this.relayId = relayId;
-    this.#message = message.slice();
+    this.#message = new RelayMessageBytes(message);
     this.#expected = expected;
     Object.freeze(this);
   }
@@ -306,7 +311,7 @@ export class PendingRelaySignature {
 
   /** A copy of the message Ring RPC returned, a sealed frame's funder checks it with `FunderApproval`. */
   message(): Uint8Array {
-    return this.#message.slice();
+    return this.#message.copy();
   }
 
   /** What the wallet sealed for one public owner, an outside co-signer holds none. */
@@ -340,7 +345,7 @@ export class PendingRelaySignature {
   /** Rust `PendingSignature::verify`, the expectation comes from the wallet's own request. */
   verify(signer: Address): VerifiedRelayMessage {
     if (this.#expected === undefined) throw mismatch("Unrequested");
-    return checkRelayMessage(this.#expected, this.#message, signer);
+    return this.#message.verify(this.#expected, signer);
   }
 
   async sign(

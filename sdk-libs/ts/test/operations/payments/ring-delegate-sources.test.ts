@@ -225,6 +225,20 @@ describe("delegate sources", () => {
     await initializePoseidon();
   });
 
+  it("refuses a noncanonical transaction viewing secret before proving", async () => {
+    const source = ShieldedKeypair.generate();
+    const payee = ShieldedKeypair.generate();
+    const { fixture, delegate } = await moveRing("anonymous", [source, payee]);
+    const { transfer } = movingFrom(fixture, delegate, [source], payee, 4n);
+    const secret = new Uint8Array(TX_VIEWING_KEY) as Bytes32;
+    secret[0] = 1;
+    await expect(transfer.withTxViewingKey(secret).prove(fixture.client)).rejects.toMatchObject({
+      code: "RING_AUDIT_NONCANONICAL_KEY",
+    });
+    expect(secret[0]).toBe(1);
+    expect(fixture.sppCalls).toHaveLength(0);
+  });
+
   describe.each(["confidential", "anonymous"] as const)("on the %s rail", (mode) => {
     it("holds a requester to the kind it states", async () => {
       const [source, payee] = [ShieldedKeypair.generate(), ShieldedKeypair.generate()];

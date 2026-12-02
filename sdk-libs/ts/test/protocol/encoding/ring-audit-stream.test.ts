@@ -617,8 +617,14 @@ describe("the stream codecs", () => {
     expect(() => decryptRingDisclosure(auditor, { layout, message: mismatched, salt })).toThrow(
       expect.objectContaining({ code: "RING_AUDIT_KEY_MISMATCH" }),
     );
+    const source: Uint8Array = Buffer.from(txSecret);
     expect(() =>
-      openSealedDisclosure(txSecret, auditor.publicKey(), { layout, message: mismatched, salt }),
+      openSealedDisclosure(source as Bytes32, auditor.publicKey(), {
+        layout,
+        message: mismatched,
+        salt,
+      }),
     ).toThrow(expect.objectContaining({ code: "RING_AUDIT_KEY_MISMATCH" }));
+    expect(bytesToHex(source)).toBe(bytesToHex(txSecret));
   });
 });

@@ -90,10 +90,10 @@ it("binds high level ring transfers to the configured nonzero tree", async () =>
           ? registration
           : key === TRACKING
             ? trackingRegistryAccount({
+                ringProgramId: RING,
                 root: tracked.root,
                 revision: TRACKING_REVISION,
                 nextIndex: tracked.nextIndex,
-                auditorPubkey: new Uint8Array(33),
               })
             : undefined,
     getTrackingRecordPool: async (request) => tracked.pool(request.members, request.openings),

@@ -2,6 +2,8 @@
   "compilerOptions": {
     "noEmit": true,
     "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
     "skipLibCheck": false,
     "module": "nodenext",
     "moduleResolution": "nodenext",

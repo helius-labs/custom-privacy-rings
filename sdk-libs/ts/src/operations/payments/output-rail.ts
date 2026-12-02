@@ -55,6 +55,12 @@ import { RingError } from "../../protocol/error.js";
 import { ringTransactOutput, type RingOutput } from "../../protocol/transaction/transact.js";
 import { defined } from "../../protocol/defined.js";
 
+/** Notes SPP reads from a cache account instead of proving their inclusion, Rust `ReadCache`. */
+export interface ReadCache {
+  readonly cache: Address;
+  readonly notes: readonly Readonly<{ nullifier: Bytes32; slot: number }>[];
+}
+
 /** How the ring outputs of one transfer reach their recipients, Rust `RingDelivery`. */
 export type RingDelivery =
   /** Each record under the owner's bootstrap tag. */
@@ -283,8 +289,7 @@ export class RingOutputRail {
       /** An exit's record seals to the auditor's key. */
       auditor: X25519PublicKey;
       instructionDiscriminator: number;
-      /** Set under a program commitment, its circuit keeps a zero change in the asset it spent. */
-      zeroChangeAsset?: Address;
+      readCache?: ReadCache;
     }>,
   ): SppProofInputs {
     const { prepared, sender, auditor } = input;
@@ -298,41 +303,23 @@ export class RingOutputRail {
     const spendsNote = prepared.inputs.some(
       (spent) => !spent.isDummy() && !spent.isCompact() && !spent.isAddress(),
     );
-    const paysRing = proofOutputs.some(
-      (output) => !output.isDummy() && output.ringProgramId !== undefined,
-    );
     const spare =
-      anonymous &&
-      spendsNote &&
-      paysRing &&
-      !proofOutputs.some((output) => isChange(output, sender))
+      anonymous && spendsNote && !proofOutputs.some((output) => isChange(output, sender))
         ? spareSlot(proofOutputs)
         : -1;
     const ringProgramId = proofOutputs[spare]?.ringProgramId;
-    const isSpentNote = (spent: (typeof prepared.inputs)[number]) =>
-      !spent.isDummy() && !spent.isCompact() && !spent.isAddress();
-    const spentAsset =
-      (ringProgramId === undefined
-        ? undefined
-        : (prepared.inputs.find(
-            (spent) =>
-              isSpentNote(spent) &&
-              spent.utxo.amount > 0n &&
-              spent.utxo.ringProgramId === ringProgramId,
-          )?.utxo.asset ??
-          proofOutputs.find((output) => !output.isDummy() && output.ringProgramId === ringProgramId)
-            ?.asset)) ??
-      prepared.inputs.find((spent) => isSpentNote(spent) && spent.utxo.amount > 0n)?.utxo.asset ??
-      prepared.inputs.find(isSpentNote)?.utxo.asset;
+    const payment = declared.find(
+      (output) => !output.isDummy() && output.ringProgramId === ringProgramId,
+    );
     const zeroChange =
-      ringProgramId === undefined
-        ? undefined
-        : createProofOutput({
+      ringProgramId !== undefined && payment !== undefined
+        ? createProofOutput({
             ownerAddress: sender,
-            asset: input.zeroChangeAsset ?? spentAsset ?? SOL_MINT,
+            asset: payment.asset,
             amount: 0n,
             ringProgramId,
-          });
+          })
+        : undefined;
     if (zeroChange !== undefined) added.add(spare);
     const led = stripSynthesizedTagChange(
       declared,
@@ -351,36 +338,42 @@ export class RingOutputRail {
             : output,
         )
       : led;
-    const outputs = ringBlindedOutputs({
-      outputs: planned,
-      firstNullifier: this.#firstNullifier,
-      blindingSeed: this.#blindingSeed(),
-    });
-    const live = publishedOutputs(outputs);
-    const slots = this.#plannedSlots(live, sender, auditor);
-    const lengths = frameLengths(this.delivery, live);
-    const published: TransactOutput[] = slots.map((slot, slotIndex) => {
-      const wire = this.#wire(slot, slotIndex, prepared.outputTreeId, input.assets, lengths);
-      return ringTransactOutput(wire, this.#reply(slot, slotIndex, lengths));
-    });
-    return new SppProofInputs({
-      payer: prepared.payer,
-      inputUtxos: paddedInputs(prepared),
-      outputs,
-      externalData: createExternalData({
-        instructionDiscriminator: input.instructionDiscriminator,
-        interfaceTransfers: prepared.interfaceTransfers,
-        txViewingPublicKey: this.txViewingKey.publicKey(),
-        salt: this.salt,
-        outputs: published,
-        resolvedOwnerTags: published.map(({ ownerTag }) =>
-          ownerTag.kind === "inline" ? ownerTag.value : ZERO_32,
-        ),
-        messages: [],
-      }),
-      blindingSeed: this.#blindingSeed(),
-      outputTreeId: prepared.outputTreeId,
-    });
+    const blindingSeed = this.#blindingSeed();
+    try {
+      const outputs = ringBlindedOutputs({
+        outputs: planned,
+        firstNullifier: this.#firstNullifier,
+        blindingSeed,
+      });
+      const live = publishedOutputs(outputs);
+      const slots = this.#plannedSlots(live, sender, auditor);
+      const lengths = frameLengths(this.delivery, live);
+      const published: TransactOutput[] = slots.map((slot, slotIndex) => {
+        const wire = this.#wire(slot, slotIndex, prepared.outputTreeId, input.assets, lengths);
+        return ringTransactOutput(wire, this.#reply(slot, slotIndex, lengths));
+      });
+      return new SppProofInputs({
+        payer: prepared.payer,
+        inputUtxos: paddedInputs(prepared, input.readCache),
+        cacheAccounts: defined({ read: input.readCache?.cache }),
+        outputs,
+        externalData: createExternalData({
+          instructionDiscriminator: input.instructionDiscriminator,
+          interfaceTransfers: prepared.interfaceTransfers,
+          txViewingPublicKey: this.txViewingKey.publicKey(),
+          salt: this.salt,
+          outputs: published,
+          resolvedOwnerTags: published.map(({ ownerTag }) =>
+            ownerTag.kind === "inline" ? ownerTag.value : ZERO_32,
+          ),
+          messages: [],
+        }),
+        blindingSeed,
+        outputTreeId: prepared.outputTreeId,
+      });
+    } finally {
+      blindingSeed.fill(0);
+    }
   }
 
   /**
@@ -667,7 +660,10 @@ function sameOutput(expanded: TransactOutput, published: TransactOutput): boolea
 }
 
 /** Random dummies join the last input tree and compact padding the first, as SPP reads them. */
-function paddedInputs(prepared: PreparedTransfer): readonly ProofInputUtxo[] {
+function paddedInputs(
+  prepared: PreparedTransfer,
+  cache: ReadCache | undefined,
+): readonly ProofInputUtxo[] {
   const treeId = prepared.compactPadding ? prepared.inputTreeIds[0] : prepared.inputTreeIds.at(-1);
   if (treeId === undefined) throw new TransactionError("TRANSACTION_NO_INPUTS");
   const inputs = [...prepared.inputs];
@@ -677,6 +673,15 @@ function paddedInputs(prepared: PreparedTransfer): readonly ProofInputUtxo[] {
         ? ProofInputUtxo.compact(treeId)
         : ProofInputUtxo.dummy(undefined, treeId),
     );
+  for (const note of cache?.notes ?? []) {
+    const at = inputs.findIndex((input) => equalBytes(input.nullifier(), note.nullifier));
+    const spent = inputs[at];
+    if (spent === undefined)
+      throw new RingError("RING_TRANSACT_DATA_INVALID", {
+        details: { reason: "CachedInputUnknown" },
+      });
+    inputs[at] = spent.withCacheSlot(note.slot);
+  }
   return inputs;
 }
 

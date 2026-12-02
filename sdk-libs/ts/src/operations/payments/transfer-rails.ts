@@ -69,7 +69,7 @@ import {
 export type { DelegateMint };
 import { ProgramPlan, type ProgramCommitment } from "../workflow/program-commitment.js";
 import type { CircuitWidth } from "../workflow/transfer-plan.js";
-import { declarePayment } from "./output-rail.js";
+import { declarePayment, type ReadCache } from "./output-rail.js";
 import { AnonymousPlan } from "../../protocol/transaction/anonymous-plan.js";
 import {
   activeConfig,
@@ -94,15 +94,11 @@ import {
 import { checkCoOwnerKeys, placeholderInput, ringSpendAuthority } from "./ring-spend.js";
 import { type CoOwner } from "../../protocol/ring-rpc/relay-proof-inputs.js";
 import { bootstrapSlotTag, slotTag } from "../../crypto/derivation/ring-stream.js";
-import { isSmallOrder } from "../../crypto/keys/x25519.js";
+import { checkedViewingSecret, isSmallOrder } from "../../crypto/keys/x25519.js";
 import { defined } from "../../protocol/defined.js";
 import type { TransferTags } from "../../state/viewing-history.js";
 
-/** Notes SPP reads from a cache account instead of proving their inclusion, Rust `ReadCache`. */
-export interface ReadCache {
-  readonly cache: Address;
-  readonly notes: readonly Readonly<{ nullifier: Bytes32; slot: number }>[];
-}
+export type { ReadCache } from "./output-rail.js";
 
 /** @internal */
 export interface RingTransferApproval {
@@ -790,7 +786,7 @@ async function proveDelegate(
       key:
         input.txViewingKey === undefined
           ? ViewingKey.generate()
-          : ViewingKey.fromBytes(input.txViewingKey.slice() as Bytes32),
+          : ViewingKey.fromBytes(checkedViewingSecret(input.txViewingKey)),
       prepared,
       delivery: () =>
         anonymous ? { kind: "anonymous", plan: delegatePlan(input) } : { kind: "delivered" },
@@ -800,7 +796,6 @@ async function proveDelegate(
       assets: input.assets,
       auditor: config.auditorPublicKey,
       instructionDiscriminator: InstructionTag.ringAuthorityTransact,
-      zeroChangeAsset: undefined,
     },
     (rail, proofInputs) => {
       checkCoOwnerKeys(proofInputs, input.source, coSources);
@@ -808,7 +803,7 @@ async function proveDelegate(
     },
   );
   return proveSealed(
-    sealed.rail,
+    sealed,
     () => ({
       client,
       ringProgramId,

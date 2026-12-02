@@ -1,4 +1,10 @@
-import { fieldU32, hideCause, sanitizeDetails, U64_MAX } from "@heliuslabs/spr/internal";
+import {
+  fieldU32,
+  hideCause,
+  invalidLength,
+  sanitizeDetails,
+  U64_MAX,
+} from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr";
 
 export type RingKeyErrorCode =
@@ -69,6 +75,12 @@ export class RingKeyError extends Error {
       ? { name: this.name, code: this.code }
       : { name: this.name, code: this.code, details: this.details };
   }
+}
+
+export function borrowedBytes<T extends Uint8Array>(bytes: T, length: number, name: string): T {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== length)
+    throw invalidLength(name, length, bytes instanceof Uint8Array ? bytes.length : -1);
+  return bytes;
 }
 
 /** A stream counter, `u64` in Rust. */

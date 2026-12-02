@@ -111,6 +111,52 @@ describe("ring deposit", () => {
     });
   });
 
+  it("keeps proof inputs live until both provers settle on failure", async () => {
+    const fixture = await ringFixture();
+    const recipient = ShieldedKeypair.generate();
+    fixture.enroll(recipient.shieldedAddress());
+    const client = depositClient(fixture);
+    const deposit = await PreparedRingDeposit.prepare({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      feePayer: fixture.authority,
+      recipient: { kind: "confidential", address: recipient.shieldedAddress() },
+      amount: 3n,
+    });
+    const started = Promise.withResolvers<Uint8Array>();
+    const release = Promise.withResolvers<void>();
+    let seed: Uint8Array | undefined;
+    const proof = deposit.prove({
+      ...client,
+      proveRingTransact: async (inputs) => {
+        seed = inputs.blindingSeed;
+        throw new Error("SPP refused");
+      },
+      proveRing: async (request) => {
+        if (request.kind !== "transfer") throw new Error("expected a transfer");
+        started.resolve(request.txViewingSk);
+        await release.promise;
+        return new Uint8Array(192);
+      },
+    });
+    const key = await Promise.race([
+      started.promise,
+      proof.then(() => {
+        throw new Error("proof already returned");
+      }),
+    ]);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(key.some(Boolean)).toBe(true);
+      expect(seed?.some(Boolean)).toBe(true);
+    } finally {
+      release.resolve();
+      await expect(proof).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT" });
+    }
+    expect(key.some(Boolean)).toBe(false);
+    expect(seed?.some(Boolean)).toBe(false);
+  });
+
   it.each(["prove", "cancel", "failed proof"])(
     "releases the deposit sender after %s",
     async (path) => {

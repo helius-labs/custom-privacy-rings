@@ -5,7 +5,8 @@ import { expect, it } from "vitest";
 
 import { AnonymousWallet } from "../../src/state/anonymous-wallet.js";
 import { viewingHistoryInternal } from "../../src/state/viewing-history.js";
-import { ASSETS, ScanWallet } from "../helpers/ring-scan.js";
+import type { Address } from "@solana/kit";
+import { ASSETS, RING, ScanWallet } from "../helpers/ring-scan.js";
 
 it("requires the claimed viewing key to be a tagged hex string", async () => {
   await initializePoseidon();
@@ -33,6 +34,15 @@ it("requires the claimed viewing key to be a tagged hex string", async () => {
       details: { reason: "a claimed viewing key is not tagged" },
     }),
   );
+});
+
+it("validates ring positions before persisting them", () => {
+  const history = new ScanWallet(2).fresh();
+  const invalid = expect.objectContaining({ code: "RING_VIEWING_HISTORY_INVALID" });
+  expect(() => history.withRing('bad"address' as Address)).toThrow(invalid);
+  for (const slot of [-1n, 1n << 64n]) {
+    expect(() => history.withRing(RING, slot)).toThrow(invalid);
+  }
 });
 
 it("requires stored history fields to belong to the record", () => {

@@ -91,7 +91,7 @@ import {
   type RingMergeEncryptor,
   type SealedMergeRecord,
 } from "../../crypto/audit/merge-disclosure.js";
-import { newestTrackingRoot } from "../../rpc/tracking-resolver.js";
+import { trackingRootForPolicy } from "../../rpc/tracking-resolver.js";
 import type { TrackingOpening } from "../../protocol/membership/tracking.js";
 import {
   createSubmissionFromBuilder,
@@ -327,12 +327,9 @@ async function buildRingMerge(
     retry.entries = entries;
     retry.reservation ??= reserveEntries(params.wallet, entries, retry.lifetime);
     const ownerPkHash = owner.signingPublicKey.ownerProofInputHash();
-    const trackingRoot = await newestTrackingRoot(
-      {
-        client: params.client,
-        trackingRegistry: config.tracking,
-        ring: params.ringProgramId,
-      },
+    const trackingRoot = await trackingRootForPolicy(
+      params.client,
+      { policy: config, ringProgramId: params.ringProgramId },
       context,
     );
     const [registry] = ringRegistrySlots(config, MERGE_ROOT_READ);

@@ -1,4 +1,5 @@
 /** The sealed transfer `RelayIntent.proofInputs` carries, Rust `RelayProofInputs` in wincode. */
+import { canonicalViewingKey, checkedViewingKey } from "../../crypto/keys/x25519.js";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 import {
   BLINDING_LENGTH,
@@ -32,8 +33,7 @@ import {
 import {
   NullifierKey,
   ShieldedAddress,
-  ViewingKey,
-  X25519PublicKey,
+  type ViewingKey,
   ShieldedPublicKey,
 } from "@heliuslabs/spr/keypair";
 import {
@@ -359,12 +359,7 @@ export async function decodeRelayProofInputs(
     } finally {
       nullifierBytes.fill(0);
     }
-    const txViewingBytes = reader.hash("txViewingSecret");
-    try {
-      txViewingKey = ViewingKey.fromBytes(txViewingBytes);
-    } finally {
-      txViewingBytes.fill(0);
-    }
+    txViewingKey = canonicalViewingKey(reader.hash("txViewingSecret"));
     if (!equalBytes(nullifierKey.publicKey(), sender.nullifierPublicKey))
       throw refused("nullifierKey");
     const senderKey = nullifierKey;
@@ -376,10 +371,13 @@ export async function decodeRelayProofInputs(
     });
     const outputs = reader.list("outputs", () => readOutput(reader));
     const external = readExternalData(reader);
-    const blindingSeed = reader.hash("blindingSeed");
+    const blindingSeed = reader.hash("blindingSeed", reader.returned);
     const outputTreeId = reader.u16("outputTreeId");
     const listSalts = reader.list("listSalts", () =>
-      Object.freeze({ owner: reader.hash("listSalts.owner"), salt: reader.hash("listSalts.salt") }),
+      Object.freeze({
+        owner: reader.hash("listSalts.owner"),
+        salt: reader.hash("listSalts.salt", reader.returned),
+      }),
     );
     const wideOwnersByte = reader.u8("wideOwners");
     if (wideOwnersByte > 1) throw refused("wideOwners", wideOwnersByte);
@@ -425,7 +423,10 @@ export async function decodeRelayProofInputs(
     nullifierKey?.destroy();
     txViewingKey?.destroy();
     for (const { nullifierKey: coOwnerKey } of coOwners) coOwnerKey.destroy();
+    for (const bytes of reader.returned) bytes.fill(0);
     throw error;
+  } finally {
+    for (const bytes of reader.temporary) bytes.fill(0);
   }
 }
 
@@ -433,7 +434,7 @@ export async function decodeRelayProofInputs(
 function readApprovalBlinder(reader: WireReader): Bytes32 | undefined {
   const tag = reader.u8("approvalBlinder");
   if (tag > 1) throw refused("approvalBlinder", tag);
-  return tag === 1 ? reader.hash("approvalBlinder") : undefined;
+  return tag === 1 ? reader.hash("approvalBlinder", reader.returned) : undefined;
 }
 
 function writeRail(writer: ByteWriter, rail: RelayRail): void {
@@ -658,8 +659,17 @@ function refused(reason: string, index?: number): RingError {
 }
 
 class WireReader extends Reader {
-  hash(name: string): Bytes32 {
-    return this.bytes(32, name) as Bytes32;
+  constructor(bytes: Uint8Array) {
+    super(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  }
+
+  readonly temporary: Bytes32[] = [];
+  readonly returned: Bytes32[] = [];
+
+  hash(name: string, secrets?: Bytes32[]): Bytes32 {
+    const bytes = this.bytes(32, name) as Bytes32;
+    secrets?.push(bytes);
+    return bytes;
   }
 
   address(name: string): Address {
@@ -679,7 +689,7 @@ class WireReader extends Reader {
 function readPlan(reader: WireReader): AnonymousPlan {
   return AnonymousPlan.fromRecipients(
     reader.list("plan.payments", () =>
-      X25519PublicKey.fromBytes(reader.bytes(X25519_PUBLIC_KEY_LENGTH, "plan.payment.recipient")),
+      checkedViewingKey(reader.bytes(X25519_PUBLIC_KEY_LENGTH, "plan.payment.recipient")),
     ),
   );
 }
@@ -729,15 +739,16 @@ function readInput(
     return { input: () => compact, leafIndex: 0n };
   }
   if (tag === 1) {
-    const blinding = reader.hash("input.blinding");
+    const blinding = reader.hash("input.blinding", reader.temporary);
     const dummy = ProofInputUtxo.dummy(blinding, reader.u16("input.treeId"));
+    reader.returned.push(dummy.utxo.blinding);
     return { input: () => dummy, leafIndex: 0n };
   }
   if (tag !== 0) throw refused("input", tag);
   const asset = reader.address("input.asset");
   reader.u64("input.assetId");
   const amount = reader.u64("input.amount");
-  const blinding = reader.hash("input.blinding");
+  const blinding = reader.hash("input.blinding", reader.temporary);
   const ringProgramId = reader.option("input.ringProgramId", () =>
     reader.address("input.ringProgramId"),
   );
@@ -762,15 +773,18 @@ function readInput(
       data,
       ...defined({ ringProgramId }),
     });
+    reader.temporary.push(utxo.blinding);
     const nullifierPublicKey = key.publicKey();
     const utxoHash = utxo.proofInput(nullifierPublicKey, treeId, dataHash, ringDataHash).hash();
-    return new ProofInputUtxo({
+    const spent = new ProofInputUtxo({
       utxo,
       nullifierPublicKey,
       nullifier: utxo.nullifier(utxoHash, key),
       treeId,
       ...defined({ dataHash, ringDataHash }),
     });
+    reader.returned.push(spent.utxo.blinding);
+    return spent;
   };
   return { input, leafIndex };
 }
@@ -779,7 +793,7 @@ function readOutput(reader: WireReader): ProofOutputUtxo {
   const asset = reader.address("output.asset");
   reader.u64("output.assetId");
   const amount = reader.u64("output.amount");
-  const blinding = reader.hash("output.blinding");
+  const blinding = reader.hash("output.blinding", reader.temporary);
   const ringProgramId = reader.option("output.ringProgramId", () =>
     reader.address("output.ringProgramId"),
   );
@@ -793,7 +807,7 @@ function readOutput(reader: WireReader): ProofOutputUtxo {
   const ownerTag = reader.option("output.ownerTag", () => reader.hash("output.ownerTag"));
   const data = readData(reader, "output.data");
   const compact = reader.bool("output.compact");
-  return createProofOutput({
+  const output = createProofOutput({
     asset,
     amount,
     blinding,
@@ -801,6 +815,8 @@ function readOutput(reader: WireReader): ProofOutputUtxo {
     ...defined({ ringProgramId, ringDataHash, dataHash, ownerAddress, ownerTag }),
     ...(compact ? { compact } : {}),
   });
+  reader.returned.push(output.blinding);
+  return output;
 }
 
 /** Every field but the interface transfers, whose SPL legs derive their interface account. */
@@ -813,7 +829,7 @@ function readExternalData(reader: WireReader): Readonly<{
   const legs = reader.list("legs", () => readLeg(reader));
   const dataHash = reader.option("dataHash", () => reader.hash("dataHash"));
   const ringDataHash = reader.option("ringDataHash", () => reader.hash("ringDataHash"));
-  const txViewingPublicKey = X25519PublicKey.fromBytes(
+  const txViewingPublicKey = checkedViewingKey(
     reader.bytes(X25519_PUBLIC_KEY_LENGTH, "txViewingPk"),
   );
   const salt = reader.bytes(SALT_LENGTH, "salt") as Bytes16;

@@ -77,7 +77,7 @@ import {
   type TrackingRecord,
 } from "../protocol/membership/tracking.js";
 import { fetchBoundRoot, readRecordPool, type BoundRoot } from "../rpc/registered-record.js";
-import { newestTrackingRoot } from "../rpc/tracking-resolver.js";
+import { trackingRootForPolicy } from "../rpc/tracking-resolver.js";
 import type { TransferRoots } from "../protocol/proof/statement.js";
 import {
   transferPoolCapacity,
@@ -635,8 +635,9 @@ async function readTracking(
   const openings = transferPoolCapacity(circuit).tracking;
   const { trackingBound, pool } = await waitForProjection(
     async (attempt) => {
-      const trackingBound = await newestTrackingRoot(
-        { client, trackingRegistry: config.tracking, ring: input.ringProgramId },
+      const trackingBound = await trackingRootForPolicy(
+        client,
+        { policy: config, ringProgramId: input.ringProgramId },
         attempt,
       );
       const served = await client.getTrackingRecordPool(

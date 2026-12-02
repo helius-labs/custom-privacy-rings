@@ -1,5 +1,5 @@
 import { copyBytes, equalBytes, isZero, poseidon } from "@heliuslabs/spr/internal";
-import type { Bytes32 } from "@heliuslabs/spr/interface";
+import { InterfaceError, type Bytes32 } from "@heliuslabs/spr/interface";
 
 import { domainField, RingDomain } from "../../crypto/derivation/ring-domain.js";
 import { listTagOf } from "../../crypto/keys/list-salt.js";
@@ -10,13 +10,13 @@ import { RingError } from "../error.js";
  * Registration refuses a zero salt, so no private record shares it.
  */
 export function publicListKey(ownerPkHash: Bytes32): Bytes32 {
-  return lookupKey(ownerPkHash, ZERO_SALT);
+  return lookupKey(copyBytes(ownerPkHash, 32, "ownerPkHash"), ZERO_SALT);
 }
 
 /** `Poseidon(CRPL, owner_pk_hash, list_salt)`, the key of a private entry, Rust `Member::salted`. */
 export function privateListKey(ownerPkHash: Bytes32, listSalt: Bytes32): Bytes32 {
   const checkedOwner = copyBytes(ownerPkHash, 32, "ownerPkHash") as Bytes32;
-  const checkedSalt = copyBytes(listSalt, 32, "listSalt") as Bytes32;
+  const checkedSalt = checkedListSalt(listSalt);
   if (isZero(checkedSalt)) throw refused("zeroSalt");
   return lookupKey(checkedOwner, checkedSalt);
 }
@@ -46,7 +46,7 @@ export function privateRevocationKeys(
   const ownerPkHash = copyBytes(tags.ownerPkHash, 32, "ownerPkHash") as Bytes32;
   if (tags.listTag === undefined) return Object.freeze([]);
   if (salts.listSalt === undefined) throw refused("missingListSalt");
-  const listSalt = copyBytes(salts.listSalt, 32, "listSalt") as Bytes32;
+  const listSalt = checkedListSalt(salts.listSalt);
   if (!equalBytes(listTagOf(listSalt), copyBytes(tags.listTag, 32, "listTag")))
     throw refused("listSaltMismatch");
   return Object.freeze([
@@ -60,10 +60,12 @@ function refused(reason: string): RingError {
 
 const ZERO_SALT = new Uint8Array(32) as Bytes32;
 
-function lookupKey(ownerPkHash: Bytes32, listSalt: Bytes32): Bytes32 {
-  return poseidon([
-    domainField(RingDomain.listPosition),
-    copyBytes(ownerPkHash, 32, "ownerPkHash"),
-    copyBytes(listSalt, 32, "listSalt"),
-  ]) as Bytes32;
+function checkedListSalt(salt: Bytes32): Bytes32 {
+  if (!(salt instanceof Uint8Array) || salt.length !== 32)
+    throw new InterfaceError("INTERFACE_INVALID_LENGTH", { name: "listSalt", expected: 32 });
+  return salt;
+}
+
+function lookupKey(ownerPkHash: Uint8Array, listSalt: Bytes32): Bytes32 {
+  return poseidon([domainField(RingDomain.listPosition), ownerPkHash, listSalt]) as Bytes32;
 }

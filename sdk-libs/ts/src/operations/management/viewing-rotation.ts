@@ -20,12 +20,17 @@ import { equalBytes } from "@heliuslabs/spr/internal";
 import type { RequestContext } from "@heliuslabs/spr/interface";
 import type { ViewingKey } from "@heliuslabs/spr/keypair";
 
+import { isSmallOrder, priorViewingKey } from "../../crypto/keys/x25519.js";
 import { RingError } from "../../protocol/error.js";
-import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import type { PreparedEnrollment } from "../../protocol/ring-rpc/enrollment-write.js";
 import type { LocalRingKeys, RingKeys } from "../../state/ring-keys.js";
 import type { ViewingHistory } from "../../state/viewing-history.js";
-import { enrollmentState, type EnrollmentReadClient, type EnrollmentState } from "./enrollment.js";
+import {
+  enrollmentState,
+  readEnrollment,
+  type EnrollmentReadClient,
+  type EnrollmentState,
+} from "./enrollment.js";
 
 /** `rotateViewingKey` moves both to one current key. */
 export interface ViewingRotation {
@@ -59,18 +64,24 @@ export async function updateViewingKey(
     throw new RingError("RING_VIEWING_HISTORY_NOT_CURRENT");
   // 2. A holder of another nullifier key would publish a viewing key the
   // enrolled leaf does not belong to.
-  const { tracking } = await fetchRingPolicy(input.client, input.ringProgramId, context);
-  const stored = await storedEnrollment({ ...input, trackingRegistry: tracking }, context);
+  const { registry, stored } = await readEnrollment(
+    { target: { ringProgramId: input.ringProgramId }, owner: input.owner },
+    input.client,
+    context,
+  );
+  if (stored === undefined)
+    throw new RingError("RING_KEY_NOT_REGISTERED", { details: { owner: input.owner } });
   if (!equalBytes(stored.seal.nullifierPk, input.keys.address().nullifierPublicKey))
     throw new RingError("RING_ENROLLMENT_KEY_MISMATCH");
   if (equalBytes(stored.viewingU, viewingU)) return undefined;
   // 3. A rotation from a key the wallet never held strands payments sent under it.
-  if (!input.keys.viewingPublicKeys().some((key) => equalBytes(key.u(), stored.viewingU)))
+  const prior = priorViewingKey(stored.viewingU);
+  if (!input.keys.viewingPublicKeys().some((key) => key.equals(prior)) && !isSmallOrder(prior))
     throw new RingError("RING_VIEWING_KEY_NOT_HELD");
   // 4. The Rotate binds the leaf's key and counter, so a saved rotation never applies again.
   return Object.freeze({
     ring: input.ringProgramId,
-    registry: tracking,
+    registry,
     owner: input.owner,
     change: Object.freeze({
       kind: "rotate",
@@ -101,23 +112,5 @@ export async function confirmViewingKey(
     !equalBytes(stored.viewingU, input.keys.address().viewingPublicKey.u())
   )
     throw new RingError("RING_VIEWING_KEY_NOT_PUBLISHED", { details: { owner: input.owner } });
-  return stored;
-}
-
-async function storedEnrollment(
-  input: Readonly<{
-    client: EnrollmentReadClient;
-    owner: Address;
-    trackingRegistry: Address;
-  }>,
-  context?: RequestContext,
-): Promise<EnrollmentState> {
-  const { owner } = input;
-  const stored = await enrollmentState(
-    { trackingRegistry: input.trackingRegistry, owner },
-    input.client,
-    context,
-  );
-  if (stored === undefined) throw new RingError("RING_KEY_NOT_REGISTERED", { details: { owner } });
   return stored;
 }

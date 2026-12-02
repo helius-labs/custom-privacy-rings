@@ -899,6 +899,7 @@ async function assembleStagedTransfer<T>(
       }),
     );
   } finally {
+    proofInputs.blindingSeed.fill(0);
     sealed.ephemeralSecret.fill(0);
   }
 }
@@ -938,17 +939,14 @@ async function proveAssembled(
     signers: assembled.signers,
     ...defined({ approval: assembled.approval }),
   });
-  let proofs: readonly [ProvenRingTransact | ProvenAnonymousRingTransact, Uint8Array];
-  try {
-    // Each request runs in its own async call, a synchronous throw never strands the other proof.
-    proofs = await Promise.all([
-      (async () => spend.prove(proofInputs, context))(),
-      (async () => client.proveRing(request, context))(),
-    ]);
-  } finally {
-    wipeAuditRequest(request);
-  }
-  const [spp, proof] = proofs;
+  const proofs = [
+    (async () => spend.prove(proofInputs, context))(),
+    (async () => client.proveRing(request, context))().finally(() => request.txViewingSk.fill(0)),
+  ] as const;
+  const [spp, proof] = await Promise.all(proofs).catch(async (cause: unknown) => {
+    await Promise.allSettled(proofs);
+    throw cause;
+  });
   const data = provenData({
     preview,
     spp: spp.data,
@@ -1324,10 +1322,6 @@ function boundRoots(policy: PolicyInputs): readonly BoundRoot[] {
 
 export function transactTag(rail: RingRail): RingInstructionTag {
   return isDelegateRail(rail) ? RingInstructionTag.authorityTransfer : RingInstructionTag.transfer;
-}
-
-function wipeAuditRequest(request: Readonly<{ txViewingSk: Bytes32 }>): void {
-  request.txViewingSk.fill(0);
 }
 
 function zeroField(): Bytes32 {

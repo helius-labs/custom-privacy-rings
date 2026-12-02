@@ -304,12 +304,6 @@ function recording(address: Address): TransactionPartialSigner & { signed: Uint8
   return fake as unknown as TransactionPartialSigner & { signed: Uint8Array[] };
 }
 
-function overwrite(bytes: Uint8Array): void {
-  bytes.forEach((byte, index) => {
-    bytes[index] = byte ^ 0xff;
-  });
-}
-
 function relay(): RingRelayClient & { submitRelay: ReturnType<typeof vi.fn> } {
   return {
     getRelayQuote: vi.fn(),
@@ -1202,10 +1196,17 @@ describe("relay message check", () => {
     });
 
     it("refuses non-64-byte signatures from relay owner and transaction signers", async () => {
-      const badOwnerSigner = { sign: async () => new Uint8Array(63) };
+      const hash = Buffer.alloc(32, 7);
+      const digests: Uint8Array[] = [];
       const unsigned = createUnsignedRelay({
-        signer: badOwnerSigner,
-        messageHash: new Uint8Array(32),
+        signer: {
+          sign: async (message) => {
+            digests.push(new Uint8Array(message));
+            message.fill(0);
+            return new Uint8Array(63);
+          },
+        },
+        messageHash: hash,
         request: {
           ring: terms.ring,
           quote: { feePayer: terms.feePayer, validUntilSlot: 1n },
@@ -1213,7 +1214,10 @@ describe("relay message check", () => {
         },
         expected: { kind: "sealed", terms: [], chargedOutflows: [] },
       });
-      await expect(unsigned.sign()).rejects.toMatchObject({ code: "RING_RELAY_OWNER_SIGNATURE" });
+      hash.fill(0);
+      for (let attempt = 0; attempt < 2; attempt++)
+        await expect(unsigned.sign()).rejects.toMatchObject({ code: "RING_RELAY_OWNER_SIGNATURE" });
+      expect(digests).toEqual([new Uint8Array(32).fill(7), new Uint8Array(32).fill(7)]);
 
       const expected = await delegate(delegates.request);
       const verified = checkRelayMessage(expected, message(delegates.cases, "honest"), DELEGATE);
@@ -1609,17 +1613,17 @@ describe("relay message check", () => {
   });
 
   it("signs the checked inline bytes after the caller overwrites its array", async () => {
-    for (const [expected, cases, address] of [
-      [await delegate(delegates.request), delegates.cases, DELEGATE],
-    ] as const) {
-      const caller = message(cases, "honest");
-      const checked = caller.slice();
-      const verified = checkRelayMessage(expected, caller, address);
-      overwrite(caller);
-      const recorder = recording(address);
-      await verified.sign(recorder);
-      expect(recorder.signed).toEqual([checked]);
-    }
+    const expected = await delegate(delegates.request);
+    const original = message(delegates.cases, "honest");
+    const caller = Buffer.from(original);
+    const verified = checkRelayMessage(expected, caller, DELEGATE);
+    const pending = createPendingRelaySignature(RELAY_ID, caller, expected);
+    caller.fill(0);
+    pending.message().fill(0);
+    const recorder = recording(DELEGATE);
+    await verified.sign(recorder);
+    await pending.sign(relay(), recorder);
+    expect(recorder.signed).toEqual([original, original]);
   });
 
   it("signs the honest messages the relay builds", async () => {

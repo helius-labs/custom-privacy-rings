@@ -1,6 +1,7 @@
 import { getAddressDecoder, type Address } from "@solana/kit";
 
 import type { RpcAccount } from "@heliuslabs/spr/client";
+import { ringIdField } from "../../src/crypto/derivation/ring-stream.js";
 import { Writer, addressBytes } from "@heliuslabs/spr/internal";
 import { SHIELDED_POOL_PROGRAM_ID, StateDiscriminator } from "@heliuslabs/spr/interface";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
@@ -77,14 +78,15 @@ export function trackingRegistryAccount(
     root: Bytes32;
     revision: bigint;
     nextIndex: bigint;
-    auditorPubkey: Uint8Array;
+    ringProgramId: Address;
+    auditorPubkey?: Uint8Array;
   }>,
 ): RpcAccount {
   const writer = new Writer()
     .u8(3, "discriminator")
     .bytes(new Uint8Array(32), 32, "authority")
-    .bytes(new Uint8Array(32), 32, "ringId")
-    .bytes(input.auditorPubkey, 33, "auditorPubkey")
+    .bytes(ringIdField(input.ringProgramId), 32, "ringId")
+    .bytes(input.auditorPubkey ?? FIXTURE_AUDITOR, 33, "auditorPubkey")
     .u64(input.nextIndex, "nextIndex");
   for (let slot = 0; slot < TRACKING_ROOT_HISTORY; slot += 1)
     writer

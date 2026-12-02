@@ -19,7 +19,6 @@ import {
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 import { initializePoseidon } from "@heliuslabs/spr";
 import { ringIdField } from "../../crypto/derivation/ring-stream.js";
-import { isSmallOrder } from "../../crypto/keys/x25519.js";
 import { snapshotPages } from "../wallet-snapshot.js";
 import { knownUtxoHash } from "../../operations/audit/audit.js";
 import { RingError } from "../../protocol/error.js";
@@ -376,7 +375,6 @@ export class RingRpc
       "result",
     );
     const auditorPublicKey = x25519Key(wire["auditorPubkey"], "result.auditorPubkey");
-    if (isSmallOrder(auditorPublicKey)) throw invalid("result.auditorPubkey");
     if (address(wire["servicePubkey"], "result.servicePubkey") !== pinned) {
       throw new RingError("RING_RPC", {
         details: {

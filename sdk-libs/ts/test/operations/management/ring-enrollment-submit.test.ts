@@ -17,6 +17,7 @@ import {
 import { encodeSubmitEnrollmentRequest } from "../../../src/protocol/ring-rpc/ring-rpc-codec.js";
 import { RingRpc } from "../../../src/rpc/ring-rpc/client.js";
 import {
+  encodeEnrollmentChange,
   EnrollmentKind,
   type PreparedEnrollment,
 } from "../../../src/protocol/ring-rpc/enrollment-write.js";
@@ -45,6 +46,20 @@ function rotationOf(owner: Address): PreparedEnrollment {
 beforeAll(initializePoseidon);
 
 describe("enrollment intent submission", () => {
+  it("can replace a historical low-order key only with a contributory key", () => {
+    const historical = filled(0);
+    historical[0] = 1;
+    const rotation = {
+      kind: "rotate",
+      viewingU: filled(5),
+      priorViewingU: historical,
+      priorSeq: 0n,
+    } as const;
+    expect(encodeEnrollmentChange(rotation).subarray(33, 65)).toEqual(historical);
+    expect(() => encodeEnrollmentChange({ ...rotation, viewingU: historical })).toThrow();
+    expect(() => encodeEnrollmentChange({ ...rotation, priorViewingU: filled(0) })).toThrow();
+  });
+
   it("builds SubmitEnrollmentIntent instruction, notify request, and unsigned transactions", async () => {
     const owner = await ownerSigner();
     const prepared = rotationOf(owner.address);

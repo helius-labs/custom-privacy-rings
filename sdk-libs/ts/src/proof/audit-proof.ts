@@ -73,6 +73,10 @@ export function sealAudit(
   }>,
 ): SealedAudit {
   const { layout } = input;
+  const audit = auditLayoutOf(layout);
+  const exitRecords = Object.freeze(
+    input.published.flatMap((slot) => (slot.wire.body.kind === "exit" ? [slot.wire.record] : [])),
+  );
   const txViewingSecret = input.rail.txViewingKey.secretBytes();
   try {
     const sealed = encryptRingDisclosure({
@@ -87,16 +91,7 @@ export function sealAudit(
         ...defined({ voucher: input.voucher }),
       }),
     });
-    return Object.freeze({
-      audit: auditLayoutOf(layout),
-      layout,
-      ...sealed,
-      exitRecords: Object.freeze(
-        input.published.flatMap((slot) =>
-          slot.wire.body.kind === "exit" ? [slot.wire.record] : [],
-        ),
-      ),
-    });
+    return Object.freeze({ audit, layout, ...sealed, exitRecords });
   } finally {
     txViewingSecret.fill(0);
   }

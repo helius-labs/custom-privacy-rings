@@ -376,10 +376,10 @@ describe("ring approval summary", () => {
             ? registration
             : address === TRACKING
               ? trackingRegistryAccount({
+                  ringProgramId: RING,
                   root: tracked.root,
                   revision: TRACKING_REVISION,
                   nextIndex: tracked.nextIndex,
-                  auditorPubkey: new Uint8Array(33),
                 })
               : address === TREE
                 ? {

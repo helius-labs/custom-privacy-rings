@@ -4,7 +4,7 @@ import type { Bytes32 } from "@heliuslabs/spr/interface";
 import { addressBytes, copyBytes, indexerScalars } from "@heliuslabs/spr/internal";
 
 import { RingError } from "../../protocol/error.js";
-import { mintPolicyField, type MintPolicy } from "../../protocol/membership/mint-policy.js";
+import { mintPolicyWrite, type MintPolicy } from "../../protocol/membership/mint-policy.js";
 import { checkMember } from "../../protocol/membership/member-opening.js";
 import { memberOfTag, publicMember, type Member } from "../../protocol/membership/policy.js";
 import { signRecordUpdate } from "../../protocol/ring-rpc/record-update.js";
@@ -97,10 +97,10 @@ export class AuthorityRecordUpdate {
 
   /** Replaces all mint settings, zero values clear them. */
   withMintPolicy(member: Member, mintPolicy: MintPolicy): AuthorityRecordUpdate {
-    mintPolicyField(mintPolicy);
+    mintPolicyWrite(mintPolicy);
     return this.#with({
       kind: "write",
-      mintPolicy: Object.freeze({ ...mintPolicy }),
+      mintPolicy: Object.freeze({ ...mintPolicy, limits: Object.freeze({ ...mintPolicy.limits }) }),
       member: indexerScalars.hash(checkMember(member)),
       mask: 0n,
       value: 0n,

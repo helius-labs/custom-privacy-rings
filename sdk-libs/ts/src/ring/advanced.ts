@@ -438,7 +438,11 @@ export {
   type RingSealedKeyClient,
   type RingSealedKeyEntry,
 } from "../operations/management/register-key.js";
-export { RingViewingKeyEntry, TAG_WINDOW, type StreamCounter } from "../state/viewing-history.js";
+export {
+  TAG_WINDOW,
+  type RingViewingKeyEntry,
+  type StreamCounter,
+} from "../state/viewing-history.js";
 export type { PlannedPayment } from "../protocol/transaction/anonymous-plan.js";
 export { ringNoteCodec, type RingNoteCodecInput } from "../state/ring-sync.js";
 export { approveRingUnattended, ringIntentHash } from "../protocol/transaction/intent.js";

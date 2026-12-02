@@ -32,7 +32,7 @@ import {
   ZERO_32,
   ZERO_NULLIFIER_PK,
 } from "@heliuslabs/spr/internal";
-import { ShieldedPublicKey, type X25519PublicKey } from "@heliuslabs/spr/keypair";
+import { ViewingKey, ShieldedPublicKey, type X25519PublicKey } from "@heliuslabs/spr/keypair";
 import { Utxo } from "@heliuslabs/spr/transaction";
 import { ringComputeUnitLimit } from "../../operations/management/admin.js";
 import { openingTotals } from "../../protocol/membership/approval-totals.js";
@@ -56,14 +56,13 @@ import {
 import { RecordKind, type OutputRecord } from "../../protocol/codec/audit-stream.js";
 import { RECIPIENT_KEY_LEN } from "../../protocol/codec/ring-disclosure-layout.js";
 import {
-  canonicalViewingKey,
   decryptOutputSlot,
   openExitRecord,
   openSealedDisclosure,
   type RingDisclosure,
 } from "../../crypto/audit/ring-disclosure.js";
 import { dummyUtxoHash } from "../../protocol/membership/utxo-hash.js";
-import { x25519FromU } from "../../crypto/keys/x25519.js";
+import { checkedViewingSecret, x25519FromU } from "../../crypto/keys/x25519.js";
 import { N_PUBLIC_SLOTS } from "../../protocol/transaction/spp.js";
 import {
   MAX_TRANSACTION_ADDRESSES,
@@ -133,17 +132,32 @@ export class VerifiedRelayMessage {
   }
 }
 
+export class RelayMessageBytes {
+  readonly #bytes: Uint8Array;
+
+  constructor(message: Uint8Array) {
+    this.#bytes = new Uint8Array(message);
+  }
+
+  copy(): Uint8Array {
+    return this.#bytes.slice();
+  }
+
+  verify(expected: ExpectedRelayMessage, signer: Address): VerifiedRelayMessage {
+    if (expected.kind === "sealed") throw mismatch("Unrequested");
+    const envelope = frameEnvelope(expected, signer, frameTag(expected));
+    const { data, accounts } = open(envelope, this.#bytes);
+    checkFrame(expected, envelope, data, accounts);
+    return createVerifiedRelayMessage(envelope.signer, this.#bytes);
+  }
+}
+
 export function checkRelayMessage(
   expected: ExpectedRelayMessage,
   message: Uint8Array,
   signer: Address,
 ): VerifiedRelayMessage {
-  const snapshot = message.slice();
-  if (expected.kind === "sealed") throw mismatch("Unrequested");
-  const envelope = frameEnvelope(expected, signer, frameTag(expected));
-  const { data, accounts } = open(envelope, snapshot);
-  checkFrame(expected, envelope, data, accounts);
-  return createVerifiedRelayMessage(envelope.signer, snapshot);
+  return new RelayMessageBytes(message).verify(expected, signer);
 }
 
 function frameTag(expected: ExpectedFrame): RingInstructionTag {
@@ -448,7 +462,7 @@ function rebuilds(
 
 function checkTransactionKey(txViewingKey: Bytes32, frame: RingTransactData): void {
   const key = withMismatch("TransactionKey", () =>
-    canonicalViewingKey(txViewingKey.slice() as Bytes32),
+    ViewingKey.fromBytes(checkedViewingSecret(txViewingKey)),
   );
   let published: Bytes32;
   try {
@@ -478,7 +492,7 @@ function openStream(
     });
     const { envelope } = opened;
     try {
-      canonicalViewingKey(envelope.txViewingSecret.slice() as Bytes32).destroy();
+      checkedViewingSecret(envelope.txViewingSecret);
       if (!equalBytes(envelope.txViewingSecret, txViewingKey)) throw mismatch("TransactionKey");
     } finally {
       envelope.txViewingSecret.fill(0);
@@ -511,7 +525,7 @@ function frameRecords(
   recipientKeys: readonly Bytes32[],
 ): readonly OutputRecord[] {
   return withMismatch("Data", () => {
-    const key = canonicalViewingKey(txViewingKey.slice() as Bytes32);
+    const key = ViewingKey.fromBytes(checkedViewingSecret(txViewingKey));
     try {
       return frame.outputs.map((output, slot) => {
         const recipient = recipientKeys[slot];

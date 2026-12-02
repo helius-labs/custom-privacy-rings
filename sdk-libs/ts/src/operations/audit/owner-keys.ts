@@ -10,7 +10,6 @@ import { bytesKey } from "@heliuslabs/spr/internal";
 import type { Bytes32, RequestContext } from "@heliuslabs/spr/interface";
 
 import { MAX_RING_MEMBER_BATCH } from "../../protocol/indexer/indexer-codec.js";
-import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import { memberOfTag } from "../../protocol/membership/policy.js";
 import { verifyTrackingOpening } from "../../protocol/membership/tracking.js";
 import type { TrackingReader } from "../../rpc/ports.js";
@@ -39,25 +38,22 @@ export async function readRegisteredKeys(
     ...new Map(input.owners.map((owner) => [bytesKey(owner), owner] as const)).values(),
   ];
   const keys = new Map<string, Bytes32>();
-  if (owners.length > 0) {
-    const { tracking } = await fetchRingPolicy(client, ringProgramId, context);
-    for (let start = 0; start < owners.length; start += MAX_RING_MEMBER_BATCH) {
-      const page = owners.slice(start, start + MAX_RING_MEMBER_BATCH);
-      const members = page.map((owner) => memberOfTag(owner));
-      // A leaf's nullifier key is final, so each page may open under its own newest root.
-      const { root, openings } = await readTrackingOpenings(
-        { client, trackingRegistry: tracking, members },
-        context,
+  for (let start = 0; start < owners.length; start += MAX_RING_MEMBER_BATCH) {
+    const page = owners.slice(start, start + MAX_RING_MEMBER_BATCH);
+    const members = page.map((owner) => memberOfTag(owner));
+    // A leaf's nullifier key is final, so each page may open under its own newest root.
+    const { root, openings } = await readTrackingOpenings(
+      { client, target: { ringProgramId }, members },
+      context,
+    );
+    page.forEach((owner, index) => {
+      const row = verifyTrackingOpening(
+        openings[index] as (typeof openings)[number],
+        root.hash,
+        members[index] as Bytes32,
       );
-      page.forEach((owner, index) => {
-        const row = verifyTrackingOpening(
-          openings[index] as (typeof openings)[number],
-          root.hash,
-          members[index] as Bytes32,
-        );
-        if (row !== undefined) keys.set(bytesKey(owner), row.nullifierPk);
-      });
-    }
+      if (row !== undefined) keys.set(bytesKey(owner), row.nullifierPk);
+    });
   }
   return (ownerKey) => keys.get(bytesKey(ownerKey));
 }

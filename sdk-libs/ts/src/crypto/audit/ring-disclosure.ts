@@ -2,7 +2,7 @@
  * The auditor stream of a transfer and the per-slot output record, sealed and opened over their
  * canonical plaintexts, Rust `AuditStreamSeal`, `AuditEnvelope` and `OutputRecord`.
  */
-import { checkedBytes, clampViewingSecret, concatBytes } from "@heliuslabs/spr/internal";
+import { concatBytes } from "@heliuslabs/spr/internal";
 import {
   ViewingKey,
   type Bytes16,
@@ -26,7 +26,6 @@ import {
   type RecipientPayload,
 } from "../../protocol/codec/audit-stream.js";
 import {
-  ENVELOPE_KEY_LEN,
   RECIPIENT_KEY_LEN,
   STREAM_FIRST_COUNTER,
   checkedStreamLayout,
@@ -37,7 +36,9 @@ import {
   type AuditStreamLayout,
   type RecordForm,
 } from "../../protocol/codec/ring-disclosure-layout.js";
-import { RingKeyError } from "../error.js";
+import { checkedViewingSecret } from "../keys/x25519.js";
+export { canonicalViewingKey } from "../keys/x25519.js";
+import { borrowedBytes, RingKeyError } from "../error.js";
 import {
   OUTPUT_RECORD_ENC_INFO,
   saltedAuditorSchedule,
@@ -115,7 +116,7 @@ export function encryptRingDisclosure(
         : {
             voucher: {
               counter: voucherRegion(layout).startCounter,
-              bytes: checkedBytes<Bytes32>(disclosure.voucher, RECIPIENT_KEY_LEN, "voucher"),
+              bytes: borrowedBytes(disclosure.voucher, RECIPIENT_KEY_LEN, "voucher"),
             },
           }),
     });
@@ -142,7 +143,7 @@ export function openSealedDisclosure(
   auditorPublicKey: X25519PublicKey,
   published: PublishedAudit,
 ): RingDisclosure {
-  const key = canonicalViewingKey(txViewingSecret.slice() as Bytes32);
+  const key = ViewingKey.fromBytes(checkedViewingSecret(txViewingSecret));
   try {
     if (!key.publicKey().equals(published.message.ephemeralPublicKey)) {
       throw new RingError("RING_AUDIT_KEY_MISMATCH");
@@ -189,9 +190,7 @@ export function decryptOutputSlot(
   body: Uint8Array,
   form: RecordForm,
 ): OpenedOutput {
-  const opened = openSlotBody(slotSecret, body, form);
-  if (opened.record.kind === RecordKind.exit) throw shapeError("outputBody");
-  return opened;
+  return openSlotBody(slotSecret, body, form, RecordKind.ring);
 }
 
 /** An exit's record under the frame's `form`, refused at any other length or kind. */
@@ -200,18 +199,24 @@ export function openExitRecord(
   recordCiphertext: Uint8Array,
   form: RecordForm,
 ): OutputRecord {
-  const { record, payload } = openSlotBody(slotSecret, recordCiphertext, form);
-  if (record.kind !== RecordKind.exit || payload.kind !== "absent") throw shapeError("exitRecord");
-  return record;
+  return openSlotBody(slotSecret, recordCiphertext, form, RecordKind.exit).record;
 }
 
 /** The cipher is unauthenticated, only the commitment a reader rebuilds proves ownership, Rust `open_recipient_body`. */
-function openSlotBody(slotSecret: Bytes32, body: Uint8Array, form: RecordForm): OpenedOutput {
+function openSlotBody(
+  slotSecret: Bytes32,
+  body: Uint8Array,
+  form: RecordForm,
+  kind: typeof RecordKind.ring | typeof RecordKind.exit,
+): OpenedOutput {
   if (body.length === 0) throw shapeError("outputBody");
   const plaintext = symmetricAuditApply(slotSecret, recordPosition(), body);
   try {
     const exit = ((plaintext[0] ?? 0) & ~RECORD_ZERO_KEY_BIT) === RecordKind.exit;
-    const recordLength = publishedRecordLen(form, exit ? RecordKind.exit : RecordKind.ring);
+    const recordLength = publishedRecordLen(form, kind);
+    if (kind === RecordKind.exit && (!exit || body.length !== recordLength))
+      throw shapeError("exitRecord");
+    if (kind === RecordKind.ring && exit) throw shapeError("outputBody");
     if (body.length < recordLength) throw shapeError("outputBody");
     return Object.freeze({
       record: decodeOutputRecord(plaintext.subarray(0, recordLength), form),
@@ -223,30 +228,11 @@ function openSlotBody(slotSecret: Bytes32, body: Uint8Array, form: RecordForm): 
   }
 }
 
-/** Wipes `recovered`, the circuit seals the clamped encoding and an alias is refused. */
-export function canonicalViewingKey(recovered: Bytes32): ViewingKey {
-  let canonical: Bytes32 | undefined;
-  try {
-    canonical = clampViewingSecret(recovered);
-    let difference = 0;
-    for (let index = 0; index < ENVELOPE_KEY_LEN; index++)
-      difference |= (recovered[index] ?? 0) ^ (canonical[index] ?? 0);
-    if (difference !== 0) throw new RingError("RING_AUDIT_NONCANONICAL_KEY");
-    return ViewingKey.fromBytes(recovered);
-  } finally {
-    canonical?.fill(0);
-    recovered.fill(0);
-  }
-}
-
 function readDisclosure(schedule: AuditSchedule, published: PublishedAudit): RingDisclosure {
   const { message } = published;
-  const opened: Uint8Array[] = [];
-  const plain = (counter: number, bytes: Uint8Array): Uint8Array => {
-    const plaintext = schedule.apply(counter, bytes);
-    opened.push(plaintext);
-    return plaintext;
-  };
+  let plaintext: Uint8Array | undefined;
+  let envelope: AuditEnvelope | undefined;
+  const recipientKeys: Bytes32[] = [];
   try {
     const layout = checkedStreamLayout(published.layout);
     if (
@@ -255,22 +241,19 @@ function readDisclosure(schedule: AuditSchedule, published: PublishedAudit): Rin
       message.recipientKeys.some((key) => key.length !== RECIPIENT_KEY_LEN)
     )
       throw shapeError("disclosure");
-    const envelope = decodeAuditEnvelope(plain(STREAM_FIRST_COUNTER, message.envelope), layout);
-    let txKey: ViewingKey | undefined;
+    plaintext = schedule.apply(STREAM_FIRST_COUNTER, message.envelope);
+    envelope = decodeAuditEnvelope(plaintext, layout);
+    const key = ViewingKey.fromBytes(checkedViewingSecret(envelope.txViewingSecret));
     try {
-      txKey = canonicalViewingKey(envelope.txViewingSecret.slice() as Bytes32);
-      if (!txKey.publicKey().equals(message.ephemeralPublicKey)) {
+      if (!key.publicKey().equals(message.ephemeralPublicKey))
         throw new RingError("RING_AUDIT_KEY_MISMATCH");
-      }
-    } catch (error) {
-      envelope.txViewingSecret.fill(0);
-      throw error;
     } finally {
-      txKey?.destroy();
+      key.destroy();
     }
-    const recipientKeys = message.recipientKeys.map(
-      (key, slot) => schedule.apply(recipientKeyRegion(layout, slot).startCounter, key) as Bytes32,
-    );
+    for (const [slot, ciphertext] of message.recipientKeys.entries()) {
+      const counter = recipientKeyRegion(layout, slot).startCounter;
+      recipientKeys.push(schedule.apply(counter, ciphertext) as Bytes32);
+    }
     const voucher =
       message.voucher === undefined
         ? undefined
@@ -280,9 +263,13 @@ function readDisclosure(schedule: AuditSchedule, published: PublishedAudit): Rin
       recipientKeys: Object.freeze(recipientKeys),
       ...defined({ voucher }),
     });
+  } catch (error) {
+    envelope?.txViewingSecret.fill(0);
+    for (const key of recipientKeys) key.fill(0);
+    throw error;
   } finally {
+    plaintext?.fill(0);
     schedule.destroy();
-    opened.forEach((bytes) => bytes.fill(0));
   }
 }
 

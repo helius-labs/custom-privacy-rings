@@ -224,10 +224,10 @@ async function auditAccounts(
     [
       TRACKING,
       trackingRegistryAccount({
+        ringProgramId: RING,
         root: served(tracked.root),
         revision: 1n,
         nextIndex: tracked.nextIndex,
-        auditorPubkey: new Uint8Array(33),
       }),
     ],
   ]);

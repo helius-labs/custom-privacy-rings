@@ -386,6 +386,7 @@ async function ringMergeParams({
           );
         if (account === TRACKING)
           return trackingRegistryAccount({
+            ringProgramId: RING,
             root: tracked.root,
             revision: TRACKING_REVISION,
             nextIndex: tracked.nextIndex,

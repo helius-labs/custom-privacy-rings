@@ -185,10 +185,14 @@ export function delegateNoteKey(
     return NullifierKey.fromSecret(new Uint8Array(31) as Bytes31);
   const secret = page.nullifierSecret;
   if (secret === undefined || secret[0] !== 0) return undefined;
-  const key = NullifierKey.fromSecret(secret.slice(1) as Bytes31);
-  if (equalBytes(key.publicKey(), committed)) return key;
-  key.destroy();
-  return undefined;
+  const key = NullifierKey.fromSecret(secret.subarray(1) as Bytes31);
+  let matches = false;
+  try {
+    matches = equalBytes(key.publicKey(), committed);
+    return matches ? key : undefined;
+  } finally {
+    if (!matches) key.destroy();
+  }
 }
 
 /** Mirrors Rust `GetWalletStatusResponse`, it names nothing about any other transaction. */

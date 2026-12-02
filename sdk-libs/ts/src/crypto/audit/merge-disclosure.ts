@@ -138,13 +138,16 @@ export function completeRingMerge(
     },
     seed,
   };
-  const { sealed, ephemeralSecret } = encryptMergeRecord({
-    merge,
-    recipient: x25519FromU(request.recipientKey),
-    auditorPublicKey: x25519FromU(request.auditorPk),
-    firstNullifier: request.firstNullifier,
-  });
+  let ephemeralSecret: Bytes32 | undefined;
   try {
+    const encrypted = encryptMergeRecord({
+      merge,
+      recipient: x25519FromU(request.recipientKey),
+      auditorPublicKey: x25519FromU(request.auditorPk),
+      firstNullifier: request.firstNullifier,
+    });
+    const { sealed } = encrypted;
+    ephemeralSecret = encrypted.ephemeralSecret;
     const { mint: _mint, outputEncryption, ...fields } = request;
     return Object.freeze({
       request: Object.freeze({
@@ -168,8 +171,10 @@ export function completeRingMerge(
       sealed,
     });
   } catch (error) {
-    ephemeralSecret.fill(0);
+    ephemeralSecret?.fill(0);
     throw error;
+  } finally {
+    merge.record.blinding.fill(0);
   }
 }
 

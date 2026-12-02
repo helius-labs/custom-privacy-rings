@@ -1,5 +1,5 @@
 import { getBase58Decoder, getBase58Encoder, getBase64Decoder } from "@solana/kit";
-import type { Address, Bytes32, Bytes33 } from "@heliuslabs/spr/interface";
+import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 import {
   isCanonicalField,
   wireDecoder,
@@ -7,8 +7,8 @@ import {
   assetField,
   type indexerTypes,
 } from "@heliuslabs/spr/internal";
-import { X25519PublicKey, KeypairError } from "@heliuslabs/spr/keypair";
-import { isSmallOrder } from "../../crypto/keys/x25519.js";
+import type { X25519PublicKey } from "@heliuslabs/spr/keypair";
+import { checkedViewingKey } from "../../crypto/keys/x25519.js";
 import { RingError } from "../../protocol/error.js";
 import {
   invalidObjectField,
@@ -112,13 +112,9 @@ export function checkedUnixTimestamp(value: unknown, field: string): bigint {
 
 export function x25519Key(value: unknown, path: string): X25519PublicKey {
   const bytes = base64(value, path);
-  if (bytes.length !== 33) throw invalid(path);
   try {
-    const key = X25519PublicKey.fromBytes(bytes as Bytes33);
-    if (isSmallOrder(key)) throw invalid(path);
-    return key;
-  } catch (cause) {
-    if (!(cause instanceof KeypairError)) throw cause;
+    return checkedViewingKey(bytes);
+  } catch {
     throw invalid(path);
   }
 }

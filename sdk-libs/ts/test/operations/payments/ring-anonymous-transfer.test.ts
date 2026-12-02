@@ -2525,6 +2525,22 @@ describe("anonymous ring withdrawal destination", () => {
       ...(input.tokenOwner === undefined ? {} : { tokenOwner: input.tokenOwner }),
     });
 
+  it.each([SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID])(
+    "creates a prefunded ATA only for its named owner under %s",
+    async (program) => {
+      const destination = await associatedTokenAddress(STRANGER, MINT, program);
+      const accounts = new Map<Address, RpcAccount>([
+        [MINT, { owner: program, data: new Uint8Array(82), lamports: 1n }],
+        [destination, { owner: SYSTEM_PROGRAM, data: new Uint8Array(0), lamports: 1n }],
+      ]);
+      const input = { transfers: [splLeg(destination)], accounts };
+      await expect(exitOwner({ ...input, tokenOwner: STRANGER })).resolves.toBe(STRANGER);
+      await expect(exitOwner({ ...input, tokenOwner: DESTINATION })).rejects.toMatchObject({
+        code: "RING_ANONYMOUS_EXIT_TOKEN_ACCOUNT_INVALID",
+      });
+    },
+  );
+
   const tokenOwnerOf = (account: RpcAccount) =>
     exitOwner({
       transfers: [splLeg(TOKEN_ACCOUNT)],
@@ -3204,46 +3220,60 @@ describe("ring payment adapters", () => {
     expect(exitOutputs[0]?.amount).toBe(10_000n);
   });
 
-  it("keeps zero ring change in the spent SPL mint on an SPL-only allowlist ring", async () => {
-    const allowedMint = randomAddress();
-    const table = buildRuleTable({
-      rules: [
+  it.each([false, true])(
+    "uses the allowed payment mint for zero change when the exit input comes first: %s",
+    async (exitFirst) => {
+      const delistedMint = SOL_MINT;
+      const allowedMint = randomAddress();
+      const table = buildRuleTable({
+        rules: [
+          {
+            subject: "asset",
+            source: { kind: "lists", present: [ListId.allow], absent: [] },
+            guard: { kind: "always" },
+          },
+        ],
+      });
+      const fixture = await ringFixture({
+        mode: "anonymous",
+        table,
+        records: [{ member: memberOfAsset(allowedMint), lists: recordBit(ListId.allow) }],
+      });
+      const sender = anonymousSender();
+      fixture.enroll(sender.keypair.shieldedAddress());
+      const recipient = await addressOf(fixture, ShieldedKeypair.generate());
+      const mints = exitFirst ? [delistedMint, allowedMint] : [allowedMint, delistedMint];
+      const exactSpend = new ConfidentialTransfer(
+        sender.keypair.shieldedAddress(),
+        mints.map((mint) => noteInput(sender.keypair, 10_000n, fixture.ringProgramId, mint)),
+        fixture.authority,
+      )
+        .withRingProgramId(fixture.ringProgramId)
+        .withShape({ inputs: 2, outputs: 4 });
+      exactSpend.sendDefaultRing(
+        ShieldedKeypair.generate().shieldedAddress(),
+        delistedMint,
+        10_000n,
+      );
+      await RingTransfer.anonymous(
         {
-          subject: "asset",
-          source: { kind: "lists", present: [ListId.allow], absent: [] },
-          guard: { kind: "always" },
+          ringProgramId: fixture.ringProgramId,
+          keys: walletKeys(sender.keypair),
+          transfer: exactSpend,
+          assets: new AssetRegistry([[2n, allowedMint]]),
         },
-      ],
-    });
-    const fixture = await ringFixture({
-      mode: "anonymous",
-      table,
-      records: [{ member: memberOfAsset(allowedMint), lists: recordBit(ListId.allow) }],
-    });
-    const sender = anonymousSender();
-    fixture.enroll(sender.keypair.shieldedAddress());
-    const recipient = await addressOf(fixture, ShieldedKeypair.generate());
-    const exactSpend = spend(fixture, sender, { asset: allowedMint }).withRingProgramId(
-      fixture.ringProgramId,
-    );
-    await RingTransfer.anonymous(
-      {
-        ringProgramId: fixture.ringProgramId,
-        keys: walletKeys(sender.keypair),
-        transfer: exactSpend,
-        assets: new AssetRegistry([[2n, allowedMint]]),
-      },
-      signingKeySpendSigner(sender.signing),
-    )
-      .withPayment({ to: recipient, asset: allowedMint, amount: 10_000n, reply: null })
-      .prove(fixture.client);
-    const liveOutputs = itemAt(fixture.sppCalls, 0).proofInputs.outputs.filter(
-      (output) => !output.isDummy(),
-    );
-    expect(liveOutputs).toHaveLength(2);
-    expect(liveOutputs[0]?.amount).toBe(0n);
-    expect(liveOutputs[0]?.asset).toBe(allowedMint);
-    expect(liveOutputs[1]?.amount).toBe(10_000n);
-    expect(liveOutputs[1]?.asset).toBe(allowedMint);
-  });
+        signingKeySpendSigner(sender.signing),
+      )
+        .withPayment({ to: recipient, asset: allowedMint, amount: 10_000n, reply: null })
+        .prove(fixture.client);
+      const liveOutputs = itemAt(fixture.sppCalls, 0).proofInputs.outputs.filter(
+        (output) => !output.isDummy(),
+      );
+      expect(liveOutputs.map(({ asset, amount }) => [asset, amount])).toEqual([
+        [allowedMint, 0n],
+        [delistedMint, 10_000n],
+        [allowedMint, 10_000n],
+      ]);
+    },
+  );
 });

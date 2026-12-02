@@ -10,7 +10,6 @@ import { isOffCurveAddress, type MessagePartialSigner } from "@solana/kit";
 
 import {
   ZERO_32,
-  SYSTEM_PROGRAM,
   addressBytes,
   checkedAddress,
   encodeBase58,
@@ -32,6 +31,7 @@ import { RingAddress, type RingPaymentRequest } from "../../crypto/keys/ring-add
 
 import { RingError, type RingErrorCode } from "../../protocol/error.js";
 import { defined } from "../../protocol/defined.js";
+import { presentAccount } from "../../protocol/membership/config.js";
 import { inputClassOf } from "../../proof/audit-proof.js";
 import { InputClass } from "../../protocol/codec/audit-stream.js";
 import { signMessage } from "../../rpc/ring-rpc.js";
@@ -223,7 +223,7 @@ async function checkSolExit(
   if (recipient === input.hidden) throw exitRefused("RING_ANONYMOUS_EXIT_LINKS_OWNER", recipient);
   const account = await input.client.getAccount(recipient, context);
   // Data or a program owner could name a second key, SPP refuses both.
-  if (account !== undefined && (account.owner !== SYSTEM_PROGRAM || account.data.length > 0))
+  if (presentAccount(account) !== undefined)
     throw exitRefused("RING_ANONYMOUS_EXIT_ACCOUNT_HAS_DATA", recipient);
 }
 
@@ -263,7 +263,7 @@ export async function splDestination(
   context: RequestContext | undefined,
 ): Promise<Readonly<{ control: TokenAccountControl; tokenProgram: Address }> | undefined> {
   const { mint, tokenAccount } = input.transfer;
-  const account = await input.client.getAccount(tokenAccount, context);
+  const account = presentAccount(await input.client.getAccount(tokenAccount, context));
   if (account !== undefined) {
     const control = tokenAccountControl(account, mint);
     return control === undefined ? undefined : { control, tokenProgram: account.owner };

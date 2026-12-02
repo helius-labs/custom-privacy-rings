@@ -1,4 +1,5 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { relayId } from "../../../src/rpc/relay.js";
 import { RingListSaltRequest, RingRpc, listSaltAttestation } from "../../../src/rpc/ring-rpc.js";
 import {
   RingMergeSettingsRequest,
@@ -81,7 +82,7 @@ describe("prepareRelay", () => {
         "utf8",
       ),
     ) as { wire: string };
-    const wire = encodePrepareRelayRequest({
+    const request = {
       ring: filled(1, 32) as Address,
       quote: { feePayer: filled(2, 32) as Address, validUntilSlot: 4242n },
       intent: {
@@ -89,8 +90,9 @@ describe("prepareRelay", () => {
         proofInputs: "AwQF" as indexerTypes.Base64String,
         ownerSignature: filled(7, 64) as Signature,
       },
-    });
-    expect(JSON.stringify(wire)).toBe(vector.wire);
+    } as const;
+    expect(JSON.stringify(encodePrepareRelayRequest(request))).toBe(vector.wire);
+    expect(relayId(request)).toBe("6FiRG8p8AwC1hAgkQyDL35GfEPvMzHAFkCsTjFWB1RP3");
   });
 });
 
@@ -293,11 +295,12 @@ describe("prepareAuthorityTransfer", () => {
     const signed = await request.sign(delegate).finally(() => nonce.mockRestore());
     expect(signed.txViewingKey).toEqual(expectedKey);
     expect(JSON.stringify(encodePrepareAuthorityTransferRequest(signed))).toBe(vector.wire);
-    expect(() =>
-      RingAuthorityTransferRequest.forTransfer(target, transfer).withTxViewingKey(
-        new Uint8Array(31) as Bytes32,
-      ),
-    ).toThrow("RING_RPC");
+    for (const invalid of [new Uint8Array(31), new Uint8Array(32)] as Bytes32[]) {
+      expect(() => request.withTxViewingKey(invalid)).toThrow("RING_AUDIT_NONCANONICAL_KEY");
+      expect(() =>
+        encodePrepareAuthorityTransferRequest({ ...signed, txViewingKey: invalid }),
+      ).toThrow("RING_AUDIT_NONCANONICAL_KEY");
+    }
   });
 });
 

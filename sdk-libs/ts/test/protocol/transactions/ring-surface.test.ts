@@ -14,7 +14,7 @@ import { AssetRegistry, Wallet } from "@heliuslabs/spr/transaction";
 import { AuditSchedule } from "../../../src/crypto/audit/audit.js";
 import { AnonymousPlan } from "../../../src/protocol/transaction/anonymous-plan.js";
 import { RingWallet } from "../../../src/state/ring-wallet.js";
-import { StreamCounter } from "../../../src/state/viewing-history.js";
+import { RingViewingKeyEntry, StreamCounter } from "../../../src/state/viewing-history.js";
 import { AllowedNullifiers, SourceSpends } from "../../../src/rpc/relay-message.js";
 import * as entry from "../../../src/index.js";
 import * as advanced from "../../../src/ring-advanced.js";
@@ -225,6 +225,7 @@ describe("public package surface", () => {
       expect(keypair, name).not.toHaveProperty(name);
     }
     expect(advanced).not.toHaveProperty("StreamCounter");
+    expect(advanced).not.toHaveProperty("RingViewingKeyEntry");
     expect(client.createCustomRingClient).toBe(root.createCustomRingClient);
     expect(client.ringInputOpening).toBeTypeOf("function");
     expect(keypair.RingAddress).toBeTypeOf("function");
@@ -246,7 +247,7 @@ describe("public package surface", () => {
       ["AnonymousWallet", entry.AnonymousWallet],
       ["RingWallet", RingWallet],
       ["ViewingHistory", entry.ViewingHistory],
-      ["RingViewingKeyEntry", advanced.RingViewingKeyEntry],
+      ["RingViewingKeyEntry", RingViewingKeyEntry],
       ["StreamCounter", StreamCounter],
       ["PreparedRingDeposit", entry.PreparedRingDeposit],
       ["RingTransfer", entry.RingTransfer],
@@ -292,7 +293,7 @@ describe("public package surface", () => {
       ["AnonymousWallet", wallet, entry.AnonymousWallet],
       ["RingWallet", ringWallet, RingWallet],
       ["ViewingHistory", history, entry.ViewingHistory],
-      ["RingViewingKeyEntry", history.current(), advanced.RingViewingKeyEntry],
+      ["RingViewingKeyEntry", history.current(), RingViewingKeyEntry],
       ["StreamCounter", history.current().tx, StreamCounter],
       ["SourceSpends", spends, SourceSpends],
     ];

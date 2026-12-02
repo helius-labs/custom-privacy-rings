@@ -14,7 +14,7 @@ import {
   walletKeys,
 } from "../../helpers/ring-pipeline.js";
 
-const seen = vi.hoisted(() => ({ payloads: [] as Uint8Array[] }));
+const seen = vi.hoisted(() => [] as { payload: Uint8Array; seed: Bytes32 }[]);
 
 vi.mock("../../../src/protocol/ring-rpc/relay-proof-inputs.js", async (original) => {
   const actual =
@@ -22,8 +22,9 @@ vi.mock("../../../src/protocol/ring-rpc/relay-proof-inputs.js", async (original)
   return {
     ...actual,
     encodeRelayProofInputs: (value: Parameters<typeof actual.encodeRelayProofInputs>[0]) => {
+      expect(value.blindingSeed.some(Boolean)).toBe(true);
       const payload = actual.encodeRelayProofInputs(value);
-      seen.payloads.push(payload);
+      seen.push({ payload, seed: value.blindingSeed });
       return payload;
     },
   };
@@ -36,7 +37,7 @@ vi.mock("../../../src/proof/policy-proof.js", async (original) => ({
   },
 }));
 
-it("wipes a deposit frame's encoded payload when the frame fails after encoding", async () => {
+it("wipes the relay payload and blinding seed when the deposit fails after encoding", async () => {
   await initializePoseidon();
   const fixture = await ringFixture({ mode: "anonymous" });
   const owner = ShieldedKeypair.generate();
@@ -68,8 +69,9 @@ it("wipes a deposit frame's encoded payload when the frame fails after encoding"
       quote: { feePayer: fixture.authority, validUntilSlot: 100n },
     }),
   ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT" });
-  const [payload] = seen.payloads;
-  expect(seen.payloads).toHaveLength(1);
-  expect(payload?.length).toBeGreaterThan(0);
-  expect(payload?.every((byte) => byte === 0)).toBe(true);
+  expect(seen).toHaveLength(1);
+  const [frame] = seen;
+  expect(frame?.payload.length).toBeGreaterThan(0);
+  expect(frame?.payload.some(Boolean)).toBe(false);
+  expect(frame?.seed.some(Boolean)).toBe(false);
 });

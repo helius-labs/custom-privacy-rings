@@ -1,3 +1,4 @@
+import { checkedViewingSecret } from "../../crypto/keys/x25519.js";
 import { getBase64Decoder } from "@solana/kit";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 import { RingError } from "../error.js";
@@ -583,7 +584,7 @@ export function encodePrepareAuthorityTransferRequest(
     ring: checkedAddress(value.ring, "ring"),
     delegate: checkedAddress(value.delegate, "delegate"),
     transfer: encodeAuthorityTransfer(value.transfer),
-    txViewingKey: getBase64Decoder().decode(checked32(value.txViewingKey, "txViewingKey")),
+    txViewingKey: getBase64Decoder().decode(checkedViewingSecret(value.txViewingKey)),
     timestamp: toU64(value.timestamp, "timestamp"),
     nonce: checkedBase64(value.nonce, "nonce"),
     signature: checkedSignature(value.signature, "signature"),

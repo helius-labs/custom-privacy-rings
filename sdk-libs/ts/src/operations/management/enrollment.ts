@@ -14,9 +14,10 @@ import {
   signerAddress,
   type SignerAccount,
 } from "@heliuslabs/spr/internal";
-import type { Bytes32, Bytes33, Bytes64, RequestContext } from "@heliuslabs/spr/interface";
-import { X25519PublicKey, type ShieldedKeypairLike } from "@heliuslabs/spr/keypair";
+import type { Bytes32, Bytes64, RequestContext } from "@heliuslabs/spr/interface";
+import type { ShieldedKeypairLike } from "@heliuslabs/spr/keypair";
 
+import { ringIdField } from "../../crypto/derivation/ring-stream.js";
 import { listTagOf } from "../../crypto/keys/list-salt.js";
 import { checkedCustomRingProof } from "../../protocol/codec/ring-codecs.js";
 import {
@@ -33,7 +34,11 @@ import {
   type TrackingSeal,
 } from "../../protocol/indexer/tracking-codec.js";
 import { fetchRingPolicy, presentAccount } from "../../protocol/membership/config.js";
-import { checkedViewingU } from "../../crypto/keys/x25519.js";
+import {
+  checkedPriorViewingU,
+  checkedViewingKey,
+  checkedViewingU,
+} from "../../crypto/keys/x25519.js";
 import { memberOfTag } from "../../protocol/membership/policy.js";
 import { verifyTrackingOpening, type TrackingRecord } from "../../protocol/membership/tracking.js";
 import {
@@ -52,7 +57,7 @@ import {
 } from "../../protocol/ring-rpc/enrollment-write.js";
 import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
 import type { RingProver, TrackingReader } from "../../rpc/ports.js";
-import { fetchTrackingRegistry, readTrackingOpenings } from "../../rpc/tracking-resolver.js";
+import { readTrackingOpenings, type TrackingTarget } from "../../rpc/tracking-resolver.js";
 import { readerKeyBytes, type ReaderKey } from "../../protocol/membership/reader-access.js";
 import { isZeroNullifierPk } from "../../state/exposed-notes.js";
 import { encryptNullifierKey, type NullifierKeyEnvelope } from "./register-key.js";
@@ -98,18 +103,17 @@ export async function enrollmentRequest(
   context?: RequestContext,
 ): Promise<PreparedEnrollment> {
   const { ringProgramId, owner, seal } = input;
-  // 1. The ring pins its tracking registry, the request names no other.
-  const { tracking } = await fetchRingPolicy(client, ringProgramId, context);
-  // 2. The zero key seals no secret, and a present owner rotates in place of enrolling.
-  checkEnrollment({
-    seal,
-    stored: await enrollmentState({ trackingRegistry: tracking, owner }, client, context),
-  });
+  const { registry, stored } = await readEnrollment(
+    { target: { ringProgramId }, owner },
+    client,
+    context,
+  );
+  checkEnrollment({ seal, stored });
   const record = Object.freeze({ ...seal, viewingU: checkedViewingU(input.viewingU) });
   const proof = checkedCustomRingProof(input.proof);
   return Object.freeze({
     ring: ringProgramId,
-    registry: tracking,
+    registry,
     owner,
     change: Object.freeze({ kind: "enroll", record, proof }),
   });
@@ -121,23 +125,36 @@ export async function enrollmentState(
   client: EnrollmentReadClient,
   context?: RequestContext,
 ): Promise<EnrollmentState | undefined> {
-  const { trackingRegistry, owner } = input;
+  return (
+    await readEnrollment({ target: input.trackingRegistry, owner: input.owner }, client, context)
+  ).stored;
+}
+
+export async function readEnrollment(
+  input: Readonly<{ target: TrackingTarget; owner: Address }>,
+  client: EnrollmentReadClient,
+  context?: RequestContext,
+): Promise<Readonly<{ registry: Address; stored?: EnrollmentState }>> {
+  const { target, owner } = input;
   const member = memberOfTag(addressBytes(owner, "owner"));
-  const read = await readTrackingOpenings({ client, trackingRegistry, members: [member] }, context);
+  const read = await readTrackingOpenings({ client, target, members: [member] }, context);
   const root = read.root.hash;
   const opening = read.openings[0] as ServedTrackingOpening;
   const record = verifyTrackingOpening(opening, root, member);
-  if (record === undefined) return undefined;
+  if (record === undefined) return { registry: read.registry };
   if (opening.kind !== "present" || opening.seal === undefined || opening.seal.owner !== owner)
     throw new RingError("RING_TRACKING_INVALID", { details: { reason: "seal" } });
   const { seal } = opening;
-  return Object.freeze({
-    root,
-    record,
-    seal: storedSeal(seal, record),
-    viewingU: verifyViewingKeyHash(seal, record),
-    seq: seal.seq,
-  });
+  return {
+    registry: read.registry,
+    stored: Object.freeze({
+      root,
+      record,
+      seal: storedSeal(seal, record),
+      viewingU: checkedPriorViewingU(verifyViewingKeyHash(seal, record)),
+      seq: seal.seq,
+    }),
+  };
 }
 
 export function checkEnrollment(
@@ -152,21 +169,24 @@ export function checkEnrollment(
   if (stored !== undefined) throw new RingError("RING_ALREADY_ENROLLED");
 }
 
-/** Seals the nullifier key to the registry's auditor and proves it. */
 export async function proveEnrollment(
   input: Readonly<{
     holder: Pick<ShieldedKeypairLike, "nullifierKey">;
     owner: Address;
-    trackingRegistry: Address;
+    ringProgramId: Address;
     /** `RingKeys.listSalt` of the ring. */
     listSalt: Bytes32;
-    client: EnrollmentReadClient;
+    client: Pick<ChainReader, "getAccount">;
     prover: RingProver;
   }>,
   context?: RequestContext,
 ): Promise<Readonly<{ seal: EnrollmentSeal; proof: Uint8Array }>> {
-  const registry = await fetchTrackingRegistry(input.client, input.trackingRegistry, context);
-  const auditor = X25519PublicKey.fromBytes(registry.auditorPubkey);
+  const { auditorPublicKey: auditor } = await fetchRingPolicy(
+    input.client,
+    input.ringProgramId,
+    context,
+  );
+  const ringId = ringIdField(input.ringProgramId);
   const member = memberOfTag(addressBytes(input.owner, "owner"));
   const nullifierKey = await input.holder.nullifierKey();
   let secret: Uint8Array | undefined;
@@ -187,15 +207,15 @@ export async function proveEnrollment(
       {
         kind: "registerKey",
         publicInputHash: registerKeyStatementHash({
-          ringId: registry.ringId,
+          ringId,
           member,
           nullifierPk: seal.nullifierPk,
           listTag: seal.listTag,
-          auditorPubkey: registry.auditorPubkey as Bytes33,
+          auditorPubkey: auditor.toBytes(),
           ephU: seal.ephU,
           ciphertext: seal.ciphertext,
         }),
-        ringId: registry.ringId,
+        ringId,
         member,
         nullifierSecret,
         listSalt: input.listSalt,
@@ -227,7 +247,7 @@ function storedSeal(seal: TrackingSeal, record: TrackingRecord): EnrollmentSeal 
 
 function ephemeralU(ephPk: Uint8Array): Bytes32 {
   try {
-    return X25519PublicKey.fromBytes(ephPk as Bytes33).u();
+    return checkedViewingKey(ephPk).u();
   } catch (cause) {
     throw new RingError("RING_KEY_ENVELOPE_INVALID", { cause });
   }

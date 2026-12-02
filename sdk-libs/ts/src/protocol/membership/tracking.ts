@@ -16,6 +16,7 @@ import {
 } from "@heliuslabs/spr/internal";
 import type { Bytes32, Bytes33, Bytes64 } from "@heliuslabs/spr/interface";
 
+import { checkedViewingKey } from "../../crypto/keys/x25519.js";
 import { packBytesBe } from "../../crypto/derivation/hasher.js";
 import { domainField, RingDomain } from "../../crypto/derivation/ring-domain.js";
 import { RingError } from "../error.js";
@@ -100,7 +101,7 @@ export function decodeTrackingRegistry(data: Uint8Array): TrackingRegistry {
   const reader = account(data, REGISTRY_DISCRIMINATOR, REGISTRY_SIZE);
   const authority = encodeBase58(reader.bytes(32, "authority"));
   const ringId = reader.bytes(32, "ringId") as Bytes32;
-  const auditorPubkey = reader.bytes(33, "auditorPubkey") as Bytes33;
+  const auditorPubkey = checkedViewingKey(reader.bytes(33, "auditorPubkey")).toBytes();
   const nextIndex = reader.u64("nextIndex");
   const roots = Array.from({ length: TRACKING_ROOT_HISTORY }, () => {
     const hash = reader.bytes(32, "root.hash") as Bytes32;

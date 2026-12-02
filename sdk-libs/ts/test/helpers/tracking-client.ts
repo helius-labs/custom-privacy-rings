@@ -1,5 +1,4 @@
 import type { Address } from "@solana/kit";
-import { X25519Keypair } from "@heliuslabs/spr/keypair";
 
 import type { EnrollmentReadClient } from "../../src/operations/management/enrollment.js";
 import { trackingTree, type FixtureTrackingEntry } from "./member-registry.js";
@@ -8,6 +7,7 @@ import { ownedAccount, ringPolicyData, trackingRegistryAccount } from "./ring-ac
 
 /** The registry and the indexer over `applied`, read on every call, so a test moves the tree by editing it. */
 export function trackingClient(
+  ringProgramId: Address,
   registry: Address,
   applied: FixtureTrackingEntry[],
   accounts: ReadonlyMap<
@@ -15,12 +15,16 @@ export function trackingClient(
     Awaited<ReturnType<EnrollmentReadClient["getAccount"]>>
   > = new Map(),
 ): EnrollmentReadClient {
-  const auditor = X25519Keypair.generate().publicKey().toBytes();
   return {
     getAccount: async (key: Address) => {
       if (key !== registry) return accounts.get(key);
       const { root, nextIndex } = trackingTree(applied);
-      return trackingRegistryAccount({ root, revision: 1n, nextIndex, auditorPubkey: auditor });
+      return trackingRegistryAccount({
+        ringProgramId,
+        root,
+        revision: 1n,
+        nextIndex,
+      });
     },
     getTrackingOpenings: async (request) => {
       const tracked = trackingTree(applied);
@@ -42,5 +46,5 @@ export async function ringTrackingClient(
 ): Promise<EnrollmentReadClient> {
   const [policy, bump] = await ringPolicyPda(ringProgramId);
   const account = ownedAccount(ringProgramId, ringPolicyData({ bump, tracking: registry }));
-  return trackingClient(registry, applied, new Map([[policy, account]]));
+  return trackingClient(ringProgramId, registry, applied, new Map([[policy, account]]));
 }

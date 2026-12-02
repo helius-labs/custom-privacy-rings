@@ -24,15 +24,17 @@ import { RecordKind } from "../../protocol/codec/audit-stream.js";
 import { recipientBodyForms } from "../../protocol/codec/ring-disclosure-layout.js";
 import { decryptOutputSlot, type OpenedOutput } from "../audit/ring-disclosure.js";
 import { domainHash, RingDomain } from "./ring-domain.js";
+import { borrowedBytes } from "../error.js";
 import { packedSecret } from "./ring-stream.js";
 import { withOutputFields } from "../../protocol/proof/proof-output.js";
 import { defined } from "../../protocol/defined.js";
 
 /** SPP's `blinding_seed`, the seed of every ring output's TXOB blinding. */
 export function ringBlindingSeed(txViewingSecret: Bytes32, salt: Bytes16): Bytes32 {
+  const saltField = rightAlign(borrowedBytes(salt, 16, "salt"));
   return domainHash(RingDomain.blindingSeed, [
     ...packedSecret(txViewingSecret, "transaction viewing secret"),
-    rightAlign(checkedBytes<Bytes16>(salt, 16, "salt")),
+    saltField,
   ]);
 }
 
@@ -44,10 +46,7 @@ export class OutputBlindings {
   /** `blindingSeed` is the rail's `CRBS(tx_viewing_sk, salt)`. */
   constructor(firstNullifier: Bytes32, blindingSeed: Bytes32) {
     this.#firstNullifier = checkedBytes<Bytes32>(firstNullifier, 32, "first nullifier");
-    this.#outputSeed = outputBlindingSeed(
-      this.#firstNullifier,
-      checkedBytes<Bytes32>(blindingSeed, 32, "blinding seed"),
-    );
+    this.#outputSeed = outputBlindingSeed(this.#firstNullifier, blindingSeed);
   }
 
   at(position: number): Bytes32 {
@@ -80,12 +79,20 @@ export function ringBlindedOutputs(
   }>,
 ): readonly ProofOutputUtxo[] {
   const blindings = new OutputBlindings(input.firstNullifier, input.blindingSeed);
+  const outputs: ProofOutputUtxo[] = [];
   try {
-    return Object.freeze(
-      input.outputs.map((output, index) =>
-        withOutputFields(output, { blinding: blindings.at(index) }),
-      ),
-    );
+    for (const [index, output] of input.outputs.entries()) {
+      const blinding = blindings.at(index);
+      try {
+        outputs.push(withOutputFields(output, { blinding }));
+      } finally {
+        blinding.fill(0);
+      }
+    }
+    return Object.freeze(outputs);
+  } catch (cause) {
+    for (const output of outputs) output.blinding.fill(0);
+    throw cause;
   } finally {
     blindings.destroy();
   }

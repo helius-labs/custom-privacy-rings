@@ -1,4 +1,5 @@
 /** Rust `zolana_ring_client::viewing_history`. */
+import { checkedViewingKey } from "../crypto/keys/x25519.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { address as checkedRing, type Address } from "@solana/kit";
 import type { RequestContext } from "@heliuslabs/spr";
@@ -482,6 +483,8 @@ export class ViewingHistory {
   }
 
   withRing(ring: Address, afterSlot: bigint | null = null): ViewingHistory {
+    storedRing(ring);
+    if (afterSlot !== null) u64(afterSlot, "afterSlot");
     return new ViewingHistory(
       VIEWING_HISTORY_TOKEN,
       this.entries.map((entry) =>
@@ -609,7 +612,10 @@ export class ViewingHistory {
     const entries = this.entries.map((entry) => {
       const positions = [...entry.ringPositions()]
         .sort((left, right) => byAddressBytes(left.ring, right.ring))
-        .map(({ ring, afterSlot }) => `{"ring":"${ring}","afterSlot":${afterSlot ?? "null"}}`);
+        .map(
+          ({ ring, afterSlot }) =>
+            `{"ring":${JSON.stringify(ring)},"afterSlot":${afterSlot ?? "null"}}`,
+        );
       return (
         `{"viewingPubkey":"${keyOf(entry.viewingPublicKey)}","createdAt":${entry.createdAt},` +
         `"tx":${counter(entry.tx)},"request":${counter(entry.request)},` +
@@ -796,7 +802,7 @@ function checkedI64(value: bigint, name: string): bigint {
 export function storedViewingKey(value: unknown, refuse: () => Error): X25519PublicKey {
   if (typeof value !== "string" || !/^[0-9a-fA-F]{66}$/.test(value)) throw refuse();
   try {
-    return X25519PublicKey.fromBytes(hexToBytes(value));
+    return checkedViewingKey(hexToBytes(value));
   } catch {
     throw refuse();
   }

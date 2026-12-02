@@ -9,7 +9,8 @@ import {
   isUnsignedBigint,
   wirePrimitives,
 } from "../protocol/wire-primitives.js";
-import { ViewingHistory } from "./viewing-history.js";
+import { contributoryViewingKey } from "../crypto/keys/x25519.js";
+import { storedViewingKey, ViewingHistory } from "./viewing-history.js";
 
 const SESSION_FIELDS = new Set([
   "owner",
@@ -210,14 +211,15 @@ function hash(value: unknown): string {
 }
 function key(value: unknown): string {
   const parsed = string(value);
-  if (!/^[0-9a-f]{66}$/.test(parsed)) throw invalid();
+  if (parsed !== parsed.toLowerCase()) throw invalid();
+  storedViewingKey(parsed, invalid);
   return parsed;
 }
 function ownerHex(value: unknown): string {
   const parsed = string(value);
   if (parsed.length !== SHIELDED_ADDRESS_LENGTH * 2 || !/^[0-9a-f]+$/.test(parsed)) throw invalid();
   try {
-    ShieldedAddress.fromBytes(hexToBytes(parsed));
+    contributoryViewingKey(ShieldedAddress.fromBytes(hexToBytes(parsed)).viewingPublicKey);
   } catch {
     throw invalid();
   }

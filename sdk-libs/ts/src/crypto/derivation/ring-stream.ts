@@ -5,7 +5,7 @@ import type { Bytes16, Bytes32 } from "@heliuslabs/spr/keypair";
 import type { ViewingKey, X25519PublicKey } from "@heliuslabs/spr/keypair";
 import { packBytesBe } from "./hasher.js";
 
-import { u32Field } from "../error.js";
+import { borrowedBytes, u32Field } from "../error.js";
 import { RingDomain, domainHash } from "./ring-domain.js";
 
 const addressEncoder = getAddressEncoder();
@@ -28,11 +28,7 @@ export function deliveredSlotSecret(slot: DeliveredSlot): Bytes32 {
   ];
   const tail = slotTail(slot);
   const agreement = packedSecret(slot.agreement, "agreement");
-  try {
-    return domainHash(RingDomain.deliveredSlotSecret, [...agreement, ...keys, ...tail]);
-  } finally {
-    for (const limb of agreement) limb.fill(0);
-  }
+  return domainHash(RingDomain.deliveredSlotSecret, [...agreement, ...keys, ...tail]);
 }
 
 /** The sealer's and the sent row reader's view of the secret, the agreement wiped once hashed. */
@@ -89,14 +85,8 @@ export function ringIdField(ring: Address): Bytes32 {
   return hashBytes(new Uint8Array(addressEncoder.encode(ring))) as Bytes32;
 }
 
-/** Packs a validated copy, the copy wiped once packed. */
 export function packedSecret(secret: Bytes32, name: string): Uint8Array[] {
-  const copy = checkedBytes<Bytes32>(secret, 32, name);
-  try {
-    return packBytesBe(copy);
-  } finally {
-    copy.fill(0);
-  }
+  return packBytesBe(borrowedBytes(secret, 32, name));
 }
 
 /** `salt, i, n0`, validated before any secret is copied. */

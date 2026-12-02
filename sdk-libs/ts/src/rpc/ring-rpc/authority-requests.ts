@@ -1,3 +1,4 @@
+import { checkedViewingSecret } from "../../crypto/keys/x25519.js";
 import { ViewingKey } from "@heliuslabs/spr/keypair";
 import type { MessagePartialSigner } from "@solana/kit";
 import type { Address, Bytes32, Signature } from "@heliuslabs/spr/interface";
@@ -32,7 +33,6 @@ import {
   encoder,
   base64Decoder,
   checkedUnixTimestamp,
-  requestBytes,
   base58Decoder,
   requestAddress,
   invalidRequest,
@@ -115,7 +115,9 @@ export class RingAuthorityTransferRequest {
 
   /** A fresh key when absent. */
   withTxViewingKey(txViewingKey: Bytes32): this {
-    this.#txViewingKey = requestBytes(txViewingKey, 32, "txViewingKey") as Bytes32;
+    const key = Uint8Array.from(checkedViewingSecret(txViewingKey)) as Bytes32;
+    this.#txViewingKey?.fill(0);
+    this.#txViewingKey = key;
     return this;
   }
 

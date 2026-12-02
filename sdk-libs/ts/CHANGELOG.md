@@ -6,6 +6,9 @@ The custom ring surface of `@heliuslabs/zolana` 0.4.0-alpha moves into `@heliusl
 
 Breaking
 
+- Pass `ringProgramId` to `proveEnrollment` to select the auditor pinned by the ring.
+- Import `RingViewingKeyEntry` as a type from `/advanced`.
+
 - Root `.` exports narrow to high-level client, keypair, payment, management, sync, and audit APIs, and low-level instruction, PDA, codec, wire, attestation, and circuit exports move to `@heliuslabs/zolana-custom-rings/advanced` → import low-level helpers from `@heliuslabs/zolana-custom-rings/advanced`.
 - Internal constructors (`UnsignedRelay`, `PreparedRelay`, `PendingRelaySignature`, `SourceSpends`, `TransferTags`, `VerifiedRelayMessage`, `ProgramPlan`, `ProvenRingTransfer`) and internal state mutators (`AnonymousWallet`, `RingWallet`, `ViewingHistory`) are sealed at runtime and stripped from published declarations (`stripInternal: true`, `types: []`) → construct values through their public factory methods and workflows.
 - `RingTransfer` clones the caller's `ConfidentialTransfer` on staging without mutating it, so one `ConfidentialTransfer` can build independent transfers.

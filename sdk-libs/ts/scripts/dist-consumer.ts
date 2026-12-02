@@ -1,3 +1,10 @@
+import * as advanced from "@heliuslabs/zolana-custom-rings/advanced";
+
+// @ts-expect-error Only a verified opening can construct the reader.
+export type OpeningConstructor = ConstructorParameters<typeof advanced.MemberOpeningRead>;
+// @ts-expect-error Viewing history entries have no runtime export.
+export const entryConstructor = advanced.RingViewingKeyEntry;
+
 export {
   ListId,
   P256ReaderKey,

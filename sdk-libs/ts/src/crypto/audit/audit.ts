@@ -1,13 +1,13 @@
 import { ctr } from "@noble/ciphers/aes.js";
 
-import { checkedBytes, concatBytes, copyBytes, rightAlign, u32be } from "@heliuslabs/spr/internal";
+import { checkedBytes, concatBytes, rightAlign, u32be } from "@heliuslabs/spr/internal";
 import type { MessageData } from "@heliuslabs/spr/interface";
 import {
   type Bytes16,
   type Bytes32,
   poseidon,
   X25519Keypair,
-  X25519PublicKey,
+  type X25519PublicKey,
 } from "@heliuslabs/spr/keypair";
 import {
   DISCLOSURE_CHUNK_BYTES,
@@ -22,9 +22,10 @@ import {
   voucherRegion,
   type AuditStreamLayout,
 } from "../../protocol/codec/ring-disclosure-layout.js";
+import { checkedViewingKey } from "../keys/x25519.js";
 import { packBytesBe } from "../derivation/hasher.js";
 
-import { RingKeyError } from "../error.js";
+import { borrowedBytes, RingKeyError } from "../error.js";
 
 /** Schedule labels, one secret under two labels gives two unrelated keys. */
 export const AUDIT_ENC_INFO = new TextEncoder().encode("CRING/adt");
@@ -117,7 +118,7 @@ export class AuditSchedule {
     try {
       counter.set(this.#nonce, 0);
       counter.set(u32be(firstCounter), 12);
-      return ctr(this.#key, counter).encrypt(copyBytes(data));
+      return ctr(this.#key, counter).encrypt(data);
     } finally {
       counter.fill(0);
     }
@@ -150,7 +151,7 @@ export function auditSharedSecret(
   ephemeralPublicKey: X25519PublicKey,
   auditorPublicKey: X25519PublicKey,
 ): Bytes32 {
-  const packedDh = packBytesBe(checkedBytes<Bytes32>(dh, 32, "shared secret"));
+  const packedDh = packBytesBe(borrowedBytes(dh, 32, "shared secret"));
   try {
     return poseidon([
       rightAlign(u32be(DOM_SEP_CR_SHARED)),
@@ -185,13 +186,13 @@ export function sealSaltedAuditorStream(
       input.recipientKeys.map(({ counter, bytes }) => stream.apply(counter, bytes)),
     );
     return Object.freeze({
-      ephemeralSecret: key.secretBytes(),
       ephemeralPublicKey: publicKey,
       envelope,
       recipientKeys,
       ...(input.voucher === undefined
         ? {}
         : { voucher: stream.apply(input.voucher.counter, input.voucher.bytes) }),
+      ephemeralSecret: key.secretBytes(),
     });
   } finally {
     schedule?.destroy();
@@ -286,7 +287,7 @@ export function parseAuditorMessage(
       ),
     );
   return Object.freeze({
-    ephemeralPublicKey: X25519PublicKey.fromBytes(bytes.subarray(0, TAGGED_KEY_LEN)),
+    ephemeralPublicKey: checkedViewingKey(bytes.subarray(0, TAGGED_KEY_LEN)),
     envelope: bytes.subarray(TAGGED_KEY_LEN, keysAt),
     recipientKeys: cut(keysAt, RECIPIENT_KEY_LEN, layout.outputs),
     ...(layout.vouched ? { voucher: bytes.subarray(voucherAt, recordsAt) } : {}),
@@ -314,8 +315,10 @@ export function unpackDisclosure(fields: readonly Bytes32[], length: number): Ui
   const plaintext = new Uint8Array(length);
   fields.forEach((field, index) => {
     const chunk = Math.min(length - index * DISCLOSURE_CHUNK_BYTES, DISCLOSURE_CHUNK_BYTES);
-    if (field[0] !== 0 || field.subarray(1 + chunk).some((byte) => byte !== 0))
+    if (field[0] !== 0 || field.subarray(1 + chunk).some((byte) => byte !== 0)) {
+      plaintext.fill(0);
       throw new RingKeyError("KEYPAIR_DISCLOSURE_PADDING", { index });
+    }
     plaintext.set(field.subarray(1, 1 + chunk), index * DISCLOSURE_CHUNK_BYTES);
   });
   return plaintext;

@@ -1,11 +1,10 @@
 import { addressBytes, encodeBase58, Reader, Writer } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, Bytes64 } from "@heliuslabs/spr/interface";
 
-import { checkedViewingU } from "../../crypto/keys/x25519.js";
+import { checkedPriorViewingU, checkedViewingU } from "../../crypto/keys/x25519.js";
 import { checkedCustomRingProof, CUSTOM_RING_PROOF_LENGTH } from "./ring-codecs.js";
 import { RingError } from "../error.js";
 import {
-  checkAssetLimits,
   MINT_POLICY_LEN,
   mintPolicyFromBytes,
   mintPolicyWrite,
@@ -135,7 +134,7 @@ function decodeEnrollmentIntentBody(kindByte: number, payload: Uint8Array): Enro
       nullifierPk: reader.bytes(32, "nullifierPk") as Bytes32,
       listTag: reader.bytes(32, "listTag") as Bytes32,
       viewingU: checkedViewingU(reader.bytes(32, "viewingU") as Bytes32),
-      ephU: reader.bytes(32, "ephU") as Bytes32,
+      ephU: checkedViewingU(reader.bytes(32, "ephU") as Bytes32),
       ciphertext: reader.bytes(64, "ciphertext") as Bytes64,
     });
     reader.done();
@@ -143,7 +142,7 @@ function decodeEnrollmentIntentBody(kindByte: number, payload: Uint8Array): Enro
   }
   if (kindByte === EnrollmentKind.rotate) {
     const viewingU = checkedViewingU(reader.bytes(32, "viewingU") as Bytes32);
-    const priorViewingU = checkedViewingU(reader.bytes(32, "priorViewingU") as Bytes32);
+    const priorViewingU = checkedPriorViewingU(reader.bytes(32, "priorViewingU") as Bytes32);
     const priorSeq = reader.u64("priorSeq");
     const padding = reader.bytes(ENROLLMENT_INTENT_PAYLOAD_LEN - ROTATE_PAYLOAD_LEN, "padding");
     reader.done();
@@ -195,7 +194,6 @@ function recordWrite(reader: Reader): StorageWrite {
     throw new RingError("RING_STORAGE_WRITE_INVALID", { details: { field: "value" } });
   if (tag === 1) {
     const mintPolicy = mintPolicyFromBytes(policy);
-    checkAssetLimits(mintPolicy.limits);
     return Object.freeze({ member, mask, value, mintPolicy });
   }
   // A write keeping both the lists and the mint settings changes nothing.

@@ -60,7 +60,7 @@ import {
   AssetRegistry,
   SOL_MINT,
   type IndexedShieldedTransaction,
-  type SppProofInputs,
+  SppProofInputs,
   ProofInputUtxo,
   Utxo,
 } from "@heliuslabs/spr/transaction";
@@ -254,6 +254,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
     accounts.set(
       trackingRegistry,
       trackingRegistryAccount({
+        ringProgramId,
         root: tracked.root,
         revision: TRACKING_REVISION,
         nextIndex: tracked.nextIndex,
@@ -442,7 +443,7 @@ export async function ringFixture(options: RingFixtureOptions = {}) {
           }
         : pinned;
     sppCalls.push({
-      proofInputs,
+      proofInputs: new SppProofInputs(proofInputs),
       circuit,
       authority,
       payload: prepared.inputs.payload,

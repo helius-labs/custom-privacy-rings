@@ -7,7 +7,7 @@ import {
 } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, Bytes33 } from "@heliuslabs/spr/interface";
 import { X25519PublicKey } from "@heliuslabs/spr/keypair";
-import { isSmallOrder } from "../../crypto/keys/x25519.js";
+import { checkedViewingKey } from "../../crypto/keys/x25519.js";
 import { QUAD_CAPACITY, ROOT_HISTORY } from "../membership/member-registry.js";
 
 import { RingError } from "../error.js";
@@ -299,21 +299,14 @@ function accountReader(
 
 /** A key the program would refuse to encrypt to reads as an invalid ring account. */
 function auditorKey(bytes: Bytes33): X25519PublicKey {
-  let key: X25519PublicKey;
   try {
-    key = X25519PublicKey.fromBytes(bytes);
+    return checkedViewingKey(bytes);
   } catch (cause) {
     throw new RingError("RING_POLICY_INVALID", {
       details: { field: "auditorPubkey" },
       cause,
     });
   }
-  if (isSmallOrder(key)) {
-    throw new RingError("RING_POLICY_INVALID", {
-      details: { field: "auditorPubkey" },
-    });
-  }
-  return key;
 }
 
 function validScope(scope: number): boolean {

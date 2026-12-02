@@ -3,7 +3,7 @@ import type { Address, Bytes32, Bytes64 } from "@heliuslabs/spr/interface";
 
 import { checkedCustomRingProof } from "../codec/ring-codecs.js";
 import { RingError } from "../error.js";
-import { checkedViewingU } from "../../crypto/keys/x25519.js";
+import { checkedPriorViewingU, checkedViewingU } from "../../crypto/keys/x25519.js";
 
 /** Rust `ENROLLMENT_BATCH`, the most intents one `EnrollBatch` applies. */
 export const ENROLLMENT_BATCH = 8;
@@ -41,7 +41,7 @@ export function encodeEnrollmentChange(change: EnrollmentChange): Uint8Array {
     return writer
       .u8(EnrollmentKind.rotate, "kind")
       .bytes(checkedViewingU(change.viewingU), 32, "viewingU")
-      .bytes(checkedViewingU(change.priorViewingU), 32, "priorViewingU")
+      .bytes(checkedPriorViewingU(change.priorViewingU), 32, "priorViewingU")
       .u64(change.priorSeq, "priorSeq")
       .finish();
   }
@@ -58,7 +58,7 @@ export function encodeEnrollmentRecord(record: EnrollmentRecord): Uint8Array {
     .bytes(record.nullifierPk, 32, "nullifierPk")
     .bytes(record.listTag, 32, "listTag")
     .bytes(checkedViewingU(record.viewingU), 32, "viewingU")
-    .bytes(record.ephU, 32, "ephU")
+    .bytes(checkedViewingU(record.ephU), 32, "ephU")
     .bytes(record.ciphertext, 64, "ciphertext")
     .finish();
 }

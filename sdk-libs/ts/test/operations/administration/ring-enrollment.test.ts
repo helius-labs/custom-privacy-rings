@@ -19,6 +19,8 @@ import type { Bytes32, Bytes33, Bytes64 } from "@heliuslabs/spr/interface";
 import { ShieldedKeypair, SigningKey, X25519Keypair } from "@heliuslabs/spr/keypair";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
+import { ownedAccount, ringPolicyData } from "../../helpers/ring-accounts.js";
+import { ringIdField } from "../../../src/crypto/derivation/ring-stream.js";
 import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
 import {
   APPLY_ENROLLMENTS_TAG,
@@ -74,6 +76,7 @@ import {
   ownerGrantPda,
   ringAuthAddress,
   ringPolicyAddress,
+  ringPolicyPda,
   STORAGE_PROGRAM_ID,
 } from "../../../src/protocol/pda/index.js";
 import { registerKeyStatementHash } from "../../../src/protocol/proof/statement.js";
@@ -150,7 +153,7 @@ describe("tracking accounts", () => {
     data[0] = 3;
     data.set(addressBytes(OWNER, "authority"), 1);
     data.set(field(0x21), 33);
-    data[65] = 4;
+    data.set(X25519Keypair.generate().publicKey().toBytes(), 65);
     const nextIndex = (value: bigint) => new DataView(data.buffer).setBigUint64(98, value, true);
     nextIndex(1n);
     data.set(TRACKING_EMPTY_ROOT, 106);
@@ -565,35 +568,27 @@ const SALT = Uint8Array.of(0, ...new Uint8Array(31).fill(9)) as Bytes32;
 describe("proveEnrollment", () => {
   const auditor = X25519Keypair.generate();
 
-  function registryAccount(
-    ringId: Bytes32,
-    owner: Address = STORAGE_PROGRAM_ID,
-  ): {
-    owner: Address;
-    data: Uint8Array;
-  } {
-    const data = new Uint8Array(6250);
-    data[0] = 3;
-    data.set(ringId, 33);
-    data.set(auditor.publicKey().toBytes(), 65);
-    new DataView(data.buffer).setBigUint64(98, 1n, true);
-    return { owner, data };
-  }
-
-  it("seals the ring key to the registry's auditor and states ring, member and list tag", async () => {
+  it("seals the holder key to the ring auditor and states ring, member and list tag", async () => {
     const holder = ShieldedKeypair.fromKeypair(
       SigningKey.fromEd25519Bytes(new Uint8Array(32).fill(7) as Bytes32),
     );
-    const ringId = field(0x1e);
+    const ringId = ringIdField(RING);
+    const [policy, bump] = await ringPolicyPda(RING);
     const seen: RegisterKeyProofRequest[] = [];
     const { seal, proof } = await proveEnrollment({
       holder,
       owner: OWNER,
-      trackingRegistry: REGISTRY,
+      ringProgramId: RING,
       listSalt: SALT,
       client: {
-        getAccount: vi.fn(async () => registryAccount(ringId)),
-      } as never,
+        getAccount: async (key) =>
+          key === policy
+            ? ownedAccount(
+                RING,
+                ringPolicyData({ bump, auditorPublicKey: auditor.publicKey().toBytes() }),
+              )
+            : undefined,
+      },
       prover: {
         proveRing: async (request: RegisterKeyProofRequest) => {
           seen.push({ ...request });
@@ -624,44 +619,46 @@ describe("proveEnrollment", () => {
     expect(request.ephSk.every((byte) => byte === 0)).toBe(true);
   });
 
-  it("refuses a registry account it cannot read before any proof", async () => {
+  it("refuses a missing or foreign ring policy before loading the holder key", async () => {
     const holder = ShieldedKeypair.fromKeypair(
       SigningKey.fromEd25519Bytes(new Uint8Array(32).fill(7) as Bytes32),
     );
+    const nullifierKey = vi.spyOn(holder, "nullifierKey");
     const proveRing = vi.fn();
     await expect(
       proveEnrollment({
         holder,
         owner: OWNER,
-        trackingRegistry: REGISTRY,
+        ringProgramId: RING,
         listSalt: SALT,
         client: { getAccount: async () => undefined } as never,
         prover: { proveRing } as never,
       }),
-    ).rejects.toMatchObject({ code: "RING_TRACKING_INVALID" });
+    ).rejects.toMatchObject({ code: "RING_POLICY_MISSING" });
     await expect(
       proveEnrollment({
         holder,
         owner: OWNER,
-        trackingRegistry: REGISTRY,
+        ringProgramId: RING,
         listSalt: SALT,
-        client: { getAccount: async () => registryAccount(field(0x1e), OWNER) } as never,
+        client: { getAccount: async () => ownedAccount(OWNER, new Uint8Array()) } as never,
         prover: { proveRing } as never,
       }),
-    ).rejects.toMatchObject({ code: "RING_TRACKING_INVALID", details: { reason: "owner" } });
+    ).rejects.toMatchObject({ code: "RING_POLICY_INVALID", details: { owner: OWNER } });
     expect(proveRing).not.toHaveBeenCalled();
+    expect(nullifierKey).not.toHaveBeenCalled();
   });
 
   it("reads the applied leaf and nothing for an owner no root holds", async () => {
     const applied = await enrollmentState(
       { trackingRegistry: REGISTRY, owner: OWNER },
-      trackingClient(REGISTRY, [sealedEntry(OWNER)]),
+      trackingClient(RING, REGISTRY, [sealedEntry(OWNER)]),
     );
     expect(applied).toMatchObject({ seal: SEAL, viewingU: VIEWING_U });
     expect(
       await enrollmentState(
         { trackingRegistry: REGISTRY, owner: OWNER },
-        trackingClient(REGISTRY, []),
+        trackingClient(RING, REGISTRY, []),
       ),
     ).toBeUndefined();
   });
@@ -669,7 +666,7 @@ describe("proveEnrollment", () => {
   it("rereads the root and the openings while the indexer lags an apply, Rust `is_projection_lag`", async () => {
     // An apply between the account read and the openings moves the root the indexer serves.
     const applied = [sealedEntry(OWNER)];
-    const client = trackingClient(REGISTRY, applied);
+    const client = trackingClient(RING, REGISTRY, applied);
     const getTrackingOpenings = vi
       .fn(client.getTrackingOpenings)
       .mockRejectedValueOnce(new RingError("RING_REGISTRY_ROOT_CHANGED"))
@@ -699,7 +696,7 @@ describe("proveEnrollment", () => {
     await expect(
       enrollmentState(
         { trackingRegistry: REGISTRY, owner: OWNER },
-        trackingClient(REGISTRY, [forged]),
+        trackingClient(RING, REGISTRY, [forged]),
       ),
     ).rejects.toMatchObject({ code: "RING_VIEWING_KEY_MISMATCH" });
   });

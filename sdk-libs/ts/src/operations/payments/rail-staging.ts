@@ -25,7 +25,7 @@ import {
   canonicalShape,
   ConfidentialTransfer,
   SOL_MINT,
-  SppProofInputs,
+  type SppProofInputs,
   type PreparedTransfer,
 } from "@heliuslabs/spr/transaction";
 import {
@@ -81,7 +81,7 @@ import {
 import type { CircuitWidth } from "../workflow/transfer-plan.js";
 import { isSmallOrder } from "../../crypto/keys/x25519.js";
 import type { TransferTags } from "../../state/viewing-history.js";
-import { RingOutputRail, type RingDelivery } from "./output-rail.js";
+import { RingOutputRail, type ReadCache, type RingDelivery } from "./output-rail.js";
 import { AnonymousPlan } from "../../protocol/transaction/anonymous-plan.js";
 import type {
   AnonymousTransferClient,
@@ -89,7 +89,6 @@ import type {
   DepositRelayFrame,
   DepositRelayInput,
   PublicOwnerTransferClient,
-  ReadCache,
   RingRelayInput,
   RingTransferApproval,
 } from "./transfer-rails.js";
@@ -315,13 +314,9 @@ export async function stageTransfer(
       assets: owner.assets,
       auditor: config.auditorPublicKey,
       instructionDiscriminator: InstructionTag.ringTransact,
-      zeroChangeAsset: undefined,
+      readCache: rail.kind === "anonymous" ? rail.readCache : undefined,
     },
-    (outputs, encrypted) => {
-      const proofInputs =
-        rail.kind === "anonymous" && rail.readCache !== undefined
-          ? withReadCacheSlots(encrypted, rail.readCache)
-          : encrypted;
+    (outputs, proofInputs) => {
       checkSealedInputs(rail, { proofInputs, sender, inProofOwner, hidden });
       const signing = inProofOwner ?? hidden?.owner;
       // An in-proof owner may sit beside signing co-owners, the run names them alone.
@@ -495,7 +490,7 @@ type OutputSeal = Readonly<{
   assets: AssetRegistry;
   auditor: X25519PublicKey;
   instructionDiscriminator: number;
-  zeroChangeAsset: Address | undefined;
+  readCache?: ReadCache | undefined;
 }>;
 
 /** A secret a staged transfer holds is destroyed on every exit, `key` here once sealing or `checked` throws. */
@@ -504,6 +499,7 @@ export function sealOutputs<Checked>(
   checked: (rail: RingOutputRail, proofInputs: SppProofInputs) => Checked,
 ): Checked {
   const { key, prepared } = seal;
+  let proofInputs: SppProofInputs | undefined;
   try {
     const rail = new RingOutputRail(
       key,
@@ -512,18 +508,17 @@ export function sealOutputs<Checked>(
       seal.payments,
       seal.salt,
     );
-    return checked(
-      rail,
-      rail.encrypt({
-        prepared,
-        sender: seal.sender,
-        assets: seal.assets,
-        auditor: seal.auditor,
-        instructionDiscriminator: seal.instructionDiscriminator,
-        ...defined({ zeroChangeAsset: seal.zeroChangeAsset }),
-      }),
-    );
+    proofInputs = rail.encrypt({
+      prepared,
+      sender: seal.sender,
+      assets: seal.assets,
+      auditor: seal.auditor,
+      instructionDiscriminator: seal.instructionDiscriminator,
+      ...defined({ readCache: seal.readCache }),
+    });
+    return checked(rail, proofInputs);
   } catch (cause) {
+    proofInputs?.blindingSeed.fill(0);
     key.destroy();
     throw cause;
   }
@@ -531,14 +526,15 @@ export function sealOutputs<Checked>(
 
 /** A secret a staged transfer holds is destroyed on every exit, success or throw. */
 export async function proveSealed(
-  rail: RingOutputRail,
+  sealed: Pick<StagedTransfer, "rail" | "proofInputs">,
   staged: () => StagedTransferInput,
   context: RequestContext | undefined,
 ): Promise<ProvenRingTransfer> {
   try {
     return await proveStagedTransfer(staged(), context);
   } finally {
-    rail.txViewingKey.destroy();
+    sealed.proofInputs.blindingSeed.fill(0);
+    sealed.rail.txViewingKey.destroy();
   }
 }
 
@@ -558,7 +554,7 @@ export async function proveRail(
   const { owner } = input.transfer;
   const stage = await stageTransfer(input.transfer, client, context);
   return proveSealed(
-    stage.staged.rail,
+    stage.staged,
     () => ({
       client,
       ringProgramId: owner.ringProgramId,
@@ -707,9 +703,11 @@ async function relayRail<Relayed>(
       return await delivery.finish(payload);
     } finally {
       payload?.fill(0);
+      sealed.proofInputs.blindingSeed.fill(0);
       sealed.sealed.ephemeralSecret.fill(0);
     }
   } finally {
+    staged.proofInputs.blindingSeed.fill(0);
     staged.rail.txViewingKey.destroy();
   }
 }
@@ -896,7 +894,12 @@ export function programPlan(
   stage: Readonly<{ staged: Omit<StagedTransfer, "spend"> }>,
 ): ProgramPlan {
   stage.staged.rail.txViewingKey.destroy();
-  return createProgramPlan(stage.staged.proofInputs);
+  try {
+    return createProgramPlan(stage.staged.proofInputs);
+  } catch (cause) {
+    stage.staged.proofInputs.blindingSeed.fill(0);
+    throw cause;
+  }
 }
 
 /** The staged hashes equal the committed ones before any proof, the co-signers then approve the program's call. */
@@ -907,28 +910,6 @@ function committedStage(
   if (program === undefined) return {};
   checkProgramCommitment(program, proofInputs);
   return { coSignerForm: "approval" };
-}
-
-/** After sealing, a slot's cache source changes no blinding and no output. */
-function withReadCacheSlots(proofInputs: SppProofInputs, readCache: ReadCache): SppProofInputs {
-  const inputUtxos = proofInputs.inputUtxos.slice();
-  for (const note of readCache.notes) {
-    const at = inputUtxos.findIndex((spent) => equalBytes(spent.nullifier(), note.nullifier));
-    const spent = inputUtxos[at];
-    if (spent === undefined)
-      throw new RingError("RING_TRANSACT_DATA_INVALID", {
-        details: { reason: "CachedInputUnknown" },
-      });
-    inputUtxos[at] = spent.withCacheSlot(note.slot);
-  }
-  return new SppProofInputs({
-    payer: proofInputs.payer,
-    inputUtxos,
-    outputs: proofInputs.outputs,
-    externalData: proofInputs.externalData,
-    blindingSeed: proofInputs.blindingSeed,
-    outputTreeId: proofInputs.outputTreeId,
-  }).withReadCache(readCache.cache);
 }
 
 /** Rust `RelayProofInputs::token_account_setup`, each account the withdrawal pays. */

@@ -133,6 +133,21 @@ describe("viewing key rotation through the tracking row", () => {
     await expect(currentOnly.decrypt([request])).rejects.toThrow();
   });
 
+  it("repairs a registered low-order key without its secret", async () => {
+    const holder = wallet(6);
+    const { owner, client, apply } = await enrolled(holder);
+    const priorViewingU = new Uint8Array(32) as Bytes32;
+    priorViewingU[0] = 1;
+    apply(priorViewingU);
+    const rotated = rotation(holder, ViewingKey.generate());
+    const result = await updateViewingKey({ ...rotated, client, owner, ringProgramId: RING });
+    expect(result?.change).toMatchObject({
+      kind: "rotate",
+      viewingU: rotated.keys.address().viewingPublicKey.u(),
+      priorViewingU,
+    });
+  });
+
   it("refuses to move a leaf another wallet copy rotated to a key it never held", async () => {
     const holder = wallet(6);
     const { owner, client, apply } = await enrolled(holder);
