@@ -3203,4 +3203,47 @@ describe("ring payment adapters", () => {
     expect(exitOutputs[0]?.ringProgramId).toBeUndefined();
     expect(exitOutputs[0]?.amount).toBe(10_000n);
   });
+
+  it("keeps zero ring change in the spent SPL mint on an SPL-only allowlist ring", async () => {
+    const allowedMint = randomAddress();
+    const table = buildRuleTable({
+      rules: [
+        {
+          subject: "asset",
+          source: { kind: "lists", present: [ListId.allow], absent: [] },
+          guard: { kind: "always" },
+        },
+      ],
+    });
+    const fixture = await ringFixture({
+      mode: "anonymous",
+      table,
+      records: [{ member: memberOfAsset(allowedMint), lists: recordBit(ListId.allow) }],
+    });
+    const sender = anonymousSender();
+    fixture.enroll(sender.keypair.shieldedAddress());
+    const recipient = await addressOf(fixture, ShieldedKeypair.generate());
+    const exactSpend = spend(fixture, sender, { asset: allowedMint }).withRingProgramId(
+      fixture.ringProgramId,
+    );
+    await RingTransfer.anonymous(
+      {
+        ringProgramId: fixture.ringProgramId,
+        keys: walletKeys(sender.keypair),
+        transfer: exactSpend,
+        assets: new AssetRegistry([[2n, allowedMint]]),
+      },
+      signingKeySpendSigner(sender.signing),
+    )
+      .withPayment({ to: recipient, asset: allowedMint, amount: 10_000n, reply: null })
+      .prove(fixture.client);
+    const liveOutputs = itemAt(fixture.sppCalls, 0).proofInputs.outputs.filter(
+      (output) => !output.isDummy(),
+    );
+    expect(liveOutputs).toHaveLength(2);
+    expect(liveOutputs[0]?.amount).toBe(0n);
+    expect(liveOutputs[0]?.asset).toBe(allowedMint);
+    expect(liveOutputs[1]?.amount).toBe(10_000n);
+    expect(liveOutputs[1]?.asset).toBe(allowedMint);
+  });
 });

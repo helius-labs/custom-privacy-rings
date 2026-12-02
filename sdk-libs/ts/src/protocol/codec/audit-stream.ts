@@ -178,17 +178,25 @@ export function namedNullifierPk(key: RecordKey): Bytes32 | undefined {
 export function encodeOutputRecord(record: OutputRecord, form: RecordForm): Uint8Array {
   const out = new Uint8Array(TRANSFER_RECORD_LEN);
   if (record.kind === RecordKind.dummy) return out;
-  out.set(encodeRecordHead(record));
-  const dataHash = checkedBytes<Bytes32>(record.dataHash, FIELD_LEN, "data hash");
-  const ringDataHash = checkedBytes<Bytes32>(record.ringDataHash, FIELD_LEN, "ring data hash");
-  // A clear data bit leaves the first hash cell to the ring data hash.
-  const [first, second] =
-    record.kind === RecordKind.exit
-      ? [sealedKeyBytes(record.key), dataHash]
-      : [form.data ? dataHash : ringDataHash, ringDataHash];
-  out.set(first, RING_RECORD_LEN);
-  out.set(second, EXIT_RECORD_LEN);
-  return out;
+  const head = encodeRecordHead(record);
+  try {
+    out.set(head);
+    const dataHash = checkedBytes<Bytes32>(record.dataHash, FIELD_LEN, "data hash");
+    const ringDataHash = checkedBytes<Bytes32>(record.ringDataHash, FIELD_LEN, "ring data hash");
+    // A clear data bit leaves the first hash cell to the ring data hash.
+    const [first, second] =
+      record.kind === RecordKind.exit
+        ? [sealedKeyBytes(record.key), dataHash]
+        : [form.data ? dataHash : ringDataHash, ringDataHash];
+    out.set(first, RING_RECORD_LEN);
+    out.set(second, EXIT_RECORD_LEN);
+    return out;
+  } catch (error) {
+    out.fill(0);
+    throw error;
+  } finally {
+    head.fill(0);
+  }
 }
 
 /** The bytes a slot publishes before encryption, Rust `OutputRecord::published`. */
@@ -221,11 +229,22 @@ export function decodeOutputRecord(published: Uint8Array, form: RecordForm): Out
 export function encodeMergeRecord(merge: MergeRecord): Uint8Array {
   const { record } = merge;
   const live = record.kind !== RecordKind.dummy;
-  return concatBytes(
-    live ? encodeRecordHead(record) : new Uint8Array(RING_RECORD_LEN),
-    live ? sealedKeyBytes(record.key) : ZERO,
-    checkedBytes<Bytes32>(merge.seed, FIELD_LEN, "seed"),
-  );
+  const out = new Uint8Array(MERGE_RECORD_LEN);
+  let head: Uint8Array | undefined;
+  try {
+    if (live) {
+      head = encodeRecordHead(record);
+      out.set(head, 0);
+      out.set(sealedKeyBytes(record.key), RING_RECORD_LEN);
+    }
+    out.set(checkedBytes<Bytes32>(merge.seed, FIELD_LEN, "seed"), EXIT_RECORD_LEN);
+    return out;
+  } catch (error) {
+    out.fill(0);
+    throw error;
+  } finally {
+    head?.fill(0);
+  }
 }
 
 /** Rust `MergeRecord::decode`, the full form with its key, the merge reader refuses a kind other than a ring note. */
@@ -267,16 +286,34 @@ export const EMPTY_PAYLOAD: RecipientPayload = Object.freeze({ data: new Uint8Ar
 export function encodeAuditEnvelope(envelope: AuditEnvelope): Uint8Array {
   const { evidence, realInputs } = envelope;
   if (!Number.isInteger(realInputs) || realInputs < 0 || realInputs > 0xff) throw refused();
-  const head = concatBytes(
-    checkedBytes<Bytes32>(envelope.txViewingSecret, ENVELOPE_KEY_LEN, "tx viewing secret"),
-    Uint8Array.of(realInputs),
+  const secret = checkedBytes<Bytes32>(
+    envelope.txViewingSecret,
+    ENVELOPE_KEY_LEN,
+    "tx viewing secret",
   );
-  if (evidence.kind === "none") return head;
-  return concatBytes(
-    head,
-    u64be(checkedCounter(evidence.defaultNoteBits, "default note bits")),
-    ...evidence.inputs.map(encodeEntryRecord),
-  );
+  const totalLen =
+    evidence.kind === "none"
+      ? ENVELOPE_HEAD_LEN
+      : ENVELOPE_HEAD_LEN + DEFAULT_NOTE_BITS_LEN + evidence.inputs.length * ENTRY_RECORD_LEN;
+  const out = new Uint8Array(totalLen);
+  try {
+    out.set(secret, 0);
+    out[ENVELOPE_KEY_LEN] = realInputs;
+    if (evidence.kind === "none") return out;
+    out.set(
+      u64be(checkedCounter(evidence.defaultNoteBits, "default note bits")),
+      ENVELOPE_HEAD_LEN,
+    );
+    let offset = ENVELOPE_HEAD_LEN + DEFAULT_NOTE_BITS_LEN;
+    for (const input of evidence.inputs) {
+      out.set(encodeEntryRecord(input), offset);
+      offset += ENTRY_RECORD_LEN;
+    }
+    return out;
+  } catch (error) {
+    out.fill(0);
+    throw error;
+  }
 }
 
 /** Refuses any length other than `layout`'s, `R` past `n`, a default bit at or past `R` and a nonzero record off a default bit. */

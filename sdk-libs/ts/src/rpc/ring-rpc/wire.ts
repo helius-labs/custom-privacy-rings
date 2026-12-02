@@ -8,6 +8,7 @@ import {
   type indexerTypes,
 } from "@heliuslabs/spr/internal";
 import { X25519PublicKey, KeypairError } from "@heliuslabs/spr/keypair";
+import { isSmallOrder } from "../../crypto/keys/x25519.js";
 import { RingError } from "../../protocol/error.js";
 import {
   invalidObjectField,
@@ -112,7 +113,9 @@ export function x25519Key(value: unknown, path: string): X25519PublicKey {
   const bytes = base64(value, path);
   if (bytes.length !== 33) throw invalid(path);
   try {
-    return X25519PublicKey.fromBytes(bytes as Bytes33);
+    const key = X25519PublicKey.fromBytes(bytes as Bytes33);
+    if (isSmallOrder(key)) throw invalid(path);
+    return key;
   } catch (cause) {
     if (!(cause instanceof KeypairError)) throw cause;
     throw invalid(path);
