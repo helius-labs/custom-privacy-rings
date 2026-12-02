@@ -29,7 +29,7 @@ p256 = { workspace = true }
 ring-audit = { workspace = true }
 ring-cosigner = { workspace = true }
 ring-relay = { workspace = true }
-ring-service-core = { workspace = true }
+ring-service-core = { workspace = true, features = ["rpc-service"] }
 ring-writer = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

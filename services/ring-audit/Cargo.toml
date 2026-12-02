@@ -18,7 +18,7 @@ hkdf = { workspace = true }
 jsonrpsee = { workspace = true }
 log = { workspace = true }
 rand = { workspace = true }
-ring-service-core = { workspace = true }
+ring-service-core = { workspace = true, features = ["rpc-service"] }
 ring-writer = { workspace = true }
 sea-orm = { workspace = true }
 serde = { workspace = true }

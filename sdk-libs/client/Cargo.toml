@@ -26,6 +26,7 @@ rpc = [
 ]
 operations = [
     "rpc",
+    "custom-ring-interface/verifying-keys",
     "dep:futures",
     "dep:solana-commitment-config",
     "dep:solana-instruction",
@@ -47,7 +48,7 @@ base64 = { workspace = true, optional = true }
 bytemuck = { workspace = true }
 p256 = { workspace = true }
 hex = { workspace = true }
-custom-ring-interface = { workspace = true, features = ["verifying-keys"] }
+custom-ring-interface = { workspace = true }
 futures = { workspace = true, optional = true }
 curve25519-dalek = { version = "4.1", default-features = false }
 rand = { workspace = true, optional = true }

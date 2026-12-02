@@ -8,7 +8,9 @@ publish = false
 repository.workspace = true
 
 [features]
-test-fixtures = ["zolana-operator-custody/test-fixtures"]
+default = ["rpc-service"]
+rpc-service = ["zolana-ring-client/operations", "zolana-ring-client/solana-rpc"]
+test-fixtures = ["rpc-service", "zolana-operator-custody/test-fixtures"]
 # Reads Surfpool's local history, opted in at runtime by `ZOLANA_RING_SURFPOOL_FIXTURE=1`.
 surfpool-fixture = []
 
@@ -56,7 +58,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 zeroize = { workspace = true }
 zolana-operator-custody = { workspace = true }
-zolana-ring-client = { workspace = true, features = ["operations", "solana-rpc"] }
+zolana-ring-client = { workspace = true, features = ["rpc"] }
 zolana-ring-indexer = { workspace = true }
 zolana-ring-transaction = { workspace = true }
 

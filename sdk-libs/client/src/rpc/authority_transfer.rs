@@ -72,6 +72,7 @@ impl Drop for MintInputOpening {
 }
 
 impl AuthorityTransfer {
+    #[cfg(feature = "operations")]
     pub fn check_ring_outputs(&self) -> Result<(), crate::RingError> {
         if self.exits.is_empty() {
             Ok(())
