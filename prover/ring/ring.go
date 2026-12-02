@@ -30,18 +30,18 @@ func init() {
 
 func (k Key) extension() common.ExtensionCircuit {
 	switch k.Family {
-	case Transfer:
+	case familyTransfer:
 		return bind(k, transfer.NewTransferCircuit, k.transferShape(), (*TransferParams).checkPools)
-	case ApplyRecords:
+	case familyApplyRecords:
 		if k.Private {
 			return bind(k, registry.NewPrivateApplyRecordsCircuit, k.Inputs, (*PrivateApplyRecordsParams).checkSlots)
 		}
 		return bind(k, registry.NewApplyRecordsCircuit, k.Inputs, (*ApplyRecordsParams).checkWrites)
-	case ApplyEnrollments:
+	case familyApplyEnrollments:
 		return bind(k, registry.NewApplyEnrollmentsCircuit, k.Inputs, (*ApplyEnrollmentsParams).checkWrites)
-	case RegisterKey:
+	case familyRegisterKey:
 		return bind[RegisterKeyParams](k, unsized[registry.RegisterKeyCircuit], struct{}{}, nil)
-	case Merge:
+	case familyMerge:
 		return bind[MergeParams](k, unsized[circuits.MergeCircuit], struct{}{}, nil)
 	}
 	panic(fmt.Sprintf("ring: no circuit for ring family %d", k.Family))
@@ -51,7 +51,7 @@ func bind[P headed, S any, C frontend.Circuit](k Key, constructor func(S) (C, er
 	build := func() (frontend.Circuit, error) { return constructor(shape) }
 	return common.ExtensionCircuit{
 		Type:    k.Circuit,
-		KeyFile: k.KeyFile(),
+		KeyFile: k.keyFile(),
 		Circuit: func() frontend.Circuit {
 			circuit, err := build()
 			if err != nil {
@@ -79,7 +79,7 @@ type request[P headed] struct {
 func (r *request[P]) UnmarshalJSON(data []byte) error {
 	r.assignment = nil
 	var params P
-	if err := Unmarshal(data, &params); err != nil {
+	if err := unmarshal(data, &params); err != nil {
 		return err
 	}
 	if got := params.head().CircuitType; got != r.key.Circuit {

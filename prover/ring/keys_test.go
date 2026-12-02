@@ -51,13 +51,13 @@ func TestEveryKeyIsRegisteredAndPinned(t *testing.T) {
 	files := make([]string, len(Keys))
 	for i, key := range Keys {
 		extension := extensionOf(t, key.Circuit)
-		if extension.KeyFile != key.KeyFile() || extension.Circuit() == nil {
+		if extension.KeyFile != key.keyFile() || extension.Circuit() == nil {
 			t.Fatalf("%s registers key %s", key.Circuit, extension.KeyFile)
 		}
-		if _, ok := manifest.Keys[key.KeyFile()]; !ok {
-			t.Fatalf("%s is missing from the loaded manifest", key.KeyFile())
+		if _, ok := manifest.Keys[key.keyFile()]; !ok {
+			t.Fatalf("%s is missing from the loaded manifest", key.keyFile())
 		}
-		files[i] = key.KeyFile()
+		files[i] = key.keyFile()
 	}
 	slices.Sort(files)
 	if pinned := slices.Sorted(maps.Keys(lock.Keys)); !slices.Equal(files, pinned) {
@@ -67,7 +67,7 @@ func TestEveryKeyIsRegisteredAndPinned(t *testing.T) {
 
 func TestTransferKeysPrecomputePoolCapacities(t *testing.T) {
 	for _, key := range Keys {
-		if key.Family != Transfer {
+		if key.Family != familyTransfer {
 			if key.Pools != nil || key.Tracking != 0 || key.Records != 0 {
 				t.Fatalf("%s carried transfer pool fields", key.Circuit)
 			}
@@ -102,7 +102,7 @@ func TestWriteConstraintPins(t *testing.T) {
 	}
 	counts := map[string]int{}
 	for _, key := range Keys {
-		counts[strings.TrimSuffix(key.KeyFile(), ".key")] = compileRing(t, key.Circuit).GetNbConstraints()
+		counts[strings.TrimSuffix(key.keyFile(), ".key")] = compileRing(t, key.Circuit).GetNbConstraints()
 	}
 	encoded, err := json.MarshalIndent(counts, "", "  ")
 	if err != nil {
@@ -118,7 +118,7 @@ func TestRingKeysCompileToTheVerifiedShape(t *testing.T) {
 	for _, key := range Keys {
 		t.Run(string(key.Circuit), func(t *testing.T) {
 			cs := compileRing(t, key.Circuit)
-			ringkey.RequirePinned(t, strings.TrimSuffix(key.KeyFile(), ".key"), cs)
+			ringkey.RequirePinned(t, strings.TrimSuffix(key.keyFile(), ".key"), cs)
 			if public := cs.GetNbPublicVariables() - 1; public != 1 {
 				t.Errorf("%d public inputs, the program verifies one", public)
 			}
@@ -142,7 +142,7 @@ func TestRingKeysCarryTheCompiledCircuits(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(fromKey.Bytes(), fresh.Bytes()) {
-				t.Fatalf("%s does not carry the compiled circuit, rotate the keys", key.KeyFile())
+				t.Fatalf("%s does not carry the compiled circuit, rotate the keys", key.keyFile())
 			}
 		})
 	}
@@ -165,7 +165,7 @@ func loadRingSystem(t testing.TB, circuit common.CircuitType) *common.ExtensionP
 		// The justfile's spp-keys-dir.
 		dir = "../../zolana/prover/server/proving-keys"
 	}
-	path := filepath.Join(dir, keyOf(t, circuit).KeyFile())
+	path := filepath.Join(dir, keyOf(t, circuit).keyFile())
 	if _, err := os.Stat(path); err != nil {
 		if os.Getenv("REQUIRE_RING_KEYS") == "1" {
 			t.Fatalf("required key %s is not available: %v", path, err)

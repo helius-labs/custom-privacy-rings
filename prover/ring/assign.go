@@ -83,11 +83,11 @@ func fill(dst, src reflect.Value, path string) []error {
 
 func variable(src any) (frontend.Variable, error) {
 	switch v := src.(type) {
-	case Field:
+	case wireField:
 		if v.Int != nil {
 			return v.Int, nil
 		}
-	case *Field:
+	case *wireField:
 		if v == nil {
 			return 0, nil
 		}
@@ -112,23 +112,23 @@ func variable(src any) (frontend.Variable, error) {
 // A flat path of the wrong length keeps its odd row, fill refuses it.
 type quadPath struct {
 	Index    uint64
-	Siblings [][]Field
+	Siblings [][]wireField
 }
 
-func newQuadPath(index uint64, flat []Field) quadPath {
+func newQuadPath(index uint64, flat []wireField) quadPath {
 	return quadPath{Index: index, Siblings: slices.Collect(slices.Chunk(flat, registry.Arity-1))}
 }
 
 // bodyView mirrors registry.RecordBody field for field.
 type bodyView struct {
-	Next, MintPolicy, WithdrawalThreshold Field
-	AssetLimits                           []Field
+	Next, MintPolicy, WithdrawalThreshold wireField
+	AssetLimits                           []wireField
 	Lists                                 uint64
 }
 
 // lowView mirrors registry.Record field for field.
 type lowView struct {
-	Member Field
+	Member wireField
 	bodyView
 }
 
@@ -163,8 +163,8 @@ func (w TrackingWrite) view() any {
 
 // privateOwnerView mirrors registry.PrivateOwner field for field.
 type privateOwnerView struct {
-	Owner    Field
-	ListSalt Field
+	Owner    wireField
+	ListSalt wireField
 	Present  bool
 	Record   TrackingRecordParams
 	Path     quadPath

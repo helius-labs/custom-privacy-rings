@@ -91,14 +91,14 @@ func TestDecodeRejectsMalformedRequests(t *testing.T) {
 	if _, err := decode("custom-ring-transfer-4-in24-w4-s4", honest); err == nil {
 		t.Fatal("a request for the 2-output key decoded on the 4-output key")
 	}
-	oversized := append(append([]byte(nil), honest...), make([]byte, MaxBodyBytes)...)
+	oversized := append(append([]byte(nil), honest...), make([]byte, maxBodyBytes)...)
 	for i := len(honest); i < len(oversized); i++ {
 		oversized[i] = ' '
 	}
-	if err := Unmarshal(oversized, new(TransferParams)); err == nil || !strings.Contains(err.Error(), "request body exceeds") {
+	if err := unmarshal(oversized, new(TransferParams)); err == nil || !strings.Contains(err.Error(), "request body exceeds") {
 		t.Fatalf("an oversized body decoded: %v", err)
 	}
-	padded := append([]byte(`{"firstNullifier":"`+strings.Repeat("0", MaxBodyBytes)+`"}`), []byte{}...)
+	padded := append([]byte(`{"firstNullifier":"`+strings.Repeat("0", maxBodyBytes)+`"}`), []byte{}...)
 	if _, err := decode(transferKey, padded); err == nil || !strings.Contains(err.Error(), "request body exceeds") {
 		t.Fatalf("an oversized json request decoded: %v", err)
 	}

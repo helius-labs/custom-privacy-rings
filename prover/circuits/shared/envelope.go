@@ -84,7 +84,7 @@ func (s Sealed) StatementFields(api frontend.API) []frontend.Variable {
 
 func (e Envelope) agree(api frontend.API, eph []frontend.Variable) (Sealed, frontend.Variable) {
 	// One encoding per auditor key, the program packs the configured key bytes as they are.
-	agreement := AgreeCanonical(api, e.EphSk, e.AuditorPk)
+	agreement := agreeCanonical(api, e.EphSk, e.AuditorPk)
 	sealed := Sealed{Auditor: PackedKey(api, e.AuditorPk), Eph: eph}
 	// Binding both keys keeps the key schedule input from replaying under another key pair.
 	return sealed, gadget.PoseidonHash(api, slices.Concat(
@@ -94,7 +94,7 @@ func (e Envelope) agree(api frontend.API, eph []frontend.Variable) (Sealed, fron
 
 func (e Envelope) seal(api frontend.API, sealed Sealed, secret frontend.Variable) Sealed {
 	// The cipher's byte tables bound every plaintext byte.
-	key, nonce := AuditStreamKeySchedule(api, secret, e.Info)
+	key, nonce := auditStreamKeySchedule(api, secret, e.Info)
 	sealed.Ciphertext = aes.NewCipher(api, key).CTREncrypt(nonce, e.Plaintext)
 	return sealed
 }
@@ -118,17 +118,17 @@ type SlotSeal struct {
 // Seal returns the ciphertext from counter 2, every byte below 2^8.
 func (s SlotSeal) Seal(api frontend.API) []frontend.Variable {
 	// A low order recipient_u yields a zero agreement, refused here, else anyone opens the record.
-	agreement := AgreeCanonical(api, s.EphSk, s.RecipientPk)
+	agreement := agreeCanonical(api, s.EphSk, s.RecipientPk)
 	secret := gadget.PoseidonHash(api, slices.Concat(
 		[]frontend.Variable{uint64(DeliveredSlotDomain)}, PackBounded(api, agreement[:]), s.Eph, PackedKey(api, s.RecipientPk),
 		[]frontend.Variable{s.Salt, s.Index, s.FirstNullifier},
 	))
-	key, nonce := AuditStreamKeySchedule(api, secret, s.Info)
+	key, nonce := auditStreamKeySchedule(api, secret, s.Info)
 	return aes.NewCipher(api, key).CTREncrypt(nonce, s.Plaintext)
 }
 
-// AuditStreamKeySchedule mirrors RingStream::new in sdk-libs/keys/src/stream_cipher.rs, the label separates every ring line over one secret.
-func AuditStreamKeySchedule(api frontend.API, secret frontend.Variable, label string) (key [32]frontend.Variable, nonce [12]frontend.Variable) {
+// auditStreamKeySchedule mirrors RingStream::new in sdk-libs/keys/src/stream_cipher.rs, the label separates every ring line over one secret.
+func auditStreamKeySchedule(api frontend.API, secret frontend.Variable, label string) (key [32]frontend.Variable, nonce [12]frontend.Variable) {
 	rc := rangecheck.New(api)
 	tag := func(counter byte) *big.Int {
 		return new(big.Int).SetBytes(append([]byte(label), counter))
@@ -142,8 +142,8 @@ func AuditStreamKeySchedule(api frontend.API, secret frontend.Variable, label st
 	return
 }
 
-// AgreeCanonical is X25519(scalar, peer) for a peer encoded below p = 2^255-19, one encoding per key.
-func AgreeCanonical(api frontend.API, scalar, peer [32]frontend.Variable) [32]frontend.Variable {
+// agreeCanonical is X25519(scalar, peer) for a peer encoded below p = 2^255-19, one encoding per key.
+func agreeCanonical(api frontend.API, scalar, peer [32]frontend.Variable) [32]frontend.Variable {
 	x25519.AssertCanonical(api, peer)
 	return x25519.ECDH(api, scalar, peer)
 }

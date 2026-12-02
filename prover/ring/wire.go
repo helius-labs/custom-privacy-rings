@@ -12,22 +12,22 @@ import (
 
 var errNotCanonical = errors.New("custom-ring: a value is not canonical lowercase 0x hex")
 
-// Field is a BN254 scalar on the wire, 0x and 64 lowercase hex digits below r.
-type Field struct{ *big.Int }
+// wireField is a BN254 scalar on the wire, 0x and 64 lowercase hex digits below r.
+type wireField struct{ *big.Int }
 
-// Bytes is a byte string on the wire, 0x and lowercase hex, its length fixed by the circuit array it fills.
-type Bytes []byte
+// wireBytes is a byte string on the wire, 0x and lowercase hex, its length fixed by the circuit array it fills.
+type wireBytes []byte
 
-func (f Field) MarshalJSON() ([]byte, error) {
+func (f wireField) MarshalJSON() ([]byte, error) {
 	if f.Int == nil {
 		return nil, errors.New("custom-ring: missing field")
 	}
 	var b [32]byte
-	return json.Marshal(Bytes(f.FillBytes(b[:])))
+	return json.Marshal(wireBytes(f.FillBytes(b[:])))
 }
 
-func (f *Field) UnmarshalJSON(data []byte) error {
-	var b Bytes
+func (f *wireField) UnmarshalJSON(data []byte) error {
+	var b wireBytes
 	if err := b.UnmarshalJSON(data); err != nil {
 		return err
 	}
@@ -39,11 +39,11 @@ func (f *Field) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (b Bytes) MarshalJSON() ([]byte, error) {
+func (b wireBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal("0x" + hex.EncodeToString(b))
 }
 
-func (b *Bytes) UnmarshalJSON(data []byte) error {
+func (b *wireBytes) UnmarshalJSON(data []byte) error {
 	if string(data) == "null" {
 		return errors.New("custom-ring: null value")
 	}

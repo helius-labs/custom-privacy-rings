@@ -42,9 +42,9 @@ func TestRingRpcEscrowFixture(t *testing.T) {
 	encoded, err := json.MarshalIndent(map[string]any{
 		"member":      params.Member,
 		"nullifierPk": fb(spptest.MustNullifierPk(t, new(big.Int).SetBytes(params.NullifierSecret[1:]))),
-		"auditorPk":   Bytes(auditor[:]),
-		"ephPk":       Bytes(eph[:]),
-		"ciphertext":  Bytes(keys.StreamCiphertext(t, params.NullifierSecret, shared.NfKeyEncInfo)),
+		"auditorPk":   wireBytes(auditor[:]),
+		"ephPk":       wireBytes(eph[:]),
+		"ciphertext":  wireBytes(keys.StreamCiphertext(t, params.NullifierSecret, shared.NfKeyEncInfo)),
 		"proof":       proof,
 	}, "", "  ")
 	if err != nil {

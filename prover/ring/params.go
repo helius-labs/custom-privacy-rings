@@ -18,7 +18,7 @@ import (
 
 type RequestHead struct {
 	CircuitType     common.CircuitType `json:"circuitType"`
-	PublicInputHash Field              `json:"publicInputHash"`
+	PublicInputHash wireField          `json:"publicInputHash"`
 }
 
 func (h RequestHead) head() RequestHead { return h }
@@ -28,54 +28,54 @@ type headed interface {
 }
 
 type Opening struct {
-	Domain        Field `json:"domain"`
-	TreeID        Field `json:"treeId"`
-	OwnerPkHash   Field `json:"ownerPkHash"`
-	NullifierPk   Field `json:"nullifierPk"`
-	Asset         Field `json:"asset"`
-	Amount        Field `json:"amount"`
-	Blinding      Field `json:"blinding"`
-	DataHash      Field `json:"dataHash"`
-	RingDataHash  Field `json:"ringDataHash"`
-	RingProgramID Field `json:"ringProgramId"`
+	Domain        wireField `json:"domain"`
+	TreeID        wireField `json:"treeId"`
+	OwnerPkHash   wireField `json:"ownerPkHash"`
+	NullifierPk   wireField `json:"nullifierPk"`
+	Asset         wireField `json:"asset"`
+	Amount        wireField `json:"amount"`
+	Blinding      wireField `json:"blinding"`
+	DataHash      wireField `json:"dataHash"`
+	RingDataHash  wireField `json:"ringDataHash"`
+	RingProgramID wireField `json:"ringProgramId"`
 }
 
 // AuditParams are the envelope wires of a transfer, the ring id sits beside the policy values.
 type AuditParams struct {
-	FirstNullifier Field `json:"firstNullifier"`
-	TxViewingSk    Bytes `json:"txViewingSk"`
-	AuditorPk      Bytes `json:"auditorPk"`
-	Salt           Bytes `json:"salt"`
-	Layout         uint8 `json:"layout"`
+	FirstNullifier wireField `json:"firstNullifier"`
+	TxViewingSk    wireBytes `json:"txViewingSk"`
+	AuditorPk      wireBytes `json:"auditorPk"`
+	Salt           wireBytes `json:"salt"`
+	Layout         uint8     `json:"layout"`
 }
 
 // OutputOpening is one output slot, the preimages its record names and the key it is sealed to.
 type OutputOpening struct {
-	Output       Opening `json:"output"`
-	OwnerKey     Bytes   `json:"ownerKey"`
-	MintChunks   []Field `json:"mintChunks"`
-	RecipientKey Bytes   `json:"recipientKey"`
+	Output       Opening     `json:"output"`
+	OwnerKey     wireBytes   `json:"ownerKey"`
+	MintChunks   []wireField `json:"mintChunks"`
+	RecipientKey wireBytes   `json:"recipientKey"`
 }
 
 // EntryOpening names a default-ring input's preimages, zero off one.
 type EntryOpening struct {
-	OwnerKey   Bytes   `json:"ownerKey"`
-	MintChunks []Field `json:"mintChunks"`
+	OwnerKey   wireBytes   `json:"ownerKey"`
+	MintChunks []wireField `json:"mintChunks"`
 }
 
 // TrackingRecordParams is one opened tracking leaf.
 type TrackingRecordParams struct {
-	Member      Field `json:"member"`
-	Next        Field `json:"next"`
-	NullifierPk Field `json:"nullifierPk"`
-	CtHash      Field `json:"ctHash"`
-	ListTag     Field `json:"listTag"`
-	ViewingHash Field `json:"viewingHash"`
+	Member      wireField `json:"member"`
+	Next        wireField `json:"next"`
+	NullifierPk wireField `json:"nullifierPk"`
+	CtHash      wireField `json:"ctHash"`
+	ListTag     wireField `json:"listTag"`
+	ViewingHash wireField `json:"viewingHash"`
 }
 
 // TrackingParams opens every owner row and live ring output under the frame's tracking root.
 type TrackingParams struct {
-	TrackingRoot     Field                  `json:"trackingRoot"`
+	TrackingRoot     wireField              `json:"trackingRoot"`
 	TrackingRecords  []TrackingRecordParams `json:"trackingRecords"`
 	TrackingProof    SharedRegistryProof    `json:"trackingProof"`
 	TrackingSubjects []PooledSubject        `json:"trackingSubjects"`
@@ -85,36 +85,36 @@ type TrackingParams struct {
 
 // VoucherParams is the signer of the vouch digest, a throwaway pair off a vouched transfer.
 type VoucherParams struct {
-	PublicKey Bytes `json:"publicKey"`
-	Signature Bytes `json:"signature"`
+	PublicKey wireBytes `json:"publicKey"`
+	Signature wireBytes `json:"signature"`
 }
 
 type TransferParams struct {
 	RequestHead
 	AuditParams
-	InProof         bool    `json:"inProof"`
-	Hidden          bool    `json:"hidden"`
-	Delegate        bool    `json:"delegate"`
-	HasDelegate     bool    `json:"hasDelegate,omitempty"`
-	Sender          Field   `json:"sender"`
-	DelegateAsset   Field   `json:"delegateAsset"`
-	PartyIdentities []Field `json:"partyIdentities"`
-	ApprovalMask    uint8   `json:"approvalMask"`
+	InProof         bool        `json:"inProof"`
+	Hidden          bool        `json:"hidden"`
+	Delegate        bool        `json:"delegate"`
+	HasDelegate     bool        `json:"hasDelegate,omitempty"`
+	Sender          wireField   `json:"sender"`
+	DelegateAsset   wireField   `json:"delegateAsset"`
+	PartyIdentities []wireField `json:"partyIdentities"`
+	ApprovalMask    uint8       `json:"approvalMask"`
 	// Both absent read zero, a frame that discloses nothing.
-	ApprovalTotals  *Field          `json:"approvalTotals,omitempty"`
-	ApprovalBlinder *Field          `json:"approvalBlinder,omitempty"`
+	ApprovalTotals  *wireField      `json:"approvalTotals,omitempty"`
+	ApprovalBlinder *wireField      `json:"approvalBlinder,omitempty"`
 	OutputCount     uint8           `json:"outputCount"`
 	Outputs         []OutputOpening `json:"outputs"`
 	Voucher         VoucherParams   `json:"voucher"`
 	InputCount      uint8           `json:"inputCount"`
 	// Inputs hold the spent notes in SPP's note order, then dummies.
 	Inputs        []Opening      `json:"inputs"`
-	AddressChain  Field          `json:"addressChain"`
+	AddressChain  wireField      `json:"addressChain"`
 	Entries       []EntryOpening `json:"entries,omitempty"`
 	SignerCount   uint8          `json:"signerCount"`
-	Signers       []Field        `json:"signers"`
-	Rows          []Field        `json:"rows"`
-	PrivateTxHash Field          `json:"privateTxHash"`
+	Signers       []wireField    `json:"signers"`
+	Rows          []wireField    `json:"rows"`
+	PrivateTxHash wireField      `json:"privateTxHash"`
 	TrackingParams
 	PolicyParams
 }
@@ -122,49 +122,49 @@ type TransferParams struct {
 type Source struct {
 	ListID uint8 `json:"listId"`
 	// Registry is zero for a list the ring's own registry serves, else the curator registry address.
-	Registry Field `json:"registry"`
+	Registry wireField `json:"registry"`
 }
 
 type PolicyTable struct {
 	Sources []Source `json:"sources"`
 	// Bit i puts list i+1 at owners' salted keys.
-	Salted    uint16  `json:"salted"`
-	PolicyLen uint8   `json:"policyLen"`
-	Rules     []Field `json:"rules"`
+	Salted    uint16      `json:"salted"`
+	PolicyLen uint8       `json:"policyLen"`
+	Rules     []wireField `json:"rules"`
 }
 
 type Withdrawal struct {
-	Owner  Field `json:"owner"`
-	Asset  Field `json:"asset"`
-	Amount Field `json:"amount"`
+	Owner  wireField `json:"owner"`
+	Asset  wireField `json:"asset"`
+	Amount wireField `json:"amount"`
 }
 
 type PolicyInputsParams struct {
 	WithdrawalCount uint8        `json:"withdrawalCount"`
-	WithdrawalHash  Field        `json:"withdrawalHash"`
+	WithdrawalHash  wireField    `json:"withdrawalHash"`
 	Withdrawals     []Withdrawal `json:"withdrawals"`
-	PolicyHash      Field        `json:"policyHash"`
-	RingProgramID   Field        `json:"ringId"`
-	OwnRoot         Field        `json:"ownRoot"`
-	CuratorRoot     Field        `json:"curatorRoot"`
-	PublicAssets    []Field      `json:"publicAssets"`
-	PublicAmounts   []Field      `json:"publicAmounts"`
-	PublicGross     []Field      `json:"publicGross"`
+	PolicyHash      wireField    `json:"policyHash"`
+	RingProgramID   wireField    `json:"ringId"`
+	OwnRoot         wireField    `json:"ownRoot"`
+	CuratorRoot     wireField    `json:"curatorRoot"`
+	PublicAssets    []wireField  `json:"publicAssets"`
+	PublicAmounts   []wireField  `json:"publicAmounts"`
+	PublicGross     []wireField  `json:"publicGross"`
 	PolicyTable
 }
 
 type PooledRecord struct {
-	Member              Field   `json:"member"`
-	Next                Field   `json:"next"`
-	Lists               uint64  `json:"lists"`
-	MintPolicy          Field   `json:"mintPolicy"`
-	WithdrawalThreshold Field   `json:"withdrawalThreshold"`
-	AssetLimits         []Field `json:"assetLimits"`
+	Member              wireField   `json:"member"`
+	Next                wireField   `json:"next"`
+	Lists               uint64      `json:"lists"`
+	MintPolicy          wireField   `json:"mintPolicy"`
+	WithdrawalThreshold wireField   `json:"withdrawalThreshold"`
+	AssetLimits         []wireField `json:"assetLimits"`
 }
 
 type PooledSubject struct {
-	Member      Field  `json:"member"`
-	RecordIndex uint32 `json:"recordIndex"`
+	Member      wireField `json:"member"`
+	RecordIndex uint32    `json:"recordIndex"`
 }
 
 type PooledEntry struct {
@@ -175,19 +175,19 @@ type PooledEntry struct {
 // PooledOwnerEntry takes a zero salt with no tracking row.
 type PooledOwnerEntry struct {
 	PooledEntry
-	Tracking      uint32   `json:"tracking"`
-	ListSalt      Field    `json:"listSalt"`
-	OwnSalted     uint32   `json:"ownSalted"`
-	CuratorSalted []uint32 `json:"curatorSalted"`
+	Tracking      uint32    `json:"tracking"`
+	ListSalt      wireField `json:"listSalt"`
+	OwnSalted     uint32    `json:"ownSalted"`
+	CuratorSalted []uint32  `json:"curatorSalted"`
 }
 
 type SharedRegistryPath struct {
-	Index    uint64    `json:"index"`
-	Siblings [][]Field `json:"siblings"`
+	Index    uint64        `json:"index"`
+	Siblings [][]wireField `json:"siblings"`
 }
 
 type SharedRegistryProof struct {
-	Canopy []Field              `json:"canopy"`
+	Canopy []wireField          `json:"canopy"`
 	Paths  []SharedRegistryPath `json:"paths"`
 }
 
@@ -208,45 +208,45 @@ type PolicyParams struct {
 }
 
 type RecordWrite struct {
-	Member              Field   `json:"member"`
-	Mask                uint64  `json:"mask"`
-	Value               uint64  `json:"value"`
-	MintPolicy          Field   `json:"mintPolicy"`
-	WithdrawalThreshold Field   `json:"withdrawalThreshold"`
-	AssetLimits         []Field `json:"assetLimits"`
+	Member              wireField   `json:"member"`
+	Mask                uint64      `json:"mask"`
+	Value               uint64      `json:"value"`
+	MintPolicy          wireField   `json:"mintPolicy"`
+	WithdrawalThreshold wireField   `json:"withdrawalThreshold"`
+	AssetLimits         []wireField `json:"assetLimits"`
 }
 
 type RecordWriteProofInput struct {
 	Entry                  RecordWrite `json:"entry"`
 	Exists                 bool        `json:"exists"`
-	OldNext                Field       `json:"oldNext"`
+	OldNext                wireField   `json:"oldNext"`
 	OldLists               uint64      `json:"oldLists"`
-	OldMintPolicy          Field       `json:"oldMintPolicy"`
-	OldWithdrawalThreshold Field       `json:"oldWithdrawalThreshold"`
-	OldAssetLimits         []Field     `json:"oldAssetLimits"`
+	OldMintPolicy          wireField   `json:"oldMintPolicy"`
+	OldWithdrawalThreshold wireField   `json:"oldWithdrawalThreshold"`
+	OldAssetLimits         []wireField `json:"oldAssetLimits"`
 	// Index and Path open the member's leaf or the leaf an insert takes.
-	Index                  uint64  `json:"index"`
-	Path                   []Field `json:"path"`
-	LowMember              Field   `json:"lowMember"`
-	LowNext                Field   `json:"lowNext"`
-	LowLists               uint64  `json:"lowLists"`
-	LowMintPolicy          Field   `json:"lowMintPolicy"`
-	LowWithdrawalThreshold Field   `json:"lowWithdrawalThreshold"`
-	LowAssetLimits         []Field `json:"lowAssetLimits"`
+	Index                  uint64      `json:"index"`
+	Path                   []wireField `json:"path"`
+	LowMember              wireField   `json:"lowMember"`
+	LowNext                wireField   `json:"lowNext"`
+	LowLists               uint64      `json:"lowLists"`
+	LowMintPolicy          wireField   `json:"lowMintPolicy"`
+	LowWithdrawalThreshold wireField   `json:"lowWithdrawalThreshold"`
+	LowAssetLimits         []wireField `json:"lowAssetLimits"`
 	// LowIndex and LowPath open the low record.
-	LowIndex uint64  `json:"lowIndex"`
-	LowPath  []Field `json:"lowPath"`
+	LowIndex uint64      `json:"lowIndex"`
+	LowPath  []wireField `json:"lowPath"`
 }
 
 type ApplyParams[W any] struct {
 	RequestHead
-	OldRoot      Field  `json:"oldRoot"`
-	NewRoot      Field  `json:"newRoot"`
-	OldNextIndex uint64 `json:"oldNextIndex"`
-	NewNextIndex uint64 `json:"newNextIndex"`
-	ChainStart   Field  `json:"chainStart"`
-	ChainEnd     Field  `json:"chainEnd"`
-	Count        uint8  `json:"count"`
+	OldRoot      wireField `json:"oldRoot"`
+	NewRoot      wireField `json:"newRoot"`
+	OldNextIndex uint64    `json:"oldNextIndex"`
+	NewNextIndex uint64    `json:"newNextIndex"`
+	ChainStart   wireField `json:"chainStart"`
+	ChainEnd     wireField `json:"chainEnd"`
+	Count        uint8     `json:"count"`
 	// A nil write past Count assigns zeros.
 	Writes []*W `json:"writes"`
 }
@@ -257,14 +257,14 @@ type ApplyEnrollmentsParams = ApplyParams[TrackingWrite]
 
 // TrackingEntry mirrors registry.TrackingEntry field for field.
 type TrackingEntry struct {
-	Member      Field `json:"member"`
-	NullifierPk Field `json:"nullifierPk"`
-	CtHash      Field `json:"ctHash"`
-	ListTag     Field `json:"listTag"`
-	ViewingHash Field `json:"viewingHash"`
+	Member      wireField `json:"member"`
+	NullifierPk wireField `json:"nullifierPk"`
+	CtHash      wireField `json:"ctHash"`
+	ListTag     wireField `json:"listTag"`
+	ViewingHash wireField `json:"viewingHash"`
 	// The leaf's viewing hash the owner signed against, zero on a first enrollment.
-	PriorViewingHash Field `json:"priorViewingHash"`
-	Proven           bool  `json:"proven"`
+	PriorViewingHash wireField `json:"priorViewingHash"`
+	Proven           bool      `json:"proven"`
 }
 
 // TrackingWrite is the witness of one applied entry in write order.
@@ -272,38 +272,38 @@ type TrackingWrite struct {
 	TrackingEntry
 	Present bool `json:"present"`
 	// The inserted leaf's index and path, zero on any other write.
-	Index uint64  `json:"index"`
-	Path  []Field `json:"path"`
+	Index uint64      `json:"index"`
+	Path  []wireField `json:"path"`
 	// The owner's own leaf when Present.
 	LowRecord TrackingRecordParams `json:"lowRecord"`
 	LowIndex  uint64               `json:"lowIndex"`
-	LowPath   []Field              `json:"lowPath"`
+	LowPath   []wireField          `json:"lowPath"`
 }
 
 // PrivateApplyRecordsParams refuses a public request, every private field is required.
 type PrivateApplyRecordsParams struct {
 	ApplyRecordsParams
-	PrivateWrites uint64 `json:"privateWrites"`
-	TrackingRoot  Field  `json:"trackingRoot"`
+	PrivateWrites uint64    `json:"privateWrites"`
+	TrackingRoot  wireField `json:"trackingRoot"`
 	// A nil owner outside the bitmap assigns zeros.
 	Owners []*PrivateOwnerParams `json:"owners"`
 }
 
 type PrivateOwnerParams struct {
-	ListSalt Field                `json:"listSalt"`
+	ListSalt wireField            `json:"listSalt"`
 	Record   TrackingRecordParams `json:"record"`
 	Index    uint64               `json:"index"`
-	Path     []Field              `json:"path"`
+	Path     []wireField          `json:"path"`
 }
 
 type RegisterKeyParams struct {
 	RequestHead
-	RingID          Field `json:"ringId"`
-	Member          Field `json:"member"`
-	NullifierSecret Bytes `json:"nullifierSecret"`
-	ListSalt        Bytes `json:"listSalt"`
-	EphSk           Bytes `json:"ephSk"`
-	AuditorPk       Bytes `json:"auditorPk"`
+	RingID          wireField `json:"ringId"`
+	Member          wireField `json:"member"`
+	NullifierSecret wireBytes `json:"nullifierSecret"`
+	ListSalt        wireBytes `json:"listSalt"`
+	EphSk           wireBytes `json:"ephSk"`
+	AuditorPk       wireBytes `json:"auditorPk"`
 }
 
 // TrackingOpening mirrors registry.TrackingOpening field for field.
@@ -316,31 +316,31 @@ type TrackingOpening struct {
 // MergeParams seals a ring's SPP merge output to its auditor and binds SPP's output ciphertext.
 type MergeParams struct {
 	RequestHead
-	OutputUtxoHash       Field           `json:"outputUtxoHash"`
-	FirstNullifier       Field           `json:"firstNullifier"`
-	RingProgramID        Field           `json:"ringProgramId"`
-	AuditorPk            Bytes           `json:"auditorPk"`
-	Payer                Field           `json:"payer"`
-	TrackingRoot         Field           `json:"trackingRoot"`
-	EphSk                Bytes           `json:"ephSk"`
-	RecipientKey         Bytes           `json:"recipientKey"`
-	OwnerKey             Bytes           `json:"ownerKey"`
-	OwnerPkHash          Field           `json:"ownerPkHash"`
-	MintChunks           []Field         `json:"mintChunks"`
-	Asset                Field           `json:"asset"`
-	Amount               Field           `json:"amount"`
-	NullifierPk          Field           `json:"nullifierPk"`
-	Seed                 Field           `json:"seed"`
-	OutputTreeID         Field           `json:"outputTreeId"`
-	OutputRingDataHash   Field           `json:"outputRingDataHash"`
-	OutputCiphertextSalt Field           `json:"outputCiphertextSalt"`
+	OutputUtxoHash       wireField       `json:"outputUtxoHash"`
+	FirstNullifier       wireField       `json:"firstNullifier"`
+	RingProgramID        wireField       `json:"ringProgramId"`
+	AuditorPk            wireBytes       `json:"auditorPk"`
+	Payer                wireField       `json:"payer"`
+	TrackingRoot         wireField       `json:"trackingRoot"`
+	EphSk                wireBytes       `json:"ephSk"`
+	RecipientKey         wireBytes       `json:"recipientKey"`
+	OwnerKey             wireBytes       `json:"ownerKey"`
+	OwnerPkHash          wireField       `json:"ownerPkHash"`
+	MintChunks           []wireField     `json:"mintChunks"`
+	Asset                wireField       `json:"asset"`
+	Amount               wireField       `json:"amount"`
+	NullifierPk          wireField       `json:"nullifierPk"`
+	Seed                 wireField       `json:"seed"`
+	OutputTreeID         wireField       `json:"outputTreeId"`
+	OutputRingDataHash   wireField       `json:"outputRingDataHash"`
+	OutputCiphertextSalt wireField       `json:"outputCiphertextSalt"`
 	Tracking             TrackingOpening `json:"tracking"`
 }
 
-// Unmarshal refuses an unknown or repeated key, a missing key without omitempty and trailing data.
-func Unmarshal(data []byte, v any) error {
-	if len(data) > MaxBodyBytes {
-		return fmt.Errorf("custom-ring: request body exceeds %d bytes", MaxBodyBytes)
+// unmarshal refuses an unknown or repeated key, a missing key without omitempty and trailing data.
+func unmarshal(data []byte, v any) error {
+	if len(data) > maxBodyBytes {
+		return fmt.Errorf("custom-ring: request body exceeds %d bytes", maxBodyBytes)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := strictly(decoder, reflect.TypeOf(v).Elem(), 0); err != nil {
@@ -353,7 +353,7 @@ func Unmarshal(data []byte, v any) error {
 }
 
 const (
-	MaxBodyBytes    = proofrequest.MaxBodyBytes
+	maxBodyBytes    = proofrequest.MaxBodyBytes
 	maxDepth        = 32
 	maxJSONArrayLen = 4096
 )

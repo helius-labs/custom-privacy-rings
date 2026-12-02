@@ -13,6 +13,6 @@ func TestExportAeglosRingFixtures(t *testing.T) {
 		t.Skip("AEGLOS_FIXTURES is unset")
 	}
 	for _, key := range Keys {
-		aeglosfixture.Write(t, key.KeyFile(), 0, decodeParams(t, key.Circuit, hostRequest(t, key)))
+		aeglosfixture.Write(t, key.keyFile(), 0, decodeParams(t, key.Circuit, hostRequest(t, key)))
 	}
 }

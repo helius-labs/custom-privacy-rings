@@ -35,8 +35,8 @@ const (
 	IndexBits         = 2 * Height
 	Capacity          = 1 << IndexBits
 	TrackingHeight    = 16
-	TrackingIndexBits = 2 * TrackingHeight
-	TrackingCapacity  = 1 << TrackingIndexBits
+	trackingIndexBits = 2 * TrackingHeight
+	TrackingCapacity  = 1 << trackingIndexBits
 	// ListBits is the width of a record's list bitmap, bit id-1 marks list id.
 	ListBits = 64
 	// LimitFields mirrors AssetLimits::fields in program-libs/policy/src/asset_limits.rs.

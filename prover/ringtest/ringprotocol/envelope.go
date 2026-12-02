@@ -50,7 +50,7 @@ func Pack33(key [33]byte) (lo, hi *big.Int) {
 	return new(big.Int).SetBytes(key[:31]), new(big.Int).SetUint64(uint64(key[31])<<8 | uint64(key[32]))
 }
 
-// AuditStreamKeys mirrors shared.AuditStreamKeySchedule.
+// AuditStreamKeys mirrors shared.auditStreamKeySchedule.
 func AuditStreamKeys(t testing.TB, secret *big.Int, label string) (key [32]byte, nonce [12]byte) {
 	t.Helper()
 	head := spptest.MustFieldBytes(t, ringtest.MustPoseidonHash(t, new(big.Int).SetBytes(append([]byte(label), 0)), secret))

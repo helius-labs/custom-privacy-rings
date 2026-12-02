@@ -87,7 +87,7 @@ func NewTransferCircuit(shape Shape) (*TransferCircuit, error) {
 	if err != nil {
 		return nil, err
 	}
-	wires, err := NewSections(shape)
+	wires, err := newSections(shape)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +134,7 @@ type transactionBinding struct {
 	AddressChain frontend.Variable
 }
 
-func NewSections(shape Shape) (Sections, error) {
+func newSections(shape Shape) (Sections, error) {
 	if err := shared.ValidateInputCapacity(shape.Inputs); err != nil {
 		return Sections{}, err
 	}
@@ -194,7 +194,7 @@ func (c *TransferCircuit) Define(api frontend.API) error {
 	section.AssertRingNotes(api, c.RingProgramID, c.Shape.Entry)
 	// 4. The signer run binds the note owners to the selected rail, with the hidden and in-proof owner exceptions.
 	// SPP alone checks address owners, address-only inputs still require its authorization.
-	signers := OpenSigners(api, c.Signers, c.SignerCount)
+	signers := openSigners(api, c.Signers, c.SignerCount)
 	// The delegate signs for every owner, a published run would name a victim.
 	abstractor.CallVoid(api, gadget.AssertZeroWhen{Cond: c.Delegate, V: c.SignerCount})
 	// A nonzero DelegateAsset is the asset of every note, an exit included.

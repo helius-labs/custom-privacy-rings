@@ -67,7 +67,7 @@ Every element below is a hidden wire the circuit hashes into `PublicInputHash` w
 | 1 | `n0` | `AuditHead.first_nullifier` | `DerivePrivateTxBlinding` in `OpenEnvelope`, each slot secret in `RecordChain` (INV-CIRC-TRANSFER-22, INV-CIRC-AUDIT-22) |
 | 2 | `ring_id` | `AuditHead.ring_id` | `AssertRingNotes` (INV-CIRC-TRANSFER-16, 17), `VouchDigest` (INV-CIRC-POLICY-22) |
 | 3, 4 | `pack_be(0x04 ‖ tx_viewing_u)` | `AuditHead.tx_viewing_u` | derived from `TxViewingSk` in `OpenEnvelope` (INV-CIRC-AUDIT-02) |
-| 5, 6 | `pack_be(auditor_pubkey)` | `AuditHead.auditor_pubkey` | `AgreeCanonical` and the stream secret in `SealStream` (INV-CIRC-GADGET-05, INV-CIRC-GADGET-07) |
+| 5, 6 | `pack_be(auditor_pubkey)` | `AuditHead.auditor_pubkey` | `agreeCanonical` and the stream secret in `SealStream` (INV-CIRC-GADGET-05, INV-CIRC-GADGET-07) |
 | 7 | `envelope_digest` | `AuditHead::stream_digest` | derived in `SealStream` (INV-CIRC-AUDIT-32) |
 | 8 | `salt` | `AuditHead.salt` | `BytesToFieldWith` over 16 bytes, CRBS seed, stream salt, slot secrets (INV-CIRC-AUDIT-03) |
 | 9 | `layout` | `AuditHead.layout` | `AssertLayout` (INV-CIRC-AUDIT-04, 05) |
@@ -83,8 +83,8 @@ Every element below is a hidden wire the circuit hashes into `PublicInputHash` w
 | 21 | `sender` | `TransferFamily::sender` | `assertRail`, `AssertOwners` (INV-CIRC-TRANSFER-02, 09) |
 | 22 | `delegate_asset` | `TransferStatement.delegate_asset` | `assertAsset` on every rail while nonzero (INV-CIRC-TRANSFER-05). No constraint holds it zero off the delegate rail, see [Not proved](#what-the-circuits-do-not-prove) |
 | 23 to 27 | `party_0` .. `party_4` | `TransferFamily::parties` | `AssertAnonymousParties` on the hidden rail (INV-CIRC-TRANSFER-08). Off the hidden rail statement only |
-| 28 | `signer_count` | `SignerSet.count` | `OpenSigners`, zero on the delegate rail (INV-CIRC-TRANSFER-04, 10) |
-| 29 | `signer_chain` | `SignerSet.chain` | derived in `OpenSigners` (INV-CIRC-TRANSFER-11) |
+| 28 | `signer_count` | `SignerSet.count` | `openSigners`, zero on the delegate rail (INV-CIRC-TRANSFER-04, 10) |
+| 29 | `signer_chain` | `SignerSet.chain` | derived in `openSigners` (INV-CIRC-TRANSFER-11) |
 | 30 | `policy_hash` | `TransferRoots.policy_hash` | `Gates.Screened`, `Table.decodeWhen`, `assertBypass` (INV-CIRC-POLICY-01, 02, INV-CIRC-TRANSFER-23) |
 | 31 | `own_root` | `TransferRoots.own_root` | `Gates.Outflow`, own pool root (INV-CIRC-POLICY-03, 05) |
 | 32 | `curator_root` | `TransferRoots.curator_root` | curator pool root while a foreign source is screened (INV-CIRC-POLICY-05). Otherwise statement only |
@@ -401,7 +401,7 @@ Source: [shared/derivation.go](shared/derivation.go), [shared/envelope.go](share
 | INV-CIRC-GADGET-02 | order / C | While `enabled` is set, `AssertOrderedWhen` holds `lo < mid < hi` as integers below `q`. While it is clear it holds nothing. | [x] P: `TestOrderedBoundariesAndForgedHints`. R: the same test, unordered values and the limb carry, gap alias and carry overflow forgeries. |
 | INV-CIRC-GADGET-03 | range / C | `UintBytesBE(value, n)` fails for a value at or above `2^(8n)`. | [x] Via INV-CIRC-AUDIT-18 and INV-CIRC-MERGE-07. |
 | INV-CIRC-GADGET-04 | range / H | `SelectCount(count, first, n)` sets exactly one candidate flag, fails for a count outside `[first, first + n)`, and its active flags are set on the slots below the count alone. | [x] Via INV-CIRC-TRANSFER-13, INV-CIRC-APPLYREC-02, INV-CIRC-POLICY-20. |
-| INV-CIRC-GADGET-05 | range / C | `AgreeCanonical` refuses a peer key at or above `2^255 - 19` and a zero agreement. | [x] P: `circuits/audit/record_test.go::TestRecordsAreSealedToTheSealedRecipientKey`. R: `/a zero key`, `/a key at p`, frame `shared.SlotSeal.Seal`. No test feeds a noncanonical auditor key, the same gadget reads it. |
+| INV-CIRC-GADGET-05 | range / C | `agreeCanonical` refuses a peer key at or above `2^255 - 19` and a zero agreement. | [x] P: `circuits/audit/record_test.go::TestRecordsAreSealedToTheSealedRecipientKey`. R: `/a zero key`, `/a key at p`, frame `shared.SlotSeal.Seal`. No test feeds a noncanonical auditor key, the same gadget reads it. |
 | INV-CIRC-GADGET-06 | bind / C | The stream key schedule is `key = low31(Poseidon(label ‖ 0, s)) ‖ low13(Poseidon(label ‖ 1, s))[0]` and `nonce = low13(Poseidon(label ‖ 1, s))[1..13]`, from the canonical field value. | [ ] Partial, pin only. P: `ringtest/ringprotocol/envelope_test.go::TestAuditStreamKDFVector`. |
 | INV-CIRC-GADGET-07 | bind / C | An envelope secret is `Poseidon(CR_S, pack_be(X25519(EphSk, auditor_u)), pack_be(eph_pk), pack_be(auditor_pk))`, salted as `Poseidon(secret, salt)` on the auditor stream. | [x] P: `TestAuditorStreamMatchesRustVector`. R: `circuits/audit/stream_test.go::TestResendUnderAnotherSaltSealsAnotherStream`, `TestMergeRefusals/another auditor`, `TestRegisterKeyRefusals/envelope sealed to another auditor`. |
 | INV-CIRC-GADGET-08 | domain / H | Every ring domain tag is its ASCII bytes read as one integer, and no two tags, ring or SPP, share a value. | [ ] Partial, pin only. P: `circuits/shared/derivation_test.go::TestRingDomainsAreTheAsciiTags`. The test lists every tag of `shared/derivation.go`, 16 ring tags and `CR_S`, and four SPP tags. |

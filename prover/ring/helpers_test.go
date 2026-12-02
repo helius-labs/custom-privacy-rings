@@ -81,8 +81,8 @@ func unfill(dst, src reflect.Value, path string) []error {
 		src = src.Elem()
 	}
 	switch {
-	case dst.Type() == reflect.TypeOf(Field{}):
-		dst.Set(reflect.ValueOf(Field{fieldOf(src)}))
+	case dst.Type() == reflect.TypeOf(wireField{}):
+		dst.Set(reflect.ValueOf(wireField{fieldOf(src)}))
 	case dst.Kind() == reflect.Struct:
 		var errs []error
 		for i := range dst.NumField() {
@@ -131,8 +131,8 @@ func fieldOf(src reflect.Value) *big.Int {
 	return element.BigInt(new(big.Int))
 }
 
-func (v quadPath) flat() []Field {
-	var flat []Field
+func (v quadPath) flat() []wireField {
+	var flat []wireField
 	for _, row := range v.Siblings {
 		flat = append(flat, row...)
 	}

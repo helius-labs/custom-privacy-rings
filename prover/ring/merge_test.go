@@ -26,23 +26,23 @@ const mergeVectorDescription = "Known-answer vector for the ring merge record an
 
 type mergeVectorCase struct {
 	Name                 string       `json:"name"`
-	Record               Bytes        `json:"record"`
-	Envelope             Bytes        `json:"envelope"`
-	EnvelopeCiphertext   Bytes        `json:"envelope_ciphertext"`
-	Ciphertext           Bytes        `json:"ciphertext"`
-	OutputBlinding       Field        `json:"output_blinding"`
-	OutputCiphertextSalt Field        `json:"output_ciphertext_salt"`
-	OutputCiphertext     []Field      `json:"output_ciphertext"`
-	Elements             []Field      `json:"elements"`
-	PublicInputHash      Field        `json:"public_input_hash"`
+	Record               wireBytes    `json:"record"`
+	Envelope             wireBytes    `json:"envelope"`
+	EnvelopeCiphertext   wireBytes    `json:"envelope_ciphertext"`
+	Ciphertext           wireBytes    `json:"ciphertext"`
+	OutputBlinding       wireField    `json:"output_blinding"`
+	OutputCiphertextSalt wireField    `json:"output_ciphertext_salt"`
+	OutputCiphertext     []wireField  `json:"output_ciphertext"`
+	Elements             []wireField  `json:"elements"`
+	PublicInputHash      wireField    `json:"public_input_hash"`
 	Request              *MergeParams `json:"request"`
 }
 
 type mergeVector struct {
 	Description string            `json:"description"`
-	AuditorSk   Bytes             `json:"auditor_sk"`
-	AuditorPk   Bytes             `json:"auditor_pk"`
-	EphPk       Bytes             `json:"eph_pk"`
+	AuditorSk   wireBytes         `json:"auditor_sk"`
+	AuditorPk   wireBytes         `json:"auditor_pk"`
+	EphPk       wireBytes         `json:"eph_pk"`
 	Cases       []mergeVectorCase `json:"cases"`
 }
 
@@ -54,11 +54,11 @@ func mergeCase(t *testing.T, name string, s *ringmerge.Statement) mergeVectorCas
 		Envelope:             s.PlainEnvelope(),
 		EnvelopeCiphertext:   s.EnvelopeCiphertext(t),
 		Ciphertext:           s.Ciphertext(t),
-		OutputBlinding:       Field{s.OutputBlinding},
-		OutputCiphertextSalt: Field{ringtest.AsBigInt(s.Circuit.OutputCiphertextSalt)},
+		OutputBlinding:       wireField{s.OutputBlinding},
+		OutputCiphertextSalt: wireField{ringtest.AsBigInt(s.Circuit.OutputCiphertextSalt)},
 		OutputCiphertext:     fieldsOf(s.OutputCiphertext),
 		Elements:             fieldsOf(s.Elements(t)),
-		PublicInputHash:      Field{ringtest.AsBigInt(s.Circuit.PublicInputHash)},
+		PublicInputHash:      wireField{ringtest.AsBigInt(s.Circuit.PublicInputHash)},
 		Request:              requestOf[MergeParams](t, mergeKey, s.Circuit),
 	}
 }

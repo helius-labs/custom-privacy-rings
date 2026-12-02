@@ -65,21 +65,21 @@ func TestApplyRequestsDecodeOnlyUnderTheirMode(t *testing.T) {
 func hostRequest(t testing.TB, k Key) any {
 	t.Helper()
 	switch k.Family {
-	case Transfer:
+	case familyTransfer:
 		w := ringtransfer.Signed(k.transferShape())
 		w.Withdrawals, w.Public = fixtureLeg(t)
 		w.DefaultInput = k.Entry
 		return requestOf[TransferParams](t, k.Circuit, w.Build(t).Circuit)
-	case ApplyRecords:
+	case familyApplyRecords:
 		if k.Private {
 			return requestOf[PrivateApplyRecordsParams](t, k.Circuit, ringregistry.PrivateBatch(t, k.Inputs, ringregistry.PrivateBlockBit))
 		}
 		return applyRequest(t, k.Circuit, k.Inputs)
-	case ApplyEnrollments:
+	case familyApplyEnrollments:
 		return enrollmentsRequest(t, k.Circuit, k.Inputs)
-	case RegisterKey:
+	case familyRegisterKey:
 		return registerKeyRequest(t, k.Circuit, big.NewInt(0x0b))
-	case Merge:
+	case familyMerge:
 		return requestOf[MergeParams](t, k.Circuit, ringmerge.Build(t).Circuit)
 	}
 	t.Fatalf("no host request for ring family %d", k.Family)
@@ -209,11 +209,11 @@ func registerKeyRequest(t testing.TB, circuit common.CircuitType, member *big.In
 	}
 }
 
-func fi(v int64) Field    { return Field{big.NewInt(v)} }
-func fb(v *big.Int) Field { return Field{new(big.Int).Set(v)} }
+func fi(v int64) wireField    { return wireField{big.NewInt(v)} }
+func fb(v *big.Int) wireField { return wireField{new(big.Int).Set(v)} }
 
-func fieldsOf(values []*big.Int) []Field {
-	out := make([]Field, len(values))
+func fieldsOf(values []*big.Int) []wireField {
+	out := make([]wireField, len(values))
 	for i, value := range values {
 		out[i] = fb(value)
 	}
