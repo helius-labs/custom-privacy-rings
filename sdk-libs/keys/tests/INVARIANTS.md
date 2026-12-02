@@ -5,8 +5,7 @@ record codecs, list salt, ring address and rotating key holder of a custom ring.
 the [shielded-pool invariant checklist](../../../zolana/program-tests/shielded-pool/invariants/README.md)
 and holds Critical and High rows only. Rust tests implement its claims. The TypeScript twin of
 each row is in [the TypeScript checklist](../../ts/test/INVARIANTS.md). The protocol text
-lives in [Disclosure](../../../docs/spec/crypto/disclosure.md),
-[Envelope](../../../docs/spec/crypto/envelope.md) and [Hashing](../../../docs/spec/crypto/hashing.md).
+lives in [Custom Rings Specification](../../../docs/spec.md#cryptography-and-encoding).
 
 ## Reading and maintaining the checklist
 
@@ -69,7 +68,7 @@ Source: [stream cipher](../src/stream_cipher.rs) `RingStream::new`, `RingStream:
 | INV-KEYS-SEAL-01 | wire / H | `RingStream::new(secret, label)` keys AES-256-CTR with the low 31 bytes of `head` then byte 19 of `tail`, and takes bytes 20 to 31 of `tail` as the nonce, with `head = Poseidon(right_align(label ‖ 0x00), secret)` and `tail = Poseidon(right_align(label ‖ 0x01), secret)`. | [x] `stream_vectors.rs::stream_vectors_match` derives the key and nonce from the schedule text and compares the ciphertext with the SDK stream. `src/stream_cipher.rs::audit_stream_tests::matches_the_go_auditor_stream_vector` compares with a Go ciphertext. |
 | INV-KEYS-SEAL-02 | wire / H | For every `k`, `apply_at(STREAM_FIRST_COUNTER + k)` produces exactly block `k` of the keystream that `symmetric_apply_audit` applies from counter 2, under the IV `nonce ‖ u32be(counter)`. | [x] `src/stream_cipher.rs::audit_stream_tests::a_range_reads_the_same_keystream_as_the_whole_stream`, `matches_the_go_auditor_stream_vector`. |
 | INV-KEYS-SEAL-03 | pre / H | Under one secret, no two of the six stream labels give the same keystream. | [ ] Partial: `src/stream_cipher.rs::audit_stream_tests::a_label_separates_the_keystreams_of_one_secret` compares `CRING/adt` with `CRING/nfk` only. |
-| INV-KEYS-SEAL-04 | wire / H | Each label constant equals its text in the stream schedule of [Envelope](../../../docs/spec/crypto/envelope.md#stream-schedule): `CRING/adt`, `CRING/rcp`, `CRING/rpl`, `CRING/nfk`, `CRING/mrg` and `CRING/mro`. | [x] `sdk-libs/client/tests/merge.rs::the_merge_record_is_a_transfer_record_and_its_seed` pins `CRING/mrg` and `CRING/mro`. `stream_vectors.rs::stream_vectors_match` pins `CRING/adt` and `CRING/nfk`. `sdk-libs/transaction/tests/go_anonymous_bodies.rs::the_sealer_and_the_reader_agree_with_the_proven_ciphertext` pins `CRING/rcp` against a Go ciphertext. `sdk-libs/transaction/tests/reply_metadata_vector.rs::the_reply_vector_opens_as_pinned` pins the reply ciphertext under `CRING/rpl` in `test-vectors/wallet/reply_metadata.json`. |
+| INV-KEYS-SEAL-04 | wire / H | Each label constant equals its text in [Stream Key Schedule](../../../docs/spec.md#stream-key-schedule): `CRING/adt`, `CRING/rcp`, `CRING/rpl`, `CRING/nfk`, `CRING/mrg` and `CRING/mro`. | [x] `sdk-libs/client/tests/merge.rs::the_merge_record_is_a_transfer_record_and_its_seed` pins `CRING/mrg` and `CRING/mro`. `stream_vectors.rs::stream_vectors_match` pins `CRING/adt` and `CRING/nfk`. `sdk-libs/transaction/tests/go_anonymous_bodies.rs::the_sealer_and_the_reader_agree_with_the_proven_ciphertext` pins `CRING/rcp` against a Go ciphertext. `sdk-libs/transaction/tests/reply_metadata_vector.rs::the_reply_vector_opens_as_pinned` pins the reply ciphertext under `CRING/rpl` in `test-vectors/wallet/reply_metadata.json`. |
 | INV-KEYS-SEAL-05 | wire / H | `OutputRecord::encode` writes `u8(kind \| zero key bit) ‖ u64be(amount) ‖ owner_key ‖ mint ‖ blinding` in bytes 0 to 104. After it an exit writes its key then its data hash. A ring output writes its data hash under the data bit and its ring data hash otherwise, then its ring data hash. | [x] `src/audit_records.rs::tests::the_record_lays_out_its_contract_bytes`. `audit_stream.rs::the_solved_go_stream_reads_back_under_the_rust_layout` decodes each Go record and encodes it to the same bytes. |
 | INV-KEYS-SEAL-06 | pre / H | For every form, `OutputRecord::decode` accepts a ring output or dummy only at `105 + 32 (data + ring_data)` bytes and an exit only at `137 + 32 data` bytes, and refuses every other length with `RingTransactLength`. | [x] `audit_stream.rs::every_form_reads_back_at_its_one_length` refuses one byte less and one byte more for each kind and form. |
 | INV-KEYS-SEAL-07 | wire / H | `OutputRecord::encode` sets kind bit 4 exactly when a live record's key is `ZERO_NULLIFIER_PUBKEY`. | [x] `src/audit_records.rs::tests::the_zero_key_bit_names_the_zero_key`. |
@@ -107,26 +106,26 @@ Source: [list salt](../src/list_salt.rs) `ListSaltHolder::list_salt`, `derive`.
 
 ## Ring address and payment request
 
-Source: [ring address](../src/ring_address.rs) `RingAddress::{enrolled, check_list_salt, to_bytes,
-from_bytes, from_base58}`, `checksum`, `RingPaymentRequest` `Display` and `FromStr`,
-`replace_once`, `parse_amount`, `parse_mint`, `parse_tag`, `parse_label`.
+Source: [ring address](../src/ring_address.rs) `RingAddress::{enrolled, to_bytes,
+from_bytes, from_base58}`, `checksum`, `RingPaymentRequest::{check_list_salt, Display, FromStr}`,
+`replace_once`, `parse_amount`, `parse_mint`, `parse_tag`, `parse_label`, `parse_list_salt`.
 
 | ID | Kind / severity | Invariant | Coverage / required assertions |
 |---|---|---|---|
-| INV-KEYS-ADDR-01 | wire / H | `RingAddress::to_bytes` writes `recipient ‖ ring_program_id ‖ list_salt ‖ checksum`, with `checksum` the first 4 bytes of `SHA256("zolana/ring-addr" ‖ body)`. | [x] `ring_address.rs::shared_vectors_match` against `test-vectors/wallet/ring_address.json`, which the TypeScript SDK reads. |
+| INV-KEYS-ADDR-01 | wire / H | `RingAddress::to_bytes` writes `recipient ‖ ring_program_id ‖ checksum` (without `list_salt`), with `checksum` the first 4 bytes of `SHA256("zolana/ring-addr" ‖ body)`. | [x] `ring_address.rs::shared_vectors_match` against `test-vectors/wallet/ring_address.json`, which the TypeScript SDK reads. |
 | INV-KEYS-ADDR-02 | pre / H | `RingAddress::from_bytes` refuses a payload whose checksum differs from the checksum of its body with `InvalidRingAddressChecksum`. | [x] `ring_address.rs::shared_vectors_match`, case `bad_checksum`. |
 | INV-KEYS-ADDR-03 | pre / H | `RingAddress::from_bytes` refuses a payload of any length other than `RING_ADDRESS_PAYLOAD_LEN` with `InvalidRingAddressLength`. | [x] `ring_address.rs::shared_vectors_match`, cases `short_payload` and `long_payload`. |
-| INV-KEYS-ADDR-04 | pre / H | `check_list_salt` accepts a salt only when the salt is zero exactly when the nullifier key is `ZERO_NULLIFIER_PUBKEY` and the salt is canonical. `from_bytes` and `enrolled` refuse every other pair with `InvalidRingAddressListSalt`. | [x] `ring_address.rs::shared_vectors_match`, cases `zero_salt_on_keyed_address` and `non_canonical_salt`. `ring_address.rs::a_zero_key_address_carries_salt_zero_and_nothing_else`. `list_salt.rs::an_enrolled_address_carries_the_wallet_salt_and_a_zero_secret_has_none`. |
+| INV-KEYS-ADDR-04 | pre / H | `RingPaymentRequest::check_list_salt` accepts a `list_salt` query value only when `nullifier_pubkey != ZERO_NULLIFIER_PUBKEY` and the salt is nonzero and a canonical BN254 scalar, refusing others with `InvalidRingAddressListSalt`. | [x] `ring_address.rs::shared_vectors_match`, `ring_address.rs::request_round_trips_every_field`. |
 | INV-KEYS-ADDR-05 | pre / H | `RingAddress::from_bytes` refuses a recipient whose keys do not decode, with the keypair error. | [x] `ring_address.rs::shared_vectors_match`, case `bad_viewing_key` gives `InvalidPublicKey`. |
-| INV-KEYS-ADDR-06 | post / H | `RingAddress::enrolled(holder, ring)` names exactly `holder.address()` and `holder.list_salt(ring)`. | [ ] Partial: `list_salt.rs::an_enrolled_address_carries_the_wallet_salt_and_a_zero_secret_has_none` checks a `ShieldedKeypair`. A rotated `RotatingRingKeys` is not tested. |
+| INV-KEYS-ADDR-06 | post / H | `RingAddress::enrolled(holder, ring)` names `holder.address()` and `ring`, omitting `list_salt`. | [ ] Partial: `ring_address.rs` covers `ShieldedKeypair`. A rotated `RotatingRingKeys` is not tested. |
 | INV-KEYS-ADDR-07 | pre / H | `RingPaymentRequest::from_str` refuses a text that does not start with `zolana:` after trimming, with `InvalidRingAddressScheme`. | [x] `ring_address.rs::shared_vectors_match`, case `missing_scheme`. |
-| INV-KEYS-ADDR-08 | pre / H | `from_str` refuses every query key other than `amount`, `mint`, `label` and `tag` with `UnknownRingPaymentKey`. | [x] `ring_address.rs::shared_vectors_match`, cases `deposit_tag_key` and `unknown_query_key`. |
+| INV-KEYS-ADDR-08 | pre / H | `from_str` refuses every query key other than `amount`, `mint`, `label`, `tag`, and `list_salt` with `UnknownRingPaymentKey`. | [x] `ring_address.rs::shared_vectors_match`, cases `deposit_tag_key` and `unknown_query_key`. |
 | INV-KEYS-ADDR-09 | pre / H | `from_str` refuses a second occurrence of every query key with `DuplicateRingPaymentKey`. | [ ] Partial: `ring_address.rs::shared_vectors_match` repeats `amount` only. |
 | INV-KEYS-ADDR-10 | pre / H | The `amount` value is accepted exactly when it is a nonempty string of ASCII digits whose value is at most `u64::MAX`. | [x] `src/ring_address.rs::tests::amount_rejects_signs_blanks_and_overflow`, `ring_address.rs::shared_vectors_match`, cases `fractional_amount` and `signed_amount`. |
 | INV-KEYS-ADDR-11 | pre / H | The `tag` value is accepted exactly when it is base58 text that decodes to 32 bytes. | [ ] Partial: `ring_address.rs::shared_vectors_match` refuses `hex_tag` and a 31-byte `short_tag`. A text that decodes to 33 bytes is not tested. |
 | INV-KEYS-ADDR-12 | pre / H | The `mint` value is accepted exactly when it parses as a base58 address. | [x] `ring_address.rs::shared_vectors_match`, case `bad_mint`. |
 | INV-KEYS-ADDR-13 | pre / H | `from_str` refuses a `label` with a `%` not followed by two hex digits, or one that does not decode to UTF-8, with `InvalidRingPaymentLabel`. | [x] `src/ring_address.rs::tests::label_rejects_incomplete_or_non_utf8_escapes`, `ring_address.rs::shared_vectors_match`, case `bad_label_escape`. |
-| INV-KEYS-ADDR-14 | wire / H | `Display` writes `zolana:` and the base58 address, then each present field in the order amount, mint, label, tag, the first after `?` and each later one after `&`. The label is percent encoded outside the RFC 3986 unreserved set, and the tag is base58. | [x] `ring_address.rs::shared_vectors_match`, `ring_address.rs::request_round_trips_every_field`, `src/ring_address.rs::tests::label_escapes_everything_outside_the_unreserved_set`. |
+| INV-KEYS-ADDR-14 | wire / H | `Display` writes `zolana:` and the base58 address, then each present field in the order `amount`, `mint`, `label`, `tag`, `list_salt`, the first after `?` and each later one after `&`. The label is percent encoded outside the RFC 3986 unreserved set, and `tag` and `list_salt` are base58. | [x] `ring_address.rs::shared_vectors_match`, `ring_address.rs::request_round_trips_every_field`, `src/ring_address.rs::tests::label_escapes_everything_outside_the_unreserved_set`. |
 
 ## Key rotation
 
@@ -156,23 +155,19 @@ Source: [redacted debug](../src/redacted_debug.rs) `redacted_debug!`, [records](
 | INV-KEYS-REDACT-01 | frame / H | The `Debug` output of a `MergeRecord` does not contain its seed. | [x] `debug_redaction.rs::a_merge_record_prints_neither_its_seed_nor_its_blinding`. |
 | INV-KEYS-REDACT-02 | frame / H | The `Debug` output of a `MergeEnvelope` does not contain its `eph_sk`. | [x] `debug_redaction.rs::a_merge_envelope_prints_no_ephemeral_secret`. |
 | INV-KEYS-REDACT-03 | frame / H | The `Debug` output of an `AuditEnvelope` does not contain its `tx_viewing_secret`. | [x] `debug_redaction.rs::an_audit_envelope_prints_no_transaction_viewing_secret`. |
-| INV-KEYS-REDACT-04 | frame / H | The `Debug` output of a `RingAddress` contains no recipient key and not the list salt. | [ ] Partial: `ring_address.rs::a_request_prints_none_of_its_recipient_keys` checks the viewing key and the signing key. `debug_redaction.rs::a_payment_request_prints_neither_its_list_salt_nor_its_tag` checks the list salt. The nullifier key is not checked. |
-| INV-KEYS-REDACT-05 | frame / H | The `Debug` output of a `RingPaymentRequest` does not contain its tag. | [x] `debug_redaction.rs::a_payment_request_prints_neither_its_list_salt_nor_its_tag`. |
+| INV-KEYS-REDACT-04 | frame / H | The `Debug` output of a `RingAddress` contains no recipient key bytes. | [ ] Partial: `ring_address.rs::a_request_prints_none_of_its_recipient_keys` checks the viewing key and the signing key. The nullifier key is not checked. |
+| INV-KEYS-REDACT-05 | frame / H | The `Debug` output of a `RingPaymentRequest` contains neither its `tag` nor its `list_salt`. | [x] `debug_redaction.rs::a_payment_request_prints_neither_its_list_salt_nor_its_tag`. |
 | INV-KEYS-REDACT-06 | frame / H | `RotatingRingKeys`, `SlotSecret`, `DeliveredSlot` and `RingStream` implement no `Debug`. | [ ] Missing: no test checks the trait set. |
 
 ## Open questions, not coverage claims
 
-- SPEC_DIVERGENCE: `src/audit_records.rs:298-307` (`MergeRecord::decode`) accepts a record of
-  kind 0 or 2 vs [Disclosure, Merges](../../../docs/spec/crypto/disclosure.md#merges), which
-  fixes the merge record at kind 1. The client rebuilds the merge commitment after the decode.
-- INSUFFICIENT_INFO: the code and the docs name no rule on printing a note opening.
+- SPEC_DIVERGENCE: `src/audit_records.rs:298-307` (`MergeRecord::decode`) accepts kind `0` or `2`
+  while the merge circuit emits kind `1` (see [Transfer Record and Output Layouts](../../../docs/spec.md#transfer-record-and-output-layouts)).
+  The client rebuilds the merge commitment after decode.
+- INSUFFICIENT_INFO: the code and the docs name no rule on printing a UTXO opening.
   `OutputRecord`, `EntryRecord`, and `MergeRecord` through its `record` field print the amount,
   owner key and mint in `Debug`. `OutputRecord` hides its blinding
   (`debug_redaction.rs::an_output_record_prints_no_blinding`).
-- INSUFFICIENT_INFO: [Hashing, slot secret](../../../docs/spec/crypto/hashing.md#slot-secret)
-  writes `clamp(Poseidon(CRDK, sk_0, sk_1, i))` and names no byte order for the clamp.
-  `dummy_recipient_key` reads the big-endian Poseidon bytes as the little-endian scalar.
-  INV-KEYS-SLOT-07 rests on the code.
 - No ring line carries an authentication tag. The decoders here refuse lengths and bit
   patterns only, so a wrong key can yield a record that decodes. The reader's commitment
   rebuild decides acceptance, and the client checklist holds that rule.
@@ -183,5 +178,5 @@ Source: [redacted debug](../src/redacted_debug.rs) `redacted_debug!`, [records](
   `program-tests/custom-ring/tests/ring/sanity.rs` build holders the other way.
 - The `records` cases of `test-vectors/audit/auditor-stream.json` seal records under
   `CRING/adt` at counter `R0 + i R`. The code seals each record under `CRING/rcp` and its slot
-  secret from counter 2, as [Disclosure, Records](../../../docs/spec/crypto/disclosure.md#records)
+  secret from counter 2, as [Stream Key Schedule](../../../docs/spec.md#stream-key-schedule)
   states. The cases pin the stream schedule only, and no record reader reads them.

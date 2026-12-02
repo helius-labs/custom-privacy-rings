@@ -13,7 +13,7 @@ Validation is spread over the two programs and their libraries. Read all of them
 - `program-libs/interface/src/**`: `error.rs` (`CustomRingError`), `accounts/storage.rs` (`StorageError`, `StorageRegistry`, root history), `accounts/tracking.rs`, `accounts/state.rs` (`RingPolicy`, `CoSigner`, `RootRead`, `LiveRoots`, roles), `accounts/owner_grant.rs`, `instructions/**` (tags, frame parse, expansion, layout, co-sign rule, approval digest, withdrawals, storage instruction data), `proof/**` (statements, key catalog, verification, auditor key, owner signatures), `codec/spp.rs`.
 - `program-libs/policy/src/**` where the programs call it: `EncodedRuleTable::validate`, `EncodedRuleTable::from_rows`, `SourceMap`, `ListId`, `ring_id_field`.
 - `program-libs/member-registry/src/**` is off chain. No program links it. Read it only to confirm that.
-- `docs/spec.md` and `docs/design/*.md` give protocol meaning only. The code decides.
+- `docs/spec.md` and `docs/design.md` give protocol meaning only. The code decides.
 
 Read the sources from one fixed snapshot of the tree. Cite every `Location` against that snapshot, with the function name as the anchor.
 

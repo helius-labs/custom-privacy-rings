@@ -32,7 +32,7 @@ signature given to the wrong frame. **H** means a leaked secret, a note lost to 
 encoding another party refuses.
 
 `INSUFFICIENT_INFO` marks a rule the code alone cannot settle. `SPEC_DIVERGENCE` marks code that
-differs from `docs/spec.md` or `docs/design/*.md`, with both locations.
+differs from `docs/spec.md` or `docs/design.md`, with both locations.
 
 To update a row, read the production function and the test assertion, then change the evidence.
 A test that only round trips a derived serialization is no coverage. A test helper may build a
@@ -280,7 +280,7 @@ Source: [tag sync](../src/audit/confidential.rs), [every-site sync](../src/audit
 | INV-CLIENT-SYNC-20 | post / H | A wallet spend by a merge whose output names an unregistered mint stays in `merge_retries`. Every later tag sync reads that spend again until the merge output opens. `RingConfidentialScan::read_spends` step 3, `absorb`. | [x] `src/audit/confidential.rs::a_merge_under_an_unregistered_mint_reads_its_spend_again_until_the_mint_registers`. |
 | INV-CLIENT-SYNC-21 | post / H | While a recovery is paused, a note whose nullifier check is not finished reads `PendingSpendCheck`. It counts in no balance and in no `decrypted()` result. `AnonymousWallet::note_state`, `balances`, `checked_notes`. | [ ] Missing. |
 | INV-CLIENT-SYNC-22 | post / H | `RingWalletScanned::sync` returns `Paused` with no notes while the wallet's recovery is paused, and it runs no tag read until the recovery completes. `wallet_sync.rs` `RingWalletScanned::sync`. | [ ] Missing. |
-| INV-CLIENT-SYNC-23 | pre / H | `update_history` refuses every change with `RecoveryScopeChanged` while a recovery is paused. `AnonymousWallet::update_history`. SPEC_DIVERGENCE: `state/viewing_history.rs:286` `request_tag` mints in every state, and only `state/anonymous_wallet.rs:391` refuses the store. This differs from `docs/design/audit-and-recovery.md` "Tags on a transfer": "The wallet refuses a mint only at the u64 limit and while it is in a recovery scan". | [ ] Missing. |
+| INV-CLIENT-SYNC-23 | pre / H | `update_history` refuses every change with `RecoveryScopeChanged` while a recovery is paused (`ViewingHistory::request_tag` mints in every state, and `AnonymousWallet::update_history` refuses storing the change during recovery). | [ ] Missing. |
 | INV-CLIENT-SYNC-24 | pre / H | A resumed recovery is refused with `RecoveryScopeChanged` when the stored session differs in owner, held keys, full-scan ring, rescan mode or starting history. `recover_wallet`, `RecoverySession::validate`. | [x] `anonymous_sync.rs::a_resumed_recovery_refuses_another_owner_key_set_ring_mode_or_starting_history` (a stored scope of another owner, a moved history, another key set, no full scan, another ring, a full rescan, then the honest resume). |
 | INV-CLIENT-SYNC-25 | post / H | A durable recovery fixes its target slot on its first step at the finalized slot. Every resumed step reads at that target, and completion sets the ring position of each listed key to that target. `recover_wallet`, `recovery_discovery`. | [x] `anonymous_sync.rs::bounded_recovery_resumes_after_restart_at_its_fixed_target`. |
 | INV-CLIENT-SYNC-26 | post / H | A complete full scan returns every ring note in the ring's history whose body a held key opens with a rebuilt commitment, whatever tag its slot publishes. `AnonymousSync::full_scan`, `delivered_utxos.rs` `RingNoteCodec::opened`. | [x] `anonymous_sync.rs::a_full_scan_finds_a_confidential_note_under_a_wrong_tag`, `::a_wiped_sender_restores_its_change_chain_and_payment_rows_from_the_seed`, `::a_rotated_wallet_finds_notes_under_both_keys_through_a_restart_and_a_recovery`, `::a_wiped_rotated_wallet_restores_every_note_only_with_its_retained_key`. |
@@ -352,7 +352,7 @@ Source: [messages](../src/rpc/mod.rs), [list salt](../src/rpc/list_salt_read.rs)
 | INV-CLIENT-RPC-21 | pre / H | Relay merge inputs refuse a sender under the zero nullifier key on encode and on decode with `NullifierKey`. `rpc/relay_proof.rs` `check_merge_nullifier_key`. | [x] `src/rpc/relay_proof.rs::relay_merge_inputs_refuse_zero_nullifier_key_on_encode_and_decode`. |
 | INV-CLIENT-RPC-22 | pre / H | The relay fee payer creates only the associated token account that an SPL withdrawal of that mint pays, at most once per account. Otherwise `NoWithdrawal` or `Repeated`. `rpc/relay_proof.rs` `RelayProofInputs::token_account_setup`. | [x] `src/rpc/tests.rs::token_account_setup_names_only_a_withdrawals_associated_account_once`. |
 | INV-CLIENT-RPC-23 | post / H | A wallet that spends no input and is not a named spender reads only the outputs it owns and only the withdrawals that name it. A wallet that owns no output reads nothing. `rpc/wallet_activity.rs` `WalletActivity::of`. | [x] `src/rpc/tests.rs::a_wallet_with_no_spent_input_reads_only_its_own_outputs`, `::a_wallet_activity_page_keeps_its_wire_json`. |
-| INV-CLIENT-RPC-24 | post / H | A spender reads every output only when it owns all `R` spent notes. Otherwise it reads only the outputs it owns. `rpc/wallet_activity.rs` `WalletActivity::of`. SPEC_DIVERGENCE: `sdk-libs/client/src/rpc/wallet_activity.rs:40-55,94-105` vs `docs/spec.md` section 8 step 4.3. The spec gives a confidential spender every output, payload error and withdrawal. The code gives a co-owner its own outputs alone, and no wallet view carries payload errors. | [x] `src/rpc/tests.rs::a_co_owner_reads_its_own_notes_alone`, `::a_wallet_owning_every_input_keeps_all_outputs_without_a_marker`, `::a_spenders_page_names_its_own_spend_alone`. |
+| INV-CLIENT-RPC-24 | post / H | A spender reads every output only when it owns all `R` spent UTXOs. A co-owner reads only the outputs it owns, and wallet views carry no `payload_errors`. `rpc/wallet_activity.rs` `WalletActivity::of`. | [x] `src/rpc/tests.rs::a_co_owner_reads_its_own_notes_alone`, `::a_wallet_owning_every_input_keeps_all_outputs_without_a_marker`, `::a_spenders_page_names_its_own_spend_alone`. |
 | INV-CLIENT-RPC-25 | pre / H | A reader key is refused unless its tag is Ed25519 or P-256. An Ed25519 body is refused when it is off the curve, not canonical, of small order or carries torsion. `security/reader.rs` `ReaderKey::from_bytes`, `Ed25519ReaderKey::try_from`. | [ ] Partial: `reader.rs::a_reader_key_tag_outside_the_two_signing_schemes_is_rejected`, `::a_reader_key_body_that_is_not_a_point_is_rejected` cover the tag, an off-curve body and a small-order body. No test uses a mixed-torsion point, a non-canonical encoding or an invalid P-256 body. |
 | INV-CLIENT-RPC-26 | pre / H | `auditor_keypair` refuses the all-zero secret with `ZeroAuditorKey`. `rpc/mod.rs`. | [x] `src/rpc/tests.rs::public_key_files_round_trip_and_reject_other_lengths`. |
 
@@ -382,13 +382,6 @@ Source: [types](../src/types.rs), [rpc](../src/rpc/mod.rs), [wallet status](../s
 
 ## Open questions, not coverage claims
 
-- SPEC_DIVERGENCE: `src/state/viewing_history.rs:286` (`request_tag`) mints in every state, and
-  only `src/state/anonymous_wallet.rs:391` (`update_history`) refuses the store during a recovery.
-  [Audit and recovery](../../../docs/design/audit-and-recovery.md) says the wallet refuses the
-  mint itself. See INV-CLIENT-SYNC-23.
-- SPEC_DIVERGENCE: `src/rpc/wallet_activity.rs:40-55,94-105` gives a co-owner its own outputs
-  alone and carries no payload error. [Spec](../../../docs/spec.md) section 8 step 4.3 gives a
-  confidential spender every output, payload error and withdrawal. See INV-CLIENT-RPC-24.
 - INSUFFICIENT_INFO: no function of this crate verifies the service signature of a
   `createAuditorKey` reply or a `coSignTransaction` reply. The CLI does, in
   `cli/src/runtime/ring_rpc.rs`.

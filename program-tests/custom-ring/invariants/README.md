@@ -28,13 +28,13 @@ A library cover tests the same function the program calls. It does not show the 
 |---|---|
 | `transfer.md` | Transfer (55), AuthorityTransfer (56), ApproveTransfer (65) |
 | `merge.md` | Merge (57) |
-| `configuration.md` | Initialize (53), UpdatePolicy (54), UpdateAuthority (6), SetPaused (11), SetDelegate (64) |
+| `configuration.md` | Initialize (53), UpdatePolicy (54), UpdateAuthority (6), SetPaused (11), SetDelegate (64), RevokeDelegate (67) |
 | `cosigner.md` | SetCoSigner (27), ClearCoSigner (62) |
-| `enrollment.md` | EnrollBatch (66), storage InitializeTracking (9), storage ApplyEnrollments (7) |
+| `enrollment.md` | EnrollBatch (66), storage InitializeTracking (9), storage ApplyEnrollments (7), storage SubmitEnrollmentIntent (11), storage CancelEnrollmentIntent (12) |
 | `storage.md` | storage Initialize (0), Update (1), UpdateAuthority (4), OwnerGrant (8), EmitEvent (10) |
 | `cross-cutting.md` | dispatch, data parsing, rollback, error codes, roles, loaders, roots and revisions, the tracking floor, policy table binding, `ring_auth` and CPI, proof system, lamports and PDAs, the build, statement hashes |
 
-The storage program's `EmitEvent` (tag 10) is a seventh storage tag, and `storage.md` holds it. `OwnerGrant` reads a tracking registry but grants a reader, so it stays in `storage.md`.
+The storage program implements nine instructions across tags `0`, `1`, `4`, and `7` to `12`. `storage.md` holds `EmitEvent` (tag 10) and `OwnerGrant` (tag 8), while `enrollment.md` holds the tracking registry and enrollment-intent instructions.
 
 ID prefixes: `INV-TRANSFER`, `INV-AUTH-TRANSFER`, `INV-APPROVE`, `INV-MERGE`, `INV-INIT`, `INV-UPDATE-POLICY`, `INV-UPDATE-AUTH`, `INV-SET-PAUSED`, `INV-SET-DELEGATE`, `INV-SET-COSIGNER`, `INV-CLEAR-COSIGNER`, `INV-ENROLL`, `INV-ST-INIT-TRACK`, `INV-ST-APPLY`, `INV-ST-INIT`, `INV-ST-UPDATE`, `INV-ST-UPDATE-AUTH`, `INV-ST-GRANT`, `INV-ST-EVENT`, `INV-XC`. IDs are stable once assigned. Never renumber.
 
@@ -54,52 +54,52 @@ ID prefixes: `INV-TRANSFER`, `INV-AUTH-TRANSFER`, `INV-APPROVE`, `INV-MERGE`, `I
 | SetCoSigner (27) | `cosigner.md` | INV-SET-COSIGNER-02, -03, -06, -09, INV-XC-43, INV-XC-44 | INV-SET-COSIGNER-04, -05, INV-XC-06 | INV-SET-COSIGNER-01, INV-XC-16 | INV-SET-COSIGNER-07, -08, -10..12 | INV-XC-08 | INV-SET-COSIGNER-13 |
 | ClearCoSigner (62) | `cosigner.md` | INV-CLEAR-COSIGNER-02, -03 | INV-CLEAR-COSIGNER-04 | INV-CLEAR-COSIGNER-01, INV-XC-16 | INV-CLEAR-COSIGNER-05..07 | INV-XC-08 | INV-CLEAR-COSIGNER-08 |
 | SetDelegate (64) | `configuration.md` | INV-XC-13, INV-XC-18 | INV-SET-DELEGATE-02 | INV-SET-DELEGATE-01..04, INV-XC-16, INV-XC-17 | INV-SET-DELEGATE-05, -06 | INV-XC-08 | INV-SET-DELEGATE-07 |
+| RevokeDelegate (67) | `configuration.md` | INV-XC-13, INV-XC-18 | empty data (`no_data`) | INV-SET-DELEGATE-05, INV-XC-16 | INV-SET-DELEGATE-05 | INV-XC-08 | clears `delegate` alone (INV-SET-DELEGATE-05) |
 | ApproveTransfer (65) | `transfer.md` | INV-APPROVE-03 | INV-APPROVE-04 | INV-APPROVE-01, -02 | INV-APPROVE-05 | INV-XC-08 | INV-APPROVE-06 |
-| EnrollBatch (66) | `enrollment.md` | INV-ENROLL-02..04 | INV-ST-APPLY-01 (storage parses the forwarded data) | INV-ENROLL-01, -06, INV-XC-16 | INV-ENROLL-05, -08 | INV-XC-08, INV-XC-09 | INV-ENROLL-07 |
+| EnrollBatch (66) | `enrollment.md` | INV-ENROLL-02..04 | INV-ST-APPLY-01 (storage parses the forwarded data) | INV-ENROLL-01, INV-XC-16 | INV-ENROLL-05, -08 | INV-XC-08, INV-XC-09 | INV-ENROLL-07 |
 | storage Initialize (0) | `storage.md` | INV-ST-INIT-01, -03, -05, INV-XC-43, INV-XC-44 | INV-ST-INIT-04, INV-XC-07 | INV-ST-INIT-02 | INV-ST-INIT-06..09 | INV-XC-08 | INV-ST-INIT-10 |
 | storage Update (1) | `storage.md` | INV-ST-UPDATE-06, -08, -12, -13 | INV-ST-UPDATE-01..05, INV-XC-48 | INV-ST-UPDATE-07, -09 | INV-ST-UPDATE-10, -11, -14..20 | INV-ST-UPDATE-21 | INV-ST-UPDATE-22 |
 | storage UpdateAuthority (4) | `storage.md` | INV-ST-UPDATE-AUTH-05 | INV-ST-UPDATE-AUTH-01, INV-XC-07 | INV-ST-UPDATE-AUTH-02, -03 | INV-ST-UPDATE-AUTH-04 | INV-XC-08 | INV-ST-UPDATE-AUTH-06 |
-| storage ApplyEnrollments (7) | `enrollment.md` | INV-ST-APPLY-02..04 | INV-ST-APPLY-01, -09..11, -13, INV-XC-48 | INV-ST-APPLY-05..08 | INV-ST-APPLY-12, -14..17, -19, -20 | INV-ST-APPLY-18, INV-XC-09 | INV-ST-APPLY-21 |
+| storage ApplyEnrollments (7) | `enrollment.md` | INV-ST-APPLY-02..04 | INV-ST-APPLY-01, INV-XC-48 | INV-ST-APPLY-05 | INV-ST-APPLY-14..17, -19, -20 | INV-ST-APPLY-18, INV-XC-09 | INV-ST-APPLY-21 |
 | storage OwnerGrant (8) | `storage.md` | INV-ST-GRANT-01, -03, -04, -08, -10, INV-XC-43, INV-XC-44 | INV-ST-GRANT-05..07, INV-XC-07 | INV-ST-GRANT-02 | INV-ST-GRANT-09, -11 | INV-XC-08 | INV-ST-GRANT-12 |
 | storage InitializeTracking (9) | `enrollment.md` | INV-ST-INIT-TRACK-01, -03, -07, INV-XC-43, INV-XC-44 | INV-ST-INIT-TRACK-04..06, INV-XC-07 | INV-ST-INIT-TRACK-02 | INV-ST-INIT-TRACK-08..10 | INV-XC-08 | INV-ST-INIT-TRACK-11 |
-| storage EmitEvent (10) | `storage.md` | reads no account (INV-ST-EVENT-01) | takes every data (INV-ST-EVENT-01) | permissionless by design, INV-ST-EVENT-02 bounds the trust | INV-ST-EVENT-01 | never returns Err | INV-ST-EVENT-01 |
+| storage EmitEvent (10) | `storage.md` | reads no account (INV-ST-EVENT-01) | takes every data (INV-ST-EVENT-01) | permissionless no-op, INV-ST-EVENT-02 bounds trust | INV-ST-EVENT-01 | never returns Err | INV-ST-EVENT-01 |
+| storage SubmitEnrollmentIntent (11) | `enrollment.md` | canonical PDA, INV-XC-43, INV-XC-44 | INV-ST-APPLY-09..13, INV-XC-07 | owner and payer sign (see INV-ST-APPLY-07, -08 notes) | opens intent PDA (INV-ST-APPLY-12) | INV-XC-08 | writes intent PDA alone |
+| storage CancelEnrollmentIntent (12) | `enrollment.md` | intent and recorded payer match | empty data (`no_data`) | intent owner signs (see INV-ST-APPLY-08 note) | closes intent and refunds payer | INV-XC-08 | closes intent into payer alone |
 
 Rows that apply to every instruction of a program and stay out of the cells: INV-XC-01, INV-XC-02, INV-XC-04 (dispatch), INV-XC-05 (one ring per deployment), INV-XC-10, INV-XC-11 (error codes), INV-XC-12, INV-XC-13 (error conversions), INV-XC-14, INV-XC-15 (unreachable legs), INV-XC-21 (one load per account), INV-XC-31, INV-XC-33, INV-XC-35 (`ring_auth` and CPI targets), INV-XC-38, INV-MERGE-18 (what SPP enforces), INV-ST-APPLY-22, INV-ST-UPDATE-23 (what the apply circuits enforce), INV-XC-39..42 (proof system), INV-XC-45, INV-XC-46 (lamports, payers) and INV-XC-47 (the build). INV-XC-26 covers the two storage root moves.
 
 ## Summary
 
-- Total invariants: 305
+- Total invariants: 305 (300 active, 5 retired)
   - `transfer.md`: 71 (Transfer 56, AuthorityTransfer 9, ApproveTransfer 6)
   - `merge.md`: 18
-  - `configuration.md`: 53 (Initialize 18, UpdatePolicy 15, UpdateAuthority 7, SetPaused 6, SetDelegate 7)
+  - `configuration.md`: 53 (Initialize 18, UpdatePolicy 15, UpdateAuthority 7, SetPaused 6, SetDelegate / RevokeDelegate 7, 1 retired)
   - `cosigner.md`: 21 (SetCoSigner 13, ClearCoSigner 8)
-  - `enrollment.md`: 41 (EnrollBatch 8, InitializeTracking 11, ApplyEnrollments 22)
+  - `enrollment.md`: 41 (EnrollBatch 8, InitializeTracking 11, ApplyEnrollments / intents 22, 4 retired)
   - `storage.md`: 53 (Initialize 10, Update 23, UpdateAuthority 6, OwnerGrant 12, EmitEvent 2)
   - `cross-cutting.md`: 48
-- Severity: Critical 101, High 93, Medium 111.
-- Coverage: covered 191, partial 43, uncovered 64, not testable here 5, unreachable 2.
+- Severity (active): Critical 97, High 93, Medium 110.
+- Coverage: covered 188, partial 43, uncovered 62, not testable here 5, unreachable/retired 7.
 
-| File | Covered | Partial | Uncovered | Not testable | Unreachable |
+| File | Covered | Partial | Uncovered | Not testable | Unreachable / Retired |
 |---|---|---|---|---|---|
 | `transfer.md` | 61 | 6 | 4 | 0 | 0 |
 | `merge.md` | 11 | 3 | 3 | 1 | 0 |
-| `configuration.md` | 37 | 5 | 11 | 0 | 0 |
+| `configuration.md` | 36 | 5 | 11 | 0 | 1 |
 | `cosigner.md` | 10 | 3 | 8 | 0 | 0 |
-| `enrollment.md` | 25 | 3 | 12 | 1 | 0 |
+| `enrollment.md` | 23 | 4 | 9 | 1 | 4 |
 | `storage.md` | 26 | 6 | 19 | 2 | 0 |
-| `cross-cutting.md` | 21 | 17 | 7 | 1 | 2 |
+| `cross-cutting.md` | 21 | 16 | 8 | 1 | 2 |
 
-| Severity | Covered | Partial | Uncovered | Not testable | Unreachable |
+| Severity | Covered | Partial | Uncovered | Not testable | Unreachable / Retired |
 |---|---|---|---|---|---|
-| Critical | 81 | 13 | 3 | 4 | 0 |
+| Critical | 77 | 12 | 4 | 4 | 0 |
 | High | 68 | 15 | 9 | 1 | 0 |
-| Medium | 42 | 15 | 52 | 0 | 2 |
+| Medium | 43 | 16 | 49 | 0 | 2 |
+| Retired | 0 | 0 | 0 | 0 | 5 |
 
 Every `CustomRingError` variant (82, codes 8100 to 8528) and every `StorageError` variant (29, codes 9000 to 9043) has at least one invariant that names the condition returning it, or an `INV-XC-14` or `INV-XC-15` item that names why no path returns it.
-
-### SPEC_DIVERGENCE
-
-1. `programs/storage/src/instructions/owner_grant.rs:21-47` accepts every signing owner, a wallet key included, vs `docs/spec.md` Accounts item 6 and Instructions, Storage Program item 5. The spec scopes `OwnerGrant` to a program owner's activity. See INV-ST-GRANT-11.
 
 ### INSUFFICIENT_INFO
 

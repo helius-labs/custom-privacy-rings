@@ -471,7 +471,6 @@ A policy registry keeps a root history over its records tree, and the authority 
   - Location: `programs/storage/src/instructions/owner_grant.rs:9-10` (module contract)
   - Severity: Medium
   - Suggested test: property by code search in CI, harness: none
-  - SPEC_DIVERGENCE: `programs/storage/src/instructions/owner_grant.rs:21-47` accepts every signing owner, a wallet key included, vs `docs/spec.md` Accounts item 6 and Instructions, Storage Program item 5. The spec scopes the grant to "a program owner's activity". The code holds no off-curve check on the owner.
 
 - [ ] **INV-ST-GRANT-12: a grant changes the grant account alone**
   - Not covered.

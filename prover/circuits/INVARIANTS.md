@@ -2,7 +2,7 @@
 
 This file lists each predicate the ring circuits in `prover/circuits` enforce, and the tests that cover it. It is a checklist kept by hand. The Go constraints decide what holds. A claim here that the code does not make is a defect of this file.
 
-[Proof composition](../../docs/design/proof-composition.md) names the enforcer of each guarantee that crosses the ring proof, SPP's proof and the program. This file covers the circuit side of that argument. It names a program or SPP check only where a circuit predicate relies on it.
+[Specification](../../docs/spec.md#ring-proofs-and-public-inputs) and [Design](../../docs/design.md) name the enforcer of each guarantee that crosses the ring proof, SPP's proof and the program. This file covers the circuit side of that argument. It names a program or SPP check only where a circuit predicate relies on it.
 
 ## Reading and maintaining the checklist
 
@@ -281,8 +281,8 @@ Source: [apply_records.go](registry/apply_records.go), [registry.go](registry/re
 
 Notes on this family:
 
-- `ApplyRecordsCircuit`, the public key, reads no private write bitmap and refuses no private mask. "A private owner write never verifies under it" at `registry/apply_records.go:13` follows from Storage deriving the bitmap from the masks and selecting the private key for a nonzero bitmap, as `docs/spec/crypto/public-inputs.md` "Apply records" states. `TestPrivateKeyRefusesAPublicMask` covers the private key only.
-- The circuit holds no selected-write set to cover every private-mask write. A private-mask write the bitmap leaves out proves under no tracking row. The bitmap is a statement element the program derives, and an asset exemption is the one case it leaves out by design.
+- `ApplyRecordsCircuit`, the public key, reads no private write bitmap and refuses no private mask. "A private owner write never verifies under it" at `registry/apply_records.go:13` follows from Storage deriving the bitmap from the masks and selecting the private key for a nonzero bitmap, as `docs/spec.md#registry-enrollment-and-merge-statements` states. `TestPrivateKeyRefusesAPublicMask` covers the private key only.
+- The circuit holds no selected-write set to cover every private-mask write. A private-mask write the bitmap leaves out proves under no tracking row. The bitmap is a statement element the program derives, and an asset exemption is the one case it leaves out.
 
 ## Registry: apply enrollments
 
@@ -316,7 +316,7 @@ Notes on this family:
 
 ## Registry: register key
 
-Source: [register_key.go](registry/register_key.go). Statement builder: `RegisterKeyStatement::elements`. Verifier: Storage `ApplyEnrollments`, once per first enrollment.
+Source: [register_key.go](registry/register_key.go). Statement builder: `RegisterKeyStatement::elements`. Verifier: Storage `SubmitEnrollmentIntent`, once per first enrollment.
 
 | # | Element | Rust source | Constraint that reads it |
 |---|---|---|---|
@@ -431,7 +431,7 @@ Source: `prover/ring/keys.go`, `prover/ring/ring.go`, `prover/ring/params.go`, `
 
 Each item below is a fact of the code. An auditor needs it as the edge of what a verified proof says.
 
-- **Non-exit tags, payloads and replies.** No ring constraint reads a slot's tag, a payload or reply metadata. SPP's external data hash binds their bytes. `docs/spec/crypto/disclosure.md` "Discovery".
+- **Non-exit tags, payloads and replies.** No ring constraint reads a slot's tag, a payload or reply metadata. SPP's external data hash binds their bytes. See `docs/spec.md#not-proven-by-circuits`.
 - **The recipient key choice.** No constraint ties a slot's `RecipientKey` or a merge's `RecipientKey` to the intended recipient. The auditor reads each key from its stream.
 - **Freshness.** No constraint holds `TxViewingSk`, a salt, a merge or register key `EphSk`, or `ApprovalBlinder` fresh. A resend under one first nullifier repeats `TxViewingSk`, and the salt alone parts the keystreams (`shared/envelope.go:54`).
 - **Statement-only elements.** `net_k` (`PublicAmounts`) of the transfer statement, `party_0 .. party_4` off the hidden rail, the zero `delegate_asset` off the delegate rail, `curator_root` while no foreign source is screened, the register key `ring_id` and `member`, and the merge `payer` enter only the statement. The program derives each one. No ring constraint gives them a meaning.
@@ -449,7 +449,7 @@ Each item below is a fact of the code. An auditor needs it as the edge of what a
 
 ## Document divergences
 
-No disagreement with the circuits was found in `docs/spec.md`, `docs/spec/crypto/*.md` or `docs/design/proof-composition.md`. Two code comments state a system property that rests on the program, and the notes of their families say so: `registry/apply_records.go:13` and `merge.go:19`.
+No disagreement with the circuits was found in `docs/spec.md` or `docs/design.md`. Two code comments state a system property that rests on the program, and the notes of their families say so: `registry/apply_records.go:13` and `merge.go:19`.
 
 ## Summary
 
