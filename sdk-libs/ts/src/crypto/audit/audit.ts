@@ -22,7 +22,7 @@ import {
   voucherRegion,
   type AuditStreamLayout,
 } from "../../protocol/codec/ring-disclosure-layout.js";
-import { checkedViewingKey } from "../keys/x25519.js";
+import { checkedViewingKey, checkedViewingSecret } from "../keys/x25519.js";
 import { packBytesBe } from "../derivation/hasher.js";
 
 import { borrowedBytes, RingKeyError } from "../error.js";
@@ -176,7 +176,7 @@ export function sealSaltedAuditorStream(
   }>,
 ): AuditorEnvelope {
   const { auditorPublicKey } = input;
-  const key = X25519Keypair.fromBytes(input.txViewingSecret);
+  const key = X25519Keypair.fromBytes(checkedViewingSecret(input.txViewingSecret));
   let schedule: AuditSchedule | undefined;
   try {
     const publicKey = key.publicKey();
@@ -224,7 +224,7 @@ export function sealedAuditorSchedule(
   auditorPublicKey: X25519PublicKey,
   salt: Bytes16,
 ): AuditSchedule {
-  const key = X25519Keypair.fromBytes(txViewingSecret);
+  const key = X25519Keypair.fromBytes(checkedViewingSecret(txViewingSecret));
   try {
     return auditorSchedule(key, auditorPublicKey, key.publicKey(), { auditorPublicKey, salt });
   } finally {

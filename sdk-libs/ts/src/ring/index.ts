@@ -333,6 +333,7 @@ export type {
   RingEntryTransactionParams,
   RingExitTransactionParams,
   RingMultiTransferParams,
+  TransferTagsSource,
   RingSpendParams,
   RingTransferClient,
   RingTransfersInput,

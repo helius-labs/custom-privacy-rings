@@ -1,5 +1,5 @@
 /** The anonymous frame's replies, Rust `zolana_ring_transaction::recipient_delivery`. */
-import { encodeData, Reader, readData } from "@heliuslabs/spr/internal";
+import { encodeData } from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey } from "@heliuslabs/spr/keypair";
 import type { Data } from "@heliuslabs/spr/transaction";
@@ -8,6 +8,7 @@ import { REPLY_ENC_INFO, symmetricAuditApply } from "../../crypto/audit/audit.js
 import { borrowedBytes } from "../../crypto/error.js";
 import { x25519FromU } from "../../crypto/keys/x25519.js";
 import { STREAM_FIRST_COUNTER } from "./ring-disclosure-layout.js";
+import { SecretReader } from "./secret-reader.js";
 import { RingError } from "../error.js";
 
 const FIELD_LEN = 32;
@@ -85,8 +86,9 @@ export function openReply(slotSecret: Bytes32, ciphertext: Uint8Array): ReplyCla
 /** One data field then zero padding, `undefined` on any other bytes. */
 function readReplyData(bytes: Uint8Array): Data | undefined {
   try {
-    const data = readData(new Reader(bytes), "reply.data");
-    return bytes.subarray(encodedDataLength(data)).every((byte) => byte === 0) ? data : undefined;
+    const reader = new SecretReader(bytes);
+    const data = reader.readData("reply.data");
+    return reader.remaining().every((byte) => byte === 0) ? data : undefined;
   } catch {
     return undefined;
   }

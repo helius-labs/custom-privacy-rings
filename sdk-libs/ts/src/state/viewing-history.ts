@@ -1,5 +1,5 @@
 /** Rust `zolana_ring_client::viewing_history`. */
-import { checkedViewingKey } from "../crypto/keys/x25519.js";
+import { checkedViewingKey, contributoryViewingKey } from "../crypto/keys/x25519.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { address as checkedRing, type Address } from "@solana/kit";
 import type { RequestContext } from "@heliuslabs/spr";
@@ -214,7 +214,7 @@ export class RingViewingKeyEntry {
     });
     createViewingKeyEntry = (viewingPublicKey, createdAt) =>
       new RingViewingKeyEntry(VIEWING_KEY_ENTRY_TOKEN, {
-        viewingPublicKey,
+        viewingPublicKey: checkedHistoryViewingKey(viewingPublicKey),
         createdAt: checkedI64(createdAt, "createdAt"),
         tx: emptyCounter,
         request: emptyCounter,
@@ -426,31 +426,35 @@ export class ViewingHistory {
   /** A wallet whose one viewing key never paid or was paid. */
   static create(viewingPublicKey: X25519PublicKey, createdAt: bigint): ViewingHistory {
     return new ViewingHistory(VIEWING_HISTORY_TOKEN, [
-      createViewingKeyEntry(viewingPublicKey, createdAt),
+      createViewingKeyEntry(checkedHistoryViewingKey(viewingPublicKey), createdAt),
     ]);
   }
 
   /** The rotated key becomes current, its next sync reads every ring of the wallet from its start. */
   withRotatedKey(viewingPublicKey: X25519PublicKey, createdAt: bigint): ViewingHistory {
-    if (createdAt <= this.current().createdAt || this.entry(viewingPublicKey) !== undefined)
+    const key = checkedHistoryViewingKey(viewingPublicKey);
+    const timestamp = checkedI64(createdAt, "createdAt");
+    if (timestamp <= this.current().createdAt || this.entry(key) !== undefined)
       throw new RingError("RING_ROTATED_KEY_NOT_NEWER");
     return new ViewingHistory(VIEWING_HISTORY_TOKEN, [
       ...this.entries,
-      this.#unreadEntry(viewingPublicKey, createdAt),
+      this.#unreadEntry(key, timestamp),
     ]);
   }
 
   /** A key the wallet held before its current one, its next sync reads every ring from its start. */
   withImportedKey(viewingPublicKey: X25519PublicKey, createdAt: bigint): ViewingHistory {
+    const key = checkedHistoryViewingKey(viewingPublicKey);
+    const timestamp = checkedI64(createdAt, "createdAt");
     if (
-      createdAt >= this.current().createdAt ||
-      this.entries.some((entry) => entry.createdAt === createdAt) ||
-      this.entry(viewingPublicKey) !== undefined
+      timestamp >= this.current().createdAt ||
+      this.entries.some((entry) => entry.createdAt === timestamp) ||
+      this.entry(key) !== undefined
     )
       throw new RingError("RING_IMPORTED_KEY_NOT_OLDER");
     return new ViewingHistory(
       VIEWING_HISTORY_TOKEN,
-      [...this.entries, this.#unreadEntry(viewingPublicKey, createdAt)].sort((left, right) =>
+      [...this.entries, this.#unreadEntry(key, timestamp)].sort((left, right) =>
         ascending(left.createdAt, right.createdAt),
       ),
     );
@@ -796,6 +800,12 @@ function checkedI64(value: bigint, name: string): bigint {
   if (typeof value !== "bigint" || value < I64_MIN || value > I64_MAX)
     throw invalid(`${name} is outside i64`);
   return value;
+}
+
+function checkedHistoryViewingKey(viewingPublicKey: X25519PublicKey): X25519PublicKey {
+  if (!(viewingPublicKey instanceof X25519PublicKey))
+    throw invalid("viewingPublicKey is not an X25519PublicKey");
+  return contributoryViewingKey(viewingPublicKey);
 }
 
 /** An error names the field alone. */

@@ -1,5 +1,5 @@
 import { address, getBase58Decoder, generateKeyPairSigner, type Address } from "@solana/kit";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { Bytes31, Bytes32 } from "@heliuslabs/spr/interface";
 import { addressBytes, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
@@ -456,9 +456,37 @@ describe("delegate snapshots", () => {
       nullifierSecret: hashOf(12),
       status: snapshotPage(),
     });
-    await expect(
-      rpc.getDelegateNotes({ target: TARGET, delegate, owner: WALLET }),
-    ).rejects.toMatchObject({ code: "RING_RPC", details: { path: "nullifierSecret" } });
+    const wiped: Uint8Array[] = [];
+    const originalFill = Uint8Array.prototype.fill;
+    const spy = vi.spyOn(Uint8Array.prototype, "fill").mockImplementation(function (
+      this: Uint8Array,
+      value: number,
+      start?: number,
+      end?: number,
+    ) {
+      if (value === 0 && start === undefined && end === undefined)
+        wiped.push(Uint8Array.from(this));
+      return originalFill.call(this, value, start, end);
+    });
+    try {
+      await expect(
+        rpc.getDelegateNotes({ target: TARGET, delegate, owner: WALLET }),
+      ).rejects.toMatchObject({ code: "RING_RPC", details: { path: "nullifierSecret" } });
+      expect(wiped.some((buf) => buf.length === 32 && buf.every((b) => b === 12))).toBe(true);
+
+      const validSecret = new Uint8Array(32).fill(0x3a);
+      validSecret[0] = 0;
+      const badStatus = capture({
+        nullifierSecret: base58.decode(validSecret),
+        status: { bad: true },
+      });
+      await expect(
+        badStatus.rpc.getDelegateNotes({ target: TARGET, delegate, owner: WALLET }),
+      ).rejects.toMatchObject({ code: "RING_RPC" });
+      expect(wiped.some((buf) => buf.length === 32 && buf[0] === 0 && buf[31] === 0x3a)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("refuses malformed snapshot auth parameters and spend-coverage authority before calling RPC", async () => {

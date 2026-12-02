@@ -36,7 +36,7 @@ import {
 
 import { RingAddress, type RingPaymentRequest } from "../../crypto/keys/ring-address.js";
 import { RingError, wrapRingError } from "../../protocol/error.js";
-import { fetchRingPolicy } from "../../protocol/membership/config.js";
+import { fetchRingPolicy, requireActiveRing } from "../../protocol/membership/config.js";
 import { resolveRingOutputTree } from "../../protocol/membership/trees.js";
 import {
   approveRingUnattended,
@@ -382,6 +382,7 @@ export class PreparedRingDeposit {
         },
         () => new RingError("RING_BUILD_DEPOSIT", { details: { reason: "missing token account" } }),
       ),
+      requireActiveRing(client, ringProgramId, context),
     ]);
     const anonymous = config.mode === "anonymous";
     const resolved = await Promise.all(

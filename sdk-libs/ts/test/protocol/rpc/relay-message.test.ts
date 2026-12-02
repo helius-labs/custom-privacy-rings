@@ -353,6 +353,31 @@ describe("relay message check", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("PreparedAuthorityTransfer.destroy wipes txViewingKey and refuses later relayId or send", async () => {
+    const terms = delegateTerms(delegates.request, delegates);
+    const request = {
+      ...terms.request,
+      txViewingKey: Uint8Array.from(terms.request.txViewingKey) as Bytes32,
+    };
+    const prepared = new PreparedAuthorityTransfer({
+      ...terms,
+      request,
+      allowed: pinnedAllowed(delegates),
+    });
+    expect(request.txViewingKey.some((byte) => byte !== 0)).toBe(true);
+    prepared.destroy();
+    expect(request.txViewingKey.every((byte) => byte === 0)).toBe(true);
+    expect(() => prepared.relayId()).toThrow(
+      expect.objectContaining({ code: "RING_DELEGATE_INVALID", details: { reason: "destroyed" } }),
+    );
+    await expect(
+      prepared.send({
+        prepareAuthorityTransfer: vi.fn(),
+        submitRelay: vi.fn(),
+      }),
+    ).rejects.toMatchObject({ code: "RING_DELEGATE_INVALID", details: { reason: "destroyed" } });
+  });
+
   it.each(owners.cases)("reaches the Rust verdict on owner message $name", async (entry) => {
     const expected = await expectedPublicOwner({
       terms: decodeRelayTransferTerms(JSON.stringify(entry.terms)),

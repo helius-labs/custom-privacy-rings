@@ -342,6 +342,14 @@ const OUTPUT_STREAM = { label: MERGE_OUTPUT_ENC_INFO, counter: STREAM_FIRST_COUN
 /** `[CRMG, output, n0, ring_id, aud0, aud1, eph0, eph1, hash_bytes(envelope_ct), hash_bytes(record_ct), payer, tracking_root, salt, ct0, ct1, ct2]`. */
 export function mergePublicInputElements(input: MergePublicInput): readonly Bytes32[] {
   const { salt, ciphertext } = input.outputEncryption;
+  if (!Array.isArray(ciphertext) || ciphertext.length !== 3)
+    throw new RingError("RING_INVALID_LENGTH", {
+      details: {
+        name: "output ciphertext",
+        expected: 3,
+        actual: Array.isArray(ciphertext) ? ciphertext.length : -1,
+      },
+    });
   return [
     domainField(RingDomain.mergeStatement),
     checkedBytes<Bytes32>(input.outputUtxoHash, 32, "output utxo hash"),

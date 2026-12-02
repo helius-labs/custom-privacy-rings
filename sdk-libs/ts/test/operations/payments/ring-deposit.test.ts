@@ -44,6 +44,7 @@ import {
 } from "../../../src/protocol/ring-rpc/relay-proof-inputs.js";
 import { PendingRelaySignature } from "../../../src/rpc/relay.js";
 import { relayRequestAttestation } from "../../../src/rpc/ring-rpc.js";
+import { ringAuthAddress } from "../../../src/protocol/pda/index.js";
 import { RingInstructionTag } from "../../../src/protocol/transaction/instruction-tag.js";
 import { AnonymousSync } from "../../../src/state/anonymous-sync.js";
 import { ViewingHistory } from "../../../src/state/viewing-history.js";
@@ -592,5 +593,40 @@ describe("ring deposit", () => {
     expect(liveOutputs).toHaveLength(1);
     expect(liveOutputs[0]?.asset).toBe(splMint);
     expect(liveOutputs[0]?.amount).toBe(40n);
+  });
+
+  it("refuses paused, unactivated, and unregistered rings ahead of proving", async () => {
+    const owner = ShieldedKeypair.generate();
+    for (const [registration, causeCode] of [
+      [{ activated: true, paused: true }, "RING_PAUSED"],
+      [{ activated: false, paused: false }, "RING_NOT_ACTIVATED"],
+    ] as const) {
+      const fixture = await ringFixture({ registration });
+      fixture.enroll(owner.shieldedAddress());
+      await expect(
+        PreparedRingDeposit.prepare({
+          client: depositClient(fixture),
+          ringProgramId: fixture.ringProgramId,
+          feePayer: fixture.authority,
+          recipient: { kind: "confidential", address: owner.shieldedAddress() },
+          amount: 10n,
+        }),
+      ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT", causeCode });
+      expect(fixture.sppCalls).toHaveLength(0);
+    }
+
+    const unregistered = await ringFixture();
+    unregistered.enroll(owner.shieldedAddress());
+    unregistered.accounts.delete(await ringAuthAddress(unregistered.ringProgramId));
+    await expect(
+      PreparedRingDeposit.prepare({
+        client: depositClient(unregistered),
+        ringProgramId: unregistered.ringProgramId,
+        feePayer: unregistered.authority,
+        recipient: { kind: "confidential", address: owner.shieldedAddress() },
+        amount: 10n,
+      }),
+    ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT", causeCode: "RING_NOT_REGISTERED" });
+    expect(unregistered.sppCalls).toHaveLength(0);
   });
 });

@@ -693,7 +693,7 @@ export type Member = Bytes32 & { readonly [memberBrand]: true };
 
 /** Mirrors Rust `Member::owner_tag`, the derivation `zolana-ring list add` applies to `--owner`. */
 export function memberOfTag(tag: Uint8Array): Member {
-  if (tag.length !== 32) throw entryInvalid("tagLength");
+  if (!(tag instanceof Uint8Array) || tag.length !== 32) throw entryInvalid("tagLength");
   return memberOfIdentity(solanaOwnerIdentity(tag) as Bytes32);
 }
 
@@ -725,8 +725,9 @@ export function walletGrantMember(wallet: Member, reader: Member): Member {
 
 /** Mirrors Rust `Member::owner_identity`, an owner of any curve by `ownerProofInputHash`. */
 export function memberOfIdentity(bytes: Bytes32): Member {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== 32) throw entryInvalid("memberLength");
   if (equalBytes(bytes, ZERO_32)) throw entryInvalid("zeroMember");
-  return bytes as Member;
+  return Uint8Array.from(bytes) as Member;
 }
 
 export type ListWriter = "authority" | "member";

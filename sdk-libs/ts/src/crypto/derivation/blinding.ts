@@ -135,19 +135,33 @@ export function openRecipientBody(
   body: Uint8Array,
 ): DecryptedRingUtxo | undefined {
   let withoutData: DecryptedRingUtxo | undefined;
-  for (const form of recipientBodyForms(body.length)) {
-    let opened: OpenedOutput;
-    try {
-      opened = decryptOutputSlot(slotSecret, body, form);
-    } catch {
-      continue;
+  try {
+    for (const form of recipientBodyForms(body.length)) {
+      let opened: OpenedOutput;
+      try {
+        opened = decryptOutputSlot(slotSecret, body, form);
+      } catch {
+        continue;
+      }
+      try {
+        const utxo = openRecipientNote(reader, opened);
+        if (utxo === undefined) continue;
+        if (opened.payload.kind !== "malformed") {
+          withoutData?.utxo.blinding.fill(0);
+          return utxo;
+        }
+        if (withoutData === undefined) withoutData = utxo;
+        else utxo.utxo.blinding.fill(0);
+      } finally {
+        opened.record.blinding.fill(0);
+        if (opened.payload.kind === "opened") opened.payload.payload.data.fill(0);
+      }
     }
-    const utxo = openRecipientNote(reader, opened);
-    if (utxo === undefined) continue;
-    if (opened.payload.kind !== "malformed") return utxo;
-    withoutData ??= utxo;
+    return withoutData;
+  } catch (error) {
+    withoutData?.utxo.blinding.fill(0);
+    throw error;
   }
-  return withoutData;
 }
 
 /**
@@ -183,7 +197,10 @@ export function openRecipientNote(
     ringProgramId: reader.ring,
   });
   const utxoHash = utxo.hash(candidate, reader.treeId, dataHash, ringDataHash);
-  if (!equalBytes(utxoHash, reader.commitment)) return undefined;
+  if (!equalBytes(utxoHash, reader.commitment)) {
+    utxo.blinding.fill(0);
+    return undefined;
+  }
   return Object.freeze({
     utxo,
     utxoHash,

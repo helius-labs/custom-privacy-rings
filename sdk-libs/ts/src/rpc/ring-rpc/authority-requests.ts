@@ -90,8 +90,9 @@ const MERGE_SETTINGS_REQUEST_TOKEN = Symbol("RingMergeSettingsRequest");
 export class RingAuthorityTransferRequest {
   readonly #target: RingReadTarget;
   readonly #transfer: AuthorityTransfer;
-  #txViewingKey?: Bytes32;
-  #timestamp?: bigint;
+  #txViewingKey: Bytes32 | undefined;
+  #timestamp: bigint | undefined;
+  #destroyed = false;
 
   private constructor(token: symbol, target: RingReadTarget, transfer: AuthorityTransfer) {
     if (token !== AUTHORITY_TRANSFER_REQUEST_TOKEN)
@@ -109,19 +110,28 @@ export class RingAuthorityTransferRequest {
 
   /** Unix seconds, rejected past RPC clock skew. */
   at(timestamp: bigint): this {
+    this.#checkUsable();
     this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
     return this;
   }
 
   /** A fresh key when absent. */
   withTxViewingKey(txViewingKey: Bytes32): this {
+    this.#checkUsable();
     const key = Uint8Array.from(checkedViewingSecret(txViewingKey)) as Bytes32;
     this.#txViewingKey?.fill(0);
     this.#txViewingKey = key;
     return this;
   }
 
+  destroy(): void {
+    this.#destroyed = true;
+    this.#txViewingKey?.fill(0);
+    this.#txViewingKey = undefined;
+  }
+
   async sign(delegate: MessagePartialSigner): Promise<PrepareAuthorityTransferRequest> {
+    this.#checkUsable();
     const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signMessage(
       delegate,
@@ -133,6 +143,7 @@ export class RingAuthorityTransferRequest {
         nonce,
       }),
     );
+    this.#checkUsable();
     return Object.freeze({
       ring: this.#target.ringProgramId,
       delegate: delegate.address,
@@ -145,6 +156,10 @@ export class RingAuthorityTransferRequest {
       nonce: base64Decoder.decode(nonce) as indexerTypes.Base64String,
       signature: base58Decoder.decode(signature) as Signature,
     });
+  }
+
+  #checkUsable(): void {
+    if (this.#destroyed) throw invalidRequest("destroyed");
   }
 }
 

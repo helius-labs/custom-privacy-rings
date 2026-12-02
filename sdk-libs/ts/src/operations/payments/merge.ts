@@ -79,7 +79,7 @@ import {
   checkHiddenParties,
   type AnonymousSpendSigner,
 } from "./anonymous.js";
-import { fetchRingPolicy } from "../../protocol/membership/config.js";
+import { fetchRingPolicy, requireActiveRing } from "../../protocol/membership/config.js";
 import { isZeroKeyNote } from "../../state/exposed-notes.js";
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
@@ -304,6 +304,7 @@ async function buildRingMerge(
     const [config, outputTree] = await Promise.all([
       fetchRingPolicy(params.client, params.ringProgramId, context),
       resolveRingOutputTree(params.client, params.outputTree, context),
+      requireActiveRing(params.client, params.ringProgramId, context),
     ]);
     // A hidden owner stays off the payer.
     const ownerKey = owner.signingPublicKey.confidentialViewTag() as Bytes32;

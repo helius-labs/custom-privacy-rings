@@ -694,11 +694,17 @@ export class RingRpc
       wire["nullifierSecret"] == null
         ? undefined
         : hash(wire["nullifierSecret"], "nullifierSecret");
-    if (nullifierSecret !== undefined && nullifierSecret[0] !== 0) throw invalid("nullifierSecret");
-    return Object.freeze({
-      ...defined({ nullifierSecret }),
-      status: decodeWalletStatus(record(wire["status"], "status")),
-    });
+    try {
+      if (nullifierSecret !== undefined && nullifierSecret[0] !== 0)
+        throw invalid("nullifierSecret");
+      return Object.freeze({
+        ...defined({ nullifierSecret }),
+        status: decodeWalletStatus(record(wire["status"], "status")),
+      });
+    } catch (error) {
+      nullifierSecret?.fill(0);
+      throw error;
+    }
   }
 
   async releaseDelegateSnapshot(

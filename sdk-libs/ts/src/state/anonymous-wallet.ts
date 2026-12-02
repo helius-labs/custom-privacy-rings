@@ -386,7 +386,16 @@ export class AnonymousWallet {
       "revision",
       "recoveryFloor",
     ]);
-    if (invalidObjectField(stored, known) !== undefined)
+    const required = [
+      "history",
+      "wallet",
+      "pending",
+      "claims",
+      "mergeRetries",
+      "revision",
+      "recoveryFloor",
+    ];
+    if (invalidObjectField(stored, known, required) !== undefined)
       throw invalid("the document names other fields");
     if (!Array.isArray(claims)) throw invalid("claims is not a list");
     if (!Array.isArray(mergeRetries)) throw invalid("mergeRetries is not a list");
@@ -411,8 +420,17 @@ export class AnonymousWallet {
 /** @internal */
 export const anonymousWalletInternal: AnonymousWalletInternal = anonymousWalletOps;
 
+const CLAIM_FIELDS = new Set([
+  "utxoHash",
+  "claimedViewingKey",
+  "claimedOwnerKey",
+  "claimedNullifierPk",
+]);
+
 function storedClaim(value: unknown): PendingClaim {
   const claim = record(value, "claim");
+  if (invalidObjectField(claim, CLAIM_FIELDS, CLAIM_FIELDS) !== undefined)
+    throw invalid("a stored claim names other fields");
   return Object.freeze({
     utxoHash: field(claim["utxoHash"]),
     claimedViewingKey: storedViewingKey(claim["claimedViewingKey"], () =>

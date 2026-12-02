@@ -1,7 +1,7 @@
 import type { Address, MessagePartialSigner } from "@solana/kit";
 
 import type { Bytes32 } from "@heliuslabs/spr/interface";
-import { addressBytes, copyBytes, indexerScalars } from "@heliuslabs/spr/internal";
+import { addressBytes, copyBytes, indexerScalars, U64_MAX } from "@heliuslabs/spr/internal";
 
 import { RingError } from "../../protocol/error.js";
 import { mintPolicyWrite, type MintPolicy } from "../../protocol/membership/mint-policy.js";
@@ -38,9 +38,10 @@ export class WalletRecordUpdate {
   #entries: readonly RecordUpdateEntry[] = Object.freeze([]);
 
   constructor(input: RecordUpdateTarget & Readonly<{ wallet: Address }>) {
-    this.#target = input;
+    this.#target = checkedTarget(input);
+    const walletBytes = checkedAddressBytes(input.wallet, "wallet");
     this.#wallet = input.wallet;
-    this.#member = memberOfTag(addressBytes(input.wallet, "wallet"));
+    this.#member = memberOfTag(walletBytes);
   }
 
   withLists(write: ListWrite): WalletRecordUpdate {
@@ -78,7 +79,8 @@ export class AuthorityRecordUpdate {
   #entries: readonly RecordUpdateEntry[] = Object.freeze([]);
 
   constructor(input: RecordUpdateTarget & Readonly<{ authority: Address }>) {
-    this.#target = input;
+    this.#target = checkedTarget(input);
+    checkedAddressBytes(input.authority, "authority");
     this.#authority = input.authority;
   }
 
@@ -145,6 +147,40 @@ function signEntries(
     },
     signer,
   );
+}
+
+function checkedTarget(input: RecordUpdateTarget): RecordUpdateTarget {
+  if (
+    typeof input.validUntilSlot !== "bigint" ||
+    input.validUntilSlot < 0n ||
+    input.validUntilSlot > U64_MAX
+  )
+    throw invalid("ValidUntilSlot");
+  let genesisHash: Bytes32;
+  try {
+    genesisHash = copyBytes(input.genesisHash, 32, "genesisHash") as Bytes32;
+  } catch (cause) {
+    throw new RingError("RING_RECORD_UPDATE_INVALID", {
+      details: { reason: "GenesisHash" },
+      cause,
+    });
+  }
+  checkedAddressBytes(input.ringProgramId, "ringProgramId");
+  checkedAddressBytes(input.registry, "registry");
+  return Object.freeze({
+    genesisHash,
+    ringProgramId: input.ringProgramId,
+    registry: input.registry,
+    validUntilSlot: input.validUntilSlot,
+  });
+}
+
+function checkedAddressBytes(value: Address, field: string): Uint8Array {
+  try {
+    return addressBytes(value, field);
+  } catch (cause) {
+    throw new RingError("RING_RECORD_UPDATE_INVALID", { details: { reason: field }, cause });
+  }
 }
 
 function invalid(reason: string): RingError {

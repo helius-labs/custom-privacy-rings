@@ -12,7 +12,12 @@ import {
 } from "../../../src/operations/management/record-updates.js";
 import { listWrite } from "../../../src/protocol/membership/record-writes.js";
 import { listTagOf } from "../../../src/crypto/keys/list-salt.js";
-import { ListId, memberOfTag, recordBit } from "../../../src/protocol/membership/policy.js";
+import {
+  ListId,
+  memberOfIdentity,
+  memberOfTag,
+  recordBit,
+} from "../../../src/protocol/membership/policy.js";
 import {
   privateListKey,
   privateRevocationKeys,
@@ -21,11 +26,15 @@ import {
 import {
   recordUpdateMessage,
   recordUpdateStatementHash,
+  recordUpdateWrite,
   signRecordUpdate,
   verifyRecordUpdate,
   type UnsignedRecordUpdate,
 } from "../../../src/protocol/ring-rpc/record-update.js";
-import type { RecordUpdateEntry } from "../../../src/protocol/ring-rpc/ring-rpc-types.js";
+import type {
+  RecordUpdateEntry,
+  SubmitRecordUpdateRequest,
+} from "../../../src/protocol/ring-rpc/ring-rpc-types.js";
 import { encodeSubmitRecordUpdateRequest } from "../../../src/protocol/ring-rpc/ring-rpc-codec.js";
 import { EMPTY_MINT_POLICY } from "../../../src/protocol/membership/mint-policy.js";
 import { RingRpc } from "../../../src/rpc/ring-rpc.js";
@@ -105,6 +114,138 @@ describe("submitRecordUpdate", () => {
     // The signature covers the slot bound, a later one names another statement.
     const extended = { ...signed, update: { ...signed.update, validUntilSlot: 4243n } };
     expect(() => verifyRecordUpdate(extended)).toThrow();
+  });
+
+  it("snapshots and validates builder targets upfront and normalizes invalid verifyRecordUpdate inputs", async () => {
+    const wallet = await createKeyPairSignerFromPrivateKeyBytes(new Uint8Array(32).fill(7));
+    const genesisHash = new Uint8Array(32).fill(3) as Bytes32;
+    const targetInput = {
+      genesisHash,
+      ringProgramId: filled(1),
+      registry: filled(2),
+      validUntilSlot: 4242n,
+    };
+    const walletUpdate = new WalletRecordUpdate({
+      ...targetInput,
+      wallet: wallet.address,
+    }).withLists(listWrite({ set: [ListId.ringViewing] }));
+    const authorityUpdate = new AuthorityRecordUpdate({
+      ...targetInput,
+      authority: wallet.address,
+    }).withWrite(
+      memberOfTag(addressBytes(wallet.address, "wallet")),
+      listWrite({ set: [ListId.allow] }),
+    );
+
+    genesisHash.fill(0xaa);
+    targetInput.validUntilSlot = 9999n;
+    const signedWallet = await walletUpdate.sign(wallet);
+    const signedAuthority = await authorityUpdate.sign(wallet);
+    expect(signedWallet.update.genesisHash).toBe(
+      indexerScalars.hash(new Uint8Array(32).fill(3) as Bytes32),
+    );
+    expect(signedWallet.update.validUntilSlot).toBe(4242n);
+    expect(signedAuthority.update.genesisHash).toBe(
+      indexerScalars.hash(new Uint8Array(32).fill(3) as Bytes32),
+    );
+
+    const invalidUpdate = expect.objectContaining({ code: "RING_RECORD_UPDATE_INVALID" });
+    expect(
+      () =>
+        new WalletRecordUpdate({
+          genesisHash: new Uint8Array(31) as Bytes32,
+          ringProgramId: filled(1),
+          registry: filled(2),
+          validUntilSlot: 1n,
+          wallet: wallet.address,
+        }),
+    ).toThrow(invalidUpdate);
+    expect(
+      () =>
+        new AuthorityRecordUpdate({
+          genesisHash: new Uint8Array(32).fill(3) as Bytes32,
+          ringProgramId: "bad-ring" as Address,
+          registry: filled(2),
+          validUntilSlot: 1n,
+          authority: wallet.address,
+        }),
+    ).toThrow(invalidUpdate);
+    expect(
+      () =>
+        new AuthorityRecordUpdate({
+          genesisHash: new Uint8Array(32).fill(3) as Bytes32,
+          ringProgramId: filled(1),
+          registry: filled(2),
+          validUntilSlot: 1n,
+          authority: "bad-authority" as Address,
+        }),
+    ).toThrow(invalidUpdate);
+    expect(
+      () =>
+        new WalletRecordUpdate({
+          genesisHash: new Uint8Array(32).fill(3) as Bytes32,
+          ringProgramId: filled(1),
+          registry: filled(2),
+          validUntilSlot: -1n,
+          wallet: wallet.address,
+        }),
+    ).toThrow(invalidUpdate);
+
+    const walletHash = indexerScalars.hash(memberOfTag(addressBytes(wallet.address, "wallet")));
+    const badAccess: unknown = {
+      kind: "walletGrant",
+      wallet: walletHash,
+      reader: walletHash,
+      access: "admin",
+    };
+    expect(() => recordUpdateWrite(badAccess as RecordUpdateEntry)).toThrow(invalidUpdate);
+    const badKind: unknown = { kind: "delete" };
+    expect(() => recordUpdateWrite(badKind as RecordUpdateEntry)).toThrow(invalidUpdate);
+    const missingMintPolicy: unknown = { kind: "write", member: walletHash, mask: 0n, value: 0n };
+    expect(() => recordUpdateWrite(missingMintPolicy as RecordUpdateEntry)).toThrow(invalidUpdate);
+    const badMintPolicy: unknown = {
+      kind: "write",
+      member: walletHash,
+      mask: 0n,
+      value: 0n,
+      mintPolicy: {},
+    };
+    expect(() => recordUpdateWrite(badMintPolicy as RecordUpdateEntry)).toThrow(invalidUpdate);
+    const stringMintPolicy: unknown = {
+      kind: "write",
+      member: walletHash,
+      mask: 1n,
+      value: 1n,
+      mintPolicy: "bad",
+    };
+    expect(() => recordUpdateWrite(stringMintPolicy as RecordUpdateEntry)).toThrow(invalidUpdate);
+
+    const rawMember = new Uint8Array(32).fill(0x09) as Bytes32;
+    const copied = memberOfIdentity(rawMember);
+    rawMember.fill(0x01);
+    expect(copied).toEqual(new Uint8Array(32).fill(0x09));
+    const notBytes: unknown = "not-bytes";
+    expect(() => memberOfIdentity(notBytes as Bytes32)).toThrow(
+      expect.objectContaining({ code: "RING_ENTRY_INVALID" }),
+    );
+    expect(() => memberOfIdentity(new Uint8Array(31) as Bytes32)).toThrow(
+      expect.objectContaining({ code: "RING_ENTRY_INVALID" }),
+    );
+
+    const badCases: readonly unknown[] = [
+      { ...signedWallet, signature: "0OIl-invalid-base58" },
+      { ...signedWallet, signer: "invalid-signer" },
+      { ...signedWallet, registry: "invalid-registry" },
+      { ...signedWallet, update: { ...signedWallet.update, ring: "invalid-ring" } },
+      { ...signedWallet, update: { ...signedWallet.update, genesisHash: "0OIl-bad" } },
+      { ...signedWallet, update: { ...signedWallet.update, validUntilSlot: "4242" } },
+      { ...signedWallet, update: { ...signedWallet.update, awaitedLists: 123 } },
+    ];
+    for (const malformed of badCases) {
+      expect(() => verifyRecordUpdate(malformed as SubmitRecordUpdateRequest)).toThrow(
+        invalidUpdate,
+      );
+    }
   });
 });
 

@@ -34,7 +34,6 @@ import {
   DUMMY_RECORD,
   RecordKind,
   sealedRecordKey,
-  encodeRecipientPayload,
   type OutputRecord,
   type RecipientPayload,
 } from "../../protocol/codec/audit-stream.js";
@@ -183,7 +182,7 @@ export function bodyForm(outputs: readonly ProofOutputUtxo[]): BodyForm {
     throw new RingError("RING_EXIT_RING_DATA", { details: { slotIndex: exitRingData } });
   const live = published.filter((output) => !output.isDummy());
   const records: RecordForm = Object.freeze({
-    data: live.some((output) => nonzero(output.dataHash) || output.data.utxoData() !== undefined),
+    data: live.some((output) => nonzero(output.dataHash) || hasUtxoData(output)),
     ringData: live.some((output) => nonzero(output.ringDataHash)),
   });
   return Object.freeze({
@@ -193,11 +192,32 @@ export function bodyForm(outputs: readonly ProofOutputUtxo[]): BodyForm {
           (width, output) =>
             output.ringProgramId === undefined && !output.isDummy()
               ? width
-              : Math.max(width, encodeRecipientPayload(recipientPayload(output)).length),
+              : Math.max(width, recipientPayloadLength(output)),
           PAYLOAD_LENGTH_LEN,
         )
       : undefined,
   });
+}
+
+function hasUtxoData(output: ProofOutputUtxo): boolean {
+  const data = output.data.utxoData();
+  if (data === undefined) return false;
+  data.fill(0);
+  return true;
+}
+
+function recipientPayloadLength(output: ProofOutputUtxo): number {
+  const data = output.data.utxoData();
+  try {
+    const length = PAYLOAD_LENGTH_LEN + (data?.length ?? 0);
+    if (length > 0xffff)
+      throw new RingError("RING_TRANSACT_DATA_INVALID", {
+        details: { reason: "RingTransactLength" },
+      });
+    return length;
+  } finally {
+    data?.fill(0);
+  }
 }
 
 export type SlotWire = RingOutput;
@@ -485,6 +505,7 @@ export class RingOutputRail {
     const { output } = slot;
     const hash = output.hash(treeId);
     const secret = this.#slotSecret(slot.recipientKey, slotIndex);
+    let payload: RecipientPayload | undefined;
     try {
       const record = outputRecord(output);
       const form = lengths.records;
@@ -497,12 +518,12 @@ export class RingOutputRail {
           body: { kind: "exit", payload: this.#exitBody(output, slotIndex, assets) },
         };
       }
+      const { payloadLength } = lengths;
+      payload = payloadLength === undefined ? undefined : recipientPayload(output);
       const sealed = encryptOutputSlot(secret, {
         record,
         form,
-        ...(lengths.payloadLength === undefined
-          ? {}
-          : { payload: recipientPayload(output), payloadLength: lengths.payloadLength }),
+        ...(payload === undefined || payloadLength === undefined ? {} : { payload, payloadLength }),
       });
       const recordLength = publishedRecordLen(form, RecordKind.ring);
       return {
@@ -512,6 +533,7 @@ export class RingOutputRail {
         body: { kind: "recipient", payload: sealed.slice(recordLength) },
       };
     } finally {
+      payload?.data.fill(0);
       secret.fill(0);
     }
   }

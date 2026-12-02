@@ -1,18 +1,20 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { readFileSync } from "node:fs";
 
-import { address, getBase58Decoder } from "@solana/kit";
+import { address, getAddressEncoder, getBase58Decoder, type Address } from "@solana/kit";
 import { describe, expect, it } from "vitest";
 
 import { RingAddress, RingPaymentRequest } from "../../src/crypto/keys/ring-address.js";
 import { RingKeyError } from "../../src/crypto/error.js";
-import { ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
+import { concatBytes, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import {
   KeypairError,
   ShieldedAddress,
   ShieldedKeypair,
   SigningKey,
   ViewingKey,
+  X25519PublicKey,
   type Bytes32,
 } from "@heliuslabs/spr/keypair";
 
@@ -220,5 +222,75 @@ describe("shared ring address vectors (test-vectors/wallet/ring_address.json)", 
         () => new RingPaymentRequest({ address: ringAddress, tag: tag.subarray(1) as Bytes32 }),
       ),
     ).toBe("InvalidRingPaymentTag");
+  });
+
+  it("validates RingAddress and RingPaymentRequest constructor inputs and throws RingKeyError from fromBytes", () => {
+    const valid = freshRingAddress();
+    const lowOrder = X25519PublicKey.fromBytes(Uint8Array.of(4, 1, ...new Uint8Array(31)));
+    const lowRecipient = ShieldedAddress.fromPublicKeys(
+      valid.recipient.signingPublicKey,
+      valid.recipient.nullifierPublicKey,
+      lowOrder,
+    );
+
+    expect(
+      () => new RingAddress({ recipient: lowRecipient, ringProgramId: valid.ringProgramId }),
+    ).toThrow(
+      expect.objectContaining({ name: "RingKeyError", code: "KEYPAIR_NON_CONTRIBUTORY_KEY" }),
+    );
+    const badRecipient: unknown = { notAddress: true };
+    expect(
+      () =>
+        new RingAddress({
+          recipient: badRecipient as ShieldedAddress,
+          ringProgramId: valid.ringProgramId,
+        }),
+    ).toThrow(expect.objectContaining({ name: "RingKeyError", code: "KEYPAIR_INVALID_LENGTH" }));
+    expect(
+      () =>
+        new RingAddress({
+          recipient: valid.recipient,
+          ringProgramId: "not-a-solana-address" as Address,
+        }),
+    ).toThrow(
+      expect.objectContaining({
+        name: "RingKeyError",
+        code: "KEYPAIR_INVALID_RING_ADDRESS_BASE58",
+      }),
+    );
+
+    const body = concatBytes(
+      lowRecipient.toBytes(),
+      new Uint8Array(getAddressEncoder().encode(valid.ringProgramId)),
+    );
+    const checksum = sha256(
+      concatBytes(new TextEncoder().encode("zolana/ring-addr"), body),
+    ).subarray(0, 4);
+    const rawLowOrder = concatBytes(body, checksum);
+    expect(() => RingAddress.fromBytes(rawLowOrder)).toThrow(RingKeyError);
+    expect(() => RingAddress.fromBytes(rawLowOrder)).toThrow(
+      expect.objectContaining({ code: "KEYPAIR_NON_CONTRIBUTORY_KEY" }),
+    );
+
+    const badAddress: unknown = { notRingAddress: true };
+    expect(() => new RingPaymentRequest({ address: badAddress as RingAddress })).toThrow(
+      expect.objectContaining({ name: "RingKeyError", code: "KEYPAIR_INVALID_LENGTH" }),
+    );
+    const badLabel: unknown = 123;
+    expect(() => new RingPaymentRequest({ address: valid, label: badLabel as string })).toThrow(
+      expect.objectContaining({ name: "RingKeyError", code: "KEYPAIR_INVALID_RING_PAYMENT_LABEL" }),
+    );
+    expect(() => new RingPaymentRequest({ address: valid, label: "\uD800" })).toThrow(
+      expect.objectContaining({ name: "RingKeyError", code: "KEYPAIR_INVALID_RING_PAYMENT_LABEL" }),
+    );
+    expect(
+      () =>
+        new RingPaymentRequest({
+          address: valid,
+          mint: `${valid.ringProgramId}&amount=1` as Address,
+        }),
+    ).toThrow(
+      expect.objectContaining({ name: "RingKeyError", code: "KEYPAIR_INVALID_RING_PAYMENT_MINT" }),
+    );
   });
 });

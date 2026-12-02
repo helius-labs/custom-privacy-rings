@@ -35,24 +35,29 @@ export async function readRegisteredKeys(
 ): Promise<OwnerNullifierKey> {
   const { client, ringProgramId } = input;
   const owners = [
-    ...new Map(input.owners.map((owner) => [bytesKey(owner), owner] as const)).values(),
+    ...new Map(
+      input.owners.map((owner) => {
+        const member = memberOfTag(owner);
+        return [bytesKey(owner), member] as const;
+      }),
+    ),
   ];
   const keys = new Map<string, Bytes32>();
   for (let start = 0; start < owners.length; start += MAX_RING_MEMBER_BATCH) {
     const page = owners.slice(start, start + MAX_RING_MEMBER_BATCH);
-    const members = page.map((owner) => memberOfTag(owner));
+    const members = page.map(([, member]) => member);
     // A leaf's nullifier key is final, so each page may open under its own newest root.
     const { root, openings } = await readTrackingOpenings(
       { client, target: { ringProgramId }, members },
       context,
     );
-    page.forEach((owner, index) => {
+    page.forEach(([key, member], index) => {
       const row = verifyTrackingOpening(
         openings[index] as (typeof openings)[number],
         root.hash,
-        members[index] as Bytes32,
+        member,
       );
-      if (row !== undefined) keys.set(bytesKey(owner), row.nullifierPk);
+      if (row !== undefined) keys.set(key, row.nullifierPk);
     });
   }
   return (ownerKey) => keys.get(bytesKey(ownerKey));

@@ -211,6 +211,44 @@ describe("listRegisteredRings", () => {
       details: { method: "getProgramAccounts", path: "$.result[1].pubkey" },
     });
   });
+
+  it("refuses non-base64 account data tuples and malformed base64 payloads", async () => {
+    const rpcWithRawData = (data: unknown) =>
+      kitReads({
+        solanaRpc: {
+          getProgramAccounts: vi.fn(() => ({
+            send: vi.fn(async () => [
+              {
+                pubkey: CONFIG_PDA,
+                account: {
+                  owner: SHIELDED_POOL_PROGRAM_ID,
+                  lamports: 1n,
+                  executable: false,
+                  rentEpoch: 0n,
+                  space: 69n,
+                  data,
+                },
+              },
+            ]),
+          })),
+        },
+        commitment: "confirmed",
+      });
+
+    await expect(
+      listRegisteredRings(rpcWithRawData(["11111111111111111111111111111111", "base58"])),
+    ).rejects.toMatchObject({
+      code: "CLIENT_INVALID_RPC_RESPONSE",
+      details: { method: "getProgramAccounts", path: "$.result[0].account.data" },
+    });
+
+    await expect(
+      listRegisteredRings(rpcWithRawData(["!!!not-valid-base64!!!", "base64"])),
+    ).rejects.toMatchObject({
+      code: "CLIENT_INVALID_RPC_RESPONSE",
+      details: { method: "getProgramAccounts", path: "$.result[0].account.data[0]" },
+    });
+  });
 });
 
 describe("ringRole and dusted config PDAs", () => {

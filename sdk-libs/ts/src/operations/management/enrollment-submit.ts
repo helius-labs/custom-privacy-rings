@@ -7,9 +7,9 @@ import {
 import type { Address, Instruction, RequestContext, Transaction } from "@heliuslabs/spr/interface";
 
 import { defined } from "../../protocol/defined.js";
+import { RingError } from "../../protocol/error.js";
 import type { PreparedEnrollment } from "../../protocol/ring-rpc/enrollment-write.js";
 import type { SubmitEnrollmentRequest } from "../../protocol/ring-rpc/ring-rpc-types.js";
-import { mismatch } from "../../rpc/relay-message.js";
 import {
   cancelEnrollmentIntentInstruction,
   submitEnrollmentIntentInstruction,
@@ -30,7 +30,8 @@ export async function enrollmentIntentInstruction(
     enrollment: PreparedEnrollment;
   }>,
 ): Promise<Instruction> {
-  if (signerAddress(input.owner) !== input.enrollment.owner) throw mismatch("Signer");
+  if (signerAddress(input.owner) !== input.enrollment.owner)
+    throw new RingError("RING_STORAGE_WRITE_INVALID", { details: { reason: "owner" } });
   return submitEnrollmentIntentInstruction({
     payer: input.payer,
     owner: input.owner,

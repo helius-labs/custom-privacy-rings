@@ -3,7 +3,6 @@ import { canonicalViewingKey, checkedViewingKey } from "../../crypto/keys/x25519
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 import {
   BLINDING_LENGTH,
-  Reader,
   SALT_LENGTH,
   SHIELDED_ADDRESS_LENGTH,
   Writer,
@@ -15,7 +14,6 @@ import {
   equalBytes,
   fail,
   isZero,
-  readData,
   splInterfaceWithBump,
   unsigned,
   unsignedBigint,
@@ -43,11 +41,13 @@ import {
   createExternalData,
   createProofOutput,
   type AssetRegistry,
+  type Data,
   type ExternalData,
   type ProofOutputUtxo,
   type SettlementTransfer,
 } from "@heliuslabs/spr/transaction";
 
+import { SecretReader } from "../codec/secret-reader.js";
 import { AnonymousPlan } from "../transaction/anonymous-plan.js";
 import type { RingListSalt } from "../membership/policy.js";
 import { RingError } from "../error.js";
@@ -533,7 +533,7 @@ function writeSpend(
     .u64(utxo.amount, "input.amount")
     .bytes(utxo.blinding, 32, "input.blinding");
   optionalAddress(writer, utxo.ringProgramId, "input.ringProgramId");
-  writer.bytes(encodeData(utxo.data));
+  writeEncodedData(writer, utxo.data);
   optionalHash(writer, input.dataHash, "input.dataHash");
   optionalHash(writer, input.ringDataHash, "input.ringDataHash");
   writer.u16(input.treeId, "input.treeId").u64(leafIndex, "input.leafIndex");
@@ -558,7 +558,17 @@ function writeOutput(
   optionalHash(writer, output.dataHash, "output.dataHash");
   writer.option(output.ownerAddress, (out, owner) => out.bytes(owner.toBytes()));
   optionalHash(writer, output.ownerTag, "output.ownerTag");
-  writer.bytes(encodeData(output.data)).bool(output.compact === true, "output.compact");
+  writeEncodedData(writer, output.data);
+  writer.bool(output.compact === true, "output.compact");
+}
+
+function writeEncodedData(writer: ByteWriter, data: Data): void {
+  const encoded = encodeData(data);
+  try {
+    writer.bytes(encoded);
+  } finally {
+    encoded.fill(0);
+  }
 }
 
 function writeExternalData(
@@ -658,11 +668,7 @@ function refused(reason: string, index?: number): RingError {
   });
 }
 
-class WireReader extends Reader {
-  constructor(bytes: Uint8Array) {
-    super(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-  }
-
+class WireReader extends SecretReader {
   readonly temporary: Bytes32[] = [];
   readonly returned: Bytes32[] = [];
 
@@ -673,7 +679,7 @@ class WireReader extends Reader {
   }
 
   address(name: string): Address {
-    return encodeBase58(this.bytes(32, name));
+    return encodeBase58(this.view(32, name));
   }
 
   byteVector(name: string): Uint8Array {
@@ -752,7 +758,7 @@ function readInput(
   const ringProgramId = reader.option("input.ringProgramId", () =>
     reader.address("input.ringProgramId"),
   );
-  const data = readData(reader, "input.data");
+  const data = reader.readData("input.data");
   const dataHash = reader.option("input.dataHash", () => reader.hash("input.dataHash"));
   const ringDataHash = reader.option("input.ringDataHash", () => reader.hash("input.ringDataHash"));
   const treeId = reader.u16("input.treeId");
@@ -805,7 +811,7 @@ function readOutput(reader: WireReader): ProofOutputUtxo {
     ShieldedAddress.fromBytes(reader.bytes(SHIELDED_ADDRESS_LENGTH, "output.ownerAddress")),
   );
   const ownerTag = reader.option("output.ownerTag", () => reader.hash("output.ownerTag"));
-  const data = readData(reader, "output.data");
+  const data = reader.readData("output.data");
   const compact = reader.bool("output.compact");
   const output = createProofOutput({
     asset,

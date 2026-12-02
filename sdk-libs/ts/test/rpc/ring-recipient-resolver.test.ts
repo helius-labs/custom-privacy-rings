@@ -147,7 +147,7 @@ describe("resolveRingRecipient", () => {
     },
   );
 
-  it("rejects low-order address keys absent from the registry", async () => {
+  it("rejects low-order viewing keys when constructing a RingAddress", async () => {
     const { to } = await addressed();
     const viewingKey = X25519PublicKey.fromBytes(Uint8Array.of(4, 1, ...new Uint8Array(31)));
     for (const nullifier of [to.recipient.nullifierPublicKey, ZERO_NULLIFIER_PK]) {
@@ -156,13 +156,9 @@ describe("resolveRingRecipient", () => {
         nullifier as Bytes32,
         viewingKey,
       );
-      await expect(
-        resolveRingRecipient({
-          client: chain(TRACKING_SENTINEL, "absent"),
-          trackingRegistry: REGISTRY,
-          to: new RingAddress({ ringProgramId: RING, recipient }),
-        }),
-      ).rejects.toMatchObject({ code: "RING_NONCANONICAL_VIEWING_KEY" });
+      expect(() => new RingAddress({ ringProgramId: RING, recipient })).toThrow(
+        expect.objectContaining({ name: "RingKeyError", code: "KEYPAIR_NON_CONTRIBUTORY_KEY" }),
+      );
     }
   });
 

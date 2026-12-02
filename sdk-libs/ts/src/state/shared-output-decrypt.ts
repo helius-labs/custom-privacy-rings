@@ -151,10 +151,16 @@ export async function batchRingDeliverySecrets<
     tagged.map(({ request }) => request),
     context,
   );
-  return answered(
-    tagged.map(({ entry }) => entry),
-    secrets,
-  );
+  try {
+    return answered(
+      tagged.map(({ entry }) => entry),
+      secrets,
+    );
+  } catch (error) {
+    if (Array.isArray(secrets))
+      for (const secret of secrets) if (secret instanceof Uint8Array) secret.fill(0);
+    throw error;
+  }
 }
 
 export async function withZeroizedSecrets<T, R>(

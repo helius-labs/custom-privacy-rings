@@ -231,6 +231,7 @@ function chargedOutflowsOf(expected: ExpectedRelayMessage | undefined): readonly
 export class PreparedAuthorityTransfer {
   readonly request: PrepareAuthorityTransferRequest;
   readonly #requested: RequestedAuthorityTransfer;
+  #destroyed = false;
 
   /** Rust `RequestedAuthorityTransfer::prepare`, refuses an allowed set built for other sources. */
   constructor(requested: RequestedAuthorityTransfer) {
@@ -242,11 +243,19 @@ export class PreparedAuthorityTransfer {
 
   /** Rust `PrepareAuthorityTransferRequest::relay_id`. */
   relayId(): Hash {
+    this.#checkUsable();
     return wireRelayId(encodePrepareAuthorityTransferRequest(this.request));
   }
 
+  destroy(): void {
+    this.#destroyed = true;
+    this.request.txViewingKey.fill(0);
+  }
+
   async send(relay: RingAuthorityRelayClient, context?: RequestContext): Promise<RelaySent> {
+    this.#checkUsable();
     const expected = await expectedDelegate(this.#requested);
+    this.#checkUsable();
     const step = await relay.prepareAuthorityTransfer(this.request, context);
     if (step.step === "signMintTransfer" && expected.mint !== undefined) {
       return accepted({
@@ -256,6 +265,11 @@ export class PreparedAuthorityTransfer {
       });
     }
     return accepted({ step, relayId: this.relayId(), expected });
+  }
+
+  #checkUsable(): void {
+    if (this.#destroyed)
+      throw new RingError("RING_DELEGATE_INVALID", { details: { reason: "destroyed" } });
   }
 }
 
@@ -271,7 +285,13 @@ function accepted({
   if (step.relayId !== relayId) throw new RingError("RING_RELAY_ID_MISMATCH");
   if (step.step === "submitted") return Object.freeze({ step: "submitted", relayId });
   if (step.step === "signMintTransfer") throw mismatch("Unrequested");
-  return createPendingRelaySignature(relayId, base64.encode(step.message) as Uint8Array, expected);
+  let message: Uint8Array;
+  try {
+    message = new Uint8Array(base64.encode(step.message));
+  } catch {
+    throw mismatch("Undecodable");
+  }
+  return createPendingRelaySignature(relayId, message, expected);
 }
 
 /** Rust `RelaySent`, a `signMessage` step waits for its signer. */

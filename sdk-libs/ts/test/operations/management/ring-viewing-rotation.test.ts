@@ -175,4 +175,42 @@ describe("viewing key rotation through the tracking row", () => {
       }),
     ).rejects.toMatchObject({ code: "RING_VIEWING_HISTORY_NOT_CURRENT" });
   });
+
+  it("refuses a holder with a retired viewing key absent from history before reading chain state", async () => {
+    const holder = wallet(7);
+    const next = ViewingKey.generate();
+    const keys = LocalRingKeys.fromKeypair(holder).rotate(next);
+    const currentOnlyHistory = ViewingHistory.create(next.publicKey(), 1n);
+    let rpcReads = 0;
+    const countingClient = {
+      getAccount: async () => {
+        rpcReads += 1;
+        return undefined;
+      },
+      getTrackingOpenings: async () => {
+        rpcReads += 1;
+        throw new Error("unexpected RPC call");
+      },
+    };
+    await expect(
+      updateViewingKey({
+        client: countingClient,
+        owner: holder.shieldedAddress().solanaAddress(),
+        ringProgramId: RING,
+        keys,
+        history: currentOnlyHistory,
+      }),
+    ).rejects.toMatchObject({ code: "RING_HELD_KEY_NOT_IN_HISTORY" });
+    expect(rpcReads).toBe(0);
+    const another = ViewingKey.generate();
+    try {
+      expect(() =>
+        rotateViewingKey({ keys, history: currentOnlyHistory, next: another, rotatedAt: 2n }),
+      ).toThrow(expect.objectContaining({ code: "RING_HELD_KEY_NOT_IN_HISTORY" }));
+    } finally {
+      another.destroy();
+      keys.destroy();
+      next.destroy();
+    }
+  });
 });

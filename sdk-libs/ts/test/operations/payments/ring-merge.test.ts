@@ -40,6 +40,7 @@ import { initializePoseidon } from "@heliuslabs/spr";
 import { MAX_MERGE_INPUTS } from "@heliuslabs/spr/interface";
 import type {
   Address,
+  Bytes16,
   Bytes32,
   Bytes33,
   Bytes64,
@@ -84,6 +85,7 @@ import { CUSTOM_RING_PROOF_LENGTH } from "../../../src/protocol/codec/ring-codec
 import {
   decodeRingMergeRequest,
   decryptMergeRecord,
+  mergePublicInputElements,
   mergePublicInputHash,
   nullifierKeyMergeSealer,
   type RingMergeDisclosureRequest,
@@ -104,6 +106,7 @@ import { trackingTree } from "../../helpers/member-registry.js";
 import {
   ownedAccount,
   ringPolicyData,
+  sppRingRegistration,
   trackingRegistryAccount,
 } from "../../helpers/ring-accounts.js";
 import {
@@ -354,6 +357,7 @@ async function ringMergeParams({
   mode = anonymous ? "anonymous" : "confidential",
   enrolled = "own",
   rows = ownerRows(enrolled),
+  registration,
 }: Readonly<{
   proveMerge: MergeAssembler["proveMerge"];
   wallet: Wallet;
@@ -364,15 +368,23 @@ async function ringMergeParams({
   enrolled?: "own" | "foreign" | "none";
   /** Tracking rows of an owner other than the shared fixture owner. */
   rows?: readonly FixtureTrackingEntry[];
+  registration?: Readonly<{ activated?: boolean; paused?: boolean; absent?: boolean }>;
 }>) {
   const tracked = trackingTree(rows);
   const [policy, policyBump] = await ringPolicyPda(RING);
+  const [ringConfigAddress, ringConfig] = await sppRingRegistration({
+    authority: RELAYER,
+    ringProgramId: RING,
+    ...(registration?.activated === undefined ? {} : { activated: registration.activated }),
+    ...(registration?.paused === undefined ? {} : { paused: registration.paused }),
+  });
   return {
     client: {
       proofDataSource,
       tree: treeAddress(7),
       treeId: 7,
       getAccount: async (account: Address) => {
+        if (account === ringConfigAddress) return registration?.absent ? undefined : ringConfig;
         if (account === policy)
           return ownedAccount(
             RING,
@@ -1007,5 +1019,68 @@ describe("PDA owner merge", () => {
       causeCode: "RING_ANONYMOUS_SIGNER_LINKS_OWNER",
     });
     expect(proveMerge).not.toHaveBeenCalled();
+  });
+});
+
+describe("merge preflight and public input hardening", () => {
+  it("refuses paused, unactivated, and unregistered rings ahead of proving", async () => {
+    const wallet = ringWallet([3n, 5n]);
+    const local = LocalKeys.fromKeypair(owner, proofService());
+    try {
+      for (const [registration, causeCode] of [
+        [{ paused: true }, "RING_PAUSED"],
+        [{ activated: false }, "RING_NOT_ACTIVATED"],
+        [{ absent: true }, "RING_NOT_REGISTERED"],
+      ] as const) {
+        const proveMerge = vi.fn<MergeAssembler["proveMerge"]>();
+        const params = await ringMergeParams({
+          proveMerge,
+          wallet,
+          keys: local,
+          proofDataSource: "client",
+          registration,
+        });
+        await expect(buildRingMergeTransaction(params)).rejects.toMatchObject({
+          code: "RING_BUILD_MERGE",
+          causeCode,
+        });
+        expect(proveMerge).not.toHaveBeenCalled();
+      }
+    } finally {
+      local.destroy();
+    }
+  });
+
+  it("refuses outputEncryption.ciphertext with length other than 3", () => {
+    const base = {
+      outputUtxoHash: field(1),
+      firstNullifier: field(2),
+      ringId: field(3),
+      auditorPubkey: new Uint8Array(33).fill(4) as Bytes33,
+      ephemeralPublicKey: new Uint8Array(33).fill(5) as Bytes33,
+      envelope: new Uint8Array(32).fill(6),
+      record: new Uint8Array(137).fill(7),
+      payer: field(8),
+      trackingRoot: field(9),
+      outputEncryption: {
+        salt: new Uint8Array(16).fill(10) as Bytes16,
+        ciphertext: [field(11), field(12)],
+      },
+    };
+    const shortCiphertext: unknown = base;
+    const longCiphertext: unknown = {
+      ...base,
+      outputEncryption: {
+        ...base.outputEncryption,
+        ciphertext: [field(11), field(12), field(13), field(14)],
+      },
+    };
+    const invalidLen = expect.objectContaining({ code: "RING_INVALID_LENGTH" });
+    expect(() =>
+      mergePublicInputElements(shortCiphertext as Parameters<typeof mergePublicInputElements>[0]),
+    ).toThrow(invalidLen);
+    expect(() =>
+      mergePublicInputElements(longCiphertext as Parameters<typeof mergePublicInputElements>[0]),
+    ).toThrow(invalidLen);
   });
 });

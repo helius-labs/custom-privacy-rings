@@ -38,10 +38,17 @@ export interface ViewingRotation {
   readonly history: ViewingHistory;
 }
 
+function checkHeldKeysInHistory(keys: RingKeys, history: ViewingHistory): void {
+  const held = keys.viewingPublicKeys();
+  if (held.length === 0 || held.some((key) => history.entry(key) === undefined))
+    throw new RingError("RING_HELD_KEY_NOT_IN_HISTORY");
+}
+
 /** `next` becomes current in both, every earlier key stays held and scanned. */
 export function rotateViewingKey(
   input: Readonly<ViewingRotation & { next: ViewingKey; rotatedAt: bigint }>,
 ): ViewingRotation {
+  checkHeldKeysInHistory(input.keys, input.history);
   const history = input.history.withRotatedKey(input.next.publicKey(), input.rotatedAt);
   return Object.freeze({ keys: input.keys.rotate(input.next), history });
 }
@@ -62,6 +69,7 @@ export async function updateViewingKey(
   const viewingU = input.keys.address().viewingPublicKey.u();
   if (!equalBytes(input.history.current().viewingPublicKey.u(), viewingU))
     throw new RingError("RING_VIEWING_HISTORY_NOT_CURRENT");
+  checkHeldKeysInHistory(input.keys, input.history);
   // 2. A holder of another nullifier key would publish a viewing key the
   // enrolled leaf does not belong to.
   const { registry, stored } = await readEnrollment(

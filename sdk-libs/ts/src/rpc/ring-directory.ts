@@ -96,7 +96,31 @@ export async function listRegisteredRings(
         },
       });
     }
-    const data = new Uint8Array(base64Encoder.encode(account.data[0]));
+    if (
+      !Array.isArray(account.data) ||
+      account.data.length !== 2 ||
+      account.data[1] !== "base64" ||
+      typeof account.data[0] !== "string"
+    ) {
+      throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+        details: {
+          method: "getProgramAccounts",
+          path: `$.result[${index}].account.data`,
+        },
+      });
+    }
+    let data: Uint8Array;
+    try {
+      data = new Uint8Array(base64Encoder.encode(account.data[0]));
+    } catch (cause) {
+      throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+        details: {
+          method: "getProgramAccounts",
+          path: `$.result[${index}].account.data[0]`,
+        },
+        cause,
+      });
+    }
     let config;
     try {
       config = decodeRingConfig(data);

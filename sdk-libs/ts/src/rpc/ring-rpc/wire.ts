@@ -26,7 +26,10 @@ export const encoder = new TextEncoder();
 /** A BN254 scalar the reader hashes, a non-canonical encoding is malformed. */
 export function canonicalHash(input: unknown, path: string): Bytes32 {
   const bytes = hash(input, path);
-  if (!isCanonicalField(bytes)) throw invalid(path);
+  if (!isCanonicalField(bytes)) {
+    bytes.fill(0);
+    throw invalid(path);
+  }
   return bytes;
 }
 

@@ -1,5 +1,5 @@
 /** Mirrors Rust `zolana_ring_keys::ring_address`, pinned by `test-vectors/wallet/ring_address.json`. */
-import { contributoryViewingKey } from "./x25519.js";
+import { isSmallOrder } from "./x25519.js";
 import { equalBytes } from "@noble/ciphers/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
@@ -45,8 +45,12 @@ export class RingAddress {
   readonly ringProgramId: Address;
 
   constructor(fields: Readonly<{ recipient: ShieldedAddress; ringProgramId: Address }>) {
+    if (!(fields.recipient instanceof ShieldedAddress))
+      throw new RingKeyError("KEYPAIR_INVALID_LENGTH", { name: "recipient" });
+    if (isSmallOrder(fields.recipient.viewingPublicKey))
+      throw new RingKeyError("KEYPAIR_NON_CONTRIBUTORY_KEY");
     this.recipient = fields.recipient;
-    this.ringProgramId = fields.ringProgramId;
+    this.ringProgramId = checkedRingProgramId(fields.ringProgramId);
     Object.freeze(this);
   }
 
@@ -77,7 +81,6 @@ export class RingAddress {
     if (!equalBytes(bytes.subarray(BODY_LENGTH), checksum(body)))
       throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_CHECKSUM");
     const recipient = ShieldedAddress.fromBytes(body.subarray(0, PROGRAM_OFFSET));
-    contributoryViewingKey(recipient.viewingPublicKey);
     return new RingAddress({
       recipient,
       ringProgramId: addressDecoder.decode(body.subarray(PROGRAM_OFFSET)),
@@ -127,10 +130,12 @@ export class RingPaymentRequest {
   readonly listSalt: Bytes32 | undefined;
 
   constructor(fields: RingPaymentRequestFields) {
+    if (!(fields.address instanceof RingAddress))
+      throw new RingKeyError("KEYPAIR_INVALID_LENGTH", { name: "address" });
     this.address = fields.address;
     this.amount = fields.amount === undefined ? undefined : checkedCounter(fields.amount, "amount");
-    this.mint = fields.mint;
-    this.label = fields.label;
+    this.mint = fields.mint === undefined ? undefined : parseMint(fields.mint);
+    this.label = fields.label === undefined ? undefined : checkedLabel(fields.label);
     this.tag = fields.tag === undefined ? undefined : checkedTag(fields.tag);
     this.listSalt =
       fields.listSalt === undefined
@@ -205,12 +210,32 @@ function parseAmount(value: string): bigint {
   return amount;
 }
 
+function checkedRingProgramId(value: Address): Address {
+  if (typeof value !== "string") throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_BASE58");
+  try {
+    return address(value);
+  } catch (error) {
+    throw new RingKeyError("KEYPAIR_INVALID_RING_ADDRESS_BASE58", undefined, error);
+  }
+}
+
 function parseMint(value: string): Address {
+  if (typeof value !== "string") throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_MINT");
   try {
     return address(value);
   } catch (error) {
     throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_MINT", undefined, error);
   }
+}
+
+function checkedLabel(label: string): string {
+  if (typeof label !== "string") throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_LABEL");
+  try {
+    encodeLabel(label);
+  } catch (error) {
+    throw new RingKeyError("KEYPAIR_INVALID_RING_PAYMENT_LABEL", undefined, error);
+  }
+  return label;
 }
 
 function parseTag(value: string): Bytes32 {

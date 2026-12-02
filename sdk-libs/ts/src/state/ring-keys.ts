@@ -105,13 +105,21 @@ export class LocalRingKeys implements RingKeys {
 
   /** Copies the keypair's roles, the keypair stays the caller's. */
   static fromKeypair(keypair: ShieldedKeypair): LocalRingKeys {
-    return new LocalRingKeys(
-      LOCAL_RING_KEYS_TOKEN,
-      LocalShieldedKeys.fromKeypair(keypair),
-      [keypair.viewingKey()],
-      keypair.viewingKey(),
-      keypair.nullifierKey(),
-    );
+    const owned: { destroy(): void }[] = [];
+    const hold = <T extends { destroy(): void }>(value: T): T => {
+      owned.push(value);
+      return value;
+    };
+    try {
+      const keys = hold(LocalShieldedKeys.fromKeypair(keypair));
+      const viewing = [hold(keypair.viewingKey())];
+      const listRoot = hold(keypair.viewingKey());
+      const nullifier = hold(keypair.nullifierKey());
+      return new LocalRingKeys(LOCAL_RING_KEYS_TOKEN, keys, viewing, listRoot, nullifier);
+    } catch (error) {
+      for (const value of owned) value.destroy();
+      throw error;
+    }
   }
 
   /** `viewingKeys` lists the current key first, the caller's objects stay the caller's. */
@@ -124,13 +132,21 @@ export class LocalRingKeys implements RingKeys {
       nullifierKey: NullifierKey;
     }>,
   ): LocalRingKeys {
-    return new LocalRingKeys(
-      LOCAL_RING_KEYS_TOKEN,
-      LocalShieldedKeys.fromKeys(input),
-      input.viewingKeys.map((key) => key.clone()),
-      input.listRoot.clone(),
-      input.nullifierKey.clone(),
-    );
+    const owned: { destroy(): void }[] = [];
+    const hold = <T extends { destroy(): void }>(value: T): T => {
+      owned.push(value);
+      return value;
+    };
+    try {
+      const keys = hold(LocalShieldedKeys.fromKeys(input));
+      const viewing = input.viewingKeys.map((key) => hold(key.clone()));
+      const listRoot = hold(input.listRoot.clone());
+      const nullifier = hold(input.nullifierKey.clone());
+      return new LocalRingKeys(LOCAL_RING_KEYS_TOKEN, keys, viewing, listRoot, nullifier);
+    } catch (error) {
+      for (const value of owned) value.destroy();
+      throw error;
+    }
   }
 
   /** `next` becomes current and every earlier key stays held, the receiver and `next` stay the caller's. */

@@ -4,7 +4,7 @@ import { address } from "@solana/kit";
 
 import { initializePoseidon } from "@heliuslabs/spr";
 import { addressBytes, hashBytes, solanaOwnerIdentity } from "@heliuslabs/spr/internal";
-import { ownerHash, X25519Keypair } from "@heliuslabs/spr/keypair";
+import { ownerHash, ViewingKey, X25519Keypair } from "@heliuslabs/spr/keypair";
 import type { Bytes16, Bytes32 } from "@heliuslabs/spr/interface";
 
 import rangesJson from "../../../../../test-vectors/audit/ring-disclosure-ranges.json" with { type: "json" };
@@ -596,12 +596,10 @@ describe("the stream codecs", () => {
     const auditor = X25519Keypair.generate();
     const salt = new Uint8Array(16).fill(11) as Bytes16;
     const txSecret = hexToBytes(vector.tx_viewing_sk) as Bytes32;
-    const forgedEphemeral = X25519Keypair.generate();
-    const schedule = sealedAuditorSchedule(
-      forgedEphemeral.secretBytes(),
-      auditor.publicKey(),
-      salt,
-    );
+    const forgedEphemeral = ViewingKey.generate();
+    const forgedSecret = forgedEphemeral.secretBytes();
+    const schedule = sealedAuditorSchedule(forgedSecret, auditor.publicKey(), salt);
+    forgedSecret.fill(0);
     const envelopePlain = encodeAuditEnvelope({
       txViewingSecret: txSecret,
       realInputs: 1,
@@ -614,6 +612,7 @@ describe("the stream codecs", () => {
       envelope: forgedEnvelope,
       recipientKeys: [new Uint8Array(32), new Uint8Array(32)],
     };
+    forgedEphemeral.destroy();
     expect(() => decryptRingDisclosure(auditor, { layout, message: mismatched, salt })).toThrow(
       expect.objectContaining({ code: "RING_AUDIT_KEY_MISMATCH" }),
     );
@@ -626,5 +625,22 @@ describe("the stream codecs", () => {
       }),
     ).toThrow(expect.objectContaining({ code: "RING_AUDIT_KEY_MISMATCH" }));
     expect(bytesToHex(source)).toBe(bytesToHex(txSecret));
+  });
+
+  it("refuses unclamped txViewingSecret in sealSaltedAuditorStream and sealedAuditorSchedule", () => {
+    const auditor = X25519Keypair.generate().publicKey();
+    const salt = new Uint8Array(16).fill(11) as Bytes16;
+    const unclamped = new Uint8Array(32).fill(0xff) as Bytes32;
+    const expected = expect.objectContaining({ code: "RING_AUDIT_NONCANONICAL_KEY" });
+    expect(() =>
+      sealSaltedAuditorStream({
+        txViewingSecret: unclamped,
+        salt,
+        auditorPublicKey: auditor,
+        envelope: new Uint8Array(33),
+        recipientKeys: [],
+      }),
+    ).toThrow(expected);
+    expect(() => sealedAuditorSchedule(unclamped, auditor, salt)).toThrow(expected);
   });
 });

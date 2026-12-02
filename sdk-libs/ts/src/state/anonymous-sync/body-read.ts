@@ -6,8 +6,12 @@ import { txKeySlotSecret } from "../../crypto/derivation/ring-stream.js";
 import { isSmallOrder, x25519FromU } from "../../crypto/keys/x25519.js";
 import type { ReplyClaim } from "../../protocol/codec/anonymous-delivery.js";
 import { parseAuditorMessage } from "../../crypto/audit/audit.js";
-import { decryptOutputSlot, openSealedDisclosure } from "../../crypto/audit/ring-disclosure.js";
-import { RecordKind, type OutputRecord } from "../../protocol/codec/audit-stream.js";
+import {
+  decryptOutputSlot,
+  openSealedDisclosure,
+  type OpenedOutput,
+} from "../../crypto/audit/ring-disclosure.js";
+import { RecordKind } from "../../protocol/codec/audit-stream.js";
 import {
   auditorMessageLen,
   recipientBodyForms,
@@ -127,41 +131,45 @@ export class BodyRead {
       outputIndex: position,
       firstNullifier: context.firstNullifier,
     });
-    let record: OutputRecord | undefined;
+    let opened: OpenedOutput | undefined;
     let verified: ShieldedAddress | undefined;
     try {
       // The amount sits in the record's head, the same bytes under every form.
       for (const form of recipientBodyForms(parts.body.length)) {
-        record = decoded(() => decryptOutputSlot(secret, parts.body, form))?.record;
-        if (record !== undefined) break;
+        opened = decoded(() => decryptOutputSlot(secret, parts.body, form));
+        if (opened !== undefined) break;
       }
       // A dummy's key is in the stream too, its proven record names no note.
-      if (record?.kind !== RecordKind.ring) return undefined;
-      verified = this.#reads.recipients.find(
-        (address) =>
-          address.viewingPublicKey.equals(recipient) &&
-          decryptSlotBody(
-            { owner: address, ring: context.ring, slot, assets: this.#reads.assets },
-            secret,
-            parts.body,
-          ) !== undefined,
-      );
+      if (opened?.record.kind !== RecordKind.ring) return undefined;
+      verified = this.#reads.recipients.find((address) => {
+        if (!address.viewingPublicKey.equals(recipient)) return false;
+        const rebuilt = decryptSlotBody(
+          { owner: address, ring: context.ring, slot, assets: this.#reads.assets },
+          secret,
+          parts.body,
+        );
+        if (rebuilt === undefined) return false;
+        rebuilt.utxo.blinding.fill(0);
+        return true;
+      });
+      return Object.freeze({
+        txSignature: tx.txSignature,
+        utxoHash: slot.outputContext.hash,
+        position,
+        recipientViewingPublicKey: recipient,
+        ownerPublicKey: verified?.signingPublicKey,
+        amount: opened.record.amount,
+        check: Object.freeze(
+          verified === undefined
+            ? { kind: "unverified" as const }
+            : { kind: "verified" as const, mint: opened.record.mint },
+        ),
+      });
     } finally {
       secret.fill(0);
+      opened?.record.blinding.fill(0);
+      if (opened?.payload.kind === "opened") opened.payload.payload.data.fill(0);
     }
-    return Object.freeze({
-      txSignature: tx.txSignature,
-      utxoHash: slot.outputContext.hash,
-      position,
-      recipientViewingPublicKey: recipient,
-      ownerPublicKey: verified?.signingPublicKey,
-      amount: record.amount,
-      check: Object.freeze(
-        verified === undefined
-          ? { kind: "unverified" as const }
-          : { kind: "verified" as const, mint: record.mint },
-      ),
-    });
   }
 }
 
@@ -204,19 +212,24 @@ export async function ownTransactionKeys(
     return slot === undefined ? [] : [[tx, slot] as const];
   });
   if (sealed.length === 0) return [];
-  const derived = answered(
-    sealed,
-    await keys.transactionKeys(
-      sealed.map(([, slot]) => ({ viewingPublicKey, firstNullifier: slot.firstNullifier })),
-      context,
-    ),
+  const returned = await keys.transactionKeys(
+    sealed.map(([, slot]) => ({ viewingPublicKey, firstNullifier: slot.firstNullifier })),
+    context,
   );
-  return derived.flatMap(([[tx, slot], txViewingKey]) => {
-    if (txViewingKey.publicKey().equals(slot.txViewingPublicKey))
-      return [[tx, slot, txViewingKey] as const];
-    txViewingKey.destroy();
-    return [];
-  });
+  try {
+    const derived = answered(sealed, returned);
+    return derived.flatMap(([[tx, slot], txViewingKey]) => {
+      if (txViewingKey.publicKey().equals(slot.txViewingPublicKey))
+        return [[tx, slot, txViewingKey] as const];
+      txViewingKey.destroy();
+      return [];
+    });
+  } catch (error) {
+    if (Array.isArray(returned)) {
+      for (const key of returned) if (typeof key?.destroy === "function") key.destroy();
+    }
+    throw error;
+  }
 }
 
 /**

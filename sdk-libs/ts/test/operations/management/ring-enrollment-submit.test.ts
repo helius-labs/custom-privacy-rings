@@ -98,8 +98,8 @@ describe("enrollment intent submission", () => {
     await expect(
       enrollmentIntentInstruction({ payer: PAYER, owner, enrollment: rotationOf(address(9)) }),
     ).rejects.toMatchObject({
-      code: "RING_RELAY_MESSAGE_INVALID",
-      details: { mismatch: "Signer" },
+      code: "RING_STORAGE_WRITE_INVALID",
+      details: { reason: "owner" },
     });
   });
 

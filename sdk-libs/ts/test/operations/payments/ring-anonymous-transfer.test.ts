@@ -5,6 +5,7 @@ import {
   bytesToBigInt,
   concatBytes,
   encodeBase58,
+  equalBytes,
   prepareTransfer,
   treeAddress,
 } from "@heliuslabs/spr/internal";
@@ -77,6 +78,8 @@ import {
 import { ringProofCircuit } from "../../../src/protocol/proof/ring-proof-requests.js";
 import { ringCoSignerAddress, ringPolicyAddress } from "../../../src/protocol/pda/index.js";
 import { ringCircuitType } from "../../../src/protocol/proof/proving-keys.js";
+import { LocalRingKeys } from "../../../src/state/ring-keys.js";
+import { extended } from "../../../src/operations/workflow/extended.js";
 import { RingAddress, RingPaymentRequest } from "../../../src/crypto/keys/ring-address.js";
 import {
   anonymousExitTokenOwner,
@@ -699,22 +702,44 @@ describe("anonymous ring payment", () => {
     checkDisclosure(fixture, call, data);
   });
 
-  it("refuses a recipient key no agreement accepts before any proof", async () => {
+  it("refuses a recipient or sender key no agreement accepts before any proof", async () => {
     const fixture = await anonymousRing();
     const sender = anonymousSender();
     const bob = ShieldedKeypair.generate().shieldedAddress();
-    const lowOrder = new RingAddress({
-      recipient: ShieldedAddress.fromPublicKeys(
-        bob.signingPublicKey,
-        bob.nullifierPublicKey,
-        X25519PublicKey.fromBytes(Uint8Array.of(4, ...new Uint8Array(32))),
-      ),
-      ringProgramId: fixture.ringProgramId,
-    });
+    const lowOrderKey = X25519PublicKey.fromBytes(Uint8Array.of(4, ...new Uint8Array(32)));
+    expect(
+      () =>
+        new RingAddress({
+          recipient: ShieldedAddress.fromPublicKeys(
+            bob.signingPublicKey,
+            bob.nullifierPublicKey,
+            lowOrderKey,
+          ),
+          ringProgramId: fixture.ringProgramId,
+        }),
+    ).toThrow(
+      expect.objectContaining({ name: "RingKeyError", code: "KEYPAIR_NON_CONTRIBUTORY_KEY" }),
+    );
+    const lowOrderSenderAddress = ShieldedAddress.fromPublicKeys(
+      sender.keypair.shieldedAddress().signingPublicKey,
+      sender.keypair.shieldedAddress().nullifierPublicKey,
+      lowOrderKey,
+    );
+    const lowOrderTransfer = new ConfidentialTransfer(
+      lowOrderSenderAddress,
+      [noteInput(sender.keypair, 10_000n, fixture.ringProgramId)],
+      fixture.authority,
+    ).withRingProgramId(fixture.ringProgramId);
+    const baseKeys = walletKeys(sender.keypair);
     await expect(
-      rail({ fixture, sender, transfer: spend(fixture, sender) })
+      rail({
+        fixture,
+        sender,
+        transfer: lowOrderTransfer,
+        keys: extended(baseKeys, { address: () => lowOrderSenderAddress }),
+      })
         .withPayment({
-          to: lowOrder,
+          to: new RingAddress({ recipient: bob, ringProgramId: fixture.ringProgramId }),
           asset: SOL_MINT,
           amount: 400n,
           reply: null,
@@ -3037,6 +3062,166 @@ describe("ring payment adapters", () => {
     }
     const { proved } = await payment({ payee: "unknown" });
     await expect(proved).resolves.toBeDefined();
+  });
+
+  it("binds invoices by recipient, mint, and amount and emits distinct sender tags on adapter reuse", async () => {
+    const fixture = await anonymousRing();
+    const sender = anonymousSender();
+    fixture.enroll(sender.keypair.shieldedAddress());
+    const to = await addressOf(fixture, ShieldedKeypair.generate());
+    const outputTree = fixture.client.treeId + 1;
+    const client = {
+      ...fixture.client,
+      tree: treeAddress(outputTree),
+      treeId: outputTree,
+      getLatestBlockhash: async () => BLOCKHASH,
+    };
+    const tagA = new Uint8Array(32).fill(0x21) as Bytes32;
+    const tagB = new Uint8Array(32).fill(0x42) as Bytes32;
+    const invoices = [
+      new RingPaymentRequest({ address: to, mint: SOL_MINT, amount: 400n, tag: tagA }),
+      new RingPaymentRequest({ address: to, mint: SOL_MINT, amount: 700n, tag: tagB }),
+    ];
+    let history = ViewingHistory.create(sender.keypair.viewingPublicKey(), 0n);
+    const senderRingKeys = LocalRingKeys.fromKeypair(sender.keypair);
+    const takeFreshTags = async () => {
+      const selected = await history.select(senderRingKeys);
+      history = selected.history;
+      return selected.tag;
+    };
+    const adapter = anonymousRingTransfers({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      assets,
+      payees: invoices,
+      tags: takeFreshTags,
+    });
+    invoices.length = 0;
+
+    const pay = (ring: ReturnType<typeof anonymousRingTransfers>, amount: bigint) =>
+      buildRingPaymentTransaction({
+        client,
+        ring,
+        wallet: defaultWallet(sender),
+        keys: walletKeys(sender.keypair),
+        feePayer: fixture.authority,
+        recipient: to.recipient,
+        amount,
+        owner: {
+          signingPublicKey: () => sender.signing.publicKey(),
+          sign: (message: Uint8Array) => sender.signing.sign(message),
+        },
+      });
+
+    await pay(adapter, 400n);
+    await pay(adapter, 700n);
+
+    const emittedTags = (callIndex: number) => {
+      const { proofInputs } = itemAt(fixture.sppCalls, callIndex);
+      const outputs = proofInputs.externalData.outputs;
+      const changeSlot = proofInputs.outputs.findIndex(
+        (output) =>
+          !output.isDummy() &&
+          equalBytes(
+            output.ownerAddress?.toBytes() ?? new Uint8Array(),
+            sender.keypair.shieldedAddress().toBytes(),
+          ),
+      );
+      const paymentSlot = proofInputs.outputs.findIndex(
+        (output) =>
+          !output.isDummy() &&
+          equalBytes(output.ownerAddress?.toBytes() ?? new Uint8Array(), to.recipient.toBytes()),
+      );
+      const tagAt = (slot: number) => {
+        const tag = outputs[slot]?.ownerTag;
+        if (tag?.kind !== "inline") throw new Error("expected inline ownerTag");
+        return tag.value;
+      };
+      return { change: tagAt(changeSlot), payment: tagAt(paymentSlot) };
+    };
+
+    const first = emittedTags(0);
+    const second = emittedTags(1);
+    expect(first.payment).toEqual(slotTag(tagA));
+    expect(second.payment).toEqual(slotTag(tagB));
+    expect(bytesToHex(first.change)).not.toBe(bytesToHex(second.change));
+
+    await expect(pay(adapter, 550n)).rejects.toMatchObject({
+      cause: { code: "RING_INTENT_MISMATCH", details: { field: "amount" } },
+    });
+
+    const ambiguous = anonymousRingTransfers({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      assets,
+      payees: [
+        new RingPaymentRequest({ address: to, amount: 400n, tag: tagA }),
+        new RingPaymentRequest({ address: to, amount: 400n, tag: tagB }),
+      ],
+      tags: takeFreshTags,
+    });
+    await expect(pay(ambiguous, 400n)).rejects.toMatchObject({
+      cause: { code: "RING_INTENT_MISMATCH", details: { field: "payee" } },
+    });
+
+    const singleUse = anonymousRingTransfers({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      assets,
+      payees: [new RingPaymentRequest({ address: to, amount: 400n, tag: tagA })],
+      tags: await takeFreshTags(),
+    });
+    await expect(pay(singleUse, 550n)).rejects.toMatchObject({
+      cause: { code: "RING_INTENT_MISMATCH", details: { field: "amount" } },
+    });
+    await pay(singleUse, 400n);
+    await expect(pay(singleUse, 400n)).rejects.toMatchObject({
+      cause: { code: "RING_SENDER_TAG_REQUIRED" },
+    });
+
+    let tagCalls = 0;
+    const conflictingSalt = anonymousRingTransfers({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      assets,
+      listSalts: [
+        {
+          owner: to.recipient.signingPublicKey.ownerProofInputHash(),
+          salt: new Uint8Array(32).fill(0x09) as Bytes32,
+        },
+      ],
+      payees: [
+        new RingPaymentRequest({
+          address: to,
+          amount: 400n,
+          tag: tagA,
+          listSalt: new Uint8Array(32).fill(0x05) as Bytes32,
+        }),
+      ],
+      tags: async () => {
+        tagCalls += 1;
+        return takeFreshTags();
+      },
+    });
+    await expect(pay(conflictingSalt, 400n)).rejects.toMatchObject({
+      cause: { code: "RING_ADDRESS_MISMATCH" },
+    });
+    expect(tagCalls).toBe(0);
+
+    const repeated = await takeFreshTags();
+    const repeatingProvider = anonymousRingTransfers({
+      client,
+      ringProgramId: fixture.ringProgramId,
+      assets,
+      payees: [new RingPaymentRequest({ address: to, amount: 400n, tag: tagA })],
+      tags: () => repeated,
+    });
+    await pay(repeatingProvider, 400n);
+    await expect(pay(repeatingProvider, 400n)).rejects.toMatchObject({
+      cause: { code: "RING_SENDER_TAG_REQUIRED" },
+    });
+
+    senderRingKeys.destroy();
   });
 
   it("leaves the caller transfer unmutated and grows shape when payments exceed base.shape", async () => {

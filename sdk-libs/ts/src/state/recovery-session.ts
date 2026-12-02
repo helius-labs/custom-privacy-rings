@@ -100,7 +100,7 @@ export function restoreRecoverySession(value: unknown): RecoverySession | null {
     owner: ownerHex(stored.owner),
     keys,
     rescan: stored.rescan === true,
-    ring: stored.ring === null ? null : address(string(stored.ring)),
+    ring: stored.ring === null ? null : ringAddress(stored.ring),
     history,
     targetSlot: optionalSlot(stored.targetSlot),
     tasks,
@@ -159,7 +159,7 @@ function task(value: unknown): RecoveryTask {
   return {
     ...page(stored),
     kind: "ring",
-    ring: address(string(stored.ring)),
+    ring: ringAddress(stored.ring),
     keys: strings(stored.keys).map(key),
     afterSlot: optionalSlot(stored.afterSlot),
   };
@@ -203,6 +203,14 @@ function list(value: unknown): readonly unknown[] {
 }
 function string(value: unknown): string {
   return text(value, "text");
+}
+function ringAddress(value: unknown): string {
+  const parsed = string(value);
+  try {
+    return address(parsed);
+  } catch {
+    throw invalid();
+  }
 }
 function hash(value: unknown): string {
   const parsed = string(value);

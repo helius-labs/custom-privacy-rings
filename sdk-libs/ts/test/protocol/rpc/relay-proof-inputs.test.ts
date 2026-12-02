@@ -10,7 +10,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import { initializePoseidon } from "@heliuslabs/spr";
 import {
-  Reader,
   Writer,
   ZERO_NULLIFIER_PK,
   addressBytes,
@@ -33,6 +32,7 @@ import {
   createProofOutput,
 } from "@heliuslabs/spr/transaction";
 
+import { SecretReader } from "../../../src/protocol/codec/secret-reader.js";
 import { AnonymousPlan } from "../../../src/protocol/transaction/anonymous-plan.js";
 import {
   decodeRelayProofInputs,
@@ -403,7 +403,7 @@ describe("relay proof inputs", () => {
       "listSalts.salt",
       "approvalBlinder",
     ];
-    const reads = vi.spyOn(Reader.prototype, "bytes");
+    const reads = vi.spyOn(SecretReader.prototype, "bytes");
     try {
       await expect(
         decodeRelayProofInputs(Uint8Array.of(...encoded, 0), proofInputs.assets),
