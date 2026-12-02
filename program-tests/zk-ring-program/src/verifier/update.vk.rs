@@ -21,8 +21,8 @@ pub const VERIFYINGKEY: Groth16Verifyingkey = Groth16Verifyingkey {
 	vk_delta_g2: [29u8, 9u8, 219u8, 217u8, 231u8, 252u8, 187u8, 69u8, 115u8, 114u8, 147u8, 226u8, 233u8, 141u8, 94u8, 108u8, 57u8, 30u8, 51u8, 2u8, 55u8, 111u8, 54u8, 37u8, 141u8, 119u8, 22u8, 173u8, 45u8, 157u8, 75u8, 61u8, 47u8, 248u8, 0u8, 214u8, 25u8, 177u8, 180u8, 210u8, 103u8, 146u8, 79u8, 194u8, 124u8, 247u8, 34u8, 22u8, 12u8, 120u8, 187u8, 91u8, 236u8, 77u8, 227u8, 185u8, 30u8, 249u8, 223u8, 113u8, 59u8, 45u8, 141u8, 60u8, 9u8, 123u8, 188u8, 200u8, 118u8, 43u8, 209u8, 73u8, 193u8, 128u8, 120u8, 207u8, 144u8, 18u8, 247u8, 58u8, 134u8, 156u8, 158u8, 121u8, 211u8, 61u8, 78u8, 213u8, 234u8, 48u8, 59u8, 154u8, 42u8, 71u8, 170u8, 212u8, 37u8, 113u8, 235u8, 56u8, 249u8, 92u8, 213u8, 82u8, 103u8, 126u8, 211u8, 0u8, 192u8, 0u8, 177u8, 84u8, 85u8, 96u8, 175u8, 61u8, 111u8, 96u8, 255u8, 204u8, 55u8, 152u8, 37u8, 126u8, 188u8, 190u8, 252u8, 183u8],
 
 	vk_ic: &[
-		[11u8, 0u8, 249u8, 27u8, 222u8, 166u8, 110u8, 51u8, 231u8, 49u8, 111u8, 134u8, 219u8, 164u8, 235u8, 15u8, 85u8, 1u8, 205u8, 181u8, 86u8, 237u8, 34u8, 179u8, 150u8, 3u8, 146u8, 96u8, 141u8, 157u8, 247u8, 42u8, 1u8, 48u8, 6u8, 195u8, 171u8, 86u8, 201u8, 222u8, 229u8, 193u8, 204u8, 51u8, 22u8, 59u8, 188u8, 254u8, 92u8, 145u8, 30u8, 58u8, 83u8, 253u8, 19u8, 215u8, 158u8, 221u8, 246u8, 24u8, 65u8, 43u8, 31u8, 149u8],
-		[10u8, 183u8, 220u8, 5u8, 238u8, 227u8, 161u8, 10u8, 222u8, 19u8, 175u8, 58u8, 157u8, 150u8, 67u8, 214u8, 44u8, 59u8, 62u8, 238u8, 214u8, 250u8, 54u8, 117u8, 254u8, 27u8, 86u8, 119u8, 91u8, 77u8, 17u8, 195u8, 14u8, 60u8, 203u8, 197u8, 107u8, 248u8, 222u8, 223u8, 154u8, 8u8, 118u8, 22u8, 51u8, 219u8, 37u8, 181u8, 102u8, 136u8, 42u8, 117u8, 87u8, 212u8, 246u8, 29u8, 41u8, 150u8, 39u8, 148u8, 213u8, 42u8, 35u8, 150u8],
+		[6u8, 113u8, 30u8, 35u8, 70u8, 140u8, 197u8, 110u8, 48u8, 110u8, 78u8, 183u8, 60u8, 38u8, 182u8, 225u8, 243u8, 159u8, 105u8, 185u8, 225u8, 112u8, 12u8, 115u8, 196u8, 53u8, 10u8, 84u8, 1u8, 187u8, 109u8, 5u8, 32u8, 74u8, 211u8, 3u8, 59u8, 102u8, 251u8, 201u8, 226u8, 187u8, 53u8, 94u8, 251u8, 100u8, 249u8, 238u8, 180u8, 6u8, 82u8, 140u8, 239u8, 149u8, 58u8, 91u8, 151u8, 125u8, 177u8, 185u8, 247u8, 251u8, 194u8, 43u8],
+		[16u8, 154u8, 150u8, 26u8, 124u8, 100u8, 152u8, 239u8, 155u8, 21u8, 154u8, 61u8, 98u8, 23u8, 75u8, 200u8, 95u8, 60u8, 171u8, 8u8, 72u8, 15u8, 27u8, 8u8, 121u8, 98u8, 176u8, 150u8, 225u8, 25u8, 148u8, 99u8, 4u8, 238u8, 170u8, 90u8, 77u8, 212u8, 28u8, 239u8, 130u8, 30u8, 129u8, 235u8, 56u8, 72u8, 45u8, 7u8, 34u8, 159u8, 15u8, 209u8, 193u8, 160u8, 191u8, 205u8, 189u8, 217u8, 190u8, 62u8, 234u8, 48u8, 30u8, 209u8],
 	],
 
 	vk_commitment: None,
@@ -31,7 +31,7 @@ pub const VERIFYINGKEY: Groth16Verifyingkey = Groth16Verifyingkey {
 /// SHA-256 of the proving key file this verifying key was generated with.
 #[allow(dead_code)]
 #[rustfmt::skip]
-pub const VERIFYINGKEY_PROVING_KEY_SHA256: [u8; 32] = [28u8, 92u8, 159u8, 229u8, 20u8, 30u8, 241u8, 136u8, 141u8, 5u8, 200u8, 121u8, 75u8, 174u8, 4u8, 171u8, 225u8, 125u8, 11u8, 77u8, 253u8, 167u8, 41u8, 194u8, 251u8, 240u8, 222u8, 184u8, 252u8, 252u8, 134u8, 43u8];
+pub const VERIFYINGKEY_PROVING_KEY_SHA256: [u8; 32] = [100u8, 77u8, 88u8, 159u8, 77u8, 64u8, 219u8, 160u8, 124u8, 49u8, 2u8, 197u8, 13u8, 52u8, 134u8, 127u8, 151u8, 147u8, 243u8, 177u8, 47u8, 29u8, 25u8, 193u8, 3u8, 173u8, 253u8, 23u8, 61u8, 177u8, 150u8, 240u8];
 
 /// `true` for a test setup whose secret randomness is public or untrusted:
 /// whoever knows it can make this key accept a proof for any public
@@ -43,11 +43,11 @@ pub const VERIFYINGKEY_INSECURE_TEST_SETUP: bool = true;
 /// The two consts above as a delimited string, exported so it stays in
 /// the program binary; read it back with
 /// `groth16_solana::vk::setup::find_setup_txts`.
-#[unsafe(export_name = "groth16_solana_vk_setup_ef49ee3a9f021333")]
+#[unsafe(export_name = "groth16_solana_vk_setup_8dac049081c18351")]
 #[rustfmt::skip]
-pub static VERIFYINGKEY_SETUP_TXT: &str = "=======BEGIN GROTH16 VK SETUP V1=======\x00name\x00VERIFYINGKEY\x00insecure_test_setup\x00true\x00proving_key_sha256\x001c5c9fe5141ef1888d05c8794bae04abe17d0b4dfda729c2fbf0deb8fcfc862b\x00=======END GROTH16 VK SETUP V1=======\x00";
+pub static VERIFYINGKEY_SETUP_TXT: &str = "=======BEGIN GROTH16 VK SETUP V1=======\x00name\x00VERIFYINGKEY\x00insecure_test_setup\x00true\x00proving_key_sha256\x00644d589f4d40dba07c3102c50d34867f9793f3b12f1d19c103adfd173db196f0\x00=======END GROTH16 VK SETUP V1=======\x00";
 
 #[cfg(not(feature = "insecure-test-setup"))]
 compile_error!("VERIFYINGKEY comes from an insecure test setup: whoever knows its setup randomness can make it accept a proof for any public inputs. Enable the `insecure-test-setup` feature only in test builds, not for a devnet or mainnet deployment.");
-pub const ZOLANA_VK_SHA256: &str = "59bbb482dae6eafa88c22d1d40f3114ceee2a53bd7928db2967d19e5b1a91fe3";
-pub const ZOLANA_CIRCUIT_DIGEST: &str = "3f6e30b8f8f0b28302150bf2b91bfcc8";
+pub const ZOLANA_VK_SHA256: &str = "68e691fd41db616a404f0a4f770ac899630a748979907bfe64721b0c53753053";
+pub const ZOLANA_CIRCUIT_DIGEST: &str = "5c2b563a2d70e2cf46892c2bd887a5e1";
