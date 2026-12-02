@@ -57,7 +57,6 @@ pub struct SharedInit<S> {
     pub service: Address,
     pub keys: KeySource,
     pub clock: Clock,
-    pub assets: Option<RingAssets>,
     pub origins: CorsOrigins,
     pub store: ServiceStore,
     pub snapshot_limits: WalletSnapshotLimits,
@@ -80,26 +79,20 @@ impl<S> SharedInit<S> {
     pub async fn build(self) -> Result<Shared<S>, RingAuditError> {
         let grants = match self.reader_grants {
             ReaderGrantStore::Tree => Grants::Tree,
-            ReaderGrantStore::Database => Grants::Database(Box::new(
-                GrantRows::open(
-                    self.store
-                        .durable()
-                        .cloned()
-                        .ok_or(RingAuditError::GrantStoreMissing)?,
-                    GrantRowKey::derive(
-                        self.grant_rows
-                            .as_ref()
-                            .ok_or(RingAuditError::GrantRowsKeyMissing)?
-                            .as_bytes(),
-                    )?,
-                )
-                .await?,
-            )),
+            ReaderGrantStore::Database => Grants::Database(Box::new(GrantRows::open(
+                self.store
+                    .durable()
+                    .cloned()
+                    .ok_or(RingAuditError::GrantStoreMissing)?,
+                GrantRowKey::derive(
+                    self.grant_rows
+                        .as_ref()
+                        .ok_or(RingAuditError::GrantRowsKeyMissing)?
+                        .as_bytes(),
+                )?,
+            ))),
         };
-        let assets = match self.assets {
-            Some(assets) => assets,
-            None => RingAssets::new([])?,
-        };
+        let assets = RingAssets::new([])?;
         Ok(Shared {
             source: self.source,
             genesis_hash: self.genesis_hash,
@@ -279,7 +272,7 @@ impl<S: TransactionSource> Shared<S> {
         Ok(ReadScope::new(query.wallet))
     }
 
-    pub async fn cached_assets(&self) -> RingAssets {
+    async fn cached_assets(&self) -> RingAssets {
         self.assets.registry.lock().await.clone()
     }
 
@@ -336,8 +329,8 @@ mod tests {
     use zolana_ring_client::rpc::WalletEnrollment;
 
     use super::*;
-    use crate::{error::ServiceError, utxos::WalletStatusQuery};
-    use ring_service_core::sql;
+    use crate::utxos::WalletStatusQuery;
+    use ring_service_core::{sql, ServiceError};
 
     async fn shared() -> Shared<()> {
         SharedInit {
@@ -349,7 +342,6 @@ mod tests {
                 auditor: X25519Keypair::from_bytes(&[0x41; 32]),
             },
             clock: Clock::Fixed(1_000),
-            assets: None,
             origins: CorsOrigins::default(),
             store: ServiceStore::internal().await.expect("store"),
             snapshot_limits: WalletSnapshotLimits::default(),

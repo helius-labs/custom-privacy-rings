@@ -29,7 +29,7 @@ pub(crate) struct DecryptedSlot<'a> {
     pub amount: u64,
 }
 
-pub fn run(ctx: &Context, args: AuditArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: AuditArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     let auditor = ring_auditor_key(ctx)?;
     let tracking = ctx.block(ctx.ring.require_policy(ctx.chain()))?.tracking;

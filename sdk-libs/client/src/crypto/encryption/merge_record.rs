@@ -78,7 +78,7 @@ impl MergeRecordEncryptor {
 }
 
 /// The auditor's read, unauthenticated, the caller rebuilds the output from the record.
-pub fn decrypt_merge_record(
+pub(crate) fn decrypt_merge_record(
     auditor: &X25519Keypair,
     encrypted: &EncryptedMergeCiphertexts<'_>,
 ) -> Result<MergeRecord> {
@@ -102,7 +102,7 @@ pub fn decrypt_merge_record(
 }
 
 #[derive(Clone, Copy)]
-pub struct EncryptedMergeCiphertexts<'a> {
+pub(crate) struct EncryptedMergeCiphertexts<'a> {
     pub eph_pk: &'a X25519Pubkey,
     pub envelope: &'a [u8; MERGE_ENVELOPE_LEN],
     pub record: &'a [u8; MERGE_RECORD_LEN],

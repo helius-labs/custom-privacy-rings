@@ -18,7 +18,7 @@ use spr_transaction::SOL_MINT;
 use zolana_ring_client::{DepositAsset, DepositSplAccounts};
 use zolana_ring_transaction::RingAssets;
 
-pub struct ResolvedAsset {
+pub(crate) struct ResolvedAsset {
     pub mint: Address,
     pub assets: RingAssets,
     /// The token program and the fee schedule of an SPL mint.
@@ -26,7 +26,7 @@ pub struct ResolvedAsset {
 }
 
 /// The registry is read strictly, one invalid entry fails the whole read.
-pub fn resolve(rpc: &SolanaRpc, mint: Address) -> Result<ResolvedAsset> {
+pub(crate) fn resolve(rpc: &SolanaRpc, mint: Address) -> Result<ResolvedAsset> {
     let assets = ring_assets(rpc)?;
     ensure!(
         assets.registry().asset_id(&mint).is_ok(),
@@ -41,7 +41,7 @@ pub fn resolve(rpc: &SolanaRpc, mint: Address) -> Result<ResolvedAsset> {
 }
 
 /// SOL and every SPL mint SPP registered.
-pub fn ring_assets(rpc: &SolanaRpc) -> Result<RingAssets, ClientError> {
+pub(crate) fn ring_assets(rpc: &SolanaRpc) -> Result<RingAssets, ClientError> {
     Ok(RingAssets::new(fetch_spl_asset_registrations(rpc, None)?)?)
 }
 
@@ -66,7 +66,7 @@ fn token(rpc: &SolanaRpc, mint: Address) -> Result<(Address, Option<TransferFeeC
 
 impl ResolvedAsset {
     /// The payer's associated token account unless `token_account` names another.
-    pub fn deposit(
+    pub(crate) fn deposit(
         &self,
         rpc: &SolanaRpc,
         payer: Address,

@@ -7,7 +7,7 @@ use crate::{
     tracking::TrackingEntry,
 };
 
-pub const ROTATE_PAYLOAD_LEN: usize = 32 + 32 + 8;
+pub(crate) const ROTATE_PAYLOAD_LEN: usize = 32 + 32 + 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
@@ -20,7 +20,7 @@ pub struct EnrollmentIntent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnrollmentIntentBody<'a> {
+pub(crate) enum EnrollmentIntentBody<'a> {
     Enroll(&'a EnrollIxData),
     Rotate {
         viewing_u: &'a [u8; 32],
@@ -90,7 +90,7 @@ impl EnrollmentIntent {
         Some((viewing_u, prior_viewing_u, u64::from_le_bytes(*prior_seq)))
     }
 
-    pub fn body(&self) -> Option<EnrollmentIntentBody<'_>> {
+    pub(crate) fn body(&self) -> Option<EnrollmentIntentBody<'_>> {
         match self.kind {
             enrollment_kind::ENROLL => self.enroll_data().map(EnrollmentIntentBody::Enroll),
             enrollment_kind::ROTATE => {

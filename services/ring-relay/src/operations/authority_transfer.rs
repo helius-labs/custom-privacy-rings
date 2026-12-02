@@ -31,9 +31,9 @@ use crate::{
     relay::Relay,
     relay_prover::{EncryptedDelegate, EncryptedSource},
 };
-use ring_audit::shared::Shared;
-pub use ring_audit::{
+use ring_audit::{
     audit::{AuditService, WALLET_UTXO_PAGE_LIMIT},
+    shared::Shared,
     tracking::TrackingRefusal,
     utxos::{SpendableUtxos, WalletCursor, WalletStatusQuery},
     wallet_snapshots::WalletSnapshotRelease,

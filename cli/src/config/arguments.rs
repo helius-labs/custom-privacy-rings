@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Debug, Parser)]
 #[command(name = "zolana-ring", about = "Operate a custom ring")]
-pub struct Cli {
+pub(crate) struct Cli {
     /// Path to ring.toml.
     #[arg(long, default_value = RING_TOML, global = true)]
     pub config: PathBuf,
@@ -12,7 +12,7 @@ pub struct Cli {
     #[arg(long, global = true, env = "RING_TARGET")]
     pub target: Option<Target>,
     /// A curator catalog file or URL instead of the bundled one.
-    #[arg(long, alias = "catalogue", global = true, env = "RING_CATALOG")]
+    #[arg(long, global = true, env = "RING_CATALOG")]
     pub catalog: Option<String>,
     /// Require the prover to attest to the TEE policy in FILE, bare or as a {"deployment": ...}
     /// pin file.
@@ -36,7 +36,7 @@ pub struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Command {
+pub(crate) enum Command {
     /// Create `ring.toml` with the program address from the operator manifest.
     New(NewArgs),
     /// Recorded answers and on-chain state.
@@ -108,7 +108,7 @@ pub enum Command {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ListCommand {
+pub(crate) enum ListCommand {
     /// Set the list bit of each member's record.
     Add(EntryArgs),
     /// Clear the list bit of each member's record.
@@ -139,7 +139,7 @@ pub enum ListCommand {
 }
 
 #[derive(Debug, Args)]
-pub struct EntryArgs {
+pub(crate) struct EntryArgs {
     #[arg(value_enum)]
     pub list_id: ListName,
     #[command(flatten)]
@@ -147,7 +147,7 @@ pub struct EntryArgs {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum PolicyCommand {
+pub(crate) enum PolicyCommand {
     /// The pinned rows, hash, generation and sources.
     Show,
     /// Compare ring.toml with the chain, exits non-zero on a difference.
@@ -161,7 +161,7 @@ pub enum PolicyCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum CoSignerCommand {
+pub(crate) enum CoSignerCommand {
     /// Create or rescope a co-signer's record, flags absent means the `[cosigner]` table of ring.toml.
     Set {
         /// The Solana key that signs beside the sender.
@@ -188,11 +188,10 @@ pub enum CoSignerCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum DelegateCommand {
+pub(crate) enum DelegateCommand {
     /// Set the delegate from the operator manifest.
     Set,
     /// Revoke the ring's delegate under the admin role.
-    #[command(alias = "revoke-delegate")]
     Revoke,
     Show,
     /// Move a source member's ring balance to shielded addresses over the delegate rail.
@@ -200,7 +199,7 @@ pub enum DelegateCommand {
 }
 
 #[derive(Debug, Args)]
-pub struct DelegateMoveArgs {
+pub(crate) struct DelegateMoveArgs {
     /// Each recipient's base58 shielded address, every one receives the amount.
     #[arg(required = true, num_args = 1..)]
     pub to: Vec<ShieldedAddress>,
@@ -216,14 +215,14 @@ pub struct DelegateMoveArgs {
 
 /// The co-signer of a ring whose scope covers the operation.
 #[derive(Debug, Default, Args)]
-pub struct CosignerArg {
+pub(crate) struct CosignerArg {
     /// Request a signature from the Ring RPC co-signer with the given public key.
     #[arg(long)]
     pub cosigner: Option<Address>,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ListApprovalCommand {
+pub(crate) enum ListApprovalCommand {
     /// Print each update pending list approval with the lists it awaits.
     Pending,
     /// Set every list the wallet's pending updates await in one update that lands them.
@@ -231,18 +230,17 @@ pub enum ListApprovalCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum KeyCommand {
+pub(crate) enum KeyCommand {
     /// Submit an enrollment intent on chain and notify ring rpc, `transfer` does it on first use.
     Register,
     /// Submit a viewing key rotation intent on chain and notify ring rpc, earlier keys stay held for old notes.
     Rotate,
     /// Cancel a pending enrollment intent on chain and return rent to its payer.
-    #[command(alias = "cancel-enrollment-intent")]
     Cancel,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ReaderCommand {
+pub(crate) enum ReaderCommand {
     /// A base58 Solana key or the 66-hex P-256 key of a passkey.
     Grant { reader: ReaderKey },
     /// Clear the `reader` list of the reader's record.
@@ -250,7 +248,7 @@ pub enum ReaderCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum AuthorityCommand {
+pub(crate) enum AuthorityCommand {
     /// Transfer the program upgrade authority to the signer named in a JSON file.
     Transfer {
         new_signer: PathBuf,
@@ -276,7 +274,7 @@ pub enum AuthorityCommand {
 }
 
 #[derive(Debug, Args)]
-pub struct NewArgs {
+pub(crate) struct NewArgs {
     /// Ring name in kebab-case, also the directory name, asked when absent.
     pub name: Option<String>,
     /// Parent directory the ring is created in.
@@ -294,21 +292,21 @@ pub struct NewArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct LocalnetArgs {
+pub(crate) struct LocalnetArgs {
     /// Record the target and print the URLs, start nothing.
     #[arg(long)]
     pub no_start: bool,
 }
 
 #[derive(Debug, Args)]
-pub struct AuditArgs {
+pub(crate) struct AuditArgs {
     /// Continue from the cursor an earlier run printed.
     #[arg(long)]
     pub cursor: Option<String>,
 }
 
 #[derive(Debug, Args)]
-pub struct AddressArgs {
+pub(crate) struct AddressArgs {
     /// The member's Solana keypair, `keys/sender-keypair.json` by default.
     #[arg(long)]
     pub keypair: Option<PathBuf>,
@@ -331,7 +329,7 @@ pub struct AddressArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct ReplyClaimsArgs {
+pub(crate) struct ReplyClaimsArgs {
     /// The member's Solana keypair, `keys/sender-keypair.json` by default.
     #[arg(long)]
     pub keypair: Option<PathBuf>,
@@ -341,20 +339,20 @@ pub struct ReplyClaimsArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct DeployArgs {
+pub(crate) struct DeployArgs {
     /// A local binary instead of the released ring program.
     #[arg(long)]
     pub program_so: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum DeployCommand {
+pub(crate) enum DeployCommand {
     /// Refund the upload buffer of the selected program binary.
     CloseBuffer(DeployArgs),
 }
 
 #[derive(Debug, Args)]
-pub struct InitArgs {
+pub(crate) struct InitArgs {
     /// Hex tagged X25519 auditor key, created by the ring RPC and written here when absent.
     #[arg(long, default_value = AUDITOR_PUBKEY_FILE)]
     pub auditor_pubkey_file: PathBuf,
@@ -367,27 +365,22 @@ pub struct InitArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct TransactArgs {
+pub(crate) struct TransactArgs {
     /// Lamports per deposit and per payment to the recipient.
     #[arg(long, default_value_t = DEFAULT_TRANSACT_AMOUNT)]
     pub amount: u64,
     #[command(flatten)]
     pub cosigner: CosignerArg,
     /// Use `in-proof` on a confidential ring to authorize the spend inside the proof.
-    #[arg(
-        long,
-        alias = "owner-rail",
-        value_enum,
-        default_value_t = OwnerAuth::Signer
-    )]
+    #[arg(long, value_enum, default_value_t = OwnerAuth::Signer)]
     pub owner_auth: OwnerAuth,
     /// Localnet only, the authority lists both demo parties on the ring's own allow list.
-    #[arg(long, alias = "enrol-allow")]
+    #[arg(long)]
     pub enroll_allow: bool,
 }
 
 #[derive(Debug, Args)]
-pub struct TransferArgs {
+pub(crate) struct TransferArgs {
     /// Each recipient, a base58 shielded address on a confidential ring, a `zolana:` request
     /// on an anonymous one, or a shielded address with `--default-ring`.
     #[arg(required = true, num_args = 1..)]
@@ -407,12 +400,7 @@ pub struct TransferArgs {
     pub funding: Funding,
     /// Spending default-ring UTXOs publishes the hidden owner's key, `allow` lets `--funding wallet`
     /// spend them in place of ring UTXOs that fall short.
-    #[arg(
-        long,
-        alias = "entry-spend",
-        value_enum,
-        default_value_t = DefaultRingInputs::Refuse
-    )]
+    #[arg(long, value_enum, default_value_t = DefaultRingInputs::Refuse)]
     pub allow_default_ring_inputs: DefaultRingInputs,
     /// The fewest output slots, dummies fill what the payments and the change leave.
     #[arg(long)]
@@ -429,12 +417,7 @@ pub struct TransferArgs {
     #[command(flatten)]
     pub cosigner: CosignerArg,
     /// Use `in-proof` on a confidential ring to authorize the spend inside the proof.
-    #[arg(
-        long,
-        alias = "owner-rail",
-        value_enum,
-        default_value_t = OwnerAuth::Signer
-    )]
+    #[arg(long, value_enum, default_value_t = OwnerAuth::Signer)]
     pub owner_auth: OwnerAuth,
     /// Wallet that signs in public and spends its zero-key notes, each note's sender learns the spend.
     #[arg(long, value_name = "WALLET")]
@@ -442,7 +425,7 @@ pub struct TransferArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct BalanceArgs {
+pub(crate) struct BalanceArgs {
     /// Registered mint, `sol` by default.
     #[arg(long)]
     pub mint: Option<Mint>,
@@ -452,7 +435,7 @@ pub struct BalanceArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct DepositArgs {
+pub(crate) struct DepositArgs {
     /// Base units the wallet fee payer deposits into the sender's ring balance.
     #[arg(
         long,
@@ -471,7 +454,7 @@ pub struct DepositArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct MergeArgs {
+pub(crate) struct MergeArgs {
     /// Mint to merge, `sol` by default.
     #[arg(long)]
     pub mint: Option<Mint>,
@@ -487,7 +470,7 @@ pub struct MergeArgs {
 }
 
 /// The arguments a command defaults to, what the pipeline runs each step with.
-pub fn defaults<T: Args + FromArgMatches>() -> Result<T, clap::Error> {
+pub(crate) fn defaults<T: Args + FromArgMatches>() -> Result<T, clap::Error> {
     let command = T::augment_args(clap::Command::new("defaults"));
     T::from_arg_matches(&command.try_get_matches_from(["defaults"])?)
 }

@@ -14,7 +14,7 @@ use thiserror::Error;
 use zolana_ring_client::rpc::{CoSignTransactionResponse, RelayId};
 use zolana_ring_policy::Member;
 
-pub use ring_cosigner::cosign::{AssetFlow, CoSignFlows, OwnerFlow, RequestDigest};
+use ring_cosigner::cosign::{AssetFlow, CoSignFlows, OwnerFlow, RequestDigest};
 use ring_service_core::sql;
 use zolana_operator_custody::CollectedSignature;
 
@@ -335,7 +335,7 @@ impl RelayPhase {
 }
 
 impl<'a, C: ConnectionTrait> RelayStore<'a, C> {
-    pub fn new(db: &'a C) -> Self {
+    pub(crate) fn new(db: &'a C) -> Self {
         Self { db }
     }
 
@@ -363,7 +363,7 @@ impl<'a, C: ConnectionTrait> RelayStore<'a, C> {
     }
 
     /// A stale `expected` writes nothing, the caller then acts on the stored relay.
-    pub async fn commit(
+    pub(crate) async fn commit(
         &self,
         id: &RelayId,
         expected: RelayRevision,

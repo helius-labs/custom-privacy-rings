@@ -144,7 +144,7 @@ async fn a_merge_takes_every_input_one_transaction_carries() {
             &one_more
                 .preview_instruction(&input, payer, &config)
                 .unwrap(),
-            crate::submission::send_budget(custom_ring_interface::InstructionTag::Merge, None),
+            crate::submission::send_budget(custom_ring_interface::InstructionTag::Merge),
         ),
         Err(RingError::TransactionTooLarge { .. })
     ));

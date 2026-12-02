@@ -195,7 +195,7 @@ pub fn decrypt_recipient_output(
 }
 
 /// The application data `output` sends beside its record.
-pub fn recipient_app_data(output: &SppProofOutputUtxo) -> RecipientAppData {
+pub(crate) fn recipient_app_data(output: &SppProofOutputUtxo) -> RecipientAppData {
     RecipientAppData {
         data: output.data.utxo_data().unwrap_or_default().to_vec(),
     }
@@ -212,7 +212,7 @@ pub fn encrypt_sender_memo(
 
 /// The reply bytes of a slot that names no sender. Its zero `viewing_u` never decodes, where
 /// random bytes would decode as a reply by chance.
-pub fn encrypt_empty_sender_memo(
+pub(crate) fn encrypt_empty_sender_memo(
     memo_len: usize,
     slot_secret: &SlotSecret,
 ) -> Result<Vec<u8>, RingRailError> {
@@ -271,7 +271,7 @@ pub enum DecryptedOutput {
 }
 
 /// `TXOB(first_nullifier, TXOS(first_nullifier, blinding_seed), position)` per output.
-pub struct OutputBlindings {
+pub(crate) struct OutputBlindings {
     first_nullifier: [u8; 32],
     output_seed: Zeroizing<[u8; 32]>,
 }
@@ -302,7 +302,7 @@ impl AnonymousOutput<'_> {
 
     /// `None` unless the record names the reader as a ring output's owner and the commitment rebuilds
     /// from the record's proven hashes under the reader's own key, or the zero key the record's kind names.
-    pub fn decrypt_output(
+    fn decrypt_output(
         &self,
         output: &DecryptedRecipientOutput,
     ) -> Result<Option<DecryptedOutput>, RingRailError> {
@@ -366,7 +366,7 @@ impl AnonymousOutput<'_> {
 
 impl OutputBlindings {
     /// `blinding_seed` is the rail's `CRBS(tx_viewing_sk, salt)`.
-    pub fn new(
+    pub(crate) fn new(
         first_nullifier: &[u8; 32],
         blinding_seed: &[u8; 32],
     ) -> Result<Self, RingRailError> {
@@ -379,7 +379,7 @@ impl OutputBlindings {
         })
     }
 
-    pub fn at(&self, position: u32) -> Result<Blinding, RingRailError> {
+    pub(crate) fn at(&self, position: u32) -> Result<Blinding, RingRailError> {
         Ok(derive_transact_output_blinding(
             &self.first_nullifier,
             &self.output_seed,
@@ -393,4 +393,230 @@ pub fn is_contributory(tx_viewing_pk: &X25519Pubkey) -> bool {
     X25519Keypair::from_bytes(&[0; 32])
         .ecdh(tx_viewing_pk)
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use spr_keypair::{ShieldedKeypair, SigningKey};
+
+    use super::*;
+
+    const RING: Address = Address::new_from_array([42; 32]);
+    const TREE: u16 = 7;
+    const USDC: Mint = Mint {
+        asset: Address::new_from_array([9; 32]),
+        asset_id: 2,
+    };
+    const DATA_HASH: [u8; 32] = [1; 32];
+    const RING_DATA_HASH: [u8; 32] = [2; 32];
+
+    fn address(seed: u8) -> ShieldedAddress {
+        ShieldedKeypair::from_keypair(SigningKey::from_ed25519_bytes(&[seed; 32]))
+            .unwrap()
+            .shielded_address()
+            .unwrap()
+    }
+
+    fn record(
+        owner: &ShieldedAddress,
+        mint: Address,
+        amount: u64,
+        blinding: [u8; 32],
+    ) -> OutputRecord {
+        OutputRecord {
+            kind: RecordKind::Ring,
+            amount,
+            owner_key: owner.signing_pubkey.confidential_view_tag().unwrap(),
+            mint: mint.to_bytes(),
+            blinding,
+            key: record_key(RecordKind::Ring, owner.nullifier_pubkey),
+            ..OutputRecord::default()
+        }
+    }
+
+    #[test]
+    fn decrypt_output_opens_under_own_or_zero_key_alone() {
+        let owner = address(2);
+        let blinding = [5; 32];
+        let assets = RingAssets::new([USDC]).unwrap();
+        let body = |key: RecordKey| DecryptedRecipientOutput {
+            record: OutputRecord {
+                key,
+                ..record(&owner, USDC.asset, 9, blinding)
+            },
+            payload: AppDataRead::Absent,
+        };
+        let hash_under = |nullifier_pk: &[u8; 32]| {
+            Utxo {
+                owner: owner.signing_pubkey,
+                asset: USDC,
+                amount: 9,
+                blinding,
+                ring_program_id: Some(RING),
+                data: Data::default(),
+            }
+            .hash(nullifier_pk, &[0; 32], &[0; 32], TREE)
+            .unwrap()
+        };
+        let open = |hash: &[u8; 32], body: &DecryptedRecipientOutput| {
+            AnonymousOutput {
+                owner: &owner,
+                assets: &assets,
+                ring: RING,
+                tree_id: TREE,
+                utxo_hash: hash,
+            }
+            .decrypt_output(body)
+            .unwrap()
+        };
+        for (key, published) in [
+            (owner.nullifier_pubkey, RecordKey::Unpublished),
+            (ZERO_NULLIFIER_PUBKEY, RecordKey::Zero),
+        ] {
+            assert!(matches!(
+                open(&hash_under(&key), &body(published)),
+                Some(DecryptedOutput::Note(DecryptedUtxo { nullifier_pk, .. })) if nullifier_pk == key
+            ));
+        }
+        assert_eq!(
+            open(&hash_under(&[0x11; 32]), &body(RecordKey::Unpublished)),
+            None
+        );
+        assert_eq!(
+            open(&hash_under(&owner.nullifier_pubkey), &body(RecordKey::Zero)),
+            None
+        );
+    }
+
+    #[test]
+    fn data_note_rebuilds_with_malformed_payload_and_refuses_mismatched_hashes() {
+        let owner = address(2);
+        let blinding = [7; 32];
+        let utxo = Utxo {
+            owner: owner.signing_pubkey,
+            asset: Mint::SOL,
+            amount: 3,
+            blinding,
+            ring_program_id: Some(RING),
+            data: Data::default(),
+        };
+        let hash = utxo
+            .hash(&owner.nullifier_pubkey, &DATA_HASH, &RING_DATA_HASH, TREE)
+            .unwrap();
+        let assets = RingAssets::new([]).unwrap();
+        let output = AnonymousOutput {
+            owner: &owner,
+            assets: &assets,
+            ring: RING,
+            tree_id: TREE,
+            utxo_hash: &hash,
+        };
+        let base_record = OutputRecord {
+            data_hash: DATA_HASH,
+            ring_data_hash: RING_DATA_HASH,
+            ..record(&owner, Mint::SOL.asset, 3, blinding)
+        };
+        let body = DecryptedRecipientOutput {
+            record: base_record.clone(),
+            payload: AppDataRead::Malformed,
+        };
+        let Some(DecryptedOutput::Note(note)) = output.decrypt_output(&body).unwrap() else {
+            panic!("note expected")
+        };
+        assert_eq!(note.data_hash, Some(DATA_HASH));
+        assert_eq!(note.ring_data_hash, Some(RING_DATA_HASH));
+        assert_eq!(note.utxo.data, Data::default());
+        for bad in [
+            OutputRecord {
+                data_hash: [3; 32],
+                ..base_record.clone()
+            },
+            OutputRecord {
+                ring_data_hash: [3; 32],
+                ..base_record.clone()
+            },
+            OutputRecord {
+                data_hash: [0; 32],
+                ..base_record
+            },
+        ] {
+            assert_eq!(
+                output
+                    .decrypt_output(&DecryptedRecipientOutput {
+                        record: bad,
+                        payload: AppDataRead::Absent,
+                    })
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn rebuilt_body_of_unregistered_mint_names_the_mint() {
+        let owner = address(2);
+        let mint = Address::new_from_array([0x44; 32]);
+        let utxo = Utxo {
+            owner: owner.signing_pubkey,
+            asset: Mint::new(mint, 0),
+            amount: 9,
+            blinding: [5; 32],
+            ring_program_id: Some(RING),
+            data: Data::default(),
+        };
+        let hash = utxo
+            .hash(&owner.nullifier_pubkey, &[0; 32], &[0; 32], TREE)
+            .unwrap();
+        let assets = RingAssets::new([USDC]).unwrap();
+        let opened = AnonymousOutput {
+            owner: &owner,
+            assets: &assets,
+            ring: RING,
+            tree_id: TREE,
+            utxo_hash: &hash,
+        }
+        .decrypt_output(&DecryptedRecipientOutput {
+            record: record(&owner, mint, 9, [5; 32]),
+            payload: AppDataRead::Absent,
+        })
+        .unwrap();
+        assert!(matches!(
+            opened,
+            Some(DecryptedOutput::UnknownMint(DecryptedUtxo { utxo, .. })) if utxo.asset.asset == mint && utxo.amount == 9
+        ));
+    }
+
+    #[test]
+    fn body_with_data_under_zero_hash_opens_without_data() {
+        let owner = address(1);
+        let utxo = Utxo {
+            owner: owner.signing_pubkey,
+            asset: Mint::SOL,
+            amount: 5,
+            blinding: [7; 32],
+            ring_program_id: Some(RING),
+            data: Data::default(),
+        };
+        let hash = utxo
+            .hash(&owner.nullifier_pubkey, &[0; 32], &[0; 32], TREE)
+            .unwrap();
+        let assets = RingAssets::new([]).unwrap();
+        let output = AnonymousOutput {
+            owner: &owner,
+            assets: &assets,
+            ring: RING,
+            tree_id: TREE,
+            utxo_hash: &hash,
+        };
+        let body = DecryptedRecipientOutput {
+            record: record(&owner, Mint::SOL.asset, 5, [7; 32]),
+            payload: AppDataRead::Opened(RecipientAppData {
+                data: b"unbound".to_vec(),
+            }),
+        };
+        let Some(DecryptedOutput::Note(opened)) = output.decrypt_output(&body).unwrap() else {
+            panic!("note expected")
+        };
+        assert_eq!(opened.utxo, utxo);
+    }
 }

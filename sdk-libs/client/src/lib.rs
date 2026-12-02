@@ -91,7 +91,7 @@ mod publish_viewing_rotation;
 #[path = "security/reader.rs"]
 mod reader;
 #[path = "records/openings.rs"]
-pub mod records;
+mod records;
 #[path = "audit/recover.rs"]
 mod recover;
 #[cfg(feature = "operations")]
@@ -107,7 +107,7 @@ mod relay_message;
 #[path = "proof/request.rs"]
 mod request;
 #[path = "records/resolver.rs"]
-pub mod resolver;
+mod resolver;
 #[cfg(feature = "operations")]
 mod ring_error;
 #[path = "codec/ring_keys.rs"]
@@ -147,6 +147,7 @@ mod types;
 mod viewing_history;
 #[path = "enrollment/viewing_rotation.rs"]
 mod viewing_rotation;
+#[cfg(feature = "operations")]
 #[path = "codec/vouch.rs"]
 mod vouch;
 #[cfg(feature = "operations")]
@@ -157,8 +158,7 @@ mod wallet_sync;
 
 pub use crate::anonymous::{
     AnonymousRingUtxo, AnonymousScan, AnonymousStream, AnonymousSync, AuditorRecovery,
-    RecoveryStatus, RingSenderAudit, SenderAuditFrame, SenderAuditFrames, SenderClaim, SentCheck,
-    SentPayment,
+    RecoveryStatus, SenderAuditFrame, SenderAuditFrames, SenderClaim, SentCheck, SentPayment,
 };
 pub use crate::anonymous_wallet::{
     AnonymousWallet, LedgerScan, PendingClaim, PendingNote, ScanCommit,
@@ -167,8 +167,7 @@ pub use crate::compute_units::{compute_unit_limit, PROOF_UNITS};
 pub use crate::delivered::RingNoteCodec;
 pub use crate::frame::{FrameEncode, Settlement, SppExpansion, MAX_CPI_DATA_LEN};
 pub use crate::key_catalog::{
-    proving_key_hashes, FittedSpend, KeyWidths, RingKey, RowAuthorization, TransferAddresses,
-    TransferKeyRow, RING_KEYS,
+    proving_key_hashes, FittedSpend, KeyWidths, RingKey, TransferKeyRow, RING_KEYS,
 };
 pub use crate::merge_data::{CustomRingMergeIxData, SealedMergeRecord};
 #[cfg(feature = "solana-rpc")]
@@ -184,16 +183,13 @@ pub use crate::transfer_accounts::{
 pub use crate::viewing_history::{
     AdvancedTag, HistoryUpdate, TransferTags, ViewingHistory, ViewingKeyEntry, TAG_WINDOW,
 };
-pub use crate::vouch::VouchMessage;
 pub use crate::{
     confidential::{RingConfidentialNotes, RingConfidentialScan, RingFullScan},
     decrypt::{FramedRow, TransactionAudit},
-    disclosure::{
-        AuditStreamCiphertext, AuditStreamEncryptor, DecryptedAudit, EncryptedAuditStream,
-    },
+    disclosure::{AuditStreamEncryptor, EncryptedAuditStream},
     encryption::{
-        auditor_view_tag, decrypt_merge_record, EncryptedMergeCiphertexts, EncryptedMergeOpening,
-        EncryptedNullifierKey, MergeRecordEncryptor, NullifierKeyEnvelope,
+        auditor_view_tag, EncryptedMergeOpening, EncryptedNullifierKey, MergeRecordEncryptor,
+        NullifierKeyEnvelope,
     },
     error::{AnonymousError, AuditError, AuditFailureKind, RowDisposition},
     exposed_notes::{
@@ -203,19 +199,18 @@ pub use crate::{
     merge_audit::{confirmed_merge, MergeAudit, MergeAuditPage},
     merge_ledger::{AuditedMergeOutput, ConfirmedMerge, MergeLedger, MergeRecordOutput},
     origin::{
-        cpi_parent, ring_event_origin_in, walk_cpi_parents, ConfirmedEvent, ConfirmedEventKind,
-        ConfirmedMergeDisclosure, FinalizedTransactionOrigin, RingEventLocation, RingOrigin,
-        RingWithdrawal, TransactionOrigin,
+        cpi_parent, ConfirmedEvent, ConfirmedEventKind, ConfirmedMergeDisclosure,
+        FinalizedTransactionOrigin, RingEventLocation, RingOrigin, RingWithdrawal,
+        TransactionOrigin,
     },
     reader::{Ed25519ReaderKey, P256ReaderKey, ReaderKey, ReaderKeyError},
     records::{
-        member_record, owner_record_key, path_of, storage_apply_proof_inputs, MemberOpeningRead,
-        StorageTip,
+        owner_record_key, path_of, storage_apply_proof_inputs, MemberOpeningRead, StorageTip,
     },
     recover::{
         MemberRecovery, RecoveredNotes, RecoveryProgress, RecoveryStep, RingRecovery, SourceMember,
     },
-    resolver::{RegisteredKeys, ResolveError, TrackingLeaf, TrackingLeafCheck},
+    resolver::{tracking_record, RegisteredKeys, ResolveError, TrackingLeaf, TrackingLeafCheck},
     scan::{RingScan, ScanPage, SkippedRow},
     types::{
         AuditedEntryInput, AuditedOutput, AuditedTransaction, AuditedUtxo, CreatedUtxo, KnownUtxo,
@@ -230,9 +225,7 @@ pub use wallet_sync::{
 pub use zolana_ring_indexer::rpc::RingIndexerError as RingIndexerRpcError;
 
 #[cfg(feature = "operations")]
-pub use custom_ring_interface::{
-    tag, CoSignScope, CustomRingProof, InstructionTag, RingKind, RingMode,
-};
+pub use custom_ring_interface::{CoSignScope, InstructionTag, RingKind, RingMode};
 #[cfg(feature = "operations")]
 pub use spr_program::instruction::{DepositAsset, DepositSplAccounts};
 
@@ -262,12 +255,10 @@ pub use crate::{
     },
     deposit::{
         fetch_spl_asset_registrations_async, DepositOutput, DepositRecipient, PreparedRingDeposit,
-        ProvenRingDeposit, RingDeposit, RingDepositBatch, RingDepositBatchReceipt,
-        RingDepositReceipt, MAX_DEPOSIT_RECIPIENTS,
+        RingDeposit, RingDepositBatch, RingDepositBatchReceipt, RingDepositReceipt,
     },
     enrollment::{
-        CancelEnrollmentIntent, Enroll, EnrolledLeaf, EnrollmentRead, EnrollmentService,
-        OwnedChange, OwnerEnrollment,
+        CancelEnrollmentIntent, Enroll, EnrolledLeaf, EnrollmentRead, OwnedChange, OwnerEnrollment,
     },
     merge::{
         CustomRingMerge, CustomRingMergeInstruction, FittedMerge, MergeProofInput, MergeRelay,
@@ -281,7 +272,7 @@ pub use crate::{
         DelegateMint, DelegateMintAccount, DelegateMove, DelegateOutput, DelegatePayment,
         DelegateSource, DelegateTransfer, DelegateTransferInput, DelegateWithdrawal, Delegated,
         EntrySpend, ListSaltResolver, Owner, OwnerExposure, ProgramCommitment, ProgramPlan,
-        ProvenRingTransfer, PublicOwnerTransfer, PublicOwners, Rail, RailKind, ReadCache, Relayed,
+        ProvenRingTransfer, PublicOwnerTransfer, PublicOwners, Rail, ReadCache, Relayed,
         RelayedTransferInput, RingPayment, RingSender, RingTransfer, TransferKey, UnsignedRelay,
         UtxoData, VouchSigner,
     },
@@ -318,7 +309,7 @@ pub use crate::{
 };
 
 /// The answer to a one-item request, a holder that answers more or less is refused.
-pub fn exactly_one<T>(answers: Vec<T>) -> Result<T, spr_transaction::TransactionError> {
+pub(crate) fn exactly_one<T>(answers: Vec<T>) -> Result<T, spr_transaction::TransactionError> {
     let got = answers.len();
     <[T; 1]>::try_from(answers)
         .map(|[answer]| answer)

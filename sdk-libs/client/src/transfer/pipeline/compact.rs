@@ -53,7 +53,7 @@ pub(crate) struct OwnedOutput {
 }
 
 impl OwnedOutput {
-    pub fn from_ring_output(output: RingOutput<'_>) -> Self {
+    pub(super) fn from_ring_output(output: RingOutput<'_>) -> Self {
         Self {
             hash: *output.hash,
             owner_tag: output.owner_tag,
@@ -62,11 +62,11 @@ impl OwnedOutput {
         }
     }
 
-    pub fn is_exit(&self) -> bool {
+    pub(super) fn is_exit(&self) -> bool {
         matches!(self.body, OwnedBody::Exit(_))
     }
 
-    pub fn view(&self) -> RingOutput<'_> {
+    pub(super) fn view(&self) -> RingOutput<'_> {
         RingOutput {
             hash: &self.hash,
             owner_tag: self.owner_tag,
@@ -146,7 +146,7 @@ pub(crate) struct TransactParts {
 
 impl TransactParts {
     /// The stream's ciphertext and keys, each exit's record beside its slot in slot order.
-    pub fn attach_audit_ciphertext(
+    pub(super) fn attach_audit_ciphertext(
         &mut self,
         envelope: Vec<u8>,
         recipient_keys: Vec<u8>,
@@ -161,7 +161,7 @@ impl TransactParts {
     }
 
     /// Refuses a reply region the parser refuses.
-    pub fn data(&self) -> Result<RingTransactData<'_>, CustomRingError> {
+    pub(super) fn data(&self) -> Result<RingTransactData<'_>, CustomRingError> {
         Ok(RingTransactData {
             authorization: self.authorization,
             n_in: self.n_in,
@@ -225,7 +225,7 @@ pub(crate) struct TransactAccounts {
 
 impl TransactAccounts {
     /// The funder of each deposit leg, in leg order.
-    pub fn deposit_funders(&self, parts: &TransactParts) -> Vec<[u8; 32]> {
+    pub(super) fn deposit_funders(&self, parts: &TransactParts) -> Vec<[u8; 32]> {
         parts
             .interface_transfers
             .iter()
@@ -236,7 +236,7 @@ impl TransactAccounts {
     }
 
     /// One per co-signer, the digest reads `transfer` as built.
-    pub fn transfer_approvals(
+    pub(super) fn transfer_approvals(
         &self,
         transfer: &Instruction,
         position: u8,
@@ -261,7 +261,10 @@ impl TransactAccounts {
     }
 
     /// The call Ring RPC reads beside the approvals of `transfer`.
-    pub fn approved_transfer(&self, transfer: &Instruction) -> Result<ApprovedTransfer, RingError> {
+    pub(super) fn approved_transfer(
+        &self,
+        transfer: &Instruction,
+    ) -> Result<ApprovedTransfer, RingError> {
         self.called_by_program()?;
         Ok(ApprovedTransfer {
             data: transfer.data.clone().into(),
@@ -281,7 +284,7 @@ impl TransactAccounts {
     }
 
     /// The ring prefix, then SPP's own list, the data's tag by its rail.
-    pub fn instruction(
+    pub(super) fn instruction(
         &self,
         ring: CustomRing,
         config: &RingPolicy,

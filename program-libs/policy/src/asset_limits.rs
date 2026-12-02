@@ -31,7 +31,7 @@ pub enum AssetLimitsError {
 }
 
 impl AssetLimits {
-    pub const LEN: usize = 64;
+    pub(crate) const LEN: usize = 64;
     pub const FIELDS: usize = Self::LEN.div_ceil(FIELD_AMOUNT_BYTES);
 
     pub const EMPTY: Self = Self {
@@ -45,7 +45,7 @@ impl AssetLimits {
         withdrawal_window_slots: 0,
     };
 
-    pub fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+    pub(crate) fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
         let [sender_cap, sender_window_slots, volume_cap, volume_window_slots, deposit_cap, deposit_window_slots, withdrawal_cap, withdrawal_window_slots] =
             bytemuck::cast::<_, [[u8; 8]; 8]>(bytes).map(u64::from_be_bytes);
         Self {
@@ -60,7 +60,7 @@ impl AssetLimits {
         }
     }
 
-    pub fn bytes(self) -> [u8; Self::LEN] {
+    pub(crate) fn bytes(self) -> [u8; Self::LEN] {
         bytemuck::cast(
             [
                 self.sender_cap,

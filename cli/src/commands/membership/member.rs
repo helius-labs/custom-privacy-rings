@@ -31,7 +31,7 @@ pub(crate) struct KeyEnrollment<'a> {
     pub members: &'a [&'a ShieldedKeypair],
 }
 
-pub fn key(ctx: &Context, command: KeyCommand) -> Result<()> {
+pub(crate) fn key(ctx: &Context, command: KeyCommand) -> Result<()> {
     match command {
         KeyCommand::Register => register_key(ctx),
         KeyCommand::Rotate => crate::viewing_keys::rotate(ctx),

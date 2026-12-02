@@ -12,7 +12,7 @@ default = ["insecure-test-setup"]
 insecure-test-setup = []
 bpf-entrypoint = []
 circuits = ["dep:borsh", "dep:xark", "dep:solana-instruction", "spr-program/client"]
-build-circuits = ["spr-program/build"]
+build-circuits = ["spr-program/build", "custom-ring-interface/insecure-test-setup"]
 
 [dependencies]
 borsh = { workspace = true, optional = true }

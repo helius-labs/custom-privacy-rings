@@ -84,8 +84,7 @@ pub struct ListSet(u16);
 
 impl ListSet {
     pub const EMPTY: Self = Self(0);
-    pub const MEMBER_LISTS: Self = Self::written_by(Writer::Member);
-    pub const MEMBER_WRITES: Self = Self::MEMBER_LISTS;
+    pub const MEMBER_WRITES: Self = Self::written_by(Writer::Member);
     pub const AUTHORITY_WRITES: Self = Self::written_by(Writer::Authority);
     /// The lists a rule reads, a reader grant moves no funds.
     pub const POLICY_LISTS: Self = Self::AUTHORITY_WRITES.difference(Self::single(ListId::Reader));
@@ -119,7 +118,7 @@ impl ListSet {
             .fold(Self::EMPTY, |set, list_id| set.union(Self::single(list_id)))
     }
 
-    pub const fn written_by(writer: Writer) -> Self {
+    const fn written_by(writer: Writer) -> Self {
         let mut set = Self::EMPTY;
         let mut i = 0;
         while i < MAX_SOURCES {
@@ -140,7 +139,7 @@ impl ListSet {
     }
 
     /// Drops bits past the named lists, a rule reads the low `MAX_SOURCES` record bits alone.
-    pub const fn named_in(bits: u64) -> Self {
+    pub(crate) const fn named_in(bits: u64) -> Self {
         Self((bits & Self::NAMED.record_bits()) as u16)
     }
 
@@ -288,7 +287,7 @@ mod tests {
 
     #[test]
     fn record_writes_split_the_lists_between_the_member_and_the_authority() {
-        assert_eq!(ListSet::MEMBER_LISTS, ListSet::single(ListId::RingViewing));
+        assert_eq!(ListSet::MEMBER_WRITES, ListSet::single(ListId::RingViewing));
         assert_eq!(
             ListSet::AUTHORITY_WRITES,
             ListSet::of(&[
@@ -302,7 +301,7 @@ mod tests {
                 ListId::PrivateFrozen,
             ])
         );
-        assert!(!ListSet::MEMBER_LISTS.intersects(ListSet::AUTHORITY_WRITES));
+        assert!(!ListSet::MEMBER_WRITES.intersects(ListSet::AUTHORITY_WRITES));
     }
 
     #[test]

@@ -24,22 +24,22 @@ use zolana_secret_file::{create_new, Visibility};
 use crate::{file, Context, Zolana};
 
 /// Under the `keys/` that `new` writes into `.gitignore`.
-pub const ANONYMOUS_RING_DIR: &str = "keys/anonymous-ring";
+pub(crate) const ANONYMOUS_RING_DIR: &str = "keys/anonymous-ring";
 
 /// One wallet's notes, spends and scan progress in one document, shared by every ring it holds notes in.
-pub struct AnonymousWalletStore {
+pub(crate) struct AnonymousWalletStore {
     path: PathBuf,
     viewing_pubkey: X25519Pubkey,
 }
 
 #[must_use]
-pub struct StoreLocation<'a> {
+pub(crate) struct StoreLocation<'a> {
     pub dir: &'a Path,
     pub viewing_pubkey: X25519Pubkey,
 }
 
 #[must_use]
-pub struct WalletScan<'a> {
+pub(crate) struct WalletScan<'a> {
     pub keys: &'a RotatingRingKeys,
     pub assets: &'a RingAssets,
 }
@@ -64,7 +64,7 @@ struct PinnedOrigin<'a, O: ?Sized> {
 }
 
 impl StoreLocation<'_> {
-    pub fn open(self) -> AnonymousWalletStore {
+    pub(crate) fn open(self) -> AnonymousWalletStore {
         let viewing_pubkey = self.viewing_pubkey;
         AnonymousWalletStore {
             path: self
@@ -77,7 +77,7 @@ impl StoreLocation<'_> {
 
 impl AnonymousWalletStore {
     /// A wallet that never stored one starts at its current key.
-    pub fn load(&self) -> Result<AnonymousWallet> {
+    pub(crate) fn load(&self) -> Result<AnonymousWallet> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -101,7 +101,10 @@ impl AnonymousWalletStore {
     }
 
     /// Applies `change` under the store's lock, its one replace stores everything it changed.
-    pub fn update<T>(&self, change: impl FnOnce(&mut AnonymousWallet) -> Result<T>) -> Result<T> {
+    pub(crate) fn update<T>(
+        &self,
+        change: impl FnOnce(&mut AnonymousWallet) -> Result<T>,
+    ) -> Result<T> {
         let lock = self.lock()?;
         let stored = self.load()?;
         let mut wallet = stored.clone();
@@ -114,7 +117,7 @@ impl AnonymousWalletStore {
     }
 
     /// The wallet's sender tag for one transfer, the same write moves the stored counter past it.
-    pub fn select(&self, keys: &RotatingRingKeys) -> Result<TransferTags> {
+    pub(crate) fn select(&self, keys: &RotatingRingKeys) -> Result<TransferTags> {
         self.update(|wallet| {
             // A history in recovery takes no counter, refused ahead of the transfer.
             ensure!(
@@ -144,16 +147,16 @@ impl AnonymousWalletStore {
 }
 
 impl WalletScan<'_> {
-    pub fn fetch(self, ctx: &Context) -> Result<SpendableDecryptionResult> {
+    pub(crate) fn fetch(self, ctx: &Context) -> Result<SpendableDecryptionResult> {
         Ok(self.fetch_utxos(ctx)?.spendable)
     }
 
-    pub fn fetch_utxos(self, ctx: &Context) -> Result<RingWalletNotes> {
+    pub(crate) fn fetch_utxos(self, ctx: &Context) -> Result<RingWalletNotes> {
         self.scan(ctx, None)
     }
 
     /// Decrypts every body of the ring history under each held key.
-    pub fn recover_utxos(self, ctx: &Context) -> Result<RingWalletNotes> {
+    pub(crate) fn recover_utxos(self, ctx: &Context) -> Result<RingWalletNotes> {
         self.scan(ctx, Some(ctx.ring.program_id()))
     }
 
@@ -238,7 +241,10 @@ impl StoreLock {
 }
 
 impl Context {
-    pub fn anonymous_wallet_store(&self, viewing_pubkey: X25519Pubkey) -> AnonymousWalletStore {
+    pub(crate) fn anonymous_wallet_store(
+        &self,
+        viewing_pubkey: X25519Pubkey,
+    ) -> AnonymousWalletStore {
         StoreLocation {
             dir: &self.path(Path::new(ANONYMOUS_RING_DIR)),
             viewing_pubkey,

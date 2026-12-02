@@ -32,7 +32,7 @@ use crate::instructions::{
 };
 
 #[inline(never)]
-pub fn process_update_policy_ix(
+pub(crate) fn process_update_policy_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

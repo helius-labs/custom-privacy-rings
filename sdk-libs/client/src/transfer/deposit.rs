@@ -56,7 +56,7 @@ use crate::{
 #[path = "../tests/transfer/deposit.rs"]
 mod tests;
 
-pub const MAX_DEPOSIT_RECIPIENTS: usize = max_deposit_recipients();
+pub(crate) const MAX_DEPOSIT_RECIPIENTS: usize = max_deposit_recipients();
 
 const fn max_deposit_recipients() -> usize {
     let mut widest = 0;
@@ -141,15 +141,8 @@ pub struct PreparedRingDeposit {
     sender: ShieldedKeypair,
     /// Holds the deposit legs, outputs join it per proof.
     transaction: ConfidentialTransaction,
-    priority_fee: Option<u64>,
     proved: AtomicBool,
     utxos: OnceLock<Vec<Utxo>>,
-}
-
-#[must_use]
-pub struct ProvenRingDeposit {
-    pub instruction: Instruction,
-    pub utxos: Vec<Utxo>,
 }
 
 #[derive(Clone)]
@@ -464,53 +457,26 @@ impl DepositRecipient<'_> {
 
 impl PreparedRingDeposit {
     /// The same deposit under a new sender and dummy input, nothing here reads a chain value.
-    pub fn fresh_attempt(&self) -> Result<Self, RingError> {
-        Ok(Self {
-            priority_fee: self.priority_fee,
-            ..Self::draw(self.terms.clone())?
-        })
-    }
-
-    /// Lamports the v1 header carries, the size check measures the header it adds.
-    pub fn with_priority_fee(mut self, lamports: u64) -> Self {
-        self.priority_fee = Some(lamports);
-        self
+    pub(crate) fn fresh_attempt(&self) -> Result<Self, RingError> {
+        Self::draw(self.terms.clone())
     }
 
     /// In output order, empty until the attempt proves.
-    pub fn utxos(&self) -> &[Utxo] {
+    pub(crate) fn utxos(&self) -> &[Utxo] {
         self.utxos.get().map_or(&[], Vec::as_slice)
     }
 
-    /// Signs every deposit leg.
-    pub fn depositor(&self) -> Address {
-        self.terms.depositor
-    }
-
-    /// `Some` when a record covers deposits.
-    pub fn co_signer(&self) -> Option<Address> {
-        self.terms.cosigner
-    }
-
-    pub fn co_sign_demand(&self) -> CoSignScope {
+    #[cfg(test)]
+    pub(crate) fn co_sign_demand(&self) -> CoSignScope {
         deposit_demand()
     }
 
-    /// A second proof of the attempt is refused, a retry starts from [`Self::fresh_attempt`].
+    /// A second proof of the attempt is refused.
     pub async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
         &self,
         client: &RingClient<R, I>,
     ) -> Result<Instruction, RingError> {
         self.prove_transfer(client).await?.instruction()
-    }
-
-    pub async fn prove_once<R: AsyncRpc, I: RingIndexerBackend>(
-        self,
-        client: &RingClient<R, I>,
-    ) -> Result<ProvenRingDeposit, RingError> {
-        let instruction = self.prove_transfer(client).await?.instruction()?;
-        let utxos = self.utxos.into_inner().unwrap_or_default();
-        Ok(ProvenRingDeposit { instruction, utxos })
     }
 
     pub(crate) async fn prove_transfer<R: AsyncRpc, I: RingIndexerBackend>(
@@ -576,7 +542,6 @@ impl PreparedRingDeposit {
             sender,
             transaction,
             terms,
-            priority_fee: None,
             proved: AtomicBool::new(false),
             utxos: OnceLock::new(),
         })
@@ -611,9 +576,6 @@ impl PreparedRingDeposit {
         .with_interface_transfer_accounts(accounts);
         if let Some(cosigner) = terms.cosigner {
             transfer = transfer.with_co_signer(cosigner);
-        }
-        if let Some(lamports) = self.priority_fee {
-            transfer = transfer.with_priority_fee(lamports);
         }
         for utxo in &terms.outputs {
             if let Some(salt) = utxo.list_salt {
@@ -741,7 +703,7 @@ pub async fn fetch_spl_asset_registrations_async<R: AsyncRpc + ?Sized>(
 }
 
 /// The asset id SPP keys `asset` by, SOL without a read, an SPL mint from its registry account.
-pub async fn fetch_asset_id_async<R: AsyncRpc + ?Sized>(
+async fn fetch_asset_id_async<R: AsyncRpc + ?Sized>(
     rpc: &R,
     asset: Address,
 ) -> Result<u64, ClientError> {

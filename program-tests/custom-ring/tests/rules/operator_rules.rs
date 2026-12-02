@@ -1,16 +1,15 @@
 //! Ring account and policy writes, their roles and their declared budgets.
 
 use custom_ring_interface::{
-    enrollment_intent::EnrollmentIntent,
     storage::StorageError,
     storage_instruction::{
         tag as storage_tag, ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, ENROLLMENT_BATCH,
     },
     tag,
     tracking::TrackingRegistry,
-    CoSignScope, CoSigner, CustomRingError, InitializeIxData, InstructionTag, PolicyTableIxData,
-    RingKind, RingMode, RingPolicy, RingRole, SetPausedIxData, SourceSpec, UpdatePolicyIxData,
-    CO_SIGNER, STORAGE_PROGRAM_ID, TAGGED_X25519_KEY_LEN,
+    CoSignScope, CoSigner, CustomRingError, EnrollmentIntent, InitializeIxData, InstructionTag,
+    PolicyTableIxData, RingKind, RingMode, RingPolicy, RingRole, SetPausedIxData, SourceSpec,
+    UpdatePolicyIxData, CO_SIGNER, STORAGE_PROGRAM_ID, TAGGED_X25519_KEY_LEN,
 };
 use solana_address::Address;
 use solana_instruction::{error::InstructionError, AccountMeta, Instruction};
@@ -79,7 +78,7 @@ fn policy_config(ring: &Ring) -> InitializeIxData {
         auditor_pubkey: auditor_pubkey(),
         kind: RingKind::Policy,
         roles: ring.roles.addresses(),
-        policy: Some(allow_list_table(Vec::new())),
+        policy: Some(allow_list_table()),
     }
 }
 
@@ -564,7 +563,7 @@ fn a_rule_over_a_member_written_list_is_refused() {
     refused(
         ring.role_send(
             RingRole::Policy,
-            rules_write(&policy, list_table(ListId::RingViewing, Vec::new())),
+            rules_write(&policy, list_table(ListId::RingViewing)),
         ),
         CustomRingError::MemberWrittenListRule,
     );
@@ -584,17 +583,14 @@ fn policy_writes_need_a_policy_ring_and_a_foreign_curator() {
     let mut audit_only = Ring::new(Setup::AuditOnly);
     let policy = audit_only.roles.policy.pubkey();
     refused(
-        audit_only.role_send(
-            RingRole::Policy,
-            rules_write(&policy, allow_list_table(Vec::new())),
-        ),
+        audit_only.role_send(RingRole::Policy, rules_write(&policy, allow_list_table())),
         CustomRingError::PolicyNotSet,
     );
 
     let mut ring = Ring::new(Setup::Policy);
     let policy = ring.roles.policy.pubkey();
     let before: RingPolicy = ring.read(&policy_pda());
-    let mut own = allow_list_table(Vec::new());
+    let mut own = allow_list_table();
     own.sources[0].source = 1;
     let send = |ring: &mut Ring, instruction| ring.role_send(RingRole::Policy, instruction);
     send(
@@ -607,23 +603,19 @@ fn policy_writes_need_a_policy_ring_and_a_foreign_curator() {
         .instruction(),
     )
     .expect("two pools read one tree");
-    let mut unreferenced = allow_list_table(Vec::new());
+    let mut unreferenced = allow_list_table();
     unreferenced.sources[0].list_id = ListId::Block as u8;
     refused(
         send(&mut ring, rules_write(&policy, unreferenced)),
         CustomRingError::InvalidSource,
     );
-    let mut unsourced = allow_list_table(Vec::new());
+    let mut unsourced = allow_list_table();
     unsourced.sources.clear();
     refused(
         send(&mut ring, rules_write(&policy, unsourced)),
         CustomRingError::InvalidSource,
     );
-    send(
-        &mut ring,
-        rules_write(&policy, allow_list_table(Vec::new())),
-    )
-    .expect("rewrite the table");
+    send(&mut ring, rules_write(&policy, allow_list_table())).expect("rewrite the table");
     let after: RingPolicy = ring.read(&policy_pda());
     assert_eq!(after.policy_hash, before.policy_hash);
     assert_eq!(after.generation(), before.generation() + 2);
@@ -694,7 +686,7 @@ fn initialize_refuses_records_of_another_ring() {
             let authority = ring.roles.policy.pubkey();
             ring.store_registry_of(ring_id, RECORDS, &authority, &[root(0, [0x0e; 32])]);
             let table = if setup.kind().has_policy() {
-                allow_list_table(Vec::new())
+                allow_list_table()
             } else {
                 PolicyTableIxData {
                     sources: Vec::new(),
@@ -757,7 +749,7 @@ fn a_curator_source_may_name_any_ring_s_registry() {
             list_id: ListId::Allow as u8,
             source: 1,
         }],
-        ..allow_list_table(Vec::new())
+        ..allow_list_table()
     };
     ring.role_send(
         RingRole::Policy,
@@ -806,7 +798,7 @@ fn a_source_move_names_no_curator_past_the_first() {
             list_id: ListId::Allow as u8,
             source: 2,
         }],
-        ..allow_list_table(Vec::new())
+        ..allow_list_table()
     };
     ring.role_send(RingRole::Policy, write(UpdatePolicyIxData::Rules(second)))
         .expect("a table names the second trailing curator");
@@ -846,7 +838,7 @@ const ROLE_WRITES: [RoleWrite; 9] = [
     RoleWrite {
         role: RingRole::Policy,
         signer_slot: 0,
-        instruction: |_, signer, _| rules_write(signer, allow_list_table(Vec::new())),
+        instruction: |_, signer, _| rules_write(signer, allow_list_table()),
     },
     RoleWrite {
         role: RingRole::Policy,
@@ -1043,10 +1035,7 @@ fn operator_instructions_fit_their_declared_budgets() {
     let payer = ring.payer.pubkey();
     within_budget(
         InstructionTag::UpdatePolicy,
-        ring.role_send(
-            RingRole::Policy,
-            rules_write(&policy, allow_list_table(Vec::new())),
-        ),
+        ring.role_send(RingRole::Policy, rules_write(&policy, allow_list_table())),
     );
     within_budget(
         InstructionTag::SetCoSigner,
@@ -1133,14 +1122,14 @@ fn a_table_write_decodes_and_counts_its_generation_on_the_policy() {
     let mut ring = Ring::new(Setup::Policy);
     let policy = ring.roles.policy.pubkey();
     let send = |ring: &mut Ring, instruction| ring.role_send(RingRole::Policy, instruction);
-    let mut malformed = allow_list_table(Vec::new());
+    let mut malformed = allow_list_table();
     malformed.sources.clear();
     malformed.rules[0] = [0; 32];
     refused(
         send(&mut ring, rules_write(&policy, malformed)),
         CustomRingError::InvalidPolicyRules,
     );
-    let mut records_as_ring = rules_write(&policy, allow_list_table(Vec::new()));
+    let mut records_as_ring = rules_write(&policy, allow_list_table());
     records_as_ring.accounts[1] = AccountMeta::new(RECORDS, false);
     refused(
         send(&mut ring, records_as_ring),
@@ -1150,10 +1139,7 @@ fn a_table_write_decodes_and_counts_its_generation_on_the_policy() {
     account.generation = u32::MAX.to_le_bytes();
     ring.write(&policy_pda(), &account);
     refused(
-        send(
-            &mut ring,
-            rules_write(&policy, allow_list_table(Vec::new())),
-        ),
+        send(&mut ring, rules_write(&policy, allow_list_table())),
         CustomRingError::PolicyGenerationOverflow,
     );
 }
@@ -1432,7 +1418,7 @@ fn a_ring_with_an_unknown_mode_reads_as_invalid() {
     account.mode = 3;
     ring.write(&policy_pda(), &account);
     let policy = ring.roles.policy.pubkey();
-    let rules = rules_write(&policy, allow_list_table(Vec::new()));
+    let rules = rules_write(&policy, allow_list_table());
     refused(
         ring.role_send(RingRole::Policy, rules),
         CustomRingError::InvalidRingPolicy,
@@ -1477,7 +1463,7 @@ fn a_nonzero_source_refuses_the_default_curator_address() {
             list_id: ListId::Allow as u8,
             source: 1,
         }],
-        rules: allow_list_table(Vec::new()).rules,
+        rules: allow_list_table().rules,
     };
     refused(
         ring.role_send(

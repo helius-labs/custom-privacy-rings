@@ -4,9 +4,7 @@
 //! slot's recipient key. Each record sits in its slot's body under the slot's delivered secret, an
 //! auditor holding the viewing secret and the key derives that secret and opens it.
 
-use custom_ring_interface::{
-    disclosure::SealedKeys, AuditStreamLayout, StreamRegion, STREAM_FIRST_COUNTER,
-};
+use custom_ring_interface::{AuditStreamLayout, SealedKeys, StreamRegion, STREAM_FIRST_COUNTER};
 use spr_hasher::primitives::is_canonical_bn254_scalar_be;
 use spr_keypair::{ViewingKey, X25519Keypair, X25519Pubkey};
 use zeroize::{Zeroize, Zeroizing};
@@ -101,13 +99,13 @@ impl AuditStreamEncryptor<'_> {
 
 /// The published envelope, its plaintext reads the rest of the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AuditStreamCiphertext<'a> {
+pub(crate) struct AuditStreamCiphertext<'a> {
     pub eph_u: [u8; 32],
     pub salt: &'a [u8; 16],
     pub ciphertext: &'a [u8],
 }
 
-pub struct DecryptedAudit {
+pub(crate) struct DecryptedAudit {
     pub tx_viewing_key: ViewingKey,
     /// `R`, the spent notes.
     pub real_inputs: u8,
@@ -118,7 +116,7 @@ pub struct DecryptedAudit {
 
 impl AuditStreamCiphertext<'_> {
     /// The circuit seals the clamped encoding, an unclamped alias of the same key is refused.
-    pub fn decrypt(
+    pub(crate) fn decrypt(
         &self,
         auditor: &X25519Keypair,
         layout: AuditStreamLayout,
@@ -129,7 +127,7 @@ impl AuditStreamCiphertext<'_> {
     }
 
     /// The transaction key reads the stream it seals, the wrong `auditor_pk` decrypts noise.
-    pub fn decrypt_stream(
+    pub(crate) fn decrypt_stream(
         &self,
         tx_viewing_key: &ViewingKey,
         auditor_pk: &X25519Pubkey,
@@ -176,7 +174,10 @@ impl AuditStreamCiphertext<'_> {
 
 impl DecryptedAudit {
     /// `ciphertext` is the message's key region, key `i` names slot `i`'s recipient.
-    pub fn recipient_keys(&self, ciphertext: &[u8]) -> Result<Vec<X25519Pubkey>, AuditError> {
+    pub(crate) fn recipient_keys(
+        &self,
+        ciphertext: &[u8],
+    ) -> Result<Vec<X25519Pubkey>, AuditError> {
         let mut plaintext = Zeroizing::new(self.split_keys(ciphertext)?.slots.to_vec());
         for (slot, key) in plaintext.as_chunks_mut::<32>().0.iter_mut().enumerate() {
             self.decrypt_region(self.layout.recipient_key(slot), key)?;
@@ -189,7 +190,7 @@ impl DecryptedAudit {
     }
 
     /// The Ed25519 key the proof verified the vouch under, `None` off a vouched frame.
-    pub fn voucher(&self, ciphertext: &[u8]) -> Result<Option<[u8; 32]>, AuditError> {
+    pub(crate) fn voucher(&self, ciphertext: &[u8]) -> Result<Option<[u8; 32]>, AuditError> {
         self.split_keys(ciphertext)?
             .voucher
             .copied()

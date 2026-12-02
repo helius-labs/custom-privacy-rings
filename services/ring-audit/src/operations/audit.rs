@@ -36,13 +36,14 @@ use ring_service_core::{
         Finality, MergeAuditRequest, RingConfiguration, RingFrame, RingHistoryPage,
         TransactionPage, TransactionSource,
     },
+    ServiceError,
 };
 use zolana_ring_indexer::redact::redacted;
 
 use ring_writer::record_writer::SaltedOwner;
 
 use crate::{
-    error::{GrantRefusal, RingAuditError, ServiceError},
+    error::{GrantRefusal, RingAuditError},
     frame_repairs::RepairQueueStore,
     grant_rows::GrantRow,
     grants::{GrantQuery, Grants, ReadScope},

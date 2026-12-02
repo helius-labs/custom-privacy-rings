@@ -244,7 +244,7 @@ impl EnrollIxData {
 }
 
 /// A sender seals to the key, a zero u seals no secret and a noncanonical u re-encodes a canonical one.
-pub fn check_viewing_key(viewing_u: &[u8; 32]) -> Result<(), StorageError> {
+pub(crate) fn check_viewing_key(viewing_u: &[u8; 32]) -> Result<(), StorageError> {
     if *viewing_u == [0; 32] || !is_canonical_x25519_public_key(viewing_u) {
         return Err(StorageError::NonCanonicalViewingKey);
     }

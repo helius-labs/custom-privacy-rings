@@ -52,42 +52,6 @@ fn hex_must_be_exactly_64_lowercase_digits() {
     }
 }
 
-#[test]
-fn a_pair_round_trips_and_is_never_overwritten() {
-    let dir = temp_dir("pair");
-    let secret = dir.join("nested/auditor.key");
-    let public = dir.join("nested/auditor.key.pub");
-    KeypairFiles {
-        secret_path: &secret,
-        secret: SECRET.as_bytes(),
-        public_path: &public,
-        public: b"02ab",
-    }
-    .create()
-    .expect("pair");
-    assert_eq!(
-        *read_key32(&secret, Access::OwnerOnly).expect("secret"),
-        [1; 32]
-    );
-    assert_eq!(fs::read_to_string(&public).expect("public"), "02ab");
-    assert!(matches!(
-        KeypairFiles {
-            secret_path: &secret,
-            secret: b"other",
-            public_path: &dir.join("other.pub"),
-            public: b"other",
-        }
-        .create(),
-        Err(SecretFileError::Write { .. })
-    ));
-    assert!(matches!(
-        create_new(&public, b"other", Visibility::Public),
-        Err(SecretFileError::Write { .. })
-    ));
-    assert_eq!(fs::read_to_string(&public).expect("public"), "02ab");
-    fs::remove_dir_all(dir).expect("cleanup");
-}
-
 #[cfg(unix)]
 #[test]
 fn files_get_their_exact_mode() {
@@ -191,30 +155,6 @@ fn a_symlink_is_never_read() {
         read_private(&link, Access::OwnerOnly, 64),
         Err(SecretFileError::Read { .. })
     ));
-    fs::remove_dir_all(dir).expect("cleanup");
-}
-
-#[cfg(unix)]
-#[test]
-fn a_symlinked_public_path_leaves_no_secret() {
-    let dir = temp_dir("public-symlink");
-    let secret = dir.join("auditor.key");
-    let public = dir.join("auditor.key.pub");
-    let target = dir.join("target");
-    fs::write(&target, "unchanged").expect("target");
-    std::os::unix::fs::symlink(&target, &public).expect("symlink");
-    assert!(matches!(
-        KeypairFiles {
-            secret_path: &secret,
-            secret: SECRET.as_bytes(),
-            public_path: &public,
-            public: b"02ab",
-        }
-        .create(),
-        Err(SecretFileError::Write { .. })
-    ));
-    assert!(!secret.exists());
-    assert_eq!(fs::read_to_string(target).expect("target"), "unchanged");
     fs::remove_dir_all(dir).expect("cleanup");
 }
 

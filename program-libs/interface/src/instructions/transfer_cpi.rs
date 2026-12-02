@@ -10,8 +10,8 @@ use crate::{tag, CustomRingError, ParsedTransact, RingMode, RingRail, RingTransa
 #[cfg(feature = "cpi")]
 use {
     crate::{
-        cosign::CoSignRequirement, CoSigner, RingAccount, RingPolicy, TransferLayout,
-        TransferPrefix, MAX_TRANSFER_ACCOUNTS,
+        cosign::CoSignRequirement, transfer_approval::MAX_TRANSFER_ACCOUNTS, CoSigner, RingAccount,
+        RingPolicy, TransferLayout, TransferPrefix,
     },
     arrayvec::ArrayVec,
     solana_address::Address,

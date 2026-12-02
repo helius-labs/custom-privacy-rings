@@ -10,20 +10,20 @@ use zolana_secret_file::{create_new, read_private, Access, Visibility};
 
 const MAX_KEYPAIR_FILE_BYTES: u64 = 64 * 1024;
 
-pub fn read(path: &Path) -> Result<String> {
+pub(crate) fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
-pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+pub(crate) fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     fs::write(path, contents).with_context(|| format!("cannot write {}", path.display()))
 }
 
-pub fn create_dir_all(path: &Path) -> Result<()> {
+pub(crate) fn create_dir_all(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// A missing directory is already removed.
-pub fn remove_dir_all(path: &Path) -> Result<()> {
+pub(crate) fn remove_dir_all(path: &Path) -> Result<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(anyhow::Error::new(error).context(format!("cannot write {}", path.display())))
@@ -32,14 +32,14 @@ pub fn remove_dir_all(path: &Path) -> Result<()> {
     }
 }
 
-pub fn read_keypair(path: &Path) -> Result<Keypair> {
+pub(crate) fn read_keypair(path: &Path) -> Result<Keypair> {
     let text = read_private(path, Access::OwnerOnly, MAX_KEYPAIR_FILE_BYTES)
         .with_context(|| format!("cannot read keypair {}", path.display()))?;
     solana_keypair::read_keypair(&mut text.as_bytes())
         .map_err(|error| anyhow!("cannot read keypair {}, {error}", path.display()))
 }
 
-pub fn read_or_create_keypair(path: &Path) -> Result<Keypair> {
+pub(crate) fn read_or_create_keypair(path: &Path) -> Result<Keypair> {
     match fs::symlink_metadata(path) {
         Ok(_) => read_keypair(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -55,7 +55,7 @@ pub fn read_or_create_keypair(path: &Path) -> Result<Keypair> {
 }
 
 /// Owner-only and never over an existing file.
-pub fn write_keypair(keypair: &Keypair, path: &Path) -> Result<()> {
+pub(crate) fn write_keypair(keypair: &Keypair, path: &Path) -> Result<()> {
     let secret = Zeroizing::new(keypair.to_bytes());
     let json = secret_json_body(&secret[..])?;
     create_new(path, json.as_bytes(), Visibility::Secret)

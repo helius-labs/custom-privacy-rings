@@ -20,7 +20,7 @@ use zolana_secret_file::{create_key32, read_key32, Access};
 use crate::{line, member::enrollment, wallet::unix_now, Context};
 
 /// Under the `keys/` that `new` writes into `.gitignore`, one directory per owner.
-pub const ROTATED_VIEWING_KEY_DIR: &str = "keys/viewing-keys";
+pub(crate) const ROTATED_VIEWING_KEY_DIR: &str = "keys/viewing-keys";
 
 struct RotatedKeys {
     dir: PathBuf,
@@ -28,12 +28,12 @@ struct RotatedKeys {
 
 impl Context {
     /// The identity key and every rotated key of `identity`, the newest current.
-    pub fn ring_keys(&self, identity: &ShieldedKeypair) -> Result<RotatingRingKeys> {
+    pub(crate) fn ring_keys(&self, identity: &ShieldedKeypair) -> Result<RotatingRingKeys> {
         RotatedKeys::for_identity(self, identity).holder(identity)
     }
 }
 
-pub fn rotate(ctx: &Context) -> Result<()> {
+pub(crate) fn rotate(ctx: &Context) -> Result<()> {
     let owner = ctx.sender()?;
     let identity = ShieldedKeypair::from_keypair(&owner)?;
     let rotated = RotatedKeys::for_identity(ctx, &identity);

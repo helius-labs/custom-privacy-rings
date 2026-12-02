@@ -39,12 +39,8 @@ use crate::{
 mod tests;
 
 /// The header the transaction sends, the size check and the send read one budget.
-pub(crate) fn send_budget(tag: InstructionTag, priority_fee: Option<u64>) -> ComputeBudgetConfig {
-    let budget = ComputeBudgetConfig::new(compute_unit_limit(tag));
-    match priority_fee {
-        Some(lamports) => budget.with_priority_fee(lamports),
-        None => budget,
-    }
+pub(crate) fn send_budget(tag: InstructionTag) -> ComputeBudgetConfig {
+    ComputeBudgetConfig::new(compute_unit_limit(tag))
 }
 
 pub(crate) fn check_transaction_size(
@@ -350,7 +346,7 @@ impl SubmissionSigners for LocalSigners<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PrefetchedBlockhash {
     blockhash: Hash,
     last_valid_block_height: u64,
@@ -358,7 +354,7 @@ struct PrefetchedBlockhash {
 }
 
 impl PrefetchedBlockhash {
-    fn is_fresh(self) -> bool {
+    fn is_fresh(&self) -> bool {
         self.fetched_at.elapsed() <= MAX_PREFETCHED_BLOCKHASH_AGE
     }
 }
@@ -443,7 +439,6 @@ impl UnsignedAttempt<'_> {
 #[must_use]
 pub struct RingSubmission<'a> {
     operation: RingOperation<'a>,
-    priority_fee: Option<u64>,
     pending: Option<Attempt>,
     prefetched_blockhash: Option<PrefetchedBlockhash>,
     attempts: u8,
@@ -454,19 +449,11 @@ impl<'a> RingSubmission<'a> {
     pub fn new(operation: impl Into<RingOperation<'a>>) -> Self {
         Self {
             operation: operation.into(),
-            priority_fee: None,
             pending: None,
             prefetched_blockhash: None,
             attempts: 0,
             terminal: None,
         }
-    }
-
-    /// Lamports the v1 header carries, refused before proving past the size ceiling.
-    pub fn with_priority_fee(mut self, lamports: u64) -> Self {
-        self.priority_fee = Some(lamports);
-        self.operation = self.operation.with_priority_fee(lamports);
-        self
     }
 
     pub fn pending_transaction(&self) -> Option<&VersionedTransaction> {
@@ -511,7 +498,7 @@ impl<'a> RingSubmission<'a> {
     }
 
     /// Empty before `prove` and once the submission settles.
-    pub fn charges(&self) -> &[OwnerDebit] {
+    fn charges(&self) -> &[OwnerDebit] {
         self.pending
             .as_ref()
             .map_or(&[], |attempt| &attempt.proved.charged_outflows)
@@ -528,7 +515,7 @@ impl<'a> RingSubmission<'a> {
             .await
     }
 
-    pub async fn send_with<R: AsyncRpc + SignatureHistory, I: RingIndexerBackend>(
+    async fn send_with<R: AsyncRpc + SignatureHistory, I: RingIndexerBackend>(
         &mut self,
         client: &RingClient<R, I>,
         signers: &impl SubmissionSigners,
@@ -661,7 +648,6 @@ impl<'a> RingSubmission<'a> {
         let attempt = self.pending.ok_or(RingError::SubmissionUnproved)?;
         Ok(RingSubmission {
             operation: RingOperation::Instruction(attempt.proved.instruction.clone()),
-            priority_fee: self.priority_fee,
             pending: Some(attempt),
             prefetched_blockhash: self.prefetched_blockhash,
             attempts: self.attempts,
@@ -686,11 +672,8 @@ impl<'a> RingSubmission<'a> {
         let ProvedWithBlockhash {
             value: proved,
             blockhash: prefetched_blockhash,
-        } = prove_with_blockhash(
-            client.spr(),
-            boxed(|| self.operation.prove(client, payer, self.priority_fee)),
-        )
-        .await?;
+        } = prove_with_blockhash(client.spr(), boxed(|| self.operation.prove(client, payer)))
+            .await?;
         if proved
             .instruction
             .accounts
@@ -765,38 +748,14 @@ impl RingOperation<'_> {
         }
     }
 
-    fn with_priority_fee(self, lamports: u64) -> Self {
-        match self {
-            Self::Transfer(transfer) => {
-                Self::Transfer(Box::new(transfer.with_priority_fee(lamports)))
-            }
-            Self::Anonymous(transfer) => {
-                Self::Anonymous(Box::new(transfer.with_priority_fee(lamports)))
-            }
-            Self::PublicOwners(transfer) => {
-                Self::PublicOwners(Box::new(transfer.with_priority_fee(lamports)))
-            }
-            Self::Delegate(transfer) => {
-                Self::Delegate(Box::new(transfer.with_priority_fee(lamports)))
-            }
-            Self::Merge(operation) => Self::Merge(Box::new(RingMergeOperation {
-                prepared: operation.prepared.with_priority_fee(lamports),
-                input: operation.input,
-            })),
-            Self::Deposit(deposit) => Self::Deposit(Box::new(deposit.with_priority_fee(lamports))),
-            Self::Instruction(instruction) => Self::Instruction(instruction),
-        }
-    }
-
     async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
         &self,
         client: &RingClient<R, I>,
         payer: Address,
-        priority_fee: Option<u64>,
     ) -> Result<Proved, RingError> {
         let proved = |instruction, tag, bound| Proved {
             instruction,
-            budget: send_budget(tag, priority_fee),
+            budget: send_budget(tag),
             bound,
             charged_outflows: Vec::new(),
         };

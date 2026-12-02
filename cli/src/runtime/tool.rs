@@ -7,37 +7,37 @@ use std::{
 
 use anyhow::{anyhow, ensure, Result};
 
-pub const ANZA_INSTALL: &str = r#"install the Anza toolchain with sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)""#;
+pub(crate) const ANZA_INSTALL: &str = r#"install the Anza toolchain with sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)""#;
 
-pub const SOLANA_TEST_VALIDATOR: Tool = Tool::new("solana-test-validator", ANZA_INSTALL);
-pub const ZOLANA: Tool = Tool::new(
+pub(crate) const SOLANA_TEST_VALIDATOR: Tool = Tool::new("solana-test-validator", ANZA_INSTALL);
+pub(crate) const ZOLANA: Tool = Tool::new(
     "zolana",
     "install the zolana cli from the latest zolana release",
 );
 
 #[derive(Debug, Clone, Copy)]
-pub struct Tool {
+pub(crate) struct Tool {
     pub name: &'static str,
     pub install: &'static str,
 }
 
 impl Tool {
-    pub const fn new(name: &'static str, install: &'static str) -> Self {
+    pub(crate) const fn new(name: &'static str, install: &'static str) -> Self {
         Self { name, install }
     }
 
-    pub fn named(self, name: &'static str) -> Self {
+    pub(crate) fn named(self, name: &'static str) -> Self {
         Self { name, ..self }
     }
 
-    pub fn run(self, command: &mut Command) -> Result<()> {
+    pub(crate) fn run(self, command: &mut Command) -> Result<()> {
         let status = command.status().map_err(|error| self.spawn_error(error))?;
         ensure!(status.success(), "{} exited with {status}", self.name);
         Ok(())
     }
 
     /// `--version` is the one flag every tool here answers.
-    pub fn check_installed(self) -> Result<()> {
+    pub(crate) fn check_installed(self) -> Result<()> {
         Command::new(self.name)
             .arg("--version")
             .stdout(Stdio::null())

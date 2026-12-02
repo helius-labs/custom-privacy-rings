@@ -195,7 +195,7 @@ pub struct ParsedStorageUpdate<'a> {
 }
 
 impl InitializeIxData {
-    pub const SIZE: usize = core::mem::size_of::<Self>();
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
 
     pub const fn grace_slots(&self) -> u64 {
         u64::from_le_bytes(self.grace_slots)
@@ -203,16 +203,16 @@ impl InitializeIxData {
 }
 
 impl InitializeTrackingIxData {
-    pub const SIZE: usize = core::mem::size_of::<Self>();
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
 }
 
 impl EnrollIxData {
-    pub const SIZE: usize = core::mem::size_of::<Self>();
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
 }
 
 impl<'a> SubmitEnrollmentIntentRequest<'a> {
-    pub const ENROLL_LEN: usize = 1 + EnrollIxData::SIZE + CustomRingProof::SIZE;
-    pub const ROTATE_LEN: usize = 1 + ROTATE_PAYLOAD_LEN;
+    const ENROLL_LEN: usize = 1 + EnrollIxData::SIZE + CustomRingProof::SIZE;
+    const ROTATE_LEN: usize = 1 + ROTATE_PAYLOAD_LEN;
 
     pub fn parse(data: &'a [u8]) -> Result<Self, StorageError> {
         let mut bytes = Bytes::new(data, StorageError::InvalidInstructionData);
@@ -241,7 +241,8 @@ impl<'a> SubmitEnrollmentIntentRequest<'a> {
         Self::parse(body)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    #[cfg(test)]
+    fn encode(&self) -> Vec<u8> {
         let mut data = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut data);
         data
@@ -274,7 +275,7 @@ impl<'a> SubmitEnrollmentIntentRequest<'a> {
         }
     }
 
-    pub const fn encoded_len(&self) -> usize {
+    const fn encoded_len(&self) -> usize {
         match self {
             Self::Enroll { .. } => Self::ENROLL_LEN,
             Self::Rotate { .. } => Self::ROTATE_LEN,
@@ -346,8 +347,8 @@ impl ApplyEnrollmentsIxData {
 }
 
 impl EnrollmentEventEntry {
-    pub const ENROLL_LEN: usize = 32 + 1 + EnrollIxData::SIZE;
-    pub const ROTATE_LEN: usize = 32 + 1 + ROTATE_PAYLOAD_LEN;
+    const ENROLL_LEN: usize = 32 + 1 + EnrollIxData::SIZE;
+    const ROTATE_LEN: usize = 32 + 1 + ROTATE_PAYLOAD_LEN;
 
     pub fn from_intent(intent: &EnrollmentIntent) -> Result<Self, StorageError> {
         let change = match intent.body().ok_or(StorageError::InvalidInstructionData)? {
@@ -368,7 +369,7 @@ impl EnrollmentEventEntry {
         })
     }
 
-    pub fn parse(data: &[u8]) -> Result<(Self, &[u8]), StorageError> {
+    fn parse(data: &[u8]) -> Result<(Self, &[u8]), StorageError> {
         let mut bytes = Bytes::new(data, StorageError::InvalidInstructionData);
         let owner = *bytes.pod::<Address>()?;
         let change = match bytes.byte()? {
@@ -383,7 +384,7 @@ impl EnrollmentEventEntry {
         Ok((Self { owner, change }, bytes.rest()))
     }
 
-    pub fn encode_into(&self, data: &mut Vec<u8>) {
+    fn encode_into(&self, data: &mut Vec<u8>) {
         data.extend_from_slice(self.owner.as_ref());
         match &self.change {
             EnrollmentEventChange::Enroll(ix) => {
@@ -403,7 +404,7 @@ impl EnrollmentEventEntry {
         }
     }
 
-    pub const fn encoded_len(&self) -> usize {
+    const fn encoded_len(&self) -> usize {
         match self.change {
             EnrollmentEventChange::Enroll(_) => Self::ENROLL_LEN,
             EnrollmentEventChange::Rotate { .. } => Self::ROTATE_LEN,
@@ -468,7 +469,7 @@ impl StorageEvent {
 }
 
 impl OwnerGrantIxData {
-    pub const SIZE: usize = core::mem::size_of::<Self>();
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
 }
 
 impl<I> RecordWriteClassification<'_, I>

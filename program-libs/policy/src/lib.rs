@@ -13,7 +13,7 @@ mod quantities;
 mod rule_table;
 mod rules;
 
-pub use approval_totals::{ApprovalTotals, OutputTotals, PublicTotals, APPROVAL_TOTALS_DOMAIN};
+pub use approval_totals::{ApprovalTotals, OutputTotals, PublicTotals};
 pub use asset_limits::{AssetLimits, AssetLimitsError};
 pub use list::{ListChange, ListId, ListSet, ListWrite, ListWriteError, Writer};
 pub use member::{Member, MemberError, WALLET_GRANT_DOMAIN};
@@ -23,7 +23,7 @@ pub use quantities::{
     OwnerDebit, PublicGross,
 };
 pub use rule_table::{
-    EncodedRuleTable, Guard, Mode, OutflowLimit, PolicySource, PolicyTableError, Rule, RuleTable,
+    EncodedRuleTable, Guard, Mode, PolicySource, PolicyTableError, Rule, RuleTable,
     RuleTableBuilder, RuleTableError, SourceMap, SourceMapError, Subject, MAX_RULES, MAX_SOURCES,
     POLICY_TABLE_DOMAIN, POLICY_TABLE_FIELDS,
 };

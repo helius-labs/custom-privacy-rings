@@ -845,7 +845,7 @@ pub(crate) mod origin_fixture;
 #[cfg(test)]
 mod tests {
     use bytemuck::{bytes_of, Pod};
-    use custom_ring_interface::{RING_POLICY, RING_POLICY_PDA_SEED};
+    use custom_ring_interface::RING_POLICY;
 
     use super::*;
 
@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn config_accounts_require_the_canonical_layout() {
         let ring = Address::new_from_array([9; 32]);
-        let bump = Address::find_program_address(&[RING_POLICY_PDA_SEED], &ring).1;
+        let bump = Address::find_program_address(&[RingPolicy::SEED], &ring).1;
         let key = spr_keypair::X25519Keypair::new().pubkey();
         let valid = config_account(ring, *key.as_bytes(), bump);
         let configuration = |account: &Account, bump| {
@@ -945,7 +945,7 @@ mod tests {
         use serde_json::json;
 
         let ring = Address::new_from_array([9; 32]);
-        let (policy_pda, bump) = Address::find_program_address(&[RING_POLICY_PDA_SEED], &ring);
+        let (policy_pda, bump) = Address::find_program_address(&[RingPolicy::SEED], &ring);
         let key = spr_keypair::X25519Keypair::new().pubkey();
         let bad_bump = config_account(ring, *key.as_bytes(), bump.wrapping_add(1));
         let encoded = STANDARD.encode(&bad_bump.data);
@@ -988,7 +988,7 @@ mod tests {
     #[test]
     fn configuration_refuses_low_order_auditor_pubkey() {
         let ring = Address::new_from_array([9; 32]);
-        let (_, bump) = Address::find_program_address(&[RING_POLICY_PDA_SEED], &ring);
+        let (_, bump) = Address::find_program_address(&[RingPolicy::SEED], &ring);
         let mut low_order = [0u8; 33];
         low_order[0] = 4;
         let low_order_account = config_account(ring, low_order, bump);

@@ -1,7 +1,6 @@
 use bytemuck::Zeroable;
 use custom_ring_interface::{
     chain_link, domain,
-    owner_grant::OwnerGrant,
     storage::{RegistryId, Revision, RootUpdate, StorageError, StorageRegistry},
     storage_instruction::{
         event_kind, tag, ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, AssetWrite, EnrollIxData,
@@ -13,10 +12,10 @@ use custom_ring_interface::{
         tracking_chain_start, viewing_hash, TrackingEntry, TrackingRegistry, TrackingRootUpdate,
         TRACKING_CAPACITY, TRACKING_EMPTY_ROOT, TRACKING_GRACE_SLOTS, TRACKING_ROOT_HISTORY,
     },
-    ApplyRecordsIxData, CustomRingError, CustomRingProof, NewRing, PolicyUpdate, RecordWriteData,
-    RingAccount, RingMode, RingPolicy, RingRole, RingRoles, SourceSlot, WriteRecordsIxData,
-    MEMBER_REGISTRY_EMPTY_ROOT, N_SOURCE_SLOTS, READER_KEY_ED25519, ROOT_HISTORY,
-    STORAGE_PROGRAM_ID, TAGGED_X25519_KEY_LEN, VIEWING_PUBKEY_TAG,
+    ApplyRecordsIxData, CustomRingError, CustomRingProof, NewRing, OwnerGrant, PolicyUpdate,
+    RecordWriteData, RingAccount, RingMode, RingPolicy, RingRole, RingRoles, SourceSlot,
+    WriteRecordsIxData, MEMBER_REGISTRY_EMPTY_ROOT, N_SOURCE_SLOTS, READER_KEY_ED25519,
+    ROOT_HISTORY, STORAGE_PROGRAM_ID, TAGGED_X25519_KEY_LEN, VIEWING_PUBKEY_TAG,
 };
 use serde_json::{json, Value};
 use solana_address::Address;

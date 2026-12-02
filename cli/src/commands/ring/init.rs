@@ -75,7 +75,7 @@ struct PolicyPin<'a> {
     outcome: &'static str,
 }
 
-pub fn run(ctx: &Context, args: InitArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: InitArgs) -> Result<()> {
     let key_file = ctx.expanded_path(&args.auditor_pubkey_file)?;
     let compile = |spec: &PolicySpec| spec.compile(ctx.config.target);
     let policy = ctx.config.policy.as_ref().map(compile).transpose()?;

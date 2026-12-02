@@ -39,7 +39,7 @@ impl VaultState {
     }
 }
 
-pub fn process_instruction(
+fn process_instruction(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

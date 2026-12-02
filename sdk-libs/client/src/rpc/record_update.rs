@@ -9,12 +9,10 @@ use spr_hasher::{
     primitives::{hash_bytes, right_align},
     Hasher, Poseidon,
 };
-use spr_indexer_api::{Hash, RpcMethod, SerializablePubkey, SerializableSignature};
+use spr_indexer_api::{Hash, SerializablePubkey, SerializableSignature};
 use thiserror::Error;
 use zolana_ring_indexer::rpc::RingListWriteView;
 use zolana_ring_policy::{registry_field, ring_id_field, ListId, ListSet, Member, MemberError};
-
-use super::{GET_RECORD_UPDATE_STATUS, SUBMIT_RECORD_UPDATE};
 
 const RECORD_UPDATE_DOMAIN: &str = "zolana/ring-rpc-record-update";
 
@@ -136,25 +134,6 @@ pub enum RecordUpdateError {
     Signing(#[source] SignerError),
     #[error("record update signature is invalid")]
     Signature,
-}
-
-pub mod method {
-    use super::*;
-
-    pub struct SubmitRecordUpdate;
-    pub struct GetRecordUpdateStatus;
-
-    impl RpcMethod for SubmitRecordUpdate {
-        const NAME: &'static str = SUBMIT_RECORD_UPDATE;
-        type Request = SubmitRecordUpdateRequest;
-        type Response = SubmitRecordUpdateResponse;
-    }
-
-    impl RpcMethod for GetRecordUpdateStatus {
-        const NAME: &'static str = GET_RECORD_UPDATE_STATUS;
-        type Request = GetRecordUpdateStatusRequest;
-        type Response = RecordUpdateStatus;
-    }
 }
 
 impl RecordUpdateEntry {

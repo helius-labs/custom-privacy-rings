@@ -31,7 +31,7 @@ use crate::{
     AuditError, MergeLedger,
 };
 
-pub const RECOVERY_INPUT_SAMPLE_LIMIT: usize = 64;
+const RECOVERY_INPUT_SAMPLE_LIMIT: usize = 64;
 
 type HistoryRow = (ShieldedTransaction, RingOrigin);
 

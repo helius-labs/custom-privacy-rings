@@ -28,10 +28,10 @@ use zolana_ring_client::{
 };
 use zolana_ring_policy::Member;
 
-use ring_service_core::{bounded_map::BoundedMap, database::Store};
+use ring_service_core::{bounded_map::BoundedMap, database::Store, ServiceError};
 
 use crate::{
-    error::{RingAuditError, ServiceError},
+    error::RingAuditError,
     frame_repairs::RepairQueueStore,
     merge_selection::{MergeTarget, MergeTotals},
     owner_notes::{OwnerUtxoPage, OWNER_ROW_BATCH},
@@ -586,7 +586,14 @@ impl AuditStore {
         })
     }
 
-    pub async fn spend_rows(
+    pub async fn spent_nullifiers(
+        &self,
+        nullifiers: &[[u8; 32]],
+    ) -> Result<HashSet<[u8; 32]>, RingAuditError> {
+        Ok(self.spend_rows(nullifiers).await?.into_keys().collect())
+    }
+
+    pub(crate) async fn spend_rows(
         &self,
         nullifiers: &[[u8; 32]],
     ) -> Result<HashMap<[u8; 32], SpendRow>, RingAuditError> {

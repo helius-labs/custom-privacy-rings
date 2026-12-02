@@ -16,7 +16,6 @@ use zolana_ring_client::{
     rpc::{KeyMode, ServiceTarget},
     PrivateStorageWrite, ProvenPrivateWrite, RingError,
 };
-use zolana_ring_transaction::RingAssets;
 
 use ring_service_core::{
     authorize::Unauthorized,
@@ -79,7 +78,7 @@ pub(crate) enum ReadinessStatus {
 
 /// Names the readiness check that failed, which `/ready` reports.
 #[derive(Debug, Error)]
-pub enum NotReady {
+pub(crate) enum NotReady {
     #[error("upstream probe failed because {0}")]
     Upstream(#[source] ServiceError),
     #[error("the local ring config is unusable because {0}")]
@@ -89,7 +88,7 @@ pub enum NotReady {
 }
 
 impl NotReady {
-    pub fn check(&self) -> &'static str {
+    pub(crate) fn check(&self) -> &'static str {
         match self {
             Self::Upstream(_) => "unavailable upstream",
             Self::AuditorKey(_) => "unavailable auditor key",
@@ -113,7 +112,6 @@ pub struct ServiceIdentity {
 pub struct HubBuilder<S> {
     source: S,
     identity: ServiceIdentity,
-    assets: Option<RingAssets>,
     origins: CorsOrigins,
     clock: Clock,
     store: Option<ServiceStore>,
@@ -140,7 +138,6 @@ impl<S: TransactionSource> Hub<S> {
         HubBuilder {
             source,
             identity,
-            assets: None,
             origins: CorsOrigins::default(),
             clock: Clock::System,
             store: None,
@@ -194,7 +191,7 @@ impl<S: TransactionSource> Hub<S> {
             .ok_or_else(|| RecordUpdateRefusal::Disabled.into())
     }
 
-    pub fn enrollment_applier(&self) -> Result<&Arc<EnrollmentApplier>, RingRelayError> {
+    pub(crate) fn enrollment_applier(&self) -> Result<&Arc<EnrollmentApplier>, RingRelayError> {
         self.enrollments
             .as_ref()
             .ok_or_else(|| EnrollmentRefusal::NotServed.into())
@@ -212,7 +209,7 @@ impl<S: TransactionSource> Hub<S> {
         Ok(self.signer.sign(attestation).await?)
     }
 
-    pub fn origins(&self) -> &CorsOrigins {
+    pub(crate) fn origins(&self) -> &CorsOrigins {
         &self.shared.origins
     }
 
@@ -423,12 +420,6 @@ impl<S: TransactionSource + 'static> Hub<S> {
 
 impl<S: TransactionSource + 'static> HubBuilder<S> {
     #[must_use = "use the updated builder"]
-    pub fn with_assets(mut self, assets: RingAssets) -> Self {
-        self.assets = Some(assets);
-        self
-    }
-
-    #[must_use = "use the updated builder"]
     pub fn with_origins(mut self, origins: CorsOrigins) -> Self {
         self.origins = origins;
         self
@@ -561,7 +552,6 @@ impl<S: TransactionSource + 'static> HubBuilder<S> {
             service: signer.address(),
             keys,
             clock: self.clock,
-            assets: self.assets,
             origins: self.origins,
             store,
             snapshot_limits: self.snapshot_limits,

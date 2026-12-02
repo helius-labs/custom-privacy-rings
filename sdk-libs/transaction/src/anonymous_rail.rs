@@ -10,8 +10,8 @@ use spr_transaction::{
 use zolana_ring_keys::bootstrap_slot_tag;
 
 use crate::{
-    recipient_delivery::{encrypt_empty_sender_memo, encrypt_sender_memo},
-    OutputBlindings, RingRailError, SenderMemo,
+    recipient_delivery::{encrypt_empty_sender_memo, encrypt_sender_memo, OutputBlindings},
+    RingRailError, SenderMemo,
 };
 
 #[derive(Clone, Debug)]
@@ -28,11 +28,10 @@ pub struct AnonymousPlan {
     payments: Vec<Payment>,
     /// One per change slot in slot order, a change slot past them takes random bytes.
     change_tags: Vec<ViewTag>,
-    change_asset: Option<Mint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AnonymousSlot {
+pub(crate) enum AnonymousSlot {
     /// A live output at the sender's exact address, its record sealed to the sender.
     Change,
     Payment {
@@ -48,7 +47,6 @@ impl AnonymousPlan {
         Self {
             payments: Vec::new(),
             change_tags: Vec::new(),
-            change_asset: None,
         }
     }
 
@@ -96,26 +94,12 @@ impl AnonymousPlan {
         self
     }
 
-    /// The asset of the zero change a frame leads with when nothing returns.
-    pub fn with_change_asset(mut self, asset: Mint) -> Self {
-        self.change_asset = Some(asset);
-        self
-    }
-
-    pub fn change_asset(&self) -> Mint {
-        self.change_asset.unwrap_or(Mint::SOL)
-    }
-
-    pub(crate) fn explicit_change_asset(&self) -> Option<Mint> {
-        self.change_asset
-    }
-
     pub fn recipients(&self) -> impl Iterator<Item = X25519Pubkey> + '_ {
         self.payments.iter().map(|payment| payment.recipient)
     }
 
     /// One length per frame, a slot without a reply carries an empty reply of it.
-    pub fn sender_memo_len(&self) -> Result<Option<usize>, RingRailError> {
+    fn sender_memo_len(&self) -> Result<Option<usize>, RingRailError> {
         self.payments
             .iter()
             .filter_map(|payment| payment.sender_memo.as_ref())
@@ -126,7 +110,7 @@ impl AnonymousPlan {
     }
 
     /// Change leads, every other ring output takes the next payment in declared order.
-    pub fn slots(
+    pub(crate) fn slots(
         &self,
         outputs: &[SppProofOutputUtxo],
         sender: &ShieldedAddress,
@@ -216,12 +200,6 @@ impl Default for AnonymousPlan {
     }
 }
 
-impl AnonymousSlot {
-    pub const fn is_change(&self) -> bool {
-        matches!(self, Self::Change)
-    }
-}
-
 /// The added change leads, SPL ahead of SOL, then each dataless output `declared` to the sender.
 pub(crate) fn ordered_outputs(
     finalized: &FinalizedTransaction,
@@ -283,7 +261,10 @@ pub(crate) struct EncryptedOutput {
 }
 
 impl AnonymousEncryptor<'_> {
-    pub fn encrypt_output(&self, slot_index: usize) -> Result<EncryptedOutput, RingRailError> {
+    pub(crate) fn encrypt_output(
+        &self,
+        slot_index: usize,
+    ) -> Result<EncryptedOutput, RingRailError> {
         let memo_len = self.plan.sender_memo_len()?;
         if self.slots[slot_index] == AnonymousSlot::Exit {
             return Err(RingRailError::RingOutputFraming { slot_index });
@@ -357,4 +338,66 @@ pub(crate) fn is_change(output: &SppProofOutputUtxo, sender: &ShieldedAddress) -
         .flatten()
         .any(|hash| hash != [0; 32]);
     output.owner_address == Some(*sender) && output.ring_program_id.is_some() && !carries_data
+}
+
+#[cfg(test)]
+mod tests {
+    use solana_address::Address;
+    use spr_interface::ZERO_NULLIFIER_PUBKEY;
+    use spr_keypair::{ShieldedKeypair, SigningKey};
+
+    use super::*;
+
+    const RING: Address = Address::new_from_array([42; 32]);
+
+    fn address(seed: u8) -> ShieldedAddress {
+        ShieldedKeypair::from_keypair(SigningKey::from_ed25519_bytes(&[seed; 32]))
+            .unwrap()
+            .shielded_address()
+            .unwrap()
+    }
+
+    #[test]
+    fn slots_classify_change_payment_exit_and_dummy() {
+        let sender = address(1);
+        let recipient = address(2);
+        let exit = address(3);
+        let other_key = ShieldedAddress {
+            nullifier_pubkey: ZERO_NULLIFIER_PUBKEY,
+            ..sender
+        };
+        let outputs = [
+            SppProofOutputUtxo::new(Mint::SOL, 5, sender)
+                .unwrap()
+                .with_ring_program_id(RING),
+            SppProofOutputUtxo::new(Mint::SOL, 3, other_key)
+                .unwrap()
+                .with_ring_program_id(RING),
+            SppProofOutputUtxo::new(Mint::SOL, 2, recipient)
+                .unwrap()
+                .with_ring_program_id(RING),
+            SppProofOutputUtxo::new(Mint::SOL, 1, exit).unwrap(),
+            SppProofOutputUtxo::default(),
+        ];
+        let plan = AnonymousPlan::new()
+            .with_payment(other_key.viewing_pubkey)
+            .with_payment(recipient.viewing_pubkey);
+        let slots = plan.slots(&outputs, &sender).unwrap();
+        assert_eq!(
+            slots,
+            [
+                AnonymousSlot::Change,
+                AnonymousSlot::Payment {
+                    recipient: other_key.viewing_pubkey,
+                    tag: bootstrap_slot_tag(other_key.viewing_pubkey.u()),
+                },
+                AnonymousSlot::Payment {
+                    recipient: recipient.viewing_pubkey,
+                    tag: bootstrap_slot_tag(recipient.viewing_pubkey.u()),
+                },
+                AnonymousSlot::Exit,
+                AnonymousSlot::Dummy,
+            ]
+        );
+    }
 }

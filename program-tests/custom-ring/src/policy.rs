@@ -24,12 +24,11 @@ use spr_keypair::{ShieldedKeypair, X25519Keypair};
 use spr_test_utils::test_validator_asserts::wait_for_merkle_proof;
 use spr_transaction::{instructions::transact::ConfidentialTransaction, Utxo};
 use zolana_ring_client::{
-    records::{owner_record_key, storage_apply_proof_inputs},
-    CustomRing, CustomRingTransfer, CustomRingTransferInput, DepositAsset, DepositRecipient,
-    Enroll, EnrollBatch, EnrollmentRead, InitializeStorage, ListWriteData, OwnerEnrollment,
-    PendingEnrollmentIntent, PrivateStorageWrite, ProvenRingTransfer, RegisteredKeys, RingDeposit,
-    RingDepositReceipt, RingError, RingIndexer, SaltedOwnerWrite, StorageApplyProof, TrackingLeaf,
-    UpdateStorage,
+    owner_record_key, storage_apply_proof_inputs, CustomRing, CustomRingTransfer,
+    CustomRingTransferInput, DepositAsset, DepositRecipient, Enroll, EnrollBatch, EnrollmentRead,
+    InitializeStorage, ListWriteData, OwnerEnrollment, PendingEnrollmentIntent,
+    PrivateStorageWrite, ProvenRingTransfer, RegisteredKeys, RingDeposit, RingDepositReceipt,
+    RingError, RingIndexer, SaltedOwnerWrite, StorageApplyProof, TrackingLeaf, UpdateStorage,
 };
 use zolana_ring_indexer::rpc::{GetStorageApplyProofInputsRequest, StorageWriteView};
 use zolana_ring_keys::ListSaltHolder;

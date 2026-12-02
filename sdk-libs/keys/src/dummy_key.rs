@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::RingKeyError;
 
 /// `"CRDK"`, apart from every ring domain.
-pub const DUMMY_KEY_DOMAIN: u32 = 0x4352_444b;
+const DUMMY_KEY_DOMAIN: u32 = 0x4352_444b;
 
 /// `clamp(Poseidon(CRDK, pack_be(tx_viewing_sk), slot))` as an X25519 secret, the public key of
 /// dummy slot `slot`.

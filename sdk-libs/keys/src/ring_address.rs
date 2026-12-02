@@ -16,7 +16,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::RingKeyError;
 
-pub const RING_ADDRESS_CHECKSUM_DOMAIN: &[u8] = b"zolana/ring-addr";
+const RING_ADDRESS_CHECKSUM_DOMAIN: &[u8] = b"zolana/ring-addr";
 
 pub const RING_PAYMENT_SCHEME: &str = "zolana:";
 
@@ -27,7 +27,7 @@ const LIST_SALT_LEN: usize = 32;
 /// `recipient ‖ ring_program_id`.
 const BODY_LEN: usize = SHIELDED_ADDRESS_LEN + 32;
 
-pub const RING_ADDRESS_PAYLOAD_LEN: usize = BODY_LEN + CHECKSUM_LEN;
+const RING_ADDRESS_PAYLOAD_LEN: usize = BODY_LEN + CHECKSUM_LEN;
 
 /// RFC 3986 unreserved characters stay literal, everything else is percent-encoded.
 const LABEL_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -60,7 +60,7 @@ impl RingAddress {
     }
 
     /// `recipient ‖ ring_program_id ‖ checksum`.
-    pub fn to_bytes(&self) -> [u8; RING_ADDRESS_PAYLOAD_LEN] {
+    fn to_bytes(&self) -> [u8; RING_ADDRESS_PAYLOAD_LEN] {
         let mut bytes = [0u8; RING_ADDRESS_PAYLOAD_LEN];
         let (body, tail) = bytes.split_at_mut(BODY_LEN);
         let (recipient, program) = body.split_at_mut(SHIELDED_ADDRESS_LEN);
@@ -70,7 +70,7 @@ impl RingAddress {
         bytes
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RingKeyError> {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, RingKeyError> {
         let bytes: &[u8; RING_ADDRESS_PAYLOAD_LEN] = bytes
             .try_into()
             .map_err(|_| RingKeyError::InvalidRingAddressLength)?;
@@ -150,30 +150,6 @@ impl RingPaymentRequest {
             tag: None,
             list_salt: None,
         }
-    }
-
-    #[must_use]
-    pub fn with_amount(mut self, amount: u64) -> Self {
-        self.amount = Some(amount);
-        self
-    }
-
-    #[must_use]
-    pub fn with_mint(mut self, mint: Address) -> Self {
-        self.mint = Some(mint);
-        self
-    }
-
-    #[must_use]
-    pub fn with_label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    #[must_use]
-    pub fn with_tag(mut self, tag: ViewTag) -> Self {
-        self.tag = Some(tag);
-        self
     }
 
     #[must_use]

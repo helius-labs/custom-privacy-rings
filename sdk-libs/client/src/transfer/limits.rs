@@ -43,7 +43,7 @@ impl Outflows<'_> {
     }
 
     /// Default-ring notes stay out, entry funding is a receipt.
-    pub fn ring_inputs(&self) -> Result<Vec<DebitInput>, RingError> {
+    pub(crate) fn ring_inputs(&self) -> Result<Vec<DebitInput>, RingError> {
         self.collect_debit_inputs(|input| input.utxo.ring_program_id.is_some())
     }
 
@@ -94,12 +94,12 @@ impl Outflows<'_> {
     }
 
     /// `charged_outflow` per row and asset.
-    pub fn flows(&self) -> Result<Vec<OwnerDebit>, RingError> {
+    pub(crate) fn flows(&self) -> Result<Vec<OwnerDebit>, RingError> {
         self.read_transfer(owner_debits)
     }
 
     /// One slot per output of the key and per public slot, the layout the circuit commits.
-    pub fn approval_totals(&self, capacity: usize) -> Result<ApprovalTotals, RingError> {
+    pub(crate) fn approval_totals(&self, capacity: usize) -> Result<ApprovalTotals, RingError> {
         let slot_assets = (0..capacity)
             .map(|slot| match self.outputs.get(slot) {
                 Some(output) if !output.is_dummy() => {
@@ -121,7 +121,7 @@ impl Outflows<'_> {
     }
 
     /// Refuses before proving what the circuit fails to solve.
-    pub fn check_caps(
+    pub(crate) fn check_caps(
         flows: &[OwnerDebit],
         policy_of: impl Fn(&[u8; 32]) -> MintPolicy,
     ) -> Result<(), RingError> {

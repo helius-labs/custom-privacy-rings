@@ -51,7 +51,7 @@ pub struct SealedKeys<'a> {
 }
 
 /// Zero pads the plaintext at its end to whole 31-byte chunks, one chunk per field.
-pub fn pack_disclosure(plaintext: &[u8]) -> Vec<[u8; 32]> {
+pub(crate) fn pack_disclosure(plaintext: &[u8]) -> Vec<[u8; 32]> {
     plaintext
         .chunks(PACK_BE_CHUNK_BYTES)
         .map(|chunk| {

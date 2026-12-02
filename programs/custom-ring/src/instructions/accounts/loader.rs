@@ -35,7 +35,7 @@ use zolana_ring_policy::ring_id_field;
 
 /// Owner and discriminator suffice, accounts are created only at their canonical PDA.
 #[inline(always)]
-pub fn load<'a, T: RingAccount>(
+pub(crate) fn load<'a, T: RingAccount>(
     program_id: &Address,
     account: &'a AccountView,
 ) -> Result<Ref<'a, T>, ProgramError> {
@@ -47,7 +47,7 @@ pub fn load<'a, T: RingAccount>(
 }
 
 #[inline(always)]
-pub fn load_mut<'a, T: RingAccount>(
+pub(crate) fn load_mut<'a, T: RingAccount>(
     program_id: &Address,
     account: &'a mut AccountView,
 ) -> Result<RefMut<'a, T>, ProgramError> {
@@ -95,7 +95,7 @@ impl OwnedAccount<'_> {
 
 /// The ring account whose `role` the signer holds, the processor checks the signature.
 #[must_use]
-pub struct RoleHolder<'a> {
+pub(crate) struct RoleHolder<'a> {
     pub program_id: &'a Address,
     pub role: RingRole,
     pub signer: &'a AccountView,
@@ -121,7 +121,7 @@ impl RoleHolder<'_> {
 }
 
 /// Any authority's registry, the storage program creates it only at its canonical PDA.
-pub fn load_storage_registry(
+pub(crate) fn load_storage_registry(
     account: &AccountView,
 ) -> Result<Ref<'_, StorageRegistry>, ProgramError> {
     OwnedAccount {
@@ -132,7 +132,7 @@ pub fn load_storage_registry(
 }
 
 /// A registry fit to hold the ring's records, one own registry per ring, its ring id scopes every address.
-pub fn load_records_registry<'a>(
+pub(crate) fn load_records_registry<'a>(
     program_id: &Address,
     account: &'a AccountView,
 ) -> Result<Ref<'a, StorageRegistry>, ProgramError> {
@@ -145,7 +145,7 @@ pub fn load_records_registry<'a>(
 }
 
 /// The ring's live registries, read where an instruction names them after the ring account.
-pub struct RingRegistries<'a> {
+pub(crate) struct RingRegistries<'a> {
     own: Option<Ref<'a, StorageRegistry>>,
     curator: Option<Ref<'a, StorageRegistry>>,
     tracking: Ref<'a, TrackingRegistry>,
@@ -165,7 +165,7 @@ impl RingRegistries<'_> {
 }
 
 #[must_use]
-pub struct RegistrySlots<'a> {
+pub(crate) struct RegistrySlots<'a> {
     pub ring: &'a RingPolicy,
     pub read: RootRead,
 }
@@ -223,7 +223,7 @@ fn load_tracking_registry(
 
 /// The shielded pool by address, its account position differs per forwarded layout.
 #[inline(always)]
-pub fn validate_spp_program(accounts: &[AccountView]) -> ProgramResult {
+pub(crate) fn validate_spp_program(accounts: &[AccountView]) -> ProgramResult {
     let spp_id = Address::from(SHIELDED_POOL_PROGRAM_ID);
     if !accounts
         .iter()
@@ -234,7 +234,7 @@ pub fn validate_spp_program(accounts: &[AccountView]) -> ProgramResult {
     Ok(())
 }
 
-pub fn check_funding_signer(
+pub(crate) fn check_funding_signer(
     accounts: &[AccountView],
     index: usize,
 ) -> Result<&AccountView, ProgramError> {
@@ -248,7 +248,7 @@ pub fn check_funding_signer(
 }
 
 /// `None` for every account but the instructions sysvar.
-pub fn load_instructions(
+fn load_instructions(
     account: &AccountView,
 ) -> Result<Option<Instructions<Ref<'_, [u8]>>>, ProgramError> {
     if account.address() != &INSTRUCTIONS_ID {
@@ -258,7 +258,7 @@ pub fn load_instructions(
 }
 
 #[derive(Clone, Copy)]
-pub struct TransferCall<'a> {
+pub(crate) struct TransferCall<'a> {
     pub program_id: &'a Address,
     pub ring: &'a Address,
     /// From the tag.
@@ -343,15 +343,15 @@ impl TransferApprovalSearch<'_> {
 }
 
 #[must_use]
-pub struct CoSignerSlot<'a> {
-    pub call: &'a TransferCall<'a>,
-    pub record: &'a AccountView,
+struct CoSignerSlot<'a> {
+    call: &'a TransferCall<'a>,
+    record: &'a AccountView,
     /// The record's signer, or the instructions sysvar listing its approval.
-    pub signer: &'a AccountView,
+    signer: &'a AccountView,
 }
 
 impl CoSignerSlot<'_> {
-    pub fn verify(self, requirement: CoSignRequirement) -> Result<CoSignCover, ProgramError> {
+    fn verify(self, requirement: CoSignRequirement) -> Result<CoSignCover, ProgramError> {
         let cover = requirement.cover(&*load::<CoSigner>(self.call.program_id, self.record)?)?;
         if let Some(instructions) = load_instructions(self.signer)? {
             TransferApprovalSearch {
@@ -374,7 +374,7 @@ impl CoSignerSlot<'_> {
 
 /// `[record, signer]` pairs lead the slice until the demand is covered, each pair covers a new class.
 #[derive(Default)]
-pub struct CoSigners {
+pub(crate) struct CoSigners {
     signers: [Address; MAX_CO_SIGNERS],
     len: usize,
 }
@@ -417,7 +417,7 @@ impl CoSigners {
     }
 }
 
-pub fn load_mint_delegate_asset(
+pub(crate) fn load_mint_delegate_asset(
     mint: &AccountView,
     signer: &Address,
 ) -> Result<[u8; 32], CustomRingError> {
@@ -455,7 +455,7 @@ impl SettlementAccount for LoadedSettlement<'_> {
 
 /// Passes only the program's nonzero loader-v3 upgrade authority.
 #[must_use]
-pub struct UpgradeAuthorityCheck<'a> {
+pub(crate) struct UpgradeAuthorityCheck<'a> {
     pub program_id: &'a Address,
     pub authority: &'a AccountView,
     pub program: &'a AccountView,

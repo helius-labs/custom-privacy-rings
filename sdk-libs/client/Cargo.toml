@@ -8,7 +8,6 @@ repository.workspace = true
 
 [features]
 default = []
-insecure-test-setup = ["custom-ring-interface/insecure-test-setup"]
 solana-rpc = [
     "spr-client/solana-rpc",
     "dep:solana-rpc-client",

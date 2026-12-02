@@ -75,22 +75,21 @@ mod sealed {
 
 macro_rules! ring_accounts {
     ($(
-        $ty:ident = $disc:ident: $disc_value:literal, $seed:ident: $seed_value:literal,
+        $ty:ident = $disc:ident: $disc_value:literal, $seed_value:literal,
         $invalid:ident, $exists:ident $(, $valid:expr)?;
     )*) => {$(
         pub const $disc: u8 = $disc_value;
-        pub const $seed: &[u8] = $seed_value;
 
         impl sealed::Sealed for $ty {}
 
         impl $ty {
-            pub const SEED: &'static [u8] = $seed;
+            pub const SEED: &'static [u8] = $seed_value;
             pub const SIZE: usize = core::mem::size_of::<Self>();
         }
 
         impl RingAccount for $ty {
             const DISCRIMINATOR: u8 = $disc;
-            const SEED: &'static [u8] = $seed;
+            const SEED: &'static [u8] = $seed_value;
             const INVALID: CustomRingError = CustomRingError::$invalid;
             const EXISTS: CustomRingError = CustomRingError::$exists;
 
@@ -110,10 +109,10 @@ macro_rules! ring_accounts {
 
 // Discriminator zero marks an uninitialized account.
 ring_accounts! {
-    RingPolicy = RING_POLICY: 15, RING_POLICY_PDA_SEED: b"policy",
+    RingPolicy = RING_POLICY: 15, b"policy",
         InvalidRingPolicy, RingPolicyAlreadyExists,
         |ring: &RingPolicy| ring.mode().is_ok();
-    CoSigner = CO_SIGNER: 14, CO_SIGNER_PDA_SEED: b"co_signer",
+    CoSigner = CO_SIGNER: 14, b"co_signer",
         InvalidCoSignerRecord, CoSignerRecordAlreadyExists,
         |record: &CoSigner| record.scope().is_some() && record.signer != Address::default();
 }
@@ -163,7 +162,7 @@ pub struct RingPolicy {
     pub generation_slot: [u8; 8],
 }
 
-/// At `[CO_SIGNER_PDA_SEED, signer]`.
+/// At `[CoSigner::SEED, signer]`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct CoSigner {
@@ -348,7 +347,7 @@ impl RingPolicy {
     }
 
     /// The ring maps a private list to the source at `address`.
-    pub fn reads_salted(&self, address: &Address) -> bool {
+    fn reads_salted(&self, address: &Address) -> bool {
         self.salted()
             .iter()
             .any(|list_id| source_address(&self.sources[list_id.slot()], &self.records) == address)
@@ -380,7 +379,7 @@ pub struct SourceSlot {
 
 impl SourceSlot {
     /// The field the policy hash and the circuit read for the slot.
-    pub fn policy_source(&self) -> Result<PolicySource, HasherError> {
+    fn policy_source(&self) -> Result<PolicySource, HasherError> {
         let registry = if self.registry == Address::default() {
             [0u8; 32]
         } else {
@@ -593,7 +592,7 @@ impl CoSignScope {
         self.0 & other.0 == other.0
     }
 
-    pub const fn intersects(self, other: Self) -> bool {
+    pub(crate) const fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 

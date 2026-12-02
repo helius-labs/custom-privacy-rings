@@ -75,7 +75,7 @@ impl<K: ShieldedKeys + ?Sized> FittedMerge<'_, K> {
         rpc: &(impl AsyncRpc + ?Sized),
     ) -> Result<PreparedCustomRingMerge, RingError> {
         let config = self.ring.require_config(rpc).await?;
-        let budget = send_budget(InstructionTag::Merge, None);
+        let budget = send_budget(InstructionTag::Merge);
         let site = MergeSite {
             ring: self.ring,
             input: self.proof_input,
@@ -127,11 +127,6 @@ impl CustomRingMerge {
         Ok(Self { ring, inner })
     }
 
-    pub fn with_expiry(mut self, expiry_unix_ts: u64) -> Self {
-        self.inner = self.inner.with_expiry(expiry_unix_ts);
-        self
-    }
-
     pub fn with_output_tree_id(mut self, tree_id: u16) -> Self {
         self.inner = self.inner.with_output_tree_id(tree_id);
         self
@@ -148,7 +143,6 @@ impl CustomRingMerge {
         Ok(PreparedCustomRingMerge {
             ring: self.ring,
             inner: self.inner.encrypt(keys)?,
-            priority_fee: None,
         })
     }
 }
@@ -159,7 +153,6 @@ impl CustomRingMerge {
 pub struct PreparedCustomRingMerge {
     pub(crate) ring: CustomRing,
     pub(crate) inner: MergeProofInputs,
-    pub(crate) priority_fee: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -182,12 +175,6 @@ pub struct ProvenCustomRingMerge {
 }
 
 impl PreparedCustomRingMerge {
-    /// Lamports the v1 header carries, the size check measures the header it adds.
-    pub const fn with_priority_fee(mut self, lamports: u64) -> Self {
-        self.priority_fee = Some(lamports);
-        self
-    }
-
     pub const fn ring(&self) -> CustomRing {
         self.ring
     }
@@ -280,7 +267,7 @@ impl PreparedCustomRingMerge {
         check_transaction_size(
             &payer,
             &self.preview_instruction(&input, payer, &config)?,
-            send_budget(InstructionTag::Merge, self.priority_fee),
+            send_budget(InstructionTag::Merge),
         )?;
         let owner_pk_hash = self.inner.signing_pubkey.owner_proof_input_hash()?;
         let root = BoundRoot::tracking(config.account(), client.spr()).await?;

@@ -18,7 +18,7 @@ use spr_account_checks::AccountIterator;
 use crate::instructions::{instruction_runtime::no_data, loader::RoleHolder};
 
 #[inline(never)]
-pub fn process_set_delegate_ix(
+pub(crate) fn process_set_delegate_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],
@@ -45,7 +45,7 @@ pub fn process_set_delegate_ix(
 }
 
 #[inline(never)]
-pub fn process_revoke_delegate_ix(
+pub(crate) fn process_revoke_delegate_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

@@ -63,7 +63,7 @@ pub(crate) struct RecordReads<'a> {
 }
 
 impl RecordReads<'_> {
-    pub async fn read(
+    pub(crate) async fn read(
         self,
         rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
     ) -> Result<Vec<MemberOpeningRead>, RingError> {
@@ -97,7 +97,7 @@ pub(crate) struct PoolRead<'a> {
 }
 
 impl PoolRead<'_> {
-    pub async fn read(
+    pub(crate) async fn read(
         self,
         rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
     ) -> Result<RecordPoolRead, RingError> {
@@ -136,7 +136,7 @@ pub(crate) struct TrackingPoolRead {
 }
 
 impl TrackingRead<'_> {
-    pub async fn read(
+    pub(crate) async fn read(
         self,
         rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
     ) -> Result<TrackingPoolRead, RingError> {
@@ -167,17 +167,17 @@ impl TrackingRead<'_> {
 }
 
 impl TrackingPoolRead {
-    pub fn pool(&self) -> &TrackingPool {
+    pub(crate) fn pool(&self) -> &TrackingPool {
         &self.pool
     }
 
     /// `None` for an absent member or one outside the pool.
-    pub fn record(&self, member: &[u8; 32]) -> Option<&TrackingRecord> {
+    pub(crate) fn record(&self, member: &[u8; 32]) -> Option<&TrackingRecord> {
         self.pool.records.get(self.row(member)?)
     }
 
     /// `None` for an absent member, one outside the pool or a row served without its seal.
-    pub fn viewing_seq(&self, member: &[u8; 32]) -> Option<u64> {
+    pub(crate) fn viewing_seq(&self, member: &[u8; 32]) -> Option<u64> {
         self.viewing_seqs.get(self.row(member)?).copied().flatten()
     }
 
@@ -207,19 +207,19 @@ impl SaltedOwnerCheck<'_> {
     pub async fn run(
         self,
         rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
-    ) -> Result<ResolvedRecipient, RingError> {
-        self.resolve(None, rpc).await
+    ) -> Result<(), RingError> {
+        self.resolve(None, rpc).await.map(drop)
     }
 
     pub async fn run_with_salt(
         self,
         list_salt: [u8; 32],
         rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
-    ) -> Result<ResolvedRecipient, RingError> {
-        self.resolve(Some(list_salt), rpc).await
+    ) -> Result<(), RingError> {
+        self.resolve(Some(list_salt), rpc).await.map(drop)
     }
 
-    async fn resolve(
+    pub(crate) async fn resolve(
         self,
         list_salt: Option<[u8; 32]>,
         rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
@@ -289,7 +289,7 @@ pub(crate) struct TrackingMemberRead {
 }
 
 impl TrackingMemberRead {
-    pub async fn read(
+    pub(crate) async fn read(
         self,
         rpc: &(impl AsyncRpc + AsyncRingIndexer + ?Sized),
     ) -> Result<TrackingOpening, RingError> {

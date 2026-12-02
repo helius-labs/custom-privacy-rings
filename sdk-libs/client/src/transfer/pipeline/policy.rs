@@ -113,7 +113,7 @@ impl PlannedEntries {
 }
 
 impl PolicyRead<'_> {
-    pub async fn read<R: AsyncRpc + AsyncRingIndexer + ?Sized>(
+    pub(super) async fn read<R: AsyncRpc + AsyncRingIndexer + ?Sized>(
         mut self,
         client: &R,
     ) -> Result<PolicyInputs, RingError> {
@@ -737,15 +737,15 @@ pub(super) struct PolicyProving<'a> {
 }
 
 impl PolicyInputs {
-    pub fn circuit(&self) -> RingCircuit {
+    pub(super) fn circuit(&self) -> RingCircuit {
         self.plan.key.circuit
     }
 
-    pub fn screened(&self) -> bool {
+    pub(super) fn screened(&self) -> bool {
         self.policy_hash != [0; 32]
     }
 
-    pub fn roots(&self) -> TransferRoots {
+    pub(super) fn roots(&self) -> TransferRoots {
         TransferRoots {
             policy_hash: self.policy_hash,
             own_root: self.own.map_or([0; 32], |own| own.root),
@@ -754,13 +754,13 @@ impl PolicyInputs {
         }
     }
 
-    pub fn withdrawal_hash(&self) -> Result<[u8; 32], RingError> {
+    pub(super) fn withdrawal_hash(&self) -> Result<[u8; 32], RingError> {
         Ok(custom_ring_interface::policy_withdrawal_hash(
             &self.withdrawals,
         )?)
     }
 
-    pub fn tracking_params(&self) -> Result<TrackingParams, RingError> {
+    pub(super) fn tracking_params(&self) -> Result<TrackingParams, RingError> {
         Ok(TrackingParams {
             tracking_root: self.tracking.root,
             pool: self
@@ -773,7 +773,10 @@ impl PolicyInputs {
         })
     }
 
-    pub fn params(&self, proving: &PolicyProving<'_>) -> Result<PolicyParams<'_>, RingError> {
+    pub(super) fn params(
+        &self,
+        proving: &PolicyProving<'_>,
+    ) -> Result<PolicyParams<'_>, RingError> {
         let capacity = usize::from(
             self.circuit()
                 .withdrawals()

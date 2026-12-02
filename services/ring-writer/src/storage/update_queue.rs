@@ -89,7 +89,7 @@ pub(crate) enum BatchOutcome {
 }
 
 impl<'a> UpdateQueue<'a> {
-    pub fn new(db: &'a DatabaseConnection) -> Self {
+    pub(crate) fn new(db: &'a DatabaseConnection) -> Self {
         Self {
             db,
             #[cfg(test)]
@@ -97,13 +97,13 @@ impl<'a> UpdateQueue<'a> {
         }
     }
 
-    pub async fn contains(&self, id: &[u8; 32]) -> Result<bool, DbErr> {
+    pub(crate) async fn contains(&self, id: &[u8; 32]) -> Result<bool, DbErr> {
         let sql = "SELECT 1 AS found FROM records_updates WHERE id=$1";
         Ok(self.query_one(sql, vec![bytes(id)]).await?.is_some())
     }
 
     /// A resubmitted update keeps its first row.
-    pub async fn insert(&self, new: NewUpdate<'_>) -> Result<(), DbErr> {
+    pub(crate) async fn insert(&self, new: NewUpdate<'_>) -> Result<(), DbErr> {
         let request =
             serde_json::to_string(new.request).map_err(|error| DbErr::Custom(error.to_string()))?;
         let id = bytes(&new.update.id.0 .0);
@@ -182,7 +182,7 @@ impl<'a> UpdateQueue<'a> {
         transaction.commit().await
     }
 
-    pub async fn status(&self, id: &[u8; 32]) -> Result<Option<RecordUpdateStatus>, DbErr> {
+    pub(crate) async fn status(&self, id: &[u8; 32]) -> Result<Option<RecordUpdateStatus>, DbErr> {
         let sql = "SELECT u.status, u.reason, b.signature, b.revision FROM records_updates AS u \
                    LEFT JOIN records_batches AS b ON b.id = u.batch WHERE u.id=$1";
         let Some(row) = self.query_one(sql, vec![bytes(id)]).await? else {
@@ -211,7 +211,7 @@ impl<'a> UpdateQueue<'a> {
     }
 
     /// Every registry with an update pending list approval, a queued update or an open batch.
-    pub async fn registries(&self) -> Result<Vec<Address>, DbErr> {
+    pub(crate) async fn registries(&self) -> Result<Vec<Address>, DbErr> {
         let sql = "SELECT DISTINCT registry FROM records_updates WHERE status IN ($1,$2,$3)";
         self.query_all(
             sql,
@@ -240,7 +240,7 @@ impl<'a> UpdateQueue<'a> {
     }
 
     /// Authority updates first, wallet ones otherwise, read from the oldest queued heads alone.
-    pub async fn plan(
+    pub(crate) async fn plan(
         &self,
         registry: Address,
         slot: u64,
@@ -461,7 +461,7 @@ impl<'a> UpdateQueue<'a> {
         Ok(refused == 1)
     }
 
-    pub async fn expire(&self, registry: Address, slot: u64) -> Result<(), DbErr> {
+    pub(crate) async fn expire(&self, registry: Address, slot: u64) -> Result<(), DbErr> {
         let transaction = self.db.begin().await?;
         for status in [PENDING_APPROVAL, QUEUED] {
             let sql = "SELECT id, ring, registry FROM records_updates \
@@ -498,7 +498,7 @@ impl<'a> UpdateQueue<'a> {
     }
 
     /// The updates joined to `id` share its refusal, or turn pending list approval again when its approver lost the policy role.
-    pub async fn refuse(&self, id: &[u8; 32], refusal: RefusalReason) -> Result<(), DbErr> {
+    pub(crate) async fn refuse(&self, id: &[u8; 32], refusal: RefusalReason) -> Result<(), DbErr> {
         let transaction = self.db.begin().await?;
         if refusal == RefusalReason::AuthorityLapsed {
             let sql =
@@ -572,7 +572,7 @@ impl<'a> UpdateQueue<'a> {
         transaction.commit().await
     }
 
-    pub async fn settle(&self, batch: i64, outcome: BatchOutcome) -> Result<(), DbErr> {
+    pub(crate) async fn settle(&self, batch: i64, outcome: BatchOutcome) -> Result<(), DbErr> {
         let batch_status = match outcome {
             BatchOutcome::Applied => APPLIED,
             BatchOutcome::Requeued => FAILED,

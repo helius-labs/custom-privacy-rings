@@ -38,7 +38,7 @@ pub(crate) struct Workspace {
 
 impl Workspace {
     /// `Ok(None)` outside a workspace, both variables or neither.
-    pub fn from_env() -> Result<Option<Self>> {
+    pub(crate) fn from_env() -> Result<Option<Self>> {
         let (root, scope) = match (env::var_os(WORKSPACE_ENV), env::var_os(PROCESS_SCOPE_ENV)) {
             (None, None) => return Ok(None),
             (Some(root), Some(scope)) => (PathBuf::from(root), PathBuf::from(scope)),
@@ -65,23 +65,23 @@ impl Workspace {
         }))
     }
 
-    pub fn ring_program_so(&self) -> Result<PathBuf> {
+    pub(crate) fn ring_program_so(&self) -> Result<PathBuf> {
         self.artifact(RING_PROGRAM_SO)
     }
 
-    pub fn shielded_pool_so(&self) -> Result<PathBuf> {
+    pub(crate) fn shielded_pool_so(&self) -> Result<PathBuf> {
         self.artifact(SHIELDED_POOL_SO)
     }
 
-    pub fn ring_rpc(&self) -> Result<PathBuf> {
+    pub(crate) fn ring_rpc(&self) -> Result<PathBuf> {
         self.artifact(RING_RPC_BIN)
     }
 
-    pub fn ring_indexer(&self) -> Result<PathBuf> {
+    pub(crate) fn ring_indexer(&self) -> Result<PathBuf> {
         self.artifact(RING_INDEXER_BIN)
     }
 
-    pub fn photon_port(&self, indexer_port: u16) -> Result<u16> {
+    pub(crate) fn photon_port(&self, indexer_port: u16) -> Result<u16> {
         env::var(PHOTON_PORT_ENV)
             .ok()
             .and_then(|port| port.parse().ok())
@@ -91,12 +91,12 @@ impl Workspace {
             })
     }
 
-    pub fn scope(&self) -> &Path {
+    pub(crate) fn scope(&self) -> &Path {
         &self.scope
     }
 
     /// The workspace `zolana` cli, pointed at the workspace services and keys.
-    pub fn command(&self) -> Result<Command> {
+    pub(crate) fn command(&self) -> Result<Command> {
         let mut command = Command::new(self.artifact(ZOLANA_BIN)?);
         command
             .current_dir(&self.root)
@@ -108,7 +108,7 @@ impl Workspace {
         Ok(command)
     }
 
-    pub fn account_snapshots(&self) -> Result<PathBuf> {
+    pub(crate) fn account_snapshots(&self) -> Result<PathBuf> {
         let accounts = self
             .scope
             .join(format!("ring-accounts-{}", std::process::id()));
@@ -130,7 +130,7 @@ impl Workspace {
     }
 
     /// Every binary is built and each ring key matches the workspace lockfile.
-    pub fn check_artifacts(&self) -> Result<()> {
+    pub(crate) fn check_artifacts(&self) -> Result<()> {
         for file in [
             "Cargo.toml",
             ZOLANA_BIN,
@@ -165,7 +165,7 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn artifact(&self, relative: &str) -> Result<PathBuf> {
+    pub(crate) fn artifact(&self, relative: &str) -> Result<PathBuf> {
         within(&self.root, &self.root.join(relative))
     }
 }

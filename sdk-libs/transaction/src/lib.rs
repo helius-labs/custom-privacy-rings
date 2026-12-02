@@ -33,19 +33,19 @@ use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::OutputRecord;
 use zolana_ring_keys::SlotSecret;
 
-pub use anonymous_rail::published_outputs;
 use anonymous_rail::{is_change, ordered_outputs, AnonymousEncryptor, EncryptedOutput};
-pub use anonymous_rail::{AnonymousPlan, AnonymousSlot};
+pub use anonymous_rail::{published_outputs, AnonymousPlan};
 pub use assets::RingAssets;
 pub use error::RingRailError;
-pub use input_map::{address_chain, utxo_count, ClassifiedInput, InputClass};
+pub use input_map::{address_chain, utxo_count, ClassifiedInput};
 pub use merge_seed::MergeSeed;
 pub use published::PublishedSlot;
+use recipient_delivery::recipient_app_data;
 pub use recipient_delivery::{
-    carried_key, decrypt_recipient_output, decrypt_sender_memo, encrypt_empty_sender_memo,
-    encrypt_sender_memo, is_contributory, published_nullifier_pk, recipient_app_data, record_key,
-    AnonymousOutput, AppDataRead, DecryptedOutput, DecryptedRecipientOutput, DecryptedUtxo,
-    OutputBlindings, RecipientOutput, SenderMemo, SenderMemoClaim,
+    carried_key, decrypt_recipient_output, decrypt_sender_memo, encrypt_sender_memo,
+    is_contributory, published_nullifier_pk, record_key, AnonymousOutput, AppDataRead,
+    DecryptedOutput, DecryptedRecipientOutput, DecryptedUtxo, RecipientOutput, SenderMemo,
+    SenderMemoClaim,
 };
 
 #[derive(Clone, Debug)]
@@ -87,7 +87,7 @@ impl OutputEncryptor<'_> {
         } = self;
         let mut transaction = transaction.with_blinding_seed(rail.blinding_seed()?)?;
         let declared = transaction.outputs().to_vec();
-        if let RingDelivery::Anonymous(plan) = &rail.delivery {
+        if matches!(rail.delivery, RingDelivery::Anonymous(_)) {
             let mut padded = transaction.clone();
             padded.pad_utxos(shape, sender)?;
             // A declared dataless output to the sender is the change, a second one would add a note no program proved.
@@ -108,19 +108,15 @@ impl OutputEncryptor<'_> {
                 })
                 .and_then(|padding| padding.ring_program_id);
             if let Some(ring) = ring {
-                let change_asset = plan
-                    .explicit_change_asset()
-                    .or_else(|| {
-                        transaction
-                            .inputs()
-                            .iter()
-                            .find(|input| {
-                                input.is_utxo()
-                                    && input.utxo.amount > 0
-                                    && input.utxo.ring_program_id == Some(ring)
-                            })
-                            .map(|input| input.utxo.asset)
+                let change_asset = transaction
+                    .inputs()
+                    .iter()
+                    .find(|input| {
+                        input.is_utxo()
+                            && input.utxo.amount > 0
+                            && input.utxo.ring_program_id == Some(ring)
                     })
+                    .map(|input| input.utxo.asset)
                     .or_else(|| {
                         declared
                             .iter()
@@ -232,15 +228,11 @@ impl RingOutputRail {
         self.salt
     }
 
-    pub fn auditor(&self) -> &X25519Pubkey {
-        &self.auditor
-    }
-
     pub fn delivery(&self) -> &RingDelivery {
         &self.delivery
     }
 
-    pub fn slot_secret(
+    pub(crate) fn slot_secret(
         &self,
         recipient: &X25519Pubkey,
         first_nullifier: &[u8; 32],
@@ -277,7 +269,7 @@ impl RingOutputRail {
     /// `V_i`, the owner's viewing key on a ring output, the auditor's on an exit, a derived key on a dummy.
     /// On an exit any contributory key serves, its owner reads SPP's body and every record reader
     /// takes `V_i` from the auditor stream.
-    pub fn recipient_key(
+    fn recipient_key(
         &self,
         output: &SppProofOutputUtxo,
         slot_index: usize,
@@ -589,13 +581,5 @@ impl BodyForm {
             records,
             payload_width,
         })
-    }
-}
-
-impl TryFrom<&[SppProofOutputUtxo]> for BodyForm {
-    type Error = RingRailError;
-
-    fn try_from(outputs: &[SppProofOutputUtxo]) -> Result<Self, Self::Error> {
-        Self::from_outputs(outputs)
     }
 }

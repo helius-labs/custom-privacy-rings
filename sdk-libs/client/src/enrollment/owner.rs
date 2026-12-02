@@ -6,7 +6,6 @@
 //! writer batches signed writes into one `EnrollBatch`, storage verifies every owner signature and
 //! proof, and a write grants nothing until that batch lands under a root.
 
-use async_trait::async_trait;
 use custom_ring_interface::{
     domain,
     key_catalog::RingCircuit,
@@ -16,18 +15,16 @@ use custom_ring_interface::{
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_sdk_ids::system_program;
-use spr_api::SprApi;
-use spr_client::{AsyncRpc, ClientError};
+use spr_client::AsyncRpc;
 use spr_hasher::primitives::{right_align, solana_owner_identity};
 use spr_keypair::{NullifierKey, X25519Pubkey};
 use zeroize::Zeroizing;
-use zolana_ring_indexer::redact::redacted;
 
 use crate::{
     client::{RingClient, RingIndexerBackend},
     prover::{to_instruction_proof, RingRequest},
     request::KeyRegister,
-    rpc::{SubmitEnrollment, SubmitEnrollmentRequest},
+    rpc::SubmitEnrollmentRequest,
     storage::storage_ix,
     AsyncRingIndexer, CustomRing, EnrollmentIntentHost, NullifierKeyEnvelope, RegisteredKeys,
     RingError,
@@ -71,12 +68,6 @@ pub enum OwnedChange {
         /// Little endian.
         prior_seq: [u8; 8],
     },
-}
-
-/// The ring's enrollment writer, the one way an enrollment reaches the chain.
-#[async_trait]
-pub trait EnrollmentService: Send + Sync {
-    async fn submit_enrollment(&self, request: SubmitEnrollmentRequest) -> Result<(), RingError>;
 }
 
 #[must_use]
@@ -225,13 +216,6 @@ impl OwnerEnrollment {
             owner: self.owner.into(),
         }
     }
-
-    pub async fn notify(
-        &self,
-        writer: &(impl EnrollmentService + ?Sized),
-    ) -> Result<(), RingError> {
-        writer.submit_enrollment(self.notify_request()).await
-    }
 }
 
 impl CancelEnrollmentIntent {
@@ -276,35 +260,5 @@ impl EnrollmentRead {
             },
             seq: leaf.seq,
         }))
-    }
-}
-
-#[async_trait]
-impl EnrollmentService for SprApi {
-    async fn submit_enrollment(&self, request: SubmitEnrollmentRequest) -> Result<(), RingError> {
-        self.call::<SubmitEnrollment>(request)
-            .await
-            .map_err(|error| ClientError::Rpc(redacted(&error)))?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod redaction_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn submit_enrollment_redacts_url_credentials_in_rpc_errors() {
-        let api = SprApi::new("http://user:s3cr3t@127.0.0.1:1/?api-key=topsecretkey");
-        let err = api
-            .submit_enrollment(SubmitEnrollmentRequest {
-                ring: Address::new_from_array([1; 32]).into(),
-                owner: Address::new_from_array([2; 32]).into(),
-            })
-            .await
-            .unwrap_err();
-        let text = err.to_string();
-        assert!(!text.contains("s3cr3t"), "{text}");
-        assert!(!text.contains("topsecretkey"), "{text}");
     }
 }

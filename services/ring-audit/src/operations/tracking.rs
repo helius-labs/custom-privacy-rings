@@ -27,9 +27,7 @@ use spr_hasher::primitives::hash_bytes;
 use spr_keypair::{hash::owner_hash, NullifierKey, PublicKey, X25519Keypair, X25519Pubkey};
 use thiserror::Error;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
-use zolana_ring_client::{
-    records::path_of, resolver::tracking_record, EncryptedNullifierKey, RingIndexerError,
-};
+use zolana_ring_client::{path_of, tracking_record, EncryptedNullifierKey, RingIndexerError};
 use zolana_ring_indexer::tracking::{
     GetTrackingRecordsRequest, GetTrackingRecordsResponse, RingIndexedTrackingRecordView,
     FIRST_TRACKING_LEAF,

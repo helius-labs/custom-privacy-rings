@@ -4,9 +4,9 @@ use custom_ring_interface::{
     storage_instruction::InitializeIxData as StorageInitialize,
     tag,
     tracking::TrackingRegistry,
-    CustomRingError, InitializeIxData, InstructionTag, PolicyTableIxData, RingKind, RingPolicy,
-    RingRole, RingRoles, RootRead, SetCoSignerRecordIxData, SourceSpec, UpdateAuthorityIxData,
-    UpdatePolicyIxData, CO_SIGNER_PDA_SEED, RING_POLICY_PDA_SEED, STORAGE_PROGRAM_ID,
+    CoSigner, CustomRingError, InitializeIxData, InstructionTag, PolicyTableIxData, RingKind,
+    RingPolicy, RingRole, RingRoles, RootRead, SetCoSignerRecordIxData, SourceSpec,
+    UpdateAuthorityIxData, UpdatePolicyIxData, STORAGE_PROGRAM_ID,
 };
 use litesvm::{
     types::{FailedTransactionMetadata, TransactionMetadata},
@@ -28,7 +28,7 @@ use spr_interface::{
 };
 use zolana_ring_client::compute_unit_limit;
 use zolana_ring_client::TrackingRegistryHost;
-use zolana_ring_policy::{ring_id_field, ListId, Member, OutflowLimit, Rule, RuleTable, Subject};
+use zolana_ring_policy::{ring_id_field, ListId, Rule, RuleTable, Subject};
 
 /// Any address serves as the ring program.
 pub const PROGRAM: Address = Address::new_from_array([0x52; 32]);
@@ -46,7 +46,7 @@ pub fn pda(seed: &[u8]) -> Address {
 }
 
 pub fn policy_pda() -> Address {
-    pda(RING_POLICY_PDA_SEED)
+    pda(RingPolicy::SEED)
 }
 
 pub fn ring_auth() -> Address {
@@ -70,8 +70,6 @@ pub fn program_data_of(program: &Address) -> Address {
 pub enum Setup {
     AuditOnly,
     Policy,
-    /// A policy with an outflow limit row, the approval flag needs one.
-    LimitedPolicy,
     Anonymous,
     AnonymousPolicy,
     /// Bound to no records, it holds no thresholds and reads the tracking root alone.
@@ -83,7 +81,7 @@ impl Setup {
     pub const fn kind(self) -> RingKind {
         match self {
             Self::AuditOnly | Self::Bare => RingKind::AuditOnly,
-            Self::Policy | Self::LimitedPolicy => RingKind::Policy,
+            Self::Policy => RingKind::Policy,
             Self::Anonymous | Self::BareAnonymous => RingKind::Anonymous,
             Self::AnonymousPolicy => RingKind::AnonymousPolicy,
         }
@@ -174,19 +172,12 @@ impl Ring {
         );
         let authority = ring.authority.insecure_clone();
         ring.set_upgrade_authority(&PROGRAM, &authority.pubkey());
-        let limits = match setup {
-            Setup::LimitedPolicy => vec![OutflowLimit::of(
-                &Member::asset(&Address::new_from_array([7; 32])).expect("asset member"),
-            )
-            .with_cosign_above(1_000)],
-            _ => Vec::new(),
-        };
         let policy_key = ring.roles.policy.pubkey();
         ring.store_registry(RECORDS, &policy_key, &[root(0, [0x0e; 32])]);
         // The SDK creates the records pinned to their ring's tracking registry.
         ring.pair_registry(RECORDS, tracking_registry(), 0);
         let table = if setup.kind().has_policy() {
-            allow_list_table(limits)
+            allow_list_table()
         } else {
             PolicyTableIxData {
                 sources: Vec::new(),
@@ -462,12 +453,12 @@ pub fn auditor_pubkey() -> [u8; 33] {
     custom_ring_interface::tagged_x25519(x25519_dalek::PublicKey::from(&secret).as_bytes())
 }
 
-pub fn allow_list_table(limits: Vec<OutflowLimit>) -> PolicyTableIxData {
-    list_table(ListId::Allow, limits)
+pub fn allow_list_table() -> PolicyTableIxData {
+    list_table(ListId::Allow)
 }
 
 /// One rule requiring `list` of every output owner, sourced from the ring's own registry.
-pub fn list_table(list: ListId, _limits: Vec<OutflowLimit>) -> PolicyTableIxData {
+pub fn list_table(list: ListId) -> PolicyTableIxData {
     let table = RuleTable::builder()
         .rule(Rule::require(Subject::OutputOwner, list))
         .build()
@@ -660,7 +651,7 @@ impl UpdateAuthorityIx {
 }
 
 pub fn co_signer_record(signer: &Address) -> Address {
-    Address::find_program_address(&[CO_SIGNER_PDA_SEED, signer.as_ref()], &PROGRAM).0
+    Address::find_program_address(&[CoSigner::SEED, signer.as_ref()], &PROGRAM).0
 }
 
 /// The `[co_signer_record, co_signer]` slot of a demanded co-signature.

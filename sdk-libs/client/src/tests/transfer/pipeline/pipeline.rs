@@ -1777,11 +1777,10 @@ async fn the_in_proof_owner_request_publishes_the_sender_of_every_spent_note() {
 #[tokio::test]
 async fn an_approval_its_owner_would_co_sign_is_refused_before_proving() {
     use crate::tests::support::{keypair, Registry};
-    use zolana_ring_policy::{ListId, Member, OutflowLimit, Rule, RuleTable, Subject};
+    use zolana_ring_policy::{ListId, MintPolicy, Rule, RuleTable, Subject};
     let sender = keypair(1);
     let recipient = keypair(2);
     let owner = Address::new_from_array(sender.signing_pubkey().confidential_view_tag().unwrap());
-    let limit = OutflowLimit::of(&Member::asset(&Mint::SOL.asset).unwrap()).with_cosign_above(1);
     let rules = RuleTable::builder()
         .rule(Rule::require(Subject::Sender, ListId::Allow))
         .rule(Rule::require(Subject::OutputOwner, ListId::Allow))
@@ -1795,8 +1794,8 @@ async fn an_approval_its_owner_would_co_sign_is_refused_before_proving() {
         .with_registry(
             Registry::new(&[(&sender, 1), (&recipient, 1)]).with_mint(
                 Mint::SOL.asset,
-                zolana_ring_policy::MintPolicy {
-                    cosign_above: limit.cosign_above,
+                MintPolicy {
+                    cosign_above: 1,
                     ..Default::default()
                 },
             ),
@@ -2142,7 +2141,7 @@ async fn a_recipient_the_rules_refuse_fails_before_proving() {
 #[tokio::test]
 async fn the_request_carries_a_signature_over_the_vouch_digest_vouched_or_not() {
     use crate::tests::support::{keypair, owner_record, Registry};
-    use crate::VouchMessage;
+    use crate::vouch::VouchMessage;
     use zolana_ring_policy::RuleRefusal;
 
     use crate::pipeline::VouchSigner;
@@ -2400,17 +2399,6 @@ async fn the_ceiling_frame_passes_and_a_longer_reply_is_refused_before_proving()
     let past = ceiling_entry(CEILING_REPLY_LEN + 1).fit().await;
     assert_eq!(past.bytes, solana_message::v1::MAX_TRANSACTION_SIZE + 1);
     assert!(past.addresses.is_none(), "TransferTooWide");
-    let paid = Measure {
-        priority_fee: true,
-        ..ceiling_entry(CEILING_REPLY_LEN)
-    }
-    .fit()
-    .await;
-    assert_eq!(paid.bytes, solana_message::v1::MAX_TRANSACTION_SIZE + 7);
-    assert!(
-        paid.addresses.is_none(),
-        "the fee moves the frame past the ceiling"
-    );
 }
 
 /// A payment a recipient cannot open is refused before proving, a rotated row names the current key.
@@ -2587,7 +2575,6 @@ struct Measure {
     curator: bool,
     /// The legs settle in SPL under one mint.
     spl_legs: bool,
-    priority_fee: bool,
     /// Notes below the shape's `n_in`, the rest compact padding.
     spent_inputs: Option<usize>,
     /// The last note spends from another input tree.
@@ -2616,7 +2603,6 @@ impl Measure {
             co_owners: 0,
             curator: false,
             spl_legs: false,
-            priority_fee: false,
             spent_inputs: None,
             second_tree: false,
         }
@@ -2647,7 +2633,6 @@ impl Measure {
             co_owners,
             curator,
             spl_legs,
-            priority_fee,
             spent_inputs,
             second_tree,
         } = self;
@@ -2803,7 +2788,6 @@ impl Measure {
             shape,
             payer,
             co_signer: co_signer.map(|(signer, _)| signer),
-            priority_fee,
         };
         let compact = published.is_some() || spent_inputs.is_some();
         let spent = |utxos: Vec<WalletUtxo>| {
@@ -2920,7 +2904,6 @@ struct FrameSize<'c> {
     shape: spr_client::Shape,
     payer: Address,
     co_signer: Option<Address>,
-    priority_fee: bool,
 }
 
 impl FrameSize<'_> {
@@ -2930,22 +2913,13 @@ impl FrameSize<'_> {
             Some(signer) => transfer.with_co_signer(signer),
             None => transfer,
         };
-        let transfer = if self.priority_fee {
-            transfer.with_priority_fee(1)
-        } else {
-            transfer
-        };
         match transfer.frame(self.client).await {
             Ok(unwitnessed) => {
                 assert_eq!(
                     unwitnessed.frame.proof_inputs.check_shape().unwrap(),
                     self.shape
                 );
-                let budget = if self.priority_fee {
-                    spr_client::ComputeBudgetConfig::new(0).with_priority_fee(1)
-                } else {
-                    spr_client::ComputeBudgetConfig::new(0)
-                };
+                let budget = spr_client::ComputeBudgetConfig::new(0);
                 let instruction = unwitnessed.instruction().unwrap();
                 let size = spr_client::transaction_size(
                     &self.payer,
@@ -3236,15 +3210,6 @@ async fn every_frame_limit_of_the_byte_model_holds() {
         .await,
         base_bytes + 41,
         "a curator registry"
-    );
-    assert_eq!(
-        pin(Measure {
-            priority_fee: true,
-            ..base
-        })
-        .await,
-        base_bytes + 8,
-        "a priority fee"
     );
     // Three published slots leave room for the SPL change in a four output frame.
     let wider = Measure {
@@ -3951,7 +3916,7 @@ async fn a_zero_key_payment_to_an_enrolled_owner_fails_after_viewing_key_resolut
         ring: ring(),
         address: &old,
     }
-    .run(&chain)
+    .resolve(None, &chain)
     .await
     .unwrap();
     assert_eq!(resolved.nullifier_pk, ZERO_NULLIFIER_PUBKEY);
@@ -5077,7 +5042,6 @@ async fn anonymous_payout_keeps_all_output_slots_within_inline_limits() {
         let fit = Measure {
             co_signer: Some(MEASURED_CO_SIGNER),
             curator: true,
-            priority_fee: true,
             change_slots,
             ..Measure::relayed(Measured::AnonymousPolicy, spr_client::Shape::new(1, 8))
         }

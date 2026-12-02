@@ -3,10 +3,9 @@
 use core::fmt;
 
 use custom_ring_interface::{
-    anonymous_exit::{TokenAccountControl, TokenAccountState},
     key_catalog::{RecordPools, TransferSpend},
     stream::slot_tag,
-    RingMode, RingRail,
+    RingMode, RingRail, TokenAccountControl, TokenAccountState,
 };
 use solana_account::Account;
 use solana_address::Address;
@@ -299,13 +298,13 @@ pub struct CachedUtxo {
 
 pub type AnonymousTransfer<'a> = RingTransfer<Anonymous<'a>>;
 
-impl sealed::Sealed for Anonymous<'_> {}
-
-impl Rail for Anonymous<'_> {
+impl sealed::Sealed for Anonymous<'_> {
     fn kind(&self) -> RailKind<'_> {
         RailKind::Anonymous(self)
     }
 }
+
+impl Rail for Anonymous<'_> {}
 
 impl<'a> RingTransfer<Owner<'a>> {
     /// The hidden Ed25519 owner an anonymous ring proves, it must be the sender's signing key.
@@ -495,7 +494,7 @@ pub(super) enum AnonymousKey {
 }
 
 impl AnonymousKey {
-    pub fn supports_shape(self, shape: Shape) -> bool {
+    pub(super) fn supports_shape(self, shape: Shape) -> bool {
         super::keyed(RingRail::Anonymous, shape, self == Self::Entry)
     }
 }
@@ -658,7 +657,7 @@ pub(super) struct TaggedPayments<'a> {
 impl TaggedPayments<'_> {
     /// Without the wallet's sender tag change takes random bytes, the ring note the wallet spends
     /// leads its ring sync to the change.
-    pub fn plan(self) -> Result<AnonymousPlan, RingError> {
+    pub(super) fn plan(self) -> Result<AnonymousPlan, RingError> {
         let Self {
             transaction,
             sender,

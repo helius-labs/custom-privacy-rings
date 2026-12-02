@@ -1488,7 +1488,6 @@ mod tests {
                     auditor,
                 },
                 clock: Clock::Fixed(1_700_000_000),
-                assets: None,
                 origins: CorsOrigins::default(),
                 store: ServiceStore::internal().await.expect("store"),
                 snapshot_limits: WalletSnapshotLimits::default(),

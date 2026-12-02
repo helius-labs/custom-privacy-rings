@@ -6,31 +6,13 @@ use spr_transaction::utxo::SppProofInputUtxo;
 
 use crate::RingRailError;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputClass {
-    Utxo,
-    Address,
-    Dummy,
-}
-
 pub trait ClassifiedInput {
-    fn input_class(&self) -> InputClass;
-
-    fn is_utxo(&self) -> bool {
-        self.input_class() == InputClass::Utxo
-    }
+    fn is_utxo(&self) -> bool;
 }
 
 impl ClassifiedInput for SppProofInputUtxo {
-    /// The address flag decides first, a dummy is the zero owner.
-    fn input_class(&self) -> InputClass {
-        if self.is_address() {
-            InputClass::Address
-        } else if self.is_dummy() {
-            InputClass::Dummy
-        } else {
-            InputClass::Utxo
-        }
+    fn is_utxo(&self) -> bool {
+        !self.is_address() && !self.is_dummy()
     }
 }
 

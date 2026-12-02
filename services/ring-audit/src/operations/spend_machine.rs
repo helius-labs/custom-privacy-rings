@@ -23,7 +23,7 @@ pub(crate) enum SpendState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpendRow {
+pub(crate) struct SpendRow {
     pub(crate) nullifier: [u8; 32],
     pub(crate) frame: CreatedIn,
     pub(crate) position: u16,

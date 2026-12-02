@@ -46,7 +46,7 @@ pub(crate) struct RingCursor {
 }
 
 impl RingCursor {
-    pub fn new(start_slot: u64) -> Self {
+    pub(crate) fn new(start_slot: u64) -> Self {
         Self {
             start_slot,
             scanned_slot: start_slot,
@@ -55,20 +55,20 @@ impl RingCursor {
         }
     }
 
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.ready
     }
 
-    pub fn tip_slot(&self) -> u64 {
+    pub(crate) fn tip_slot(&self) -> u64 {
         self.tip.as_ref().map_or(self.start_slot, |tip| tip.slot)
     }
 
-    pub async fn suspend<C: ConnectionTrait>(&mut self, conn: &C) -> Result<()> {
+    pub(crate) async fn suspend<C: ConnectionTrait>(&mut self, conn: &C) -> Result<()> {
         self.ready = false;
         save_cursor(conn, self).await
     }
 
-    pub async fn resume<C: ConnectionTrait>(&mut self, conn: &C) -> Result<()> {
+    pub(crate) async fn resume<C: ConnectionTrait>(&mut self, conn: &C) -> Result<()> {
         self.ready = true;
         save_cursor(conn, self).await
     }
@@ -226,7 +226,7 @@ pub(crate) struct StorageRoot {
 }
 
 impl StorageRoot {
-    pub fn current<A: ProjectedAccount>(account: &A) -> Self {
+    pub(crate) fn current<A: ProjectedAccount>(account: &A) -> Self {
         let current = account.roots()[0];
         Self {
             root: current.hash,
@@ -235,7 +235,7 @@ impl StorageRoot {
         }
     }
 
-    pub fn tree(&self) -> TreeVersion {
+    pub(crate) fn tree(&self) -> TreeVersion {
         TreeVersion {
             version: self.revision,
             next_index: self.next_index,
@@ -342,7 +342,7 @@ pub(crate) struct RegistryStore<'c, C, L = MemberRecord> {
 }
 
 impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
-    pub fn new(conn: &'c C, program: [u8; 32]) -> Self {
+    pub(crate) fn new(conn: &'c C, program: [u8; 32]) -> Self {
         Self {
             conn,
             program,
@@ -350,7 +350,7 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         }
     }
 
-    pub async fn record(
+    pub(crate) async fn record(
         &self,
         member: &[u8; 32],
         applied: u64,
@@ -366,7 +366,11 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         row.as_ref().map(stored_record).transpose()
     }
 
-    pub async fn low_record(&self, member: &[u8; 32], applied: u64) -> Result<IndexedRecord<L>> {
+    pub(crate) async fn low_record(
+        &self,
+        member: &[u8; 32],
+        applied: u64,
+    ) -> Result<IndexedRecord<L>> {
         let sql = format!(
             "SELECT leaf_index, {} FROM {} WHERE program=$1 AND member<$2 \
              AND applied<=$3 ORDER BY member DESC, applied DESC LIMIT 1",
@@ -379,7 +383,7 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
     }
 
     /// A gap shortens the result.
-    pub async fn records_by_index(
+    pub(crate) async fn records_by_index(
         &self,
         leaves: Range<u64>,
         applied: u64,
@@ -400,7 +404,11 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         rows.iter().map(stored_record).collect()
     }
 
-    pub async fn save_records(&self, records: &[IndexedRecord<L>], applied: u64) -> Result<()> {
+    pub(crate) async fn save_records(
+        &self,
+        records: &[IndexedRecord<L>],
+        applied: u64,
+    ) -> Result<()> {
         for indexed in records {
             let mut values = vec![integer(indexed.index)?, integer(applied)?];
             values.extend(indexed.record.values()?);
@@ -418,7 +426,7 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         Ok(())
     }
 
-    pub async fn nodes(
+    pub(crate) async fn nodes(
         &self,
         keys: &BTreeSet<NodePosition>,
         applied: u64,
@@ -446,7 +454,7 @@ impl<'c, C: ConnectionTrait, L: StoredLeaf> RegistryStore<'c, C, L> {
         Ok(nodes)
     }
 
-    pub async fn save_nodes(
+    pub(crate) async fn save_nodes(
         &self,
         nodes: &BTreeMap<NodePosition, [u8; 32]>,
         applied: u64,
@@ -519,23 +527,23 @@ pub(crate) type StorageStore<'c, C> = ProjectedStore<'c, C, StorageRegistry>;
 pub(crate) type TrackingStore<'c, C> = ProjectedStore<'c, C, TrackingRegistry>;
 
 impl<'c, C: ConnectionTrait, A: ProjectedAccount> ProjectedStore<'c, C, A> {
-    pub fn new(conn: &'c C, registry: [u8; 32]) -> Self {
+    pub(crate) fn new(conn: &'c C, registry: [u8; 32]) -> Self {
         Self {
             tree: RegistryStore::new(conn, registry),
         }
     }
 
-    pub fn tree(&self) -> &RegistryStore<'c, C, A::Leaf> {
+    pub(crate) fn tree(&self) -> &RegistryStore<'c, C, A::Leaf> {
         &self.tree
     }
 
-    pub async fn state(&self) -> Result<Option<RegistryState<A>>> {
+    pub(crate) async fn state(&self) -> Result<Option<RegistryState<A>>> {
         let sql = format!("SELECT state FROM {} WHERE registry=$1", A::STATES);
         let row = self.tree.query_one(&sql, vec![]).await?;
         row.as_ref().map(stored_state).transpose()
     }
 
-    pub async fn save_state(&self, value: &RegistryState<A>) -> Result<()> {
+    pub(crate) async fn save_state(&self, value: &RegistryState<A>) -> Result<()> {
         let sql = format!(
             "INSERT INTO {}(registry,state) VALUES($1,$2) \
              ON CONFLICT(registry) DO UPDATE SET state=excluded.state",
@@ -544,7 +552,7 @@ impl<'c, C: ConnectionTrait, A: ProjectedAccount> ProjectedStore<'c, C, A> {
         self.tree.exec(&sql, vec![json(value)?]).await
     }
 
-    pub async fn root(&self, revision: u64) -> Result<Option<StorageRoot>> {
+    pub(crate) async fn root(&self, revision: u64) -> Result<Option<StorageRoot>> {
         let sql = "SELECT root, revision, next_index FROM storage_roots \
                    WHERE registry=$1 AND revision=$2";
         let row = self.tree.query_one(sql, vec![integer(revision)?]).await?;
@@ -559,7 +567,7 @@ impl<'c, C: ConnectionTrait, A: ProjectedAccount> ProjectedStore<'c, C, A> {
             .transpose()
     }
 
-    pub async fn save_root(&self, root: &StorageRoot) -> Result<()> {
+    pub(crate) async fn save_root(&self, root: &StorageRoot) -> Result<()> {
         let sql = "INSERT INTO storage_roots(registry,revision,root,next_index) \
                    VALUES($1,$2,$3,$4)";
         let values = vec![
@@ -651,14 +659,14 @@ mod account_image {
     use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
     use spr_indexer_api::Base64String;
 
-    pub fn serialize<S: Serializer, A: Deref<Target = T>, T: Pod>(
+    pub(super) fn serialize<S: Serializer, A: Deref<Target = T>, T: Pod>(
         value: &A,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         Base64String(bytemuck::bytes_of(&**value).to_vec()).serialize(serializer)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>, A: super::ProjectedAccount>(
+    pub(super) fn deserialize<'de, D: Deserializer<'de>, A: super::ProjectedAccount>(
         deserializer: D,
     ) -> Result<Box<A>, D::Error> {
         let Base64String(bytes) = Base64String::deserialize(deserializer)?;

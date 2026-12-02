@@ -18,6 +18,7 @@ use crate::{error::ServiceError, migration::Migrator};
 pub const SQLITE_DEFAULT_CONNECTIONS: u32 = 4;
 pub const POSTGRES_DEFAULT_CONNECTIONS: u32 = 10;
 /// One flush at a time, the rest serve submits and status reads.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub const STORE_CONNECTIONS: u32 = SQLITE_DEFAULT_CONNECTIONS;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);

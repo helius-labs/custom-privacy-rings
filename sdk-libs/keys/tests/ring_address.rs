@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 use solana_address::Address;
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{ShieldedAddress, ShieldedKeypair, SigningKey, ViewingKey};
-use zolana_ring_keys::{
-    ring_address::RING_ADDRESS_CHECKSUM_DOMAIN, RingAddress, RingKeyError, RingPaymentRequest,
-};
+use zolana_ring_keys::{RingAddress, RingKeyError, RingPaymentRequest};
+
+const RING_ADDRESS_CHECKSUM_DOMAIN: &[u8] = b"zolana/ring-addr";
 
 const VECTORS_JSON: &str = include_str!("../../../test-vectors/wallet/ring_address.json");
 
@@ -102,13 +102,30 @@ fn variant_name(error: RingKeyError) -> String {
 
 fn compute() -> RingAddressVectors {
     let bare = fixture_request();
-    let full = bare
-        .clone()
-        .with_amount(1_500_000)
-        .with_mint(Address::new_from_array([0x33; 32]))
-        .with_label("Coffee & cake ☕ 100%");
-    let labelled = bare.clone().with_label("rent");
-    let tagged = bare.clone().with_tag(slot_tag([0x5a; 32]));
+    let full = RingPaymentRequest {
+        address: bare.address.clone(),
+        amount: Some(1_500_000),
+        mint: Some(Address::new_from_array([0x33; 32])),
+        label: Some("Coffee & cake ☕ 100%".into()),
+        tag: None,
+        list_salt: None,
+    };
+    let labelled = RingPaymentRequest {
+        address: bare.address.clone(),
+        amount: None,
+        mint: None,
+        label: Some("rent".into()),
+        tag: None,
+        list_salt: None,
+    };
+    let tagged = RingPaymentRequest {
+        address: bare.address.clone(),
+        amount: None,
+        mint: None,
+        label: None,
+        tag: Some(slot_tag([0x5a; 32])),
+        list_salt: None,
+    };
     let salted = bare.clone().with_list_salt(LIST_SALT);
     let valid = vec![
         valid_case("bare", &bare),
@@ -119,8 +136,8 @@ fn compute() -> RingAddressVectors {
     ];
 
     let address = &bare.address;
-    let payload = address.to_bytes().to_vec();
     let base58 = address.to_base58();
+    let payload = bs58::decode(&base58).into_vec().unwrap();
     let tag = hex::encode([0u8; 32]);
     let uri = |payload: &[u8]| format!("zolana:{}", bs58::encode(payload).into_string());
     let mut bad_checksum = payload.clone();
@@ -255,12 +272,14 @@ fn a_zero_key_address_accepts_no_list_salt_on_payment_requests() {
 
 #[test]
 fn request_round_trips_every_field() {
-    let request = fixture_request()
-        .with_amount(u64::MAX)
-        .with_mint(Address::new_from_array([0x44; 32]))
-        .with_label("a=b&c?d/é")
-        .with_tag(slot_tag([0x5a; 32]))
-        .with_list_salt(LIST_SALT);
+    let request = RingPaymentRequest {
+        address: fixture_address(),
+        amount: Some(u64::MAX),
+        mint: Some(Address::new_from_array([0x44; 32])),
+        label: Some("a=b&c?d/é".into()),
+        tag: Some(slot_tag([0x5a; 32])),
+        list_salt: Some(LIST_SALT),
+    };
     assert_eq!(
         request.to_string().parse::<RingPaymentRequest>().unwrap(),
         request

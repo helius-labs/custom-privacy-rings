@@ -15,9 +15,8 @@ use crate::AuditError;
 type Result<T> = core::result::Result<T, AuditError>;
 
 mod merge_record;
-pub use merge_record::{
-    decrypt_merge_record, EncryptedMergeCiphertexts, EncryptedMergeOpening, MergeRecordEncryptor,
-};
+pub(crate) use merge_record::{decrypt_merge_record, EncryptedMergeCiphertexts};
+pub use merge_record::{EncryptedMergeOpening, MergeRecordEncryptor};
 
 /// The auditor key's u-coordinate, the tag the auditor scans for.
 pub fn auditor_view_tag(pk: &X25519Pubkey) -> [u8; 32] {

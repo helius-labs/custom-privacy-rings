@@ -7,16 +7,15 @@ use custom_ring_interface::{RingPolicy, APPLY_BATCH};
 use spr_client::{BlockingIndexer, BlockingRpc};
 use spr_indexer_api::Hash;
 use zolana_ring_client::{
-    live_registry,
-    records::{MemberOpeningRead, StorageTip},
-    AuthorityRecordUpdate, MemberRecords, RecordUpdateTarget, RingError, RingIndexer,
+    live_registry, AuthorityRecordUpdate, MemberOpeningRead, MemberRecords, RecordUpdateTarget,
+    RingError, RingIndexer, StorageTip,
 };
 use zolana_ring_indexer::rpc::MAX_RING_MEMBER_PAGE_LIMIT;
 use zolana_ring_policy::Member;
 
 use crate::{wait_for, Context, Probe, Zolana};
 
-pub const NO_RING_POLICY: &str =
+pub(crate) const NO_RING_POLICY: &str =
     "the ring has no ring policy, its authority must run `zolana-ring init` first";
 
 pub(crate) fn read<R: BlockingRpc, I: BlockingIndexer + RingIndexer>(
@@ -57,7 +56,7 @@ pub(crate) fn read_curator<R: BlockingRpc, I: BlockingIndexer + RingIndexer>(
 }
 
 /// Read again under the newest root while the projection lags the chain.
-pub fn retry_while_lagging<T>(
+pub(crate) fn retry_while_lagging<T>(
     label: impl Display,
     mut read: impl FnMut() -> Result<T, RingError>,
 ) -> Result<T> {

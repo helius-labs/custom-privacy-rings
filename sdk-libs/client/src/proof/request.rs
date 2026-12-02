@@ -64,7 +64,7 @@ zolana_ring_keys::redacted_debug!(Opening {
 });
 
 impl Opening {
-    pub fn output(output: &SppProofOutputUtxo, tree_id: u16) -> Result<Self, RingError> {
+    pub(crate) fn output(output: &SppProofOutputUtxo, tree_id: u16) -> Result<Self, RingError> {
         let owner = output.owner_address;
         Ok(Self::with_owner(
             ProofInputUtxo::try_from((output, tree_id))?,
@@ -78,7 +78,7 @@ impl Opening {
         ))
     }
 
-    pub fn input(input: &SppProofInputUtxo) -> Result<Self, RingError> {
+    pub(crate) fn input(input: &SppProofInputUtxo) -> Result<Self, RingError> {
         let real = input.is_utxo();
         Ok(Self::with_owner(
             ProofInputUtxo::try_from(input)?,
@@ -96,7 +96,7 @@ impl Opening {
     }
 
     /// A slot past the published count, the circuit admits a dummy domain alone.
-    pub fn padding() -> Self {
+    pub(crate) fn padding() -> Self {
         let mut domain = [0; 32];
         domain[30..].copy_from_slice(&spr_interface::DUMMY_DOMAIN.to_be_bytes());
         Self {

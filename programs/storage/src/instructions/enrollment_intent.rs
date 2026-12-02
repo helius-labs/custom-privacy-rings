@@ -8,7 +8,7 @@ use crate::loader::{
     EnrollmentIntentPda,
 };
 
-pub fn process_submit_enrollment_intent_ix(
+pub(crate) fn process_submit_enrollment_intent_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],
@@ -49,7 +49,7 @@ pub fn process_submit_enrollment_intent_ix(
     intent_init.create(intent_account, bump, request)
 }
 
-pub fn process_cancel_enrollment_intent_ix(
+pub(crate) fn process_cancel_enrollment_intent_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

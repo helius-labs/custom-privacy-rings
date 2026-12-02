@@ -76,7 +76,7 @@ A test marked `(no store)` runs without `--store-url`. A hub or an audit store t
 
 | ID | Kind / severity | Invariant | Source | Coverage |
 |---|---|---|---|---|
-| INV-AUDIT-ROWS-01 | wire / H | The grant secret derives separate encryption and lookup keys under `zolana/ring-rpc-grant-rows`. | `src/storage/grant_rows.rs` `GrantRowKey::derive` | [x] `a_corrupt_legacy_batch_refuses_startup_and_keeps_its_rows`. |
+| INV-AUDIT-ROWS-01 | wire / H | The grant secret derives separate encryption and lookup keys under `zolana/ring-rpc-grant-rows`. | `src/storage/grant_rows.rs` `GrantRowKey::derive` | [x] `grant_row_key_derives_disjoint_cipher_and_lookup_keys`. |
 | INV-AUDIT-ROWS-02 | wire / H | The store holds only a keyed scope tag and its authenticated ciphertext. | `src/storage/grant_rows.rs` `GrantRowKey::scope` | [x] `encrypted_grants_compact_across_replicas_on_sqlite`. |
 | INV-AUDIT-ROWS-03 | pre / H | A ciphertext copied to another scope fails authentication. | `src/storage/grant_rows.rs` `GrantRowKey::open` | [x] `encrypted_grants_compact_across_replicas_on_postgres`. |
 | INV-AUDIT-ROWS-04 | pre / H | Each scoped ciphertext opens to one action byte and a little-endian `u64` timestamp in Unix seconds. | `src/storage/grant_rows.rs` `GrantRow::decode` | [x] `grant_actions_and_timestamps_have_one_encoding`. |

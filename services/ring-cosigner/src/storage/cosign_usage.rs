@@ -220,7 +220,7 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
     }
 
     /// Whether the reservation holds exactly what `flows` moves.
-    pub async fn holds(
+    pub(crate) async fn holds(
         &self,
         request_digest: &RequestDigest,
         flows: &[OwnerFlow],
@@ -343,7 +343,7 @@ impl<C: ConnectionTrait> UsageLedger<'_, C> {
         Ok(())
     }
 
-    pub async fn ring_total(&self, sum: WindowSum<'_>) -> Result<u128, DbErr> {
+    pub(crate) async fn ring_total(&self, sum: WindowSum<'_>) -> Result<u128, DbErr> {
         let ranges = [sum.range(None)];
         let totals = range_totals(self.conn, &ranges).await?;
         totals

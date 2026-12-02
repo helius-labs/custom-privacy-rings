@@ -80,7 +80,7 @@ impl Landing<'_> {
 }
 
 impl Context {
-    pub fn submit<'a>(
+    pub(crate) fn submit<'a>(
         &self,
         operation: impl Into<RingOperation<'a>>,
         payer: &(dyn Signer + Sync),

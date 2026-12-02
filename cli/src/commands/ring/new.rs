@@ -29,7 +29,7 @@ struct PolicyFile {
 }
 
 /// Every answer is taken before anything is written.
-pub fn run(args: NewArgs, ask: &mut dyn Ask, catalog: Option<&str>) -> Result<()> {
+pub(crate) fn run(args: NewArgs, ask: &mut dyn Ask, catalog: Option<&str>) -> Result<()> {
     ensure!(
         args.name.is_some() || ask.interactive(),
         "a name is needed without a terminal, pass it as the argument"

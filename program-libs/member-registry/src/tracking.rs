@@ -72,10 +72,6 @@ impl TrackingRecord {
             &self.viewing_hash,
         ])
     }
-
-    pub fn brackets(&self, member: &[u8; 32]) -> bool {
-        self.member < *member && *member < self.next
-    }
 }
 
 impl IndexedLeaf for TrackingRecord {

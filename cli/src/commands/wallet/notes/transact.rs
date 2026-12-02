@@ -28,10 +28,9 @@ use zolana_ring_client::{
     RingTransfer,
 };
 use zolana_ring_keys::{
-    ring_address::RING_PAYMENT_SCHEME, ListSaltHolder, RingAddress, RingPaymentRequest,
-    RotatingRingKeys,
+    ListSaltHolder, RingAddress, RingPaymentRequest, RotatingRingKeys, RING_PAYMENT_SCHEME,
 };
-use zolana_ring_policy::{ListId, Member, OutflowLimit};
+use zolana_ring_policy::{ListId, Member, MintPolicy};
 use zolana_ring_transaction::{RingAssets, SenderMemo};
 
 use crate::{
@@ -57,14 +56,14 @@ pub(crate) const SENDER_FEE_BUDGET: u64 = 20_000_000;
 pub(crate) const PAYER_FEE_BUDGET: u64 = 10_000_000;
 
 named_enum! {
-    pub enum Funding("funding") {
+    pub(crate) enum Funding("funding") {
         Deposit = "deposit",
-        Wallet = "wallet" | "held",
+        Wallet = "wallet",
     }
 }
 
 named_enum! {
-    pub enum OwnerAuth("owner auth") {
+    pub(crate) enum OwnerAuth("owner auth") {
         Signer = "signer",
         InProof = "in-proof",
     }
@@ -78,7 +77,7 @@ named_enum! {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Recipient {
+pub(crate) enum Recipient {
     Shielded(ShieldedAddress),
     /// Paid under the request tag until the pair is known.
     Ring(Box<RingPaymentRequest>),
@@ -160,7 +159,7 @@ struct Requirement {
 /// Applies only on a policy that reads the ring's own `Allow`.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AllowListing {
+pub(crate) enum AllowListing {
     /// The fresh recipient has no entry, the demo stops before it deposits.
     Refuse,
     Enroll,
@@ -225,7 +224,7 @@ fn sender_list_salt(sender: &ShieldedKeypair, ring: Address) -> Result<(Member, 
     Ok((member, sender.list_salt(&ring)?))
 }
 
-pub fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
     let listing = args.allow_listing(ctx.config.target)?;
     let config = ctx.ring_config()?;
     args.owner_auth.check(config.mode)?;
@@ -301,7 +300,7 @@ pub fn run(ctx: &Context, args: TransactArgs) -> Result<()> {
 }
 
 /// Zero-key notes print apart, spending one names the wallet and shows its sender the spend.
-pub fn run_balance(ctx: &Context, args: BalanceArgs) -> Result<()> {
+pub(crate) fn run_balance(ctx: &Context, args: BalanceArgs) -> Result<()> {
     let sender = ShieldedKeypair::from_keypair(&ctx.sender()?)?;
     let held = ctx.ring_keys(&sender)?;
     let mint = args.mint.map_or(SOL_MINT, |mint| mint.0);
@@ -325,7 +324,7 @@ pub fn run_balance(ctx: &Context, args: BalanceArgs) -> Result<()> {
 }
 
 /// Every recipient is checked against the ring's mode before anything is deposited.
-pub fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
+pub(crate) fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     args.owner_auth.check(config.mode)?;
     let sender = ShieldedKeypair::from_keypair(&ctx.sender()?)?;
@@ -406,7 +405,7 @@ pub fn run_transfer(ctx: &Context, args: TransferArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn run_deposit(ctx: &Context, args: DepositArgs) -> Result<()> {
+pub(crate) fn run_deposit(ctx: &Context, args: DepositArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     let mint = args.mint.map_or(SOL_MINT, |mint| mint.0);
     let deposit_cosigner = args.cosigner.sign(&config, Demand::Deposit)?;
@@ -907,7 +906,7 @@ impl Outflow {
     /// Under the pinned policy's limits, an audit-only ring pins none.
     fn demand(self, ctx: &Context) -> Result<Demand> {
         if !ctx.ring_config()?.has_policy {
-            return self.demand_under(&[]);
+            return self.demand_under(MintPolicy::EMPTY);
         }
         let member = Member::asset(&self.mint)?;
         let read = crate::records::read_one(
@@ -919,28 +918,21 @@ impl Outflow {
         )?;
         let policy = read
             .record()
-            .map_or(Default::default(), |record| record.mint_policy);
-        self.demand_under(&[OutflowLimit::of(&member)
-            .with_cap(policy.cap)
-            .with_cosign_above(policy.cosign_above)])
+            .map_or(MintPolicy::EMPTY, |record| record.mint_policy);
+        self.demand_under(policy)
     }
 
     /// Refused past a nonzero cap before anything is deposited, approval past a nonzero bound.
-    fn demand_under(self, limits: &[OutflowLimit]) -> Result<Demand> {
-        let asset = *Member::asset(&self.mint)?.as_bytes();
+    fn demand_under(self, policy: MintPolicy) -> Result<Demand> {
         let over = |bound: u64| bound != 0 && self.amount > bound;
-        let mut approval = false;
-        for limit in limits.iter().filter(|limit| *limit.asset() == asset) {
-            ensure!(
-                !over(limit.cap),
-                "the outflow {} passes the policy cap {} of mint {}",
-                self.amount,
-                limit.cap,
-                self.mint
-            );
-            approval |= over(limit.cosign_above);
-        }
-        Ok(if approval {
+        ensure!(
+            !over(policy.cap),
+            "the outflow {} passes the policy cap {} of mint {}",
+            self.amount,
+            policy.cap,
+            self.mint
+        );
+        Ok(if over(policy.cosign_above) {
             Demand::Approval
         } else {
             Demand::Transfer
@@ -992,7 +984,7 @@ impl Requirement {
 
 impl TransactArgs {
     /// List entries are the policy authority's to write, a payment writes them only in a localnet demo.
-    pub fn allow_listing(&self, target: Target) -> Result<AllowListing> {
+    pub(crate) fn allow_listing(&self, target: Target) -> Result<AllowListing> {
         if !self.enroll_allow {
             return Ok(AllowListing::Refuse);
         }
@@ -1622,10 +1614,12 @@ mod tests {
         }
     }
 
-    fn limits(cap: u64, cosign_above: u64) -> [OutflowLimit; 1] {
-        [OutflowLimit::of(&Member::asset(&SOL_MINT).unwrap())
-            .with_cap(cap)
-            .with_cosign_above(cosign_above)]
+    fn mint_policy(cap: u64, cosign_above: u64) -> MintPolicy {
+        MintPolicy {
+            cap,
+            cosign_above,
+            ..MintPolicy::EMPTY
+        }
     }
 
     fn sol(amount: u64) -> Outflow {
@@ -1642,18 +1636,12 @@ mod tests {
             (10, 11, Demand::Approval),
             (0, u64::MAX, Demand::Transfer),
         ] {
-            let demanded = sol(amount).demand_under(&limits(0, threshold)).unwrap();
+            let demanded = sol(amount).demand_under(mint_policy(0, threshold)).unwrap();
             assert_eq!(demanded, demand);
         }
-        assert_eq!(sol(u64::MAX).demand_under(&[]).unwrap(), Demand::Transfer);
-        let other = Outflow {
-            mint: Address::new_from_array([7; 32]),
-            amount: 5,
-        };
         assert_eq!(
-            other.demand_under(&limits(0, 1)).unwrap(),
-            Demand::Transfer,
-            "another mint"
+            sol(u64::MAX).demand_under(MintPolicy::EMPTY).unwrap(),
+            Demand::Transfer
         );
     }
 
@@ -1697,8 +1685,10 @@ mod tests {
 
     #[test]
     fn an_outflow_past_the_cap_is_refused() {
-        assert!(sol(10).demand_under(&limits(10, 0)).is_ok());
-        assert!(refusal(sol(11).demand_under(&limits(10, 0))).contains("passes the policy cap 10"));
+        assert!(sol(10).demand_under(mint_policy(10, 0)).is_ok());
+        assert!(
+            refusal(sol(11).demand_under(mint_policy(10, 0))).contains("passes the policy cap 10")
+        );
     }
 
     fn keypair(seed: u8) -> ShieldedKeypair {
@@ -1875,24 +1865,20 @@ mod tests {
             Payees::Anonymous { ref default_ring, entry: EntrySpend::Refuse, .. }
                 if default_ring.len() == 1
         ));
-        for flags in [
-            [
-                "--funding",
-                "wallet",
-                "--allow-default-ring-inputs",
-                "allow",
-            ],
-            ["--funding", "held", "--entry-spend", "allow"],
-        ] {
-            let allowed = resolve(&flags).unwrap();
-            assert!(matches!(
-                allowed.payees,
-                Payees::Anonymous {
-                    entry: EntrySpend::Allow,
-                    ..
-                }
-            ));
-        }
+        let allowed = resolve(&[
+            "--funding",
+            "wallet",
+            "--allow-default-ring-inputs",
+            "allow",
+        ])
+        .unwrap();
+        assert!(matches!(
+            allowed.payees,
+            Payees::Anonymous {
+                entry: EntrySpend::Allow,
+                ..
+            }
+        ));
     }
 
     #[test]

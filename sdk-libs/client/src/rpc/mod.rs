@@ -80,7 +80,7 @@ pub const CREATE_RECORDS_REGISTRY: &str = "createRecordsRegistry";
 pub const REGISTER_ENROLLMENT_RING: &str = "registerEnrollmentRing";
 /// The most UTXO hashes one `getAuditedUtxos` request names.
 pub const AUDITED_UTXOS_LIMIT: usize = 100;
-pub const AUDIT_CURSOR_LIMIT: usize = 256;
+const AUDIT_CURSOR_LIMIT: usize = 256;
 pub const AUDIT_PAGE_LIMIT: u64 = 100;
 pub const PENDING_LIST_APPROVALS_PAGE_LIMIT: usize = 100;
 const ATTESTATION_DOMAIN: &[u8] = b"zolana/ring-auditor-key";
@@ -1066,7 +1066,7 @@ impl ReadRequest {
         Ok(self)
     }
 
-    pub fn with_wallet(mut self, wallet: Address) -> Self {
+    pub(crate) fn with_wallet(mut self, wallet: Address) -> Self {
         self.attestation.wallet = Some(wallet);
         self
     }
@@ -1099,11 +1099,6 @@ impl AuditedUtxosRequest {
             signed: self.signed.at(timestamp),
             ..self
         }
-    }
-
-    pub fn with_wallet(mut self, wallet: Address) -> Self {
-        self.signed.attestation.wallet = Some(wallet);
-        self
     }
 
     pub fn sign<S: ReadSigner + ?Sized>(

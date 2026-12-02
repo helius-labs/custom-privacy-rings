@@ -9,8 +9,8 @@ use spr_transaction::{instructions::transact::SppProofInputs, SppProofOutputUtxo
 use zolana_ring_keys::ring_body_output;
 
 use crate::{
-    anonymous_rail::published_outputs, record_prefix, AnonymousSlot, BodyForm, ExitSlot,
-    RingDelivery, RingOutputRail, RingRailError, Slot,
+    anonymous_rail::{published_outputs, AnonymousSlot},
+    record_prefix, BodyForm, ExitSlot, RingDelivery, RingOutputRail, RingRailError, Slot,
 };
 
 #[derive(Clone, Copy)]
@@ -23,7 +23,7 @@ pub struct PublishedSlot<'a> {
     record: [u8; TRANSFER_RECORD_LEN],
     record_len: usize,
     /// Set on the anonymous rail.
-    pub anonymous: Option<AnonymousSlot>,
+    pub(crate) anonymous: Option<AnonymousSlot>,
     /// The sealed reply beside a recipient body, empty without reply metadata.
     pub reply: &'a [u8],
 }
@@ -35,7 +35,7 @@ zolana_ring_keys::redacted_debug!(PublishedSlot<'_> {
 
 impl<'a> PublishedSlot<'a> {
     /// [`SlotBody::record_len`] bytes under the frame's form.
-    pub fn record(&self) -> &[u8] {
+    fn record(&self) -> &[u8] {
         &self.record[..self.record_len]
     }
 

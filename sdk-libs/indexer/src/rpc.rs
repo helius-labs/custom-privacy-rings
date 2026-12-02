@@ -37,7 +37,7 @@ pub enum RingIndexerError {
 }
 
 impl RingIndexerError {
-    pub const ALL: [Self; 3] = [
+    const ALL: [Self; 3] = [
         Self::RegistryOutOfSync,
         Self::RegistryRootChanged,
         Self::RegistryPageGap,

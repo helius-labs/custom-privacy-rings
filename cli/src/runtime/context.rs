@@ -7,7 +7,7 @@ use zolana_ring_client::rpc::RECORD_UPDATE_SLOTS;
 use super::*;
 use crate::operator::Custody;
 
-pub struct Context {
+pub(crate) struct Context {
     /// The directory of ring.toml, relative key paths resolve against it.
     pub root: PathBuf,
     pub config: RingConfig,
@@ -22,7 +22,7 @@ pub struct Context {
 }
 
 #[must_use]
-pub struct ContextSetup {
+pub(crate) struct ContextSetup {
     pub config_path: PathBuf,
     pub config: RingConfig,
     pub ask: Box<dyn Ask>,
@@ -38,7 +38,7 @@ pub enum Probe<T> {
 }
 
 impl ContextSetup {
-    pub fn open(self) -> Result<Context> {
+    pub(crate) fn open(self) -> Result<Context> {
         let ContextSetup {
             config_path,
             config,
@@ -75,36 +75,36 @@ impl ContextSetup {
 
 impl Context {
     /// Relative to the ring directory, an absolute or `~` path as given.
-    pub fn path(&self, path: &Path) -> PathBuf {
+    pub(crate) fn path(&self, path: &Path) -> PathBuf {
         resolve(&self.root, path)
     }
 
-    pub fn expanded_path(&self, path: &Path) -> Result<PathBuf> {
+    pub(crate) fn expanded_path(&self, path: &Path) -> Result<PathBuf> {
         expanded(&self.root, path)
     }
 
-    pub fn rpc(&self) -> &SolanaRpc {
+    pub(crate) fn rpc(&self) -> &SolanaRpc {
         self.zolana.rpc()
     }
 
-    pub fn chain(&self) -> &Chain {
+    pub(crate) fn chain(&self) -> &Chain {
         self.zolana.as_async()
     }
 
-    pub fn ring_client(
+    pub(crate) fn ring_client(
         &self,
     ) -> &zolana_ring_client::RingClient<Blocking<SolanaRpc>, Blocking<SprIndexer>> {
         self.zolana.ring_client()
     }
 
-    pub fn block<T, E: From<BlockingInsideRuntime>>(
+    pub(crate) fn block<T, E: From<BlockingInsideRuntime>>(
         &self,
         future: impl std::future::Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         self.zolana.block_on(future)
     }
 
-    pub fn ring_config(&self) -> Result<CustomRingConfig> {
+    pub(crate) fn ring_config(&self) -> Result<CustomRingConfig> {
         self.block(self.ring.config(self.chain()))?
             .context("the ring has no config, run `zolana-ring init` first")
     }
@@ -131,7 +131,7 @@ impl Context {
     }
 
     /// Localnet airdrops what the step spends, devnet waits at the faucet.
-    pub fn fund(&self, who: Address, required: u64) -> Result<()> {
+    pub(crate) fn fund(&self, who: Address, required: u64) -> Result<()> {
         match self.config.target {
             Target::Localnet => {
                 if self.rpc().get_balance(who)? < required.max(LOCALNET_BALANCE / 2) {
@@ -147,7 +147,7 @@ impl Context {
     }
 
     /// No airdrop, for a step that must not move the operator's funds itself.
-    pub fn require_balance(&self, who: Address, required: u64) -> Result<()> {
+    pub(crate) fn require_balance(&self, who: Address, required: u64) -> Result<()> {
         let balance = self.rpc().get_balance(who)?;
         ensure!(
             balance >= required,
@@ -157,12 +157,16 @@ impl Context {
     }
 
     /// Kept between runs, earlier change stays spendable with it.
-    pub fn sender(&self) -> Result<Keypair> {
+    pub(crate) fn sender(&self) -> Result<Keypair> {
         file::read_or_create_keypair(&self.path(Path::new(SENDER_KEYPAIR_FILE)))
     }
 
     /// `signers[0]` pays, each ring instruction brings its own compute budget.
-    pub fn send(&self, signers: &[&dyn Signer], instructions: &[Instruction]) -> Result<Signature> {
+    pub(crate) fn send(
+        &self,
+        signers: &[&dyn Signer],
+        instructions: &[Instruction],
+    ) -> Result<Signature> {
         let payer = signers.first().context("a transaction needs a payer")?;
         self.rpc()
             .create_and_send_transaction(
@@ -175,24 +179,24 @@ impl Context {
     }
 
     /// A wallet scan reads finalized slots alone, a command waits here before it reads back what it sent.
-    pub fn wait_for_finalized(&self, signature: Signature) -> Result<()> {
+    pub(crate) fn wait_for_finalized(&self, signature: Signature) -> Result<()> {
         wait_for_finalized(self.rpc().client(), signature)
     }
 
-    pub fn wait_for_indexed(&self, signature: Signature) -> Result<()> {
+    pub(crate) fn wait_for_indexed(&self, signature: Signature) -> Result<()> {
         wait_for_indexed_transaction(&self.zolana, signature)
     }
 
-    pub fn interactive(&self) -> bool {
+    pub(crate) fn interactive(&self) -> bool {
         self.ask.borrow().interactive()
     }
 
-    pub fn ask_yes(&self, prompt: &str, default: bool) -> Result<bool> {
+    pub(crate) fn ask_yes(&self, prompt: &str, default: bool) -> Result<bool> {
         self.ask.borrow_mut().confirm(prompt, default)
     }
 
     /// `--yes` skips the question, without a terminal `needs_yes` is the error.
-    pub fn confirm(
+    pub(crate) fn confirm(
         &self,
         yes: bool,
         prompt: &str,
@@ -207,11 +211,11 @@ impl Context {
         Ok(())
     }
 
-    pub fn ring_rpc(&self) -> Result<RingRpcClient> {
+    pub(crate) fn ring_rpc(&self) -> Result<RingRpcClient> {
         RingRpcClient::new(&self.config.urls().ring_rpc)
     }
 
-    pub fn record_update_target(&self) -> Result<zolana_ring_client::RecordUpdateTarget> {
+    pub(crate) fn record_update_target(&self) -> Result<zolana_ring_client::RecordUpdateTarget> {
         let policy = self
             .block(
                 self.ring
@@ -226,7 +230,7 @@ impl Context {
         })
     }
 
-    pub fn ring_rpc_target(&self) -> Result<zolana_ring_client::rpc::ReadTarget> {
+    pub(crate) fn ring_rpc_target(&self) -> Result<zolana_ring_client::rpc::ReadTarget> {
         let service = self.ring_rpc()?.service_pubkey()?;
         if let Trust::Pinned(pinned) = self.trust(Trust::Unpinned)? {
             ensure!(
@@ -241,7 +245,7 @@ impl Context {
         })
     }
 
-    pub fn trust(&self, unpinned: Trust) -> Result<Trust> {
+    pub(crate) fn trust(&self, unpinned: Trust) -> Result<Trust> {
         if let Some(key) = &self.config.urls().ring_rpc_pubkey {
             return key
                 .parse()

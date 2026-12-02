@@ -2,8 +2,8 @@ use jsonrpsee::types::{error::ErrorCode, ErrorObjectOwned};
 use log::error;
 use thiserror::Error;
 
-pub use ring_audit::RingAuditError;
-pub use ring_service_core::ServiceError;
+pub(crate) use ring_audit::RingAuditError;
+pub(crate) use ring_service_core::ServiceError;
 use ring_service_core::{service_faults, upstream::ScopeUnreadable};
 
 use crate::cosign::CoSignError;

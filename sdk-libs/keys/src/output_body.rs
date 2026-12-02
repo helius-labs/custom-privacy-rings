@@ -1,8 +1,7 @@
 //! Readers and writers of ring output bodies in SPP's encrypted output framing.
 
 use custom_ring_interface::{
-    output::{OutputPayload, RING_BODY_SCHEME_TAG},
-    CustomRingError, RING_RECORD_LEN,
+    CustomRingError, OutputPayload, RING_BODY_SCHEME_TAG, RING_RECORD_LEN,
 };
 use spr_event::OutputDataEncoding;
 

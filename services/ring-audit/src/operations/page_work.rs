@@ -18,8 +18,10 @@ use super::{
     OwnerRange, PageDelta, StoredUtxo,
 };
 
+use ring_service_core::ServiceError;
+
 use crate::{
-    error::{RingAuditError, ServiceError},
+    error::RingAuditError,
     projection_reads::EnrollmentKey,
     spend_machine::{InputRead, Observation, SpendRow, Transition},
     spent_index::Checkpoint,

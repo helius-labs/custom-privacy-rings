@@ -3,7 +3,7 @@ use zolana_ring_client::rpc::{HealthResponse, ReaderGrantMode};
 use ring_service_core::upstream::TransactionSource;
 
 use crate::hub::Hub;
-pub use ring_audit::grants::Grants;
+use ring_audit::grants::Grants;
 
 pub(crate) fn health<S: TransactionSource>(hub: &Hub<S>) -> HealthResponse {
     let relay = hub.relay();

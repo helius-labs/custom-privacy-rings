@@ -12,7 +12,7 @@ use crate::instructions::{instruction_runtime::RingAuth, loader::RoleHolder};
 const MAX_FORWARDED: usize = 3 + 2 * ENROLLMENT_BATCH;
 
 #[inline(never)]
-pub fn process_enroll_batch_ix(
+pub(crate) fn process_enroll_batch_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

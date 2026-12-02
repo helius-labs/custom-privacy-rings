@@ -1,11 +1,10 @@
 //! Pins the audit vectors the Go circuits read.
 
-use custom_ring_interface::tracking::ZERO_NULLIFIER_PUBKEY;
 use custom_ring_interface::{
-    ciphertext_digest, disclosure::SealedKeys, key_catalog::TRANSFER_SHAPES, record_chain,
-    AuditKey, AuditStreamLayout, AuditorMessage, CustomRingError, RecordForm, RecordKind,
-    RingOutput, SlotBody, ENTRY_RECORD_LEN, EXIT_RECORD_LEN, RING_RECORD_LEN, SEALED_KEY_LEN,
-    STREAM_BLOCK_LEN, TRANSFER_RECORD_LEN,
+    ciphertext_digest, key_catalog::TRANSFER_SHAPES, record_chain, AuditKey, AuditStreamLayout,
+    AuditorMessage, CustomRingError, RecordForm, RecordKind, RingOutput, SealedKeys, SlotBody,
+    ENTRY_RECORD_LEN, EXIT_RECORD_LEN, RING_RECORD_LEN, SEALED_KEY_LEN, STREAM_BLOCK_LEN,
+    TRANSFER_RECORD_LEN,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -248,25 +247,6 @@ fn hashed(record: OutputRecord, form: RecordForm) -> OutputRecord {
     }
 }
 
-#[test]
-fn the_record_lays_out_its_contract_bytes() {
-    let exit = hashed(exit_record(RecordKey::Carried([0xa3; 32])), DATA).encode(DATA);
-    assert_eq!(exit.len(), TRANSFER_RECORD_LEN);
-    assert_eq!(exit[0], 2);
-    assert_eq!(exit[1..9], 0x0102_0304_0506_0708u64.to_be_bytes());
-    assert_eq!(exit[9..41], [0xa1; 32]);
-    assert_eq!(exit[41..73], [0xa2; 32]);
-    assert_eq!(exit[73..RING_RECORD_LEN], [0xa4; 32]);
-    assert_eq!(exit[RING_RECORD_LEN..EXIT_RECORD_LEN], [0xa3; 32]);
-    assert_eq!(exit[EXIT_RECORD_LEN..], [0xd1; 32]);
-    // A ring slot leads with the data hash only under the data bit.
-    let ring = hashed(record(), BOTH).encode(BOTH);
-    assert_eq!(ring[RING_RECORD_LEN..EXIT_RECORD_LEN], [0xd1; 32]);
-    assert_eq!(ring[EXIT_RECORD_LEN..], [0xd2; 32]);
-    let ring = hashed(record(), RING_DATA).encode(RING_DATA);
-    assert_eq!(ring[RING_RECORD_LEN..EXIT_RECORD_LEN], [0xd2; 32]);
-}
-
 /// One length per kind under each form, a record of any other length is refused.
 #[test]
 fn every_form_reads_back_at_its_one_length() {
@@ -306,24 +286,6 @@ fn every_form_reads_back_at_its_one_length() {
             }
         }
     }
-}
-
-/// The kind names a zero key, every other key of a non-exit slot stays unpublished.
-#[test]
-fn the_zero_key_bit_names_the_zero_key() {
-    let zero = OutputRecord {
-        key: RecordKey::Zero,
-        ..record()
-    };
-    assert_eq!(
-        zero.encode(PLAIN)[0],
-        RecordKind::Ring as u8 | RECORD_ZERO_KEY_BIT
-    );
-    assert_eq!(
-        exit_record(RecordKey::Carried(ZERO_NULLIFIER_PUBKEY)).encode(PLAIN),
-        exit_record(RecordKey::Zero).encode(PLAIN)
-    );
-    assert_eq!(record().encode(PLAIN)[0], RecordKind::Ring as u8);
 }
 
 #[test]

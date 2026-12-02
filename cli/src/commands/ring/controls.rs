@@ -34,7 +34,7 @@ enum Setup {
     PolicyPinned,
 }
 
-pub fn cosigner(ctx: &Context, command: CoSignerCommand) -> Result<()> {
+pub(crate) fn cosigner(ctx: &Context, command: CoSignerCommand) -> Result<()> {
     match command {
         CoSignerCommand::Set {
             signer,
@@ -189,7 +189,7 @@ pub(crate) fn print_cosigner(cosigner: &CustomRingCoSigner) {
 }
 
 /// A grant of a granted reader and a revoke of an absent one send nothing.
-pub fn reader(ctx: &Context, command: ReaderCommand) -> Result<()> {
+pub(crate) fn reader(ctx: &Context, command: ReaderCommand) -> Result<()> {
     let (change, reader) = match command {
         ReaderCommand::Grant { reader } => (ListChange::Set, reader),
         ReaderCommand::Revoke { reader } => (ListChange::Clear, reader),
@@ -209,7 +209,7 @@ pub fn reader(ctx: &Context, command: ReaderCommand) -> Result<()> {
     Ok(())
 }
 
-pub fn pause(ctx: &Context, paused: bool) -> Result<()> {
+pub(crate) fn pause(ctx: &Context, paused: bool) -> Result<()> {
     let registration = require_initialized(ctx)?;
     let outcome = match (registration.paused == paused, paused) {
         (true, true) => "already paused",
@@ -245,7 +245,7 @@ pub fn pause(ctx: &Context, paused: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn delegate(ctx: &Context, command: DelegateCommand) -> Result<()> {
+pub(crate) fn delegate(ctx: &Context, command: DelegateCommand) -> Result<()> {
     match command {
         DelegateCommand::Set => {
             let delegate = ctx.delegate_signer()?;

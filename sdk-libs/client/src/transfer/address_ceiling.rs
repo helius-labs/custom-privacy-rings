@@ -11,9 +11,8 @@ use solana_message::v1;
 use spr_client::{
     compile_message, transaction_size, ClientError, ComputeBudgetConfig, TransactionSize,
 };
-use spr_interface::{instruction::TransactProof, pda, ZERO_NULLIFIER_PUBKEY};
+use spr_interface::{instruction::TransactProof, ZERO_NULLIFIER_PUBKEY};
 use spr_keypair::PublicKey;
-use spr_transaction::utxo::SppProofInputUtxo;
 use thiserror::Error;
 
 use crate::{RingError, SppExpansion, MAX_CPI_DATA_LEN};
@@ -291,19 +290,6 @@ pub struct SpentInput {
 }
 
 impl SpentInput {
-    /// `tree` holds the input.
-    pub fn from_proof_input(input: &SppProofInputUtxo, tree: &Address) -> Self {
-        Self {
-            owner: input.utxo.owner,
-            asset: input.utxo.asset.asset,
-            nullifier_pubkey: input.nullifier_pubkey,
-            data_hash: input.data_hash,
-            ring_program_id: input.utxo.ring_program_id,
-            tree_id: input.tree_id,
-            nullifier_pda: pda::nullifier_pda(tree, &input.nullifier()).0,
-        }
-    }
-
     /// SPP merge refuses a note with a data hash.
     fn carries_data(&self) -> bool {
         self.data_hash.is_some_and(|hash| hash != [0; 32])

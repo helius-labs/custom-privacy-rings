@@ -15,7 +15,7 @@ use crate::{exactly_one_each, is_zero_key, AnonymousError};
 
 /// What every delivered slot secret of one ring transaction binds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RingDeliveryContext {
+pub(crate) struct RingDeliveryContext {
     pub ring: Address,
     pub tx_viewing_pk: X25519Pubkey,
     pub salt: [u8; 16],
@@ -25,7 +25,7 @@ pub struct RingDeliveryContext {
 impl RingDeliveryContext {
     /// Photon omits an all-zero transfer salt.
     #[must_use]
-    pub fn from_transaction(tx: &ShieldedTransaction) -> Option<Self> {
+    pub(crate) fn from_transaction(tx: &ShieldedTransaction) -> Option<Self> {
         let context = Self {
             ring: tx.ring_program_id?,
             tx_viewing_pk: tx.tx_viewing_pk?,

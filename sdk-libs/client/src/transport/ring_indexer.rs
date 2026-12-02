@@ -248,7 +248,11 @@ mod tests {
 
     #[test]
     fn preserves_ring_error_codes() {
-        for expected in RingIndexerRpcError::ALL {
+        for expected in [
+            RingIndexerRpcError::RegistryOutOfSync,
+            RingIndexerRpcError::RegistryRootChanged,
+            RingIndexerRpcError::RegistryPageGap,
+        ] {
             let error = ring_error(ApiError::JsonRpc {
                 method: GetStorageMemberRecords::NAME,
                 code: Some(i64::from(expected.code())),

@@ -36,12 +36,12 @@ use zolana_ring_transaction::{decrypt_recipient_output, record_key};
 use crate::{
     compute_unit_limit,
     delegate_source::{MintInputCheck, SourceMint},
+    disclosure::{AuditStreamCiphertext, DecryptedAudit},
     located_layout,
     pipeline::refused_delegate,
     rpc::{AuthorityWithdrawal, RelayId, TxViewingSecret},
-    sole_mint, AuditStreamCiphertext, CoSignerPairs, CustomRing, CustomRingConfig, DecryptedAudit,
-    DelegateRequester, PendingSignature, RequestedAuthorityTransfer, RingError, Settlement,
-    SppExpansion,
+    sole_mint, CoSignerPairs, CustomRing, CustomRingConfig, DelegateRequester, PendingSignature,
+    RequestedAuthorityTransfer, RingError, Settlement, SppExpansion,
 };
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -409,7 +409,7 @@ struct MessageFrame {
 }
 
 impl ExpectedMessage {
-    pub fn check(
+    pub(crate) fn check(
         &self,
         message: &[u8],
         signer: Address,
@@ -423,7 +423,7 @@ impl ExpectedMessage {
         }
     }
 
-    pub fn terms_for(&self, signer: Address) -> Option<&RelayTransferTerms> {
+    pub(crate) fn terms_for(&self, signer: Address) -> Option<&RelayTransferTerms> {
         match self {
             Self::Encrypted(encrypted) => encrypted
                 .owners
@@ -434,7 +434,7 @@ impl ExpectedMessage {
         }
     }
 
-    pub fn funder_terms_for(&self, signer: Address) -> Option<&RelayFunderTerms> {
+    pub(crate) fn funder_terms_for(&self, signer: Address) -> Option<&RelayFunderTerms> {
         match self {
             Self::Encrypted(encrypted) => encrypted
                 .funders
@@ -445,14 +445,14 @@ impl ExpectedMessage {
         }
     }
 
-    pub fn approval_opening(&self) -> Option<&ApprovalOpening> {
+    pub(crate) fn approval_opening(&self) -> Option<&ApprovalOpening> {
         match self {
             Self::Encrypted(encrypted) => encrypted.approval.as_ref(),
             _ => None,
         }
     }
 
-    pub fn charged_outflows(&self) -> &[OwnerDebit] {
+    pub(crate) fn charged_outflows(&self) -> &[OwnerDebit] {
         match self {
             Self::Encrypted(encrypted) => &encrypted.charged_outflows,
             _ => &[],
@@ -765,7 +765,7 @@ fn check_sole_signer(
 }
 
 impl ExpectedDelegate {
-    pub fn new(requested: &RequestedAuthorityTransfer<'_>) -> Result<Self, RingError> {
+    pub(crate) fn new(requested: &RequestedAuthorityTransfer<'_>) -> Result<Self, RingError> {
         let RequestedAuthorityTransfer {
             request,
             quote,
@@ -1052,7 +1052,7 @@ fn setup_instructions(fee_payer: Address, setup: &[TokenAccountCreate]) -> Vec<I
 }
 
 impl ExpectedPublicOwner {
-    pub fn new(
+    pub(crate) fn new(
         terms: RelayTransferTerms,
         config: &CustomRingConfig,
         known_nullifiers: Vec<[u8; 32]>,

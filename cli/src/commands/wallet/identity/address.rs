@@ -7,7 +7,7 @@ use zolana_ring_keys::{ListSaltHolder, RingAddress, RingPaymentRequest};
 
 use crate::{file, AddressArgs, Context};
 
-pub fn run(ctx: &Context, args: AddressArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: AddressArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     ensure!(
         config.mode == RingMode::Anonymous,

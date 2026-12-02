@@ -6,11 +6,11 @@ use anyhow::{Context as _, Result};
 
 use crate::config::{redact_url, RingConfig};
 
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Every service is already deployed, the probes only confirm them.
-pub fn run_devnet(config: &RingConfig) -> Result<()> {
+pub(crate) fn run_devnet(config: &RingConfig) -> Result<()> {
     print_urls(config);
     println!();
     let http = http(CONNECT_TIMEOUT, TOTAL_TIMEOUT)?;
@@ -35,7 +35,7 @@ pub fn run_devnet(config: &RingConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn print_urls(config: &RingConfig) {
+pub(crate) fn print_urls(config: &RingConfig) {
     let urls = config.urls();
     let served = if urls.ring_rpc_is_local() {
         "(local, `zolana-ring localnet` runs it)"
@@ -49,7 +49,7 @@ pub fn print_urls(config: &RingConfig) {
     println!("  ring rpc  {}  {served}", redact_url(&urls.ring_rpc));
 }
 
-pub fn http(connect: Duration, total: Duration) -> Result<reqwest::blocking::Client> {
+pub(crate) fn http(connect: Duration, total: Duration) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect)
@@ -58,7 +58,7 @@ pub fn http(connect: Duration, total: Duration) -> Result<reqwest::blocking::Cli
         .context("cannot build the HTTP client")
 }
 
-pub fn check(http: &reqwest::blocking::Client, url: &str) -> Result<()> {
+pub(crate) fn check(http: &reqwest::blocking::Client, url: &str) -> Result<()> {
     let response = http
         .get(url)
         .send()
@@ -73,7 +73,7 @@ pub fn check(http: &reqwest::blocking::Client, url: &str) -> Result<()> {
 }
 
 /// `path` goes before the query, so a gateway URL's `api-key` stays on it.
-pub fn service_url(base: &str, path: &str) -> String {
+pub(crate) fn service_url(base: &str, path: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(base) else {
         return format!("{}{path}", base.trim_end_matches('/'));
     };

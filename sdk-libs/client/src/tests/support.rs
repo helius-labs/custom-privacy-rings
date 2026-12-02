@@ -12,7 +12,7 @@ use custom_ring_interface::{
     storage_instruction::{EnrollIxData, InitializeIxData, InitializeTrackingIxData},
     tracking::{viewing_hash, TrackingRegistry},
     CoSignScope, CoSigner, CoSignerCounts, NewRing, PolicyUpdate, RingMode, RingPolicy, RingRoles,
-    SourceSlot, CO_SIGNER, N_SOURCE_SLOTS, RING_POLICY_PDA_SEED, STORAGE_PROGRAM_ID,
+    SourceSlot, CO_SIGNER, N_SOURCE_SLOTS, STORAGE_PROGRAM_ID,
 };
 use http::{HeaderMap, StatusCode};
 use solana_account::Account;
@@ -283,7 +283,7 @@ impl RingSettings {
     /// A policy ring's hash is a stand-in until `with_registry` pins its table.
     pub(crate) fn config(&self) -> Box<RingPolicy> {
         let mut config = NewRing {
-            bump: Address::find_program_address(&[RING_POLICY_PDA_SEED], &program()).1,
+            bump: Address::find_program_address(&[RingPolicy::SEED], &program()).1,
             mode: self.mode,
             roles: RingRoles {
                 admin: authority(),

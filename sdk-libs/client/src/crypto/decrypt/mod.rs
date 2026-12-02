@@ -174,7 +174,7 @@ impl<'a> TransactionAudit<'a> {
 /// The recipient keys a sender's own transaction sealed to the auditor, the sender's only record of
 /// its payments' keys.
 #[must_use]
-pub struct EncryptedRecipientKeys<'a> {
+pub(crate) struct EncryptedRecipientKeys<'a> {
     pub transaction: &'a ShieldedTransaction,
     pub layout: AuditStreamLayout,
     pub auditor_pk: &'a X25519Pubkey,
@@ -182,7 +182,10 @@ pub struct EncryptedRecipientKeys<'a> {
 
 impl EncryptedRecipientKeys<'_> {
     /// `tx_viewing_key` must reopen the envelope to itself, another key decrypts noise.
-    pub fn decrypt(self, tx_viewing_key: &ViewingKey) -> Result<Vec<X25519Pubkey>, AuditError> {
+    pub(crate) fn decrypt(
+        self,
+        tx_viewing_key: &ViewingKey,
+    ) -> Result<Vec<X25519Pubkey>, AuditError> {
         let tx = self.transaction;
         let salt = tx.salt.ok_or(AuditError::MissingSalt)?;
         let data = auditor_message(tx, self.auditor_pk)?;

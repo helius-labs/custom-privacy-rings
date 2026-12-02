@@ -47,13 +47,13 @@ pub struct CustomRingTransferInput<'a> {
 
 pub type CustomRingTransfer<'a> = RingTransfer<Owner<'a>>;
 
-impl sealed::Sealed for Owner<'_> {}
-
-impl Rail for Owner<'_> {
+impl sealed::Sealed for Owner<'_> {
     fn kind(&self) -> RailKind<'_> {
         RailKind::Owner(self)
     }
 }
+
+impl Rail for Owner<'_> {}
 
 impl<'a> RingTransfer<Owner<'a>> {
     pub fn new(input: CustomRingTransferInput<'a>) -> Self {

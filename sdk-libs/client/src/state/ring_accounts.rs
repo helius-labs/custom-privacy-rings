@@ -191,7 +191,10 @@ impl CustomRing {
     }
 
     /// SPP's deposit, transfer and merge rails refuse a ring not registered, not activated or paused.
-    pub async fn require_active(self, rpc: &(impl AsyncRpc + ?Sized)) -> Result<(), RingError> {
+    pub(crate) async fn require_active(
+        self,
+        rpc: &(impl AsyncRpc + ?Sized),
+    ) -> Result<(), RingError> {
         match self.registration(rpc).await? {
             None => Err(RingError::RingNotRegistered),
             Some(registration) if !registration.activated => Err(RingError::RingNotActivated),

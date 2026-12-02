@@ -120,7 +120,7 @@ impl TrustedProxy {
         }))
     }
 
-    pub fn contains(self, ip: IpAddr) -> bool {
+    fn contains(self, ip: IpAddr) -> bool {
         match (self.0, ip.to_canonical()) {
             (TrustedProxyNet::V4 { network, prefix }, IpAddr::V4(v4)) => {
                 (u32::from(v4) & (u32::MAX << (32 - prefix))) == network

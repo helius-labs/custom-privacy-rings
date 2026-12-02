@@ -25,9 +25,11 @@ use zolana_ring_indexer::{
         GetStorageMemberOpeningsRequest, GetStorageMemberOpeningsResponse, RingMemberOpening,
         RingMemberRecordView, RingRecordPathView, StorageRootView,
     },
-    tree::{MemberRecord, OpeningCheck, QuadPath, RecordOpening, RecordTree},
+    tree::{MemberRecord, OpeningCheck, RecordOpening, RecordTree},
 };
-use zolana_ring_member_registry::{ApplyProofInputs, MemberRegistryTree, RecordWriteProofInput};
+use zolana_ring_member_registry::{
+    ApplyProofInputs, MemberRegistryTree, QuadPath, RecordWriteProofInput,
+};
 use zolana_ring_policy::{ListId, ListSet, Member};
 
 use crate::{

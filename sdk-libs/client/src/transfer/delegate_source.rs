@@ -209,7 +209,7 @@ pub(crate) struct MintInputCheck<'a> {
 }
 
 impl MintInputCheck<'_> {
-    pub fn spends(self) -> Result<SourceSpends, MessageMismatch> {
+    pub(crate) fn spends(self) -> Result<SourceSpends, MessageMismatch> {
         use custom_ring_interface::RecordKind;
         use spr_hasher::primitives::is_canonical_bn254_scalar_be;
         use spr_keypair::PublicKey;
@@ -315,7 +315,7 @@ impl AllowedNullifiers {
         Ok(())
     }
 
-    pub fn check_sources<'s>(
+    pub(crate) fn check_sources<'s>(
         &self,
         requested: impl IntoIterator<Item = &'s ShieldedAddress>,
     ) -> Result<(), DelegateSourceError> {

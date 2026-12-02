@@ -32,7 +32,7 @@ pub const WITHDRAWALS: u32 = 0x4352_5057;
 /// `"CRRU"`
 pub const RECORD_UPDATE: u32 = 0x4352_5255;
 /// `"CRPT"`
-pub const LIST_TAG: u32 = 0x4352_5054;
+const LIST_TAG: u32 = 0x4352_5054;
 /// `"CRVC"`
 pub const VOUCH: u32 = 0x4352_5643;
 

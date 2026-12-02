@@ -3,12 +3,11 @@
 //! The sealer and every reader share these codecs, a record decoded at another length or key bit opens to noise.
 
 use custom_ring_interface::{
-    bytes::Bytes,
-    disclosure::{AuditLayout, SealedKeys},
-    AuditStreamLayout, CustomRingError, RecordForm, RecordKind, StreamRegion,
-    DEFAULT_INPUT_BITS_LEN, ENTRY_RECORD_LEN, ENVELOPE_HEAD_LEN, ENVELOPE_KEY_LEN, EXIT_RECORD_LEN,
-    MERGE_ENVELOPE_LEN, MERGE_RECORD_LEN, RECIPIENT_PAYLOAD_LENGTH_LEN, RING_RECORD_LEN,
-    SEALED_KEY_BLOCKS, SEALED_KEY_LEN, TRANSFER_RECORD_LEN,
+    bytes::Bytes, AuditLayout, AuditStreamLayout, CustomRingError, RecordForm, RecordKind,
+    SealedKeys, StreamRegion, DEFAULT_INPUT_BITS_LEN, ENTRY_RECORD_LEN, ENVELOPE_HEAD_LEN,
+    ENVELOPE_KEY_LEN, EXIT_RECORD_LEN, MERGE_ENVELOPE_LEN, MERGE_RECORD_LEN,
+    RECIPIENT_PAYLOAD_LENGTH_LEN, RING_RECORD_LEN, SEALED_KEY_BLOCKS, SEALED_KEY_LEN,
+    TRANSFER_RECORD_LEN,
 };
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -22,8 +21,6 @@ pub trait CiphertextLayout {
 
     /// `None` at any length but `keys_len`.
     fn split_keys(self, ciphertext: &[u8]) -> Option<SealedKeys<'_>>;
-
-    fn layout(self) -> AuditLayout;
 
     fn ciphertext_len(self) -> usize;
 }
@@ -42,21 +39,21 @@ impl CiphertextLayout for AuditStreamLayout {
     }
 
     fn split_keys(self, ciphertext: &[u8]) -> Option<SealedKeys<'_>> {
-        self.layout()
+        audit_layout(self)
             .split_keys(ciphertext)
             .filter(|_| ciphertext.len() == self.keys_len())
     }
 
-    fn layout(self) -> AuditLayout {
-        AuditLayout {
-            entry: self.key.entry,
-            vouched: self.vouched,
-            records: self.records,
-        }
-    }
-
     fn ciphertext_len(self) -> usize {
         self.envelope().len + self.keys_len()
+    }
+}
+
+fn audit_layout(layout: AuditStreamLayout) -> AuditLayout {
+    AuditLayout {
+        entry: layout.key.entry,
+        vouched: layout.vouched,
+        records: layout.records,
     }
 }
 
@@ -163,36 +160,12 @@ crate::redacted_debug!(OutputRecord {
 });
 
 impl OutputRecord {
-    /// The sealed plaintext, a slot publishes its first [`Self::published_len`] bytes.
-    pub fn encode(&self, form: RecordForm) -> [u8; TRANSFER_RECORD_LEN] {
-        let mut out = [0; TRANSFER_RECORD_LEN];
-        if self.kind == RecordKind::Dummy {
-            return out;
-        }
-        self.write_head(&mut out[..RING_RECORD_LEN]);
-        let (first, second) = match self.kind {
-            RecordKind::Exit => (self.key.encoded_bytes(), self.data_hash),
-            RecordKind::Dummy | RecordKind::Ring if form.data => {
-                (self.data_hash, self.ring_data_hash)
-            }
-            // A clear data bit leaves the first hash cell to the ring data hash.
-            RecordKind::Dummy | RecordKind::Ring => (self.ring_data_hash, self.ring_data_hash),
-        };
-        out[RING_RECORD_LEN..EXIT_RECORD_LEN].copy_from_slice(&first);
-        out[EXIT_RECORD_LEN..].copy_from_slice(&second);
-        out
-    }
-
     /// The bytes a slot publishes before encryption.
     pub fn published(&self, form: RecordForm) -> Vec<u8> {
         let mut encoded = self.encode(form);
         let published = encoded[..self.published_len(form)].to_vec();
         encoded.zeroize();
         published
-    }
-
-    pub const fn published_len(&self, form: RecordForm) -> usize {
-        form.published_len(self.kind)
     }
 
     /// Refuses bytes off the published length of the kind under `form`.
@@ -219,6 +192,29 @@ impl OutputRecord {
             record.ring_data_hash = ring_data_hash;
             Ok(record)
         })
+    }
+
+    fn encode(&self, form: RecordForm) -> [u8; TRANSFER_RECORD_LEN] {
+        let mut out = [0; TRANSFER_RECORD_LEN];
+        if self.kind == RecordKind::Dummy {
+            return out;
+        }
+        self.write_head(&mut out[..RING_RECORD_LEN]);
+        let (first, second) = match self.kind {
+            RecordKind::Exit => (self.key.encoded_bytes(), self.data_hash),
+            RecordKind::Dummy | RecordKind::Ring if form.data => {
+                (self.data_hash, self.ring_data_hash)
+            }
+            // A clear data bit leaves the first hash cell to the ring data hash.
+            RecordKind::Dummy | RecordKind::Ring => (self.ring_data_hash, self.ring_data_hash),
+        };
+        out[RING_RECORD_LEN..EXIT_RECORD_LEN].copy_from_slice(&first);
+        out[EXIT_RECORD_LEN..].copy_from_slice(&second);
+        out
+    }
+
+    const fn published_len(&self, form: RecordForm) -> usize {
+        form.published_len(self.kind)
     }
 
     fn write_head(&self, out: &mut [u8]) {
@@ -372,10 +368,6 @@ pub struct EntryRecord {
 }
 
 impl EntryRecord {
-    pub const fn utxo_hash(&self) -> &[u8; 32] {
-        &self.input_commitment
-    }
-
     fn extend(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.owner_key);
         out.extend_from_slice(&self.nullifier_pk);
@@ -577,11 +569,93 @@ fn read_all<'a, T>(
 mod tests {
     use super::*;
 
+    const PLAIN: RecordForm = RecordForm {
+        data: false,
+        ring_data: false,
+    };
+    const DATA: RecordForm = RecordForm {
+        data: true,
+        ring_data: false,
+    };
+    const RING_DATA: RecordForm = RecordForm {
+        data: false,
+        ring_data: true,
+    };
+    const BOTH: RecordForm = RecordForm {
+        data: true,
+        ring_data: true,
+    };
+
+    fn record() -> OutputRecord {
+        OutputRecord {
+            kind: RecordKind::Ring,
+            amount: 0x0102_0304_0506_0708,
+            owner_key: [0xa1; 32],
+            mint: [0xa2; 32],
+            blinding: [0xa4; 32],
+            key: RecordKey::Unpublished,
+            data_hash: [0; 32],
+            ring_data_hash: [0; 32],
+        }
+    }
+
+    fn exit_record(key: RecordKey) -> OutputRecord {
+        OutputRecord {
+            kind: RecordKind::Exit,
+            key,
+            ..record()
+        }
+    }
+
+    fn hashed(record: OutputRecord, form: RecordForm) -> OutputRecord {
+        let ring_data = form.ring_data && record.kind != RecordKind::Exit;
+        OutputRecord {
+            data_hash: [0xd1; 32].map(|byte| byte * u8::from(form.data)),
+            ring_data_hash: [0xd2; 32].map(|byte| byte * u8::from(ring_data)),
+            ..record
+        }
+    }
+
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 
     #[test]
     fn secret_records_implement_zeroize_on_drop() {
         assert_zeroize_on_drop::<OutputRecord>();
         assert_zeroize_on_drop::<MergeRecord>();
+    }
+
+    #[test]
+    fn the_record_lays_out_its_contract_bytes() {
+        let exit = hashed(exit_record(RecordKey::Carried([0xa3; 32])), DATA).encode(DATA);
+        assert_eq!(exit.len(), TRANSFER_RECORD_LEN);
+        assert_eq!(exit[0], 2);
+        assert_eq!(exit[1..9], 0x0102_0304_0506_0708u64.to_be_bytes());
+        assert_eq!(exit[9..41], [0xa1; 32]);
+        assert_eq!(exit[41..73], [0xa2; 32]);
+        assert_eq!(exit[73..RING_RECORD_LEN], [0xa4; 32]);
+        assert_eq!(exit[RING_RECORD_LEN..EXIT_RECORD_LEN], [0xa3; 32]);
+        assert_eq!(exit[EXIT_RECORD_LEN..], [0xd1; 32]);
+        let ring = hashed(record(), BOTH).encode(BOTH);
+        assert_eq!(ring[RING_RECORD_LEN..EXIT_RECORD_LEN], [0xd1; 32]);
+        assert_eq!(ring[EXIT_RECORD_LEN..], [0xd2; 32]);
+        let ring = hashed(record(), RING_DATA).encode(RING_DATA);
+        assert_eq!(ring[RING_RECORD_LEN..EXIT_RECORD_LEN], [0xd2; 32]);
+    }
+
+    #[test]
+    fn the_zero_key_bit_names_the_zero_key() {
+        let zero = OutputRecord {
+            key: RecordKey::Zero,
+            ..record()
+        };
+        assert_eq!(
+            zero.encode(PLAIN)[0],
+            RecordKind::Ring as u8 | RECORD_ZERO_KEY_BIT
+        );
+        assert_eq!(
+            exit_record(RecordKey::Carried(ZERO_NULLIFIER_PUBKEY)).encode(PLAIN),
+            exit_record(RecordKey::Zero).encode(PLAIN)
+        );
+        assert_eq!(record().encode(PLAIN)[0], RecordKind::Ring as u8);
     }
 }

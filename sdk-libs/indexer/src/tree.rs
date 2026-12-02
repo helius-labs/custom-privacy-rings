@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
-use zolana_ring_member_registry::MemoryTree;
 pub use zolana_ring_member_registry::{
     ApplyProofInputs, Canopy, IndexedLeaf, IndexedRecord, MemberRecord, NodePosition, OpeningCheck,
-    PoolSubject, QuadPath, RecordOpening, RecordPool, RecordPoolOf, RecordStore, RecordTree,
-    RecordTreeError, RecordWriteProofInput, SharedPath, SharedProof, TrackingOpening, TrackingPath,
-    TrackingPool, TrackingRecord, TrackingWriteProofInput, TreePath, WritableLeaf,
+    RecordOpening, RecordPoolOf, RecordTree, RecordTreeError, RecordWriteProofInput,
+    TrackingRecord, TrackingWriteProofInput, TreePath, WritableLeaf,
 };
+use zolana_ring_member_registry::{MemoryTree, RecordStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberRead<L = MemberRecord> {

@@ -45,15 +45,6 @@ pub enum SecretFileError {
     Hex,
 }
 
-/// Neither new file remains when either cannot be written.
-#[must_use]
-pub struct KeypairFiles<'a> {
-    pub secret_path: &'a Path,
-    pub secret: &'a [u8],
-    pub public_path: &'a Path,
-    pub public: &'a [u8],
-}
-
 impl Visibility {
     #[cfg(unix)]
     const fn mode(self) -> u32 {
@@ -61,15 +52,6 @@ impl Visibility {
             Self::Secret => 0o600,
             Self::Public => 0o644,
         }
-    }
-}
-
-impl KeypairFiles<'_> {
-    pub fn create(self) -> Result<(), SecretFileError> {
-        create_new(self.secret_path, self.secret, Visibility::Secret)?;
-        create_new(self.public_path, self.public, Visibility::Public).inspect_err(|_| {
-            let _ = fs::remove_file(self.secret_path);
-        })
     }
 }
 

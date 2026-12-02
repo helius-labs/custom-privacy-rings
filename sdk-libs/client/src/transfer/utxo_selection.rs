@@ -28,7 +28,7 @@ struct SpendDecision<'a> {
 }
 
 impl BoundedSpendCandidates {
-    pub fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             utxos: Vec::with_capacity(capacity),
             available: Some(0),
@@ -36,7 +36,7 @@ impl BoundedSpendCandidates {
         }
     }
 
-    pub fn observe(&mut self, utxo: &WalletUtxo) {
+    pub(crate) fn observe(&mut self, utxo: &WalletUtxo) {
         if utxo.utxo.amount == 0 {
             return;
         }
@@ -52,7 +52,7 @@ impl BoundedSpendCandidates {
         }
     }
 
-    pub fn select(self, request: SpendRequest) -> Result<Vec<WalletUtxo>, TransactionError> {
+    pub(crate) fn select(self, request: SpendRequest) -> Result<Vec<WalletUtxo>, TransactionError> {
         SpendDecision {
             utxos: self.utxos.iter().collect(),
             available: self.available,

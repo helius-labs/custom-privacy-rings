@@ -30,7 +30,7 @@ use ring_service_core::upstream::RingConfiguration;
 
 use crate::error::WriterError;
 
-pub use zolana_ring_client::rpc::BATCH_WINDOW_SLOTS;
+use zolana_ring_client::rpc::BATCH_WINDOW_SLOTS;
 /// Failed or expired batches an update rides in before it turns refused.
 pub(crate) const MAX_BATCH_ATTEMPTS: u64 = 3;
 /// One day of 250 ms slots, the longest an update waits pending list approval.
@@ -248,7 +248,7 @@ pub(crate) fn verify_submit_request(
 }
 
 impl RecordUpdateCheck<'_> {
-    pub fn check(self) -> Result<CheckedUpdate, RecordUpdateRefusal> {
+    pub(crate) fn check(self) -> Result<CheckedUpdate, RecordUpdateRefusal> {
         let Self {
             id,
             request,
@@ -388,7 +388,7 @@ impl TryFrom<&SubmitRecordUpdateRequest> for UpdateSigner {
 }
 
 impl UpdateSigner {
-    pub const fn address(self) -> Address {
+    pub(crate) const fn address(self) -> Address {
         let (Self::Wallet(signer) | Self::PolicyAuthority(signer)) = self;
         signer
     }
@@ -408,7 +408,7 @@ impl UpdateSigner {
 
 impl QueuedCheck<'_> {
     /// No update goes out past its valid until slot or after its signer lost the role it signed as.
-    pub fn check(self) -> Result<QueuedState, RefusalReason> {
+    pub(crate) fn check(self) -> Result<QueuedState, RefusalReason> {
         if self.slot > self.update.valid_until_slot {
             return Err(RefusalReason::Expired);
         }
@@ -435,7 +435,7 @@ pub(crate) fn authority_batch(heads: Vec<AuthorityHead>) -> Vec<QueuedUpdate> {
 
 impl WalletBatch {
     /// Wallet updates go once full, aged or blocking an authority one.
-    pub fn decide(self) -> Option<Vec<QueuedUpdate>> {
+    pub(crate) fn decide(self) -> Option<Vec<QueuedUpdate>> {
         let Self {
             oldest,
             blocking,
@@ -459,7 +459,7 @@ impl WalletBatch {
 impl ListApproval<'_> {
     /// The pending updates whose every awaited list the update sets on their member, the writer
     /// checks no outside process behind the approval.
-    pub fn decide(self) -> Result<Vec<[u8; 32]>, RecordUpdateRefusal> {
+    pub(crate) fn decide(self) -> Result<Vec<[u8; 32]>, RecordUpdateRefusal> {
         if self.update.awaited.is_some() {
             return Ok(Vec::new());
         }
@@ -488,7 +488,7 @@ impl ListApproval<'_> {
 
 impl ApplyInputsCheck<'_> {
     /// Inputs off the registry's current root or off the batch are a stale projection.
-    pub fn check(self) -> Result<CheckedInputs, WriterError> {
+    pub(crate) fn check(self) -> Result<CheckedInputs, WriterError> {
         let current = &self.registry.roots[0];
         let inputs =
             storage_apply_proof_inputs(self.response).map_err(|_| WriterError::StaleRecords)?;

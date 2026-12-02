@@ -10882,7 +10882,6 @@ dependencies = [
  "solana-address 2.7.0",
  "spr-hasher",
  "thiserror 2.0.20",
- "wincode",
 ]
 
 [[package]]

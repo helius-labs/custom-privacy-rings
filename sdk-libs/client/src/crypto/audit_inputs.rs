@@ -3,9 +3,7 @@
 //! The stream seals the viewing secret, `R`, the entry records in note order and each published
 //! slot's recipient key. A non-exit slot's record travels in its body, an exit's in the message.
 
-use custom_ring_interface::{
-    disclosure::AuditLayout, AuditStreamLayout, AuditorMessage, RecordKind,
-};
+use custom_ring_interface::{AuditLayout, AuditStreamLayout, AuditorMessage, RecordKind};
 use spr_event::MessageData;
 use spr_hasher::primitives::pack_be;
 use spr_keypair::X25519Pubkey;
@@ -52,7 +50,7 @@ pub(super) struct AuditSeal<'a> {
 }
 
 impl AuditSeal<'_> {
-    pub fn seal(self) -> Result<SealedAudit, RingError> {
+    pub(super) fn seal(self) -> Result<SealedAudit, RingError> {
         let slots = &self.inputs.output_utxos[..self.layout.outputs];
         let recipient_keys = self
             .rail
@@ -136,7 +134,7 @@ fn entry_record(input: &SppProofInputUtxo) -> Result<EntryRecord, RingError> {
 
 impl PresealedAudit {
     /// Refused unless the message sits under the ring auditor's tag in the layout of the transfer.
-    pub fn open(
+    pub(crate) fn open(
         self,
         layout: AuditStreamLayout,
         flags: AuditLayout,
@@ -165,7 +163,7 @@ impl PresealedAudit {
 
 impl SealedAudit {
     /// The message the program expands under the auditor's view tag.
-    pub fn message(&self, auditor: &X25519Pubkey) -> MessageData {
+    pub(crate) fn message(&self, auditor: &X25519Pubkey) -> MessageData {
         MessageData {
             view_tag: auditor.u(),
             data: AuditorMessage::data(
@@ -186,7 +184,7 @@ pub(super) struct AuditSection<'a> {
 }
 
 impl AuditSection<'_> {
-    pub fn params(&self) -> Result<AuditParams, RingError> {
+    pub(super) fn params(&self) -> Result<AuditParams, RingError> {
         Ok(AuditParams {
             first_nullifier: self
                 .inputs
@@ -203,7 +201,7 @@ impl AuditSection<'_> {
 
     /// The key's `N` slots, a dummy and a slot past the published ones name no owner, the second
     /// seals to the auditor.
-    pub fn output_openings(&self, capacity: usize) -> Result<Vec<OutputOpening>, RingError> {
+    pub(super) fn output_openings(&self, capacity: usize) -> Result<Vec<OutputOpening>, RingError> {
         let tree = self.inputs.output_tree_id;
         let keys = self
             .rail
@@ -236,7 +234,7 @@ impl AuditSection<'_> {
 
     /// Spent notes in note order then dummies, an address reaches the proof through `address_chain`
     /// alone.
-    pub fn input_openings(&self, class: usize) -> Result<Vec<Opening>, RingError> {
+    pub(super) fn input_openings(&self, class: usize) -> Result<Vec<Opening>, RingError> {
         let mut openings = spent_notes(self.inputs)
             .map(Opening::input)
             .collect::<Result<Vec<_>, _>>()?;
@@ -245,12 +243,12 @@ impl AuditSection<'_> {
     }
 
     /// SPP's address chain the proof reopens inside `private_tx_hash`.
-    pub fn address_chain(&self) -> Result<[u8; 32], RingError> {
+    pub(super) fn address_chain(&self) -> Result<[u8; 32], RingError> {
         Ok(address_chain(&self.inputs.input_utxos)?)
     }
 
     /// One per input class slot on an entry key in note order, zero off a default-ring note.
-    pub fn entry_openings(&self, class: usize) -> Result<Vec<EntryOpening>, RingError> {
+    pub(super) fn entry_openings(&self, class: usize) -> Result<Vec<EntryOpening>, RingError> {
         let mut openings = spent_notes(self.inputs)
             .map(|input| {
                 if !is_default_ring(input) {

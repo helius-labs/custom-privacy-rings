@@ -196,7 +196,7 @@ fn read_reservation(row: &QueryResult) -> Result<Reservation, DbErr> {
 const COLUMNS: &str = "key,relay_id,signer,lamports,landing_rent,generation,phase";
 
 impl<'a, C: ConnectionTrait> RelayReservations<'a, C> {
-    pub fn new(db: &'a C) -> Self {
+    pub(crate) fn new(db: &'a C) -> Self {
         Self { db }
     }
 

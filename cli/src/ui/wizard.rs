@@ -20,16 +20,16 @@ use crate::{
 };
 
 /// The curator catalogue of a cluster, read through its RPC URL.
-pub type Curators<'a> = &'a mut dyn FnMut(Target, &str) -> Catalogue;
+pub(crate) type Curators<'a> = &'a mut dyn FnMut(Target, &str) -> Catalogue;
 
-pub struct Wizard<'a> {
+pub(crate) struct Wizard<'a> {
     pub ask: &'a mut dyn Ask,
     pub curators: Curators<'a>,
     pub localnet: Urls,
     pub devnet: Urls,
 }
 
-pub struct Answers {
+pub(crate) struct Answers {
     pub name: String,
     pub target: Target,
     pub localnet: Urls,
@@ -69,7 +69,7 @@ const DEVNET_USDC: Address =
 /// Localnet offers only SOL, USDC is a devnet mint.
 const ASSET_PRESETS: [(&str, Address); 2] = [("SOL", SOL_MINT), ("USDC", DEVNET_USDC)];
 
-pub fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     match chars.next() {
         Some('a'..='z') if chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-')) => Ok(()),
@@ -117,7 +117,7 @@ fn rows_only(spec: &PolicySpec) -> PolicySpec {
 }
 
 /// `source` is a catalogue path or URL, `None` for the bundled file. A failure only warns.
-pub fn live_catalogue(source: Option<&str>, target: Target, rpc_url: &str) -> Catalogue {
+pub(crate) fn live_catalogue(source: Option<&str>, target: Target, rpc_url: &str) -> Catalogue {
     let shown = match source {
         None => "the bundled catalogue".to_owned(),
         Some(url) if url.contains("://") => redact_url(url),
@@ -158,7 +158,11 @@ pub fn live_catalogue(source: Option<&str>, target: Target, rpc_url: &str) -> Ca
 
 impl Wizard<'_> {
     /// A supplied policy skips every policy question.
-    pub fn run(mut self, name: Option<String>, preset: Option<PolicySpec>) -> Result<Answers> {
+    pub(crate) fn run(
+        mut self,
+        name: Option<String>,
+        preset: Option<PolicySpec>,
+    ) -> Result<Answers> {
         let name = match name {
             Some(name) if check_name(&name).is_err() => {
                 bail!("{name} is not kebab-case, use lowercase letters, digits and dashes")

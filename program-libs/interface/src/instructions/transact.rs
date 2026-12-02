@@ -990,7 +990,7 @@ impl<'a> RingTransactData<'a> {
     }
 
     /// The legs and the frame's spend and approval bits set the demand, a delegate owes no co-signer.
-    pub fn co_sign_requirement(&self, ring: &RingPolicy) -> Option<CoSignRequirement> {
+    pub(crate) fn co_sign_requirement(&self, ring: &RingPolicy) -> Option<CoSignRequirement> {
         if self.rail().is_delegate() {
             return None;
         }
@@ -1177,7 +1177,7 @@ pub mod extension_flag {
     pub const MESSAGES: u8 = 1 << 2;
     pub const CACHE: u8 = 1 << 3;
     pub const APPROVAL_TOTALS: u8 = 1 << 4;
-    pub const KNOWN: u8 = DATA_HASH | RING_DATA_HASH | MESSAGES | CACHE | APPROVAL_TOTALS;
+    pub(super) const KNOWN: u8 = DATA_HASH | RING_DATA_HASH | MESSAGES | CACHE | APPROVAL_TOTALS;
 }
 
 /// Byte 0 of the compact data, one bit per optional section.
@@ -1185,12 +1185,12 @@ pub mod transact_flag {
     pub const BYTE: usize = 0;
     pub const POLICY: u8 = 1 << 0;
     pub const CURATOR: u8 = 1 << 1;
-    pub const NO_SPEND: u8 = 1 << 2;
+    pub(super) const NO_SPEND: u8 = 1 << 2;
     /// The confidential rail's owner signs inside SPP's anonymous rail proof.
     pub const OWNER_IN_PROOF: u8 = 1 << 3;
     /// The own revision and the SPL withdrawal owners follow.
     pub const OWN_ROOT: u8 = 1 << 4;
-    pub const SECOND_TREE: u8 = 1 << 5;
+    pub(super) const SECOND_TREE: u8 = 1 << 5;
     /// Anonymous frame only, one reply per body-bearing slot.
     pub const REPLY_METADATA: u8 = 1 << 6;
     /// SPP's optional fields follow the salt.
@@ -1215,7 +1215,7 @@ pub mod output_flag {
     /// Every non-exit record publishes `ring_data_hash`.
     pub const RING_DATA: u8 = 1 << 5;
     /// The slot count, the widest key capacity stays below the lowest flag.
-    pub const COUNT: u8 = RING_DATA - 1;
+    pub(super) const COUNT: u8 = RING_DATA - 1;
     /// The voucher's sealed key follows the recipient keys.
     pub const VOUCHED: u8 = 1 << 6;
     /// The proof's key opens its full owner rows.

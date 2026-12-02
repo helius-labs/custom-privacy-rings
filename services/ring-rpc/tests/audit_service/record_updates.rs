@@ -11,8 +11,8 @@ use jsonrpsee::MethodsError;
 use ring_service_core::database::Store;
 use ring_service_core::landing::{ChainOutcome, ChainSubmit, LatestBlockhash};
 use ring_writer::record_update::{
-    ReaderGrantStore, RecordUpdateRefusal, RefusalReason, BATCH_WINDOW_SLOTS,
-    MAX_LIMIT_WINDOW_SLOTS, MAX_LIST_APPROVAL_WINDOW_SLOTS,
+    ReaderGrantStore, RecordUpdateRefusal, RefusalReason, MAX_LIMIT_WINDOW_SLOTS,
+    MAX_LIST_APPROVAL_WINDOW_SLOTS,
 };
 use ring_writer::record_writer::{PrivateWrites, RecordWriter, SaltedOwner};
 use ring_writer::storage_chain::StorageChain;
@@ -24,7 +24,7 @@ use zolana_ring_client::{
         GetPendingListApprovalsRequest, GetPendingListApprovalsResponse,
         GetRecordUpdateStatusRequest, ListApprovalScope, ReadTarget, ReaderAccess, RecordUpdate,
         RecordUpdateEntry, RecordUpdateStatus, RefuseListApprovalRequest,
-        SubmitRecordUpdateRequest, SubmitRecordUpdateResponse, WalletGrant,
+        SubmitRecordUpdateRequest, SubmitRecordUpdateResponse, WalletGrant, BATCH_WINDOW_SLOTS,
         GET_PENDING_LIST_APPROVALS, PENDING_LIST_APPROVALS_PAGE_LIMIT, RECORD_UPDATE_SLOTS,
         REFUSE_LIST_APPROVAL, SUBMIT_RECORD_UPDATE,
     },

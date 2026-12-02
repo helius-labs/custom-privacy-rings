@@ -304,7 +304,7 @@ fn held_transfer(payer: &ShieldedKeypair) -> RingSubmission<'static> {
             accounts: vec![AccountMeta::new(payer.pubkey(), true)],
             data: vec![tag::TRANSFER; 6],
         },
-        budget: send_budget(InstructionTag::Transfer, None),
+        budget: send_budget(InstructionTag::Transfer),
         bound: BoundState::default(),
         charged_outflows: Vec::new(),
     };

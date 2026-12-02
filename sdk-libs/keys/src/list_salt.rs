@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use crate::{RingKeyError, RotatingRingKeys};
 
-pub const LIST_SALT_LABEL: [u8; 32] = *b"CRING/list_salt\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const LIST_SALT_LABEL: [u8; 32] = *b"CRING/list_salt\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
 /// No root the auditor holds reaches another ring's salt.
 pub trait ListSaltHolder {

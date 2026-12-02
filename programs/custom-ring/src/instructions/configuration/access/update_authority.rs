@@ -10,7 +10,7 @@ use crate::instructions::{instruction_runtime::parse, loader::RoleHolder};
 
 /// The new key signs too, a mistyped address cannot strand the role.
 #[inline(never)]
-pub fn process_update_authority_ix(
+pub(crate) fn process_update_authority_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

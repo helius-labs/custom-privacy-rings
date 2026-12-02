@@ -9,12 +9,12 @@ use solana_address::Address;
 use zolana_ring_client::rpc::{WalletBalance, WalletEnrollment};
 
 use crate::{
-    error::{RingAuditError, ServiceError},
+    error::RingAuditError,
     owner_notes::{snapshot_history_through, OwnerUtxoPage, OWNER_ROW_BATCH},
     spent_index::{read_revision, read_snapshot, ProjectionCipher},
     utxos::{Balances, OwnerPage, OwnerRange, WalletCursor, WalletCursorScope, WalletStatusQuery},
 };
-use ring_service_core::sql;
+use ring_service_core::{sql, ServiceError};
 
 const SNAPSHOT_TTL_SECONDS: u64 = 300;
 

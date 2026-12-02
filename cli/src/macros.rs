@@ -1,7 +1,7 @@
 /// A fieldless enum spelled by name, `ALL` in declaration order.
 macro_rules! named_enum {
     ($(#[$meta:meta])* $vis:vis enum $name:ident($kind:literal) {
-        $($(#[$doc:meta])* $variant:ident = $text:literal $(| $alias:literal)*),+ $(,)?
+        $($(#[$doc:meta])* $variant:ident = $text:literal),+ $(,)?
     }) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -11,9 +11,9 @@ macro_rules! named_enum {
         }
 
         impl $name {
-            pub const ALL: [Self; [$($text),+].len()] = [$(Self::$variant),+];
+            $vis const ALL: [Self; [$($text),+].len()] = [$(Self::$variant),+];
 
-            pub const fn as_str(self) -> &'static str {
+            $vis const fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $text),+
                 }
@@ -31,7 +31,7 @@ macro_rules! named_enum {
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
                 match text {
-                    $($text $(| $alias)* => Ok(Self::$variant),)+
+                    $($text => Ok(Self::$variant),)+
                     _ => Err($crate::macros::UnknownName {
                         kind: $kind,
                         name: text.to_owned(),
@@ -47,9 +47,7 @@ macro_rules! named_enum {
 
             fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
                 match self {
-                    $(Self::$variant => Some(
-                        clap::builder::PossibleValue::new($text)$(.alias($alias))*
-                    ),)+
+                    $(Self::$variant => Some(clap::builder::PossibleValue::new($text)),)+
                 }
             }
         }

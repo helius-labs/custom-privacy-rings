@@ -39,7 +39,7 @@ use crate::{
 };
 
 /// Served here, every other call goes to Photon.
-pub const RING_METHODS: [&str; 8] = [
+pub(crate) const RING_METHODS: [&str; 8] = [
     GetStorageMemberOpenings::NAME,
     GetStorageMemberRecords::NAME,
     GetStorageRecordPool::NAME,
@@ -70,7 +70,7 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    pub async fn start(self, address: SocketAddr) -> Result<(SocketAddr, ServerHandle)> {
+    pub(crate) async fn start(self, address: SocketAddr) -> Result<(SocketAddr, ServerHandle)> {
         let Self {
             db,
             rpc,

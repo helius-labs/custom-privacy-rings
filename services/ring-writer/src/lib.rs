@@ -2,7 +2,7 @@
 pub mod enrollment_applier;
 #[path = "storage/enrollment_rings.rs"]
 mod enrollment_rings;
-pub mod error;
+mod error;
 #[path = "operations/record_update.rs"]
 pub mod record_update;
 #[path = "operations/record_writer.rs"]

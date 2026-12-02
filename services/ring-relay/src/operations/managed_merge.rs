@@ -19,7 +19,9 @@ use ring_service_core::{
 };
 use zolana_ring_indexer::redact::redacted;
 
-use ring_audit::{merge_selection::MergeTarget, shared::Shared};
+use ring_audit::{
+    audit::AuditService, merge_selection::MergeTarget, shared::Shared, utxos::SpendableUtxos,
+};
 
 use crate::{
     authority_transfer::WalletAuthorization,
@@ -29,13 +31,12 @@ use crate::{
     relay::Relay,
     relays::RelayPhase,
 };
-pub use ring_audit::{audit::AuditService, utxos::SpendableUtxos};
 
 pub const MANAGED_MERGE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The owner's nullifier secret lives only for the build.
 #[must_use]
-pub struct OwnerMerge<'a> {
+pub(crate) struct OwnerMerge<'a> {
     pub(crate) ring: Address,
     pub(crate) owner: Address,
     pub(crate) nullifier_key: &'a NullifierKey,
@@ -180,13 +181,13 @@ impl<S: TransactionSource> ManagedMerge<S> {
             .filter(|input| input.phase == RelayPhase::Confirmed)
             .map(|input| input.nullifier)
             .collect();
-        let spent = synced.spend_rows(&confirmed).await?;
+        let spent = synced.spent_nullifiers(&confirmed).await?;
         let (settled, held): (Vec<HeldInput>, Vec<HeldInput>) =
             held_inputs
                 .into_iter()
                 .partition(|input| match input.phase {
                     RelayPhase::Pending => false,
-                    RelayPhase::Confirmed => spent.contains_key(&input.nullifier),
+                    RelayPhase::Confirmed => spent.contains(&input.nullifier),
                     RelayPhase::Failed => true,
                 });
         let settled: Vec<[u8; 32]> = settled.iter().map(|input| input.nullifier).collect();
@@ -700,7 +701,6 @@ pub(crate) mod tests {
                 auditor,
             },
             clock: Clock::System,
-            assets: None,
             origins: CorsOrigins::default(),
             store: ServiceStore::Durable(store),
             snapshot_limits: WalletSnapshotLimits::default(),

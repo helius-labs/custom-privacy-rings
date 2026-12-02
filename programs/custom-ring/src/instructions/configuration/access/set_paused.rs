@@ -14,7 +14,7 @@ use crate::instructions::{
 };
 
 #[inline(never)]
-pub fn process_set_paused_ix(
+pub(crate) fn process_set_paused_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

@@ -38,7 +38,7 @@ pub(crate) struct LeafEncryptionMeta {
 const KEY_COLUMNS: [&str; 5] = ["viewing_u", "seq", "owner", "eph_u", "ciphertext"];
 
 impl<C: ConnectionTrait> TrackingStore<'_, C> {
-    pub async fn encrypt_leaves(
+    pub(crate) async fn encrypt_leaves(
         &self,
         revision: u64,
         entries: &[LeafEncryptionMeta],
@@ -87,7 +87,11 @@ impl<C: ConnectionTrait> TrackingStore<'_, C> {
         Ok(())
     }
 
-    pub async fn leaf_key(&self, member: &[u8; 32], version: u64) -> Result<Option<LeafKey>> {
+    pub(crate) async fn leaf_key(
+        &self,
+        member: &[u8; 32],
+        version: u64,
+    ) -> Result<Option<LeafKey>> {
         let sql = "SELECT viewing_u, seq, owner, eph_u, ciphertext FROM tracking_records \
                    WHERE program=$1 AND member=$2 AND applied<=$3 ORDER BY applied DESC LIMIT 1";
         let row = self

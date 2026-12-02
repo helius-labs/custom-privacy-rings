@@ -408,7 +408,8 @@ impl EnrollmentApplier {
     }
 
     /// One pass over the served rings in turn, a failing ring never holds up another.
-    pub async fn flush(&self) {
+    #[cfg(test)]
+    pub(crate) async fn flush(&self) {
         for ring in self.served() {
             self.apply_logged(ring).await;
         }

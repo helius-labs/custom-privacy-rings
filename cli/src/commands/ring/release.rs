@@ -9,14 +9,14 @@ use anyhow::{ensure, Context as _, Result};
 use serde::Deserialize;
 use zolana_cli_common::release::{ensure_at, ensure_cached, Asset, BinaryAsset};
 
-pub use zolana_ring_client::RingKey;
-pub use zolana_ring_client::RING_KEYS;
+pub(crate) use zolana_ring_client::RingKey;
+pub(crate) use zolana_ring_client::RING_KEYS;
 
 const LOCK_JSON: &str = include_str!("../../../release-artifacts.lock");
 
 /// Every asset is optional, a missing one fails at use.
 #[derive(Debug, Deserialize)]
-pub struct RingRelease {
+pub(crate) struct RingRelease {
     #[serde(rename = "release_tag")]
     pub tag: String,
     #[serde(default)]
@@ -25,14 +25,14 @@ pub struct RingRelease {
     assets: BTreeMap<String, Asset>,
 }
 
-pub struct RingProgram {
+pub(crate) struct RingProgram {
     pub tag: String,
     pub asset: Asset,
 }
 
 impl RingRelease {
     /// The release pins every key the compiled verifiers check, or nothing downloads.
-    pub fn from_lock() -> Result<Self> {
+    pub(crate) fn from_lock() -> Result<Self> {
         let release = Self::parse(LOCK_JSON)?;
         release.validate_keys(zolana_ring_client::proving_key_hashes())?;
         Ok(release)
@@ -58,7 +58,7 @@ impl RingRelease {
             .context("no packaged ring release is embedded, use a workspace build or generate a complete release with ring-xtask create-release")
     }
 
-    pub fn program(&self) -> Result<&Asset> {
+    pub(crate) fn program(&self) -> Result<&Asset> {
         self.assets.get("ring_program").with_context(|| {
             format!(
                 "release {} ships no ring program, pass --program-so",
@@ -67,7 +67,7 @@ impl RingRelease {
         })
     }
 
-    pub fn key(&self, key: RingKey) -> Result<&Asset> {
+    pub(crate) fn key(&self, key: RingKey) -> Result<&Asset> {
         self.assets.get(&key.section()).with_context(|| {
             format!(
                 "release {} ships no key for {}, use a complete custom-rings release",
@@ -76,7 +76,7 @@ impl RingRelease {
         })
     }
 
-    pub fn genesis_program(&self, section: &str) -> Result<&Asset> {
+    pub(crate) fn genesis_program(&self, section: &str) -> Result<&Asset> {
         self.assets.get(section).with_context(|| {
             format!(
                 "release {} ships no {section}, use a complete custom-rings release",
@@ -85,7 +85,7 @@ impl RingRelease {
         })
     }
 
-    pub fn binary(&self, role: &str, os: &str, arch: &str) -> Result<&Asset> {
+    pub(crate) fn binary(&self, role: &str, os: &str, arch: &str) -> Result<&Asset> {
         self.binaries
             .iter()
             .find(|binary| binary.role == role && binary.os == os && binary.arch == arch)
@@ -93,17 +93,17 @@ impl RingRelease {
             .with_context(|| format!("release {} ships no {role} for {os}-{arch}", self.tag))
     }
 
-    pub fn ensure(&self, asset: &Asset) -> Result<PathBuf> {
+    pub(crate) fn ensure(&self, asset: &Asset) -> Result<PathBuf> {
         ensure_cached(&self.tag, asset)
     }
 
-    pub fn ensure_as(&self, asset: &Asset, path: &Path) -> Result<()> {
+    pub(crate) fn ensure_as(&self, asset: &Asset, path: &Path) -> Result<()> {
         ensure_at(&self.tag, asset, path)
     }
 }
 
 impl RingProgram {
-    pub fn from_lock() -> Result<Self> {
+    pub(crate) fn from_lock() -> Result<Self> {
         let release = RingRelease::from_lock()?;
         let asset = release.program()?.clone();
         Ok(Self {
@@ -112,7 +112,7 @@ impl RingProgram {
         })
     }
 
-    pub fn ensure(&self) -> Result<PathBuf> {
+    pub(crate) fn ensure(&self) -> Result<PathBuf> {
         ensure_cached(&self.tag, &self.asset)
     }
 }

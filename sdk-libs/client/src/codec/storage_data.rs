@@ -1,7 +1,7 @@
 //! The writers and readers of storage instruction data a client builds and an indexer replays.
 
 use custom_ring_interface::{
-    instruction::list_and_mint_entry,
+    list_and_mint_entry,
     storage::StorageError,
     storage_instruction::{
         storage_write_count, ParsedStorageUpdate, RecordWriteClassification, StorageUpdateIxData,

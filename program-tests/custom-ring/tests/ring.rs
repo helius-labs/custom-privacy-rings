@@ -75,7 +75,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use custom_ring_cli::{wait_for, Landing, ModeName, Probe};
 use custom_ring_interface::{
     AnonymousProofData, CustomRingError, RailAuthorization, RingMode, RingPolicy, RingRail,
-    RingRole, RingTransactData, RING_POLICY, RING_POLICY_PDA_SEED,
+    RingRole, RingTransactData, RING_POLICY,
 };
 use custom_ring_test_validator::{
     cli::{merged, RingProject, RingToml},

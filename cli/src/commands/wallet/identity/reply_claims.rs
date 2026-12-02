@@ -4,7 +4,7 @@ use spr_keypair::{ShieldedKeypair, X25519Pubkey};
 
 use crate::{file, ui::line, wallet::WalletScan, Context, ReplyClaimsArgs};
 
-pub fn run(ctx: &Context, args: ReplyClaimsArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: ReplyClaimsArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     ensure!(
         config.mode == RingMode::Anonymous,

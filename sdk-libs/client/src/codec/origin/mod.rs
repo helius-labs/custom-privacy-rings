@@ -4,19 +4,26 @@ use core::future::Future;
 
 use solana_address::Address;
 use solana_signature::Signature;
-use spr_event::{tag, GeneralEvent};
+#[cfg(any(test, feature = "solana-rpc"))]
+use spr_event::tag;
+use spr_event::GeneralEvent;
+#[cfg(any(test, feature = "solana-rpc"))]
 use spr_event_parser::{reconstruct_general_event, InstructionGroup, ParsedInstruction};
+#[cfg(any(test, feature = "solana-rpc"))]
 use spr_interface::{
     instruction::{settlement_accounts, InterfaceTransfer, TransactIxDataRef},
     SHIELDED_POOL_CPI_AUTHORITY, SHIELDED_POOL_PROGRAM_ID, SOL_INTERFACE,
 };
-use spr_transaction::{ShieldedTransaction, SOL_MINT};
+use spr_transaction::ShieldedTransaction;
+#[cfg(any(test, feature = "solana-rpc"))]
+use spr_transaction::SOL_MINT;
 
 use crate::{AuditError, RowDisposition};
+#[cfg(any(test, feature = "solana-rpc"))]
+use custom_ring_interface::{tag as ring_tag, transact_flag, CustomRingMergeIxDataRef, NamedRoots};
 use custom_ring_interface::{
-    tag as ring_tag, transact_flag, AuditStreamLayout, CustomRingError, CustomRingMergeIxDataRef,
-    InstructionTag, NamedRoots, ParsedTransact, RailAuthorization, RingMode, RingRail,
-    RingTransactData, TransferLayout,
+    AuditStreamLayout, CustomRingError, InstructionTag, ParsedTransact, RailAuthorization,
+    RingMode, RingRail, RingTransactData, TransferLayout,
 };
 
 /// What a confirmed transaction says about its ring, its signers and the value it settled out.
@@ -245,7 +252,8 @@ pub(crate) async fn verify_finalized_event(
 }
 
 /// The trusted event at `event_index` must come from a pool instruction `ring` called directly.
-pub fn ring_event_origin_in(
+#[cfg(any(test, feature = "solana-rpc"))]
+fn ring_event_origin_in(
     groups: &[InstructionGroup],
     event_index: u16,
     ring: Address,
@@ -284,6 +292,7 @@ pub fn ring_event_origin_in(
 }
 
 /// Read checked owner snapshots from the confirmed direct caller, without RPC account reads.
+#[cfg(any(test, feature = "solana-rpc"))]
 fn bind_withdrawal_owners(
     source: &ParsedInstruction,
     frame: &[u8],
@@ -316,6 +325,7 @@ fn bind_withdrawal_owners(
     Ok(())
 }
 
+#[cfg(any(test, feature = "solana-rpc"))]
 fn confirmed_transact(
     groups: &[InstructionGroup],
     source: &ParsedInstruction,
@@ -350,6 +360,7 @@ fn parse_frame(mode: RingMode, frame: &[u8]) -> Result<ParsedTransact<'_>, Audit
 }
 
 /// An in-proof confidential frame forwards `AnonymousRingEddsa`, only its `OWNER_IN_PROOF` flag names the rail.
+#[cfg(any(test, feature = "solana-rpc"))]
 fn forwarded_mode(spp: &TransactIxDataRef<'_>, frame: &[u8]) -> RingMode {
     let in_proof = frame
         .get(1 + transact_flag::BYTE)
@@ -362,6 +373,7 @@ fn forwarded_mode(spp: &TransactIxDataRef<'_>, frame: &[u8]) -> RingMode {
 }
 
 /// A disclosure counts only when the ring forwarded the exact SPP body it proved against.
+#[cfg(any(test, feature = "solana-rpc"))]
 fn confirmed_merge_disclosure(
     groups: &[InstructionGroup],
     source: &ParsedInstruction,
@@ -385,7 +397,8 @@ fn confirmed_merge_disclosure(
 }
 
 /// `Err` holds the orphan stack height.
-pub fn walk_cpi_parents<'a, T>(
+#[cfg(any(test, feature = "solana-rpc"))]
+fn walk_cpi_parents<'a, T>(
     outer: &'a T,
     inner: &'a [T],
     stack_height: impl Fn(&T) -> u32,
@@ -423,6 +436,7 @@ pub fn cpi_parent<'a, T>(
     (stack_height(parent) == expected_parent).then_some(parent)
 }
 
+#[cfg(any(test, feature = "solana-rpc"))]
 fn direct_caller<'a>(
     groups: &'a [InstructionGroup],
     source: &ParsedInstruction,
@@ -439,6 +453,7 @@ fn direct_caller<'a>(
 }
 
 /// `ring_transact` needs the ring's `ring_auth` signer, so only the ring's direct callees count.
+#[cfg(any(test, feature = "solana-rpc"))]
 fn ring_instructions_in(
     groups: &[InstructionGroup],
     ring: Address,
@@ -461,6 +476,7 @@ fn ring_instructions_in(
     Ok(found)
 }
 
+#[cfg(any(test, feature = "solana-rpc"))]
 fn trusted_event_sources(
     groups: &[InstructionGroup],
 ) -> impl Iterator<Item = (&ParsedInstruction, &ParsedInstruction)> {
@@ -496,6 +512,7 @@ fn trusted_event_sources(
 }
 
 /// An SPL leg reports its group's mint and credits a token account.
+#[cfg(any(test, feature = "solana-rpc"))]
 fn ring_withdrawals_of(
     instructions: &[&ParsedInstruction],
 ) -> Result<Vec<RingWithdrawal>, AuditError> {
@@ -632,7 +649,7 @@ mod rpc {
     };
 
     /// The origin of the event at `event_index` with the transaction's required signers.
-    pub fn confirmed_origin(
+    pub(super) fn confirmed_origin(
         transaction: EncodedConfirmedTransactionWithStatusMeta,
         event_index: u16,
         ring: Address,
@@ -649,7 +666,7 @@ mod rpc {
         Ok(origin)
     }
 
-    pub fn confirmed_origin_for(
+    pub(super) fn confirmed_origin_for(
         signature: Signature,
         transaction: EncodedConfirmedTransactionWithStatusMeta,
         event_index: u16,

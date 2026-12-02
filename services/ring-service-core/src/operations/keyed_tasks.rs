@@ -45,7 +45,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> KeyedTasks<K> {
     }
 
     /// Spawns one pass for each key with none running and returns at once.
-    pub fn spawn_idle<F, Fut>(&self, keys: impl IntoIterator<Item = K>, work: F)
+    fn spawn_idle<F, Fut>(&self, keys: impl IntoIterator<Item = K>, work: F)
     where
         F: Fn(K) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,

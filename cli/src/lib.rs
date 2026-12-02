@@ -207,7 +207,7 @@ pub fn parse_and_run() -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let silent = matches!(&cli.command, Command::New(args) if args.silent);
     let mut ask = ui::ask_for(silent);
-    let catalog = cli.catalog.or_else(|| std::env::var("RING_CATALOGUE").ok());
+    let catalog = cli.catalog;
     if let Command::New(args) = cli.command {
         return new::run(args, ask.as_mut(), catalog.as_deref());
     }
@@ -324,25 +324,15 @@ mod tests {
     }
 
     #[test]
-    fn delegate_revoke_and_key_cancel_parse_with_aliases() {
-        for argv in [
-            ["zolana-ring", "delegate", "revoke"],
-            ["zolana-ring", "delegate", "revoke-delegate"],
-        ] {
-            assert!(matches!(
-                Cli::try_parse_from(argv).map(|cli| cli.command),
-                Ok(Command::Delegate(DelegateCommand::Revoke))
-            ));
-        }
-        for argv in [
-            ["zolana-ring", "key", "cancel"],
-            ["zolana-ring", "key", "cancel-enrollment-intent"],
-        ] {
-            assert!(matches!(
-                Cli::try_parse_from(argv).map(|cli| cli.command),
-                Ok(Command::Key(KeyCommand::Cancel))
-            ));
-        }
+    fn delegate_revoke_key_cancel_and_address_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["zolana-ring", "delegate", "revoke"]).map(|cli| cli.command),
+            Ok(Command::Delegate(DelegateCommand::Revoke))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zolana-ring", "key", "cancel"]).map(|cli| cli.command),
+            Ok(Command::Key(KeyCommand::Cancel))
+        ));
         assert!(matches!(
             Cli::try_parse_from(["zolana-ring", "address", "--bootstrap", "--list-salt"])
                 .map(|cli| cli.command),
@@ -451,22 +441,17 @@ mod tests {
         assert_eq!(args.token_account, Some(token));
         assert_eq!((args.amount, args.outputs), (Some(123), Some(8)));
         assert_eq!(args.funding, Funding::Deposit);
-        for funding in ["wallet", "held"] {
-            let wallet = parse(&[&first, "--funding", funding]).expect(funding);
-            assert_eq!((wallet.funding, wallet.amount), (Funding::Wallet, None));
-        }
+        let wallet = parse(&[&first, "--funding", "wallet"]).expect("wallet");
+        assert_eq!((wallet.funding, wallet.amount), (Funding::Wallet, None));
         assert!(parse(&[]).is_err(), "a transfer names a recipient");
         assert!(parse(&[&first, "--funding", "faucet"]).is_err());
-        for flag in ["--allow-default-ring-inputs", "--entry-spend"] {
-            assert!(parse(&[&first, flag, "always"]).is_err());
-            let allowed = parse(&[&first, flag, "allow"]).expect(flag);
-            assert_eq!(allowed.allow_default_ring_inputs, DefaultRingInputs::Allow);
-        }
-        for flag in ["--catalog", "--catalogue"] {
-            let parsed =
-                Cli::try_parse_from(["zolana-ring", flag, "curators.toml", "status"]).expect(flag);
-            assert_eq!(parsed.catalog.as_deref(), Some("curators.toml"));
-        }
+        assert!(parse(&[&first, "--allow-default-ring-inputs", "always"]).is_err());
+        let allowed =
+            parse(&[&first, "--allow-default-ring-inputs", "allow"]).expect("default ring inputs");
+        assert_eq!(allowed.allow_default_ring_inputs, DefaultRingInputs::Allow);
+        let parsed = Cli::try_parse_from(["zolana-ring", "--catalog", "curators.toml", "status"])
+            .expect("catalog");
+        assert_eq!(parsed.catalog.as_deref(), Some("curators.toml"));
     }
 
     #[test]
@@ -482,19 +467,17 @@ mod tests {
             transfer_args(&[&to]).expect("default").owner_auth,
             OwnerAuth::Signer
         );
-        for flag in ["--owner-auth", "--owner-rail"] {
-            let in_proof = transfer_args(&[&to, flag, "in-proof"]).expect("in proof");
-            assert_eq!(in_proof.owner_auth, OwnerAuth::InProof);
-            assert!(transfer_args(&[&to, flag, "relay"]).is_err());
-            assert!(matches!(
-                Cli::try_parse_from(["zolana-ring", "transact", flag, "in-proof"])
-                    .map(|cli| cli.command),
-                Ok(Command::Transact(TransactArgs {
-                    owner_auth: OwnerAuth::InProof,
-                    ..
-                }))
-            ));
-        }
+        let in_proof = transfer_args(&[&to, "--owner-auth", "in-proof"]).expect("in proof");
+        assert_eq!(in_proof.owner_auth, OwnerAuth::InProof);
+        assert!(transfer_args(&[&to, "--owner-auth", "relay"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["zolana-ring", "transact", "--owner-auth", "in-proof"])
+                .map(|cli| cli.command),
+            Ok(Command::Transact(TransactArgs {
+                owner_auth: OwnerAuth::InProof,
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -512,14 +495,12 @@ mod tests {
                 .expect("plain"),
             AllowListing::Refuse
         );
-        for flag in ["--enroll-allow", "--enrol-allow"] {
-            let asked = transact(&[flag]);
-            assert_eq!(
-                asked.allow_listing(Target::Localnet).expect("localnet"),
-                AllowListing::Enroll
-            );
-            assert!(asked.allow_listing(Target::Devnet).is_err());
-        }
+        let asked = transact(&["--enroll-allow"]);
+        assert_eq!(
+            asked.allow_listing(Target::Localnet).expect("localnet"),
+            AllowListing::Enroll
+        );
+        assert!(asked.allow_listing(Target::Devnet).is_err());
     }
 
     #[test]

@@ -121,7 +121,7 @@ impl<T> Clone for Confirmation<T> {
 }
 
 impl CachedChain {
-    pub fn new(rpc: Arc<SolanaRpc>) -> Self {
+    pub(crate) fn new(rpc: Arc<SolanaRpc>) -> Self {
         Self {
             rpc,
             storage: ReadCache::default(),

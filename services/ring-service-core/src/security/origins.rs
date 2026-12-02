@@ -163,7 +163,7 @@ pub fn is_loopback_url(url: &str) -> bool {
         .is_some_and(|url| url.host_str().is_some_and(is_loopback_host))
 }
 
-pub fn is_loopback_host(host: &str) -> bool {
+fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }

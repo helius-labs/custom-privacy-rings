@@ -3,7 +3,7 @@ use thiserror::Error;
 use zolana_ring_indexer::{redact::redacted, rpc::RingIndexerError};
 
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
-pub enum RingApiError {
+pub(crate) enum RingApiError {
     #[error("member registry is out of sync ({0})")]
     OutOfSync(String),
     #[error("member registry root changed")]

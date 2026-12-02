@@ -60,7 +60,7 @@ use crate::{
     },
 };
 use ring_audit::shared::Shared;
-pub use ring_cosigner::{
+use ring_cosigner::{
     cosign::{
         CoSignDecision, CoSignError, CoSignFlows, CoSignPolicy, CoSignRefusal, CoSignRequest,
         CoSignSettlement, RefusingCoSigner, RequestDigest, Sender,

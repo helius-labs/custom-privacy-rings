@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
 use solana_address::Address;
-pub use zolana_ring_client::rpc::{CoSignList as List, CoSignSubjectKind as SubjectKind};
+pub(crate) use zolana_ring_client::rpc::{CoSignList as List, CoSignSubjectKind as SubjectKind};
 use zolana_ring_policy::Member;
 
 use crate::{cosign::CoSignRefusal, cosigner::rule::ApprovalDecision};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Subject {
+pub(crate) struct Subject {
     pub(crate) kind: SubjectKind,
     pub(crate) id: [u8; 32],
 }
@@ -30,7 +30,7 @@ pub(crate) struct Parties {
 
 /// The entries of one ring that name a subject of the operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Lists {
+pub(crate) struct Lists {
     pub(crate) entries: HashSet<ListEntry>,
     /// The kinds that hold an allow entry for any subject.
     pub(crate) allowing: HashSet<SubjectKind>,

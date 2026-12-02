@@ -18,7 +18,7 @@ use spr_hasher::{
     Hasher, Poseidon,
 };
 use spr_interface::instruction::InterfaceTransfer;
-use zolana_ring_policy::{Member, OutflowLimit};
+use zolana_ring_policy::Member;
 
 const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -1068,7 +1068,7 @@ fn delivery_bytes_stay_outside_the_statement() {
 
 /// The policy circuit matches a limit row against the asset fields of the public slots.
 #[test]
-fn an_outflow_limit_carries_the_public_asset_field_of_its_mint() {
+fn a_member_asset_matches_the_public_asset_field_of_its_mint() {
     let mint = [9u8; 32];
     let legs = [
         PublicLeg {
@@ -1088,8 +1088,8 @@ fn an_outflow_limit_carries_the_public_asset_field_of_its_mint() {
         .asset_fields()
         .unwrap();
     for (asset, field) in [mint, SOL_ASSET_ADDRESS].into_iter().zip(fields) {
-        let limit = OutflowLimit::of(&Member::asset(&Address::new_from_array(asset)).unwrap());
-        assert_eq!(*limit.asset(), field);
-        assert_ne!(*limit.asset(), asset);
+        let member = Member::asset(&Address::new_from_array(asset)).unwrap();
+        assert_eq!(*member.as_bytes(), field);
+        assert_ne!(*member.as_bytes(), asset);
     }
 }

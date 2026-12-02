@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// `(tx_signature, event_index)`, one confirmed merge.
-pub type MergeId = (Signature, u16);
+type MergeId = (Signature, u16);
 
 /// One confirmed merge, the published count never reads as a count of real inputs.
 /// Built only by `confirmed_merge` once its record rebuilds `output_commitment`.

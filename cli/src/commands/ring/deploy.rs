@@ -78,7 +78,7 @@ trait Extension {
     fn extension(&self, length: usize) -> Result<usize>;
 }
 
-pub fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
+pub(crate) fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
     with_buffer(ctx, args, |buffer| {
         let outcome = buffer.send(ctx)?;
         let (program, authority) = (ctx.ring.program_id(), buffer.source.authority.address());
@@ -87,7 +87,7 @@ pub fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
     })
 }
 
-pub fn close_buffer(ctx: &Context, args: DeployArgs) -> Result<()> {
+pub(crate) fn close_buffer(ctx: &Context, args: DeployArgs) -> Result<()> {
     with_buffer(ctx, args, |buffer| buffer.refund(ctx))
 }
 

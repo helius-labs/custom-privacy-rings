@@ -158,7 +158,7 @@ fn the_cli_pins_the_released_rows_and_governs_its_demo_transfers() -> Result<()>
     // 2. The demo, a granted reader, enrols both parties in Allow, the
     //    auditor opens its transfer.
     demo.grant_reader()?;
-    let output = demo.project.run(&["transact", "--enrol-allow"])?;
+    let output = demo.project.run(&["transact", "--enroll-allow"])?;
     for line in ["allow       sender added", "allow       recipient added"] {
         assert!(output.contains(line), "{line} in\n{output}");
     }
@@ -195,7 +195,7 @@ fn the_cli_pins_the_released_rows_and_governs_its_demo_transfers() -> Result<()>
     demo.project.write_list(frozen(true))?;
     demo.refused_transact()?;
     demo.project.write_list(frozen(false))?;
-    demo.project.run(&["transact", "--enrol-allow"])?;
+    demo.project.run(&["transact", "--enroll-allow"])?;
     assert_eq!(
         demo.audited_transfers()?.len(),
         2,
@@ -311,7 +311,7 @@ impl<'a> DemoRing<'a> {
         };
         let before = unspent()?;
         let audited_before = self.audited_transfers()?.len();
-        let refused = self.project.output(&["transact", "--enrol-allow"])?;
+        let refused = self.project.output(&["transact", "--enroll-allow"])?;
         assert!(
             !refused.status.success(),
             "transact landed under a refusing rule"

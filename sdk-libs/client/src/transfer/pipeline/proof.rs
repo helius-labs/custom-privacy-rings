@@ -92,7 +92,7 @@ impl Assembled {
 }
 
 impl TransferRequest<'_> {
-    pub async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
+    pub(crate) async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
         &self,
         client: &RingClient<R, I>,
     ) -> Result<CustomRingProof, RingError> {

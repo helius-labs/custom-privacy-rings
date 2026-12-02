@@ -20,7 +20,7 @@
 #   RINGS_TEST_SOLANA_RPC_URL default https://api.devnet.solana.com
 #   AWS_REGION            default eu-north-1
 #   RINGS_TEST_VPC        VPC id, default the account's default VPC
-#   RINGS_TEST_ORIGINS    explicit browser origins for the ring RPC, required (or CORS_ORIGINS)
+#   RINGS_TEST_ORIGINS    explicit browser origins for the ring RPC, required
 #   RINGS_TEST_ORIGIN_CERT_ARN  ACM certificate ARN for TLS listeners and https-only CloudFront origins
 #   RINGS_TEST_ORIGIN_DOMAIN    custom origin domain alias matching RINGS_TEST_ORIGIN_CERT_ARN
 #   RINGS_TEST_TRUSTED_PROXIES  comma-separated proxy IPs or CIDRs for client rate limits, default VPC CIDR
@@ -459,9 +459,9 @@ check_devnet_origin() {
 
 up() {
     [[ $# -eq 0 ]] || usage
-    local origins="${RINGS_TEST_ORIGINS:-${CORS_ORIGINS:-}}" origin origin_list
+    local origins="${RINGS_TEST_ORIGINS:-}" origin origin_list
     [[ -n "$origins" ]] || {
-        log "set RINGS_TEST_ORIGINS (or CORS_ORIGINS) to explicit browser origins, wildcard * is refused"
+        log "set RINGS_TEST_ORIGINS to explicit browser origins, wildcard * is refused"
         exit 1
     }
     IFS=, read -r -a origin_list <<< "$origins"

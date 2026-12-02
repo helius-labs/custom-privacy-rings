@@ -3,7 +3,6 @@ use sea_orm_migration::prelude::*;
 
 #[path = "../migration_cosign.rs"]
 mod cosign;
-mod grant_scopes;
 mod merge_scan;
 mod wallet_snapshots;
 
@@ -15,7 +14,6 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(Schema),
             Box::new(cosign::WalletFunders),
-            Box::new(grant_scopes::GrantScopes),
             Box::new(merge_scan::MergeScan),
         ]
     }
@@ -68,7 +66,7 @@ impl MigrationTrait for Schema {
             format!("CREATE TABLE projection_revisions (ring {blob} NOT NULL PRIMARY KEY, revision BIGINT NOT NULL)"),
             format!("CREATE TABLE owner_notes (ring {blob} NOT NULL, owner_tag {blob} NOT NULL, note_tag {blob} NOT NULL, sealed {blob} NOT NULL, spent_slot BIGINT, PRIMARY KEY(ring, owner_tag, note_tag))"),
             format!("CREATE TABLE finalized_spent_nullifiers (ring {blob} NOT NULL, nullifier {blob} NOT NULL, slot BIGINT NOT NULL, tx_signature {blob} NOT NULL, event_index INTEGER NOT NULL, position INTEGER NOT NULL, state VARCHAR(16) NOT NULL, sealed_note {blob}, revision BIGINT NOT NULL, PRIMARY KEY(ring, nullifier))"),
-            format!("CREATE TABLE grants (id {serial}, reader {blob} NOT NULL, sealed {blob} NOT NULL)"),
+            format!("CREATE TABLE grants (scope {blob} NOT NULL PRIMARY KEY, sealed {blob} NOT NULL)"),
             format!("CREATE TABLE merge_inputs (nullifier {blob} PRIMARY KEY, ring {blob} NOT NULL, relay_id {blob} NOT NULL)"),
             format!("CREATE TABLE merge_settings (ring {blob} NOT NULL, owner {blob} NOT NULL, mint {blob} NOT NULL, target_note_count BIGINT NOT NULL, min_average_amount {blob} NOT NULL, signed_at BIGINT NOT NULL, PRIMARY KEY(ring, owner, mint))"),
             format!("CREATE TABLE records_updates (seq {serial}, id {blob} NOT NULL UNIQUE, registry {blob} NOT NULL, ring {blob} NOT NULL, request TEXT NOT NULL, writes {blob} NOT NULL, queued_slot BIGINT NOT NULL, valid_until_slot BIGINT NOT NULL, status TEXT NOT NULL, batch BIGINT REFERENCES records_batches(id), reason TEXT, attempts BIGINT NOT NULL DEFAULT 0, awaited BIGINT NOT NULL DEFAULT 0, joined {blob}, member {blob}, signer {blob}, role TEXT, unregistered {blob})"),
@@ -96,7 +94,6 @@ impl MigrationTrait for Schema {
             format!("CREATE TABLE projection_leases (ring {blob} NOT NULL PRIMARY KEY, holder {blob} NOT NULL, instance {blob} NOT NULL, token BIGINT NOT NULL, expires_at BIGINT NOT NULL)"),
             "CREATE INDEX spend_unread_order ON spend_unread_frames(ring, slot, tx_signature, event_index)".to_owned(),
             "CREATE INDEX spend_unread_due ON spend_unread_frames(ring, retry_after, slot, tx_signature, event_index)".to_owned(),
-            "CREATE INDEX grants_reader ON grants(reader)".to_owned(),
             "CREATE INDEX finalized_notes_nullifier ON finalized_notes(ring, nullifier_tag)".to_owned(),
             "CREATE INDEX finalized_notes_revision ON finalized_notes(ring, revision)".to_owned(),
             "CREATE INDEX finalized_spent_nullifiers_revision ON finalized_spent_nullifiers(ring, revision)".to_owned(),

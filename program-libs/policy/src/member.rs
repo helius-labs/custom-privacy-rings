@@ -16,7 +16,7 @@ use thiserror::Error;
 pub const WALLET_GRANT_DOMAIN: u32 = 0x4352_5747;
 
 /// `"CRPL"`, keys an owner's records, mirror `shared.ListKeyDomain`.
-pub const LIST_KEY_DOMAIN: u32 = 0x4352_504c;
+const LIST_KEY_DOMAIN: u32 = 0x4352_504c;
 
 /// A list subject, the field element the transfer openings carry for it, never zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

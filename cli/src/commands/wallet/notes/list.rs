@@ -9,9 +9,7 @@ use zolana_ring_client::{
     OwnerListTagsRead, PolicySources, PolicyUpdate, PrivateKeyKind, SaltedOwnerCheck, SourceOwner,
     UpdatePolicy, WalletRecordUpdate,
 };
-use zolana_ring_keys::{
-    ring_address::RING_PAYMENT_SCHEME, RingAddress, RingKeyError, RingPaymentRequest,
-};
+use zolana_ring_keys::{RingAddress, RingKeyError, RingPaymentRequest, RING_PAYMENT_SCHEME};
 use zolana_ring_policy::{ListId, ListSet, ListWrite, ListWriteError, Member};
 
 use crate::{
@@ -26,7 +24,7 @@ use crate::{
 
 #[derive(Debug, Clone, Args)]
 #[group(required = true, multiple = true)]
-pub struct MemberArgs {
+pub(crate) struct MemberArgs {
     /// A member's Solana address, repeatable.
     #[arg(long = "owner", value_name = "ADDRESS")]
     owners: Vec<Address>,
@@ -39,7 +37,7 @@ pub struct MemberArgs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SaltedOwner {
+pub(crate) enum SaltedOwner {
     Request(Box<RingPaymentRequest>),
     Address(Box<RingAddress>),
     Key(Address),
@@ -58,7 +56,7 @@ fn parse_salted_owner(text: &str) -> Result<SaltedOwner, RingKeyError> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemberList(ListId);
+pub(crate) struct MemberList(ListId);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Subject {
@@ -79,7 +77,7 @@ pub(crate) struct ListUpdate<'a> {
     pub change: ListChange,
 }
 
-pub fn run(ctx: &Context, command: ListCommand) -> Result<()> {
+pub(crate) fn run(ctx: &Context, command: ListCommand) -> Result<()> {
     match command {
         ListCommand::Add(entry) => entry.write(ctx, ListChange::Set),
         ListCommand::Clear(entry) => entry.write(ctx, ListChange::Clear),
@@ -275,7 +273,7 @@ impl MemberArgs {
 
 impl MemberList {
     /// In `ListId::ALL` order.
-    pub const ALL: [Self; 1] = [Self(ListId::RingViewing)];
+    pub(crate) const ALL: [Self; 1] = [Self(ListId::RingViewing)];
 
     fn write(self, ctx: &Context, change: ListChange) -> Result<()> {
         let list_id = self.0;

@@ -19,7 +19,7 @@ use crate::{
     parse,
 };
 
-pub fn process_initialize_tracking_ix(
+pub(crate) fn process_initialize_tracking_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

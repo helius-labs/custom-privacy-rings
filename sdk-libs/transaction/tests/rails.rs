@@ -1,30 +1,32 @@
 //! The ring output rails, read back as a recipient and the ring program read them.
 
 use custom_ring_interface::{
-    stream::slot_tag, RecordForm, RecordKind, SlotBody, CONFIDENTIAL_DATA_FREE_BODY_LEN,
-    MIN_REPLY_LEN, RING_RECORD_LEN,
+    stream::slot_tag, RecordForm, SlotBody, CONFIDENTIAL_DATA_FREE_BODY_LEN, MIN_REPLY_LEN,
+    RING_RECORD_LEN,
 };
 use solana_address::Address;
 use solana_signature::Signature;
 use spr_interface::{instruction::instruction_data::transact::OwnerTag, ZERO_NULLIFIER_PUBKEY};
 use spr_keypair::{ShieldedAddress, ShieldedKeypair, SigningKey, ViewingKey, X25519Pubkey};
 use spr_transaction::{
+    derive_output_blinding_seed,
     instructions::transact::{ConfidentialTransaction, Shape, SppProofInputs, SppProofOutputUtxo},
+    utxo::derive_transact_output_blinding,
     Data, Mint, TransactionError, Utxo, WalletUtxo,
 };
 use zolana_ring_keys::ring_blinding_seed;
 use zolana_ring_keys::ring_body_output;
+use zolana_ring_keys::symmetric_apply_audit;
 use zolana_ring_keys::DeliveredSlot;
 use zolana_ring_keys::OutputRecord;
 use zolana_ring_keys::RecipientAppData;
-use zolana_ring_keys::RecordKey;
 use zolana_ring_keys::SlotSecret;
+use zolana_ring_keys::REPLY_LABEL;
 use zolana_ring_transaction::{
-    decrypt_recipient_output, decrypt_sender_memo, encrypt_empty_sender_memo, encrypt_sender_memo,
-    record_key, AnonymousOutput, AnonymousPlan, AnonymousSlot, AppDataRead, BodyForm,
-    DecryptedOutput, DecryptedRecipientOutput, DecryptedUtxo, OutputBlindings, OutputEncryptor,
-    PublishedSlot, RecipientOutput, RingAssets, RingDelivery, RingOutputRail, RingRailError as E,
-    SenderMemo,
+    decrypt_recipient_output, decrypt_sender_memo, encrypt_sender_memo, AnonymousOutput,
+    AnonymousPlan, AppDataRead, BodyForm, DecryptedOutput, DecryptedRecipientOutput,
+    OutputEncryptor, PublishedSlot, RecipientOutput, RingAssets, RingDelivery, RingOutputRail,
+    RingRailError as E, SenderMemo,
 };
 
 const RING: Address = Address::new_from_array([42; 32]);
@@ -43,19 +45,6 @@ fn auditor() -> X25519Pubkey {
 
 fn delivered(tx_key: ViewingKey) -> RingOutputRail {
     RingOutputRail::new(tx_key, auditor(), RingDelivery::Delivered)
-}
-
-/// A ring record of `owner`, the opening a body carries.
-fn record(owner: &ShieldedAddress, mint: Address, amount: u64, blinding: [u8; 32]) -> OutputRecord {
-    OutputRecord {
-        kind: RecordKind::Ring,
-        amount,
-        owner_key: owner.signing_pubkey.confidential_view_tag().unwrap(),
-        mint: mint.to_bytes(),
-        blinding,
-        key: record_key(RecordKind::Ring, owner.nullifier_pubkey),
-        ..OutputRecord::default()
-    }
 }
 
 fn keypair(seed: u8) -> ShieldedKeypair {
@@ -141,18 +130,11 @@ fn delivered_secret(
 }
 
 /// The recipient body at output `position`, `None` when it decodes to no record under `reader`.
-fn try_decrypt(
-    reader: &ViewingKey,
-    rail: &RingOutputRail,
-    proof: &SppProofInputs,
-    slot: &PublishedSlot<'_>,
-    position: u32,
-) -> Option<DecryptedRecipientOutput> {
+fn recipient_ciphertext<'a>(slot: &'a PublishedSlot<'a>) -> &'a [u8] {
     let SlotBody::Recipient(body) = slot.body else {
         panic!("recipient slot expected")
     };
-    let form = BodyForm::from_outputs(&proof.output_utxos).unwrap().records;
-    decrypt_recipient_output(body, &delivered_secret(reader, proof, rail, position), form).ok()
+    body
 }
 
 fn decrypt(
@@ -162,7 +144,30 @@ fn decrypt(
     slot: &PublishedSlot<'_>,
     position: u32,
 ) -> DecryptedRecipientOutput {
-    try_decrypt(reader, rail, proof, slot, position).unwrap()
+    let form = BodyForm::from_outputs(&proof.output_utxos).unwrap().records;
+    decrypt_recipient_output(
+        recipient_ciphertext(slot),
+        &delivered_secret(reader, proof, rail, position),
+        form,
+    )
+    .unwrap()
+}
+
+fn open_slot(
+    owner: &ShieldedAddress,
+    reader_key: &ViewingKey,
+    assets: &RingAssets,
+    rail: &RingOutputRail,
+    proof: &SppProofInputs,
+    slot: &PublishedSlot<'_>,
+    position: usize,
+) -> Option<DecryptedOutput> {
+    reader(owner, assets, proof, position)
+        .decrypt(
+            recipient_ciphertext(slot),
+            &delivered_secret(reader_key, proof, rail, position as u32),
+        )
+        .unwrap()
 }
 
 fn payload(body: &DecryptedRecipientOutput) -> RecipientAppData {
@@ -190,18 +195,15 @@ fn change_at(
     slot: usize,
 ) -> Utxo {
     let published = rail.published_slots(proof, &address(sender)).unwrap();
-    let body = decrypt(
+    note(open_slot(
+        &address(sender),
         &sender.viewing_key,
+        assets,
         rail,
         proof,
         &published[slot],
-        slot as u32,
-    );
-    note(
-        reader(&address(sender), assets, proof, slot)
-            .decrypt_output(&body)
-            .unwrap(),
-    )
+        slot,
+    ))
 }
 
 /// The note a body opens to, panicking on a miss or an unknown mint.
@@ -321,25 +323,32 @@ fn a_delivered_output_opens_only_for_the_key_its_owner_tag_names() {
     assert_eq!(published.len(), proof.output_utxos.len());
     assert!(published
         .iter()
-        .all(|slot| slot.anonymous.is_none() && matches!(slot.body, SlotBody::Recipient(_))));
+        .all(|slot| matches!(slot.body, SlotBody::Recipient(_))));
     let assets = RingAssets::new([]).unwrap();
-    let body = decrypt(&receiver.viewing_key, &rail, &proof, &published[1], 1);
-    let opened = note(
-        reader(&recipient, &assets, &proof, 1)
-            .decrypt_output(&body)
-            .unwrap(),
-    );
+    let opened = note(open_slot(
+        &recipient,
+        &receiver.viewing_key,
+        &assets,
+        &rail,
+        &proof,
+        &published[1],
+        1,
+    ));
     assert_eq!(
         (opened.amount, opened.blinding),
         (3, proof.output_utxos[1].blinding)
     );
     assert_eq!(proof.output_utxos[1].ring_data_hash, None);
-    let stranger = try_decrypt(&keypair(3).viewing_key, &rail, &proof, &published[1], 1);
-    assert!(stranger
-        .and_then(|body| reader(&recipient, &assets, &proof, 1)
-            .decrypt_output(&body)
-            .unwrap())
-        .is_none());
+    assert!(open_slot(
+        &recipient,
+        &keypair(3).viewing_key,
+        &assets,
+        &rail,
+        &proof,
+        &published[1],
+        1,
+    )
+    .is_none());
 }
 
 #[test]
@@ -354,9 +363,15 @@ fn a_published_slot_and_its_opened_note_print_no_blinding() {
     let published = rail.published_slots(&proof, &address(&sender)).unwrap();
     let body = decrypt(&receiver.viewing_key, &rail, &proof, &published[1], 1);
     let assets = RingAssets::new([]).unwrap();
-    let opened = reader(&recipient, &assets, &proof, 1)
-        .decrypt_output(&body)
-        .unwrap();
+    let opened = open_slot(
+        &recipient,
+        &receiver.viewing_key,
+        &assets,
+        &rail,
+        &proof,
+        &published[1],
+        1,
+    );
     assert!(opened.is_some());
     let blinding = proof.output_utxos[1].blinding;
     for printed in [
@@ -409,39 +424,42 @@ fn a_delivered_transfer_leads_with_its_change_the_spl_ahead_of_the_sol() {
     assert_eq!(again.output_utxos, proof.output_utxos);
     assert_eq!(again.external_data.outputs, proof.external_data.outputs);
 
-    let blindings =
-        OutputBlindings::new(&proof.first_nullifier().unwrap(), &proof.blinding_seed).unwrap();
+    let first_nullifier = proof.first_nullifier().unwrap();
+    let output_seed = derive_output_blinding_seed(&first_nullifier, &proof.blinding_seed).unwrap();
     for (slot, (output, framed)) in proof
         .output_utxos
         .iter()
         .zip(&proof.external_data.outputs)
         .enumerate()
     {
-        assert_eq!(output.blinding, blindings.at(slot as u32).unwrap());
+        assert_eq!(
+            output.blinding,
+            derive_transact_output_blinding(&first_nullifier, &output_seed, slot as u32).unwrap()
+        );
         assert_eq!(framed.utxo_hash, output.hash(TREE).unwrap());
     }
     let published = rail.published_slots(&proof, &address(&sender)).unwrap();
     let assets = RingAssets::new([USDC]).unwrap();
-    let body = decrypt(&receiver.viewing_key, &rail, &proof, &published[2], 2);
-    let paid = note(
-        reader(&recipient, &assets, &proof, 2)
-            .decrypt_output(&body)
-            .unwrap(),
-    );
+    let paid = note(open_slot(
+        &recipient,
+        &receiver.viewing_key,
+        &assets,
+        &rail,
+        &proof,
+        &published[2],
+        2,
+    ));
     assert_eq!((paid.asset, paid.amount), (USDC, 4));
     for (slot, change) in [(0, (USDC, 6)), (1, (Mint::SOL, 5))] {
-        let body = decrypt(
+        let kept = note(open_slot(
+            &address(&sender),
             &sender.viewing_key,
+            &assets,
             &rail,
             &proof,
             &published[slot],
-            slot as u32,
-        );
-        let kept = note(
-            reader(&address(&sender), &assets, &proof, slot)
-                .decrypt_output(&body)
-                .unwrap(),
-        );
+            slot,
+        ));
         assert_eq!((kept.asset, kept.amount), change);
     }
 }
@@ -467,14 +485,6 @@ fn an_anonymous_transfer_seals_each_payment_at_its_position() {
     let assets = RingAssets::new([]).unwrap();
 
     assert_eq!(proof.output_utxos[0].owner_address, Some(address(&sender)));
-    assert_eq!(published[0].anonymous, Some(AnonymousSlot::Change));
-    assert_eq!(
-        published[1].anonymous,
-        Some(AnonymousSlot::Payment {
-            recipient: paid,
-            tag: slot_tag(recipient.viewing_pubkey.u()),
-        })
-    );
     assert_eq!(
         proof.external_data.outputs[0].owner_tag,
         OwnerTag::Inline(slot_tag(sender_tag)),
@@ -503,29 +513,40 @@ fn an_anonymous_transfer_seals_each_payment_at_its_position() {
 
     let body = decrypt(&receiver.viewing_key, &rail, &proof, &published[1], 1);
     assert_eq!(body.record.mint, Mint::SOL.asset.to_bytes());
-    let utxo = note(
-        reader(&recipient, &assets, &proof, 1)
-            .decrypt_output(&body)
-            .unwrap(),
-    );
+    let utxo = note(open_slot(
+        &recipient,
+        &receiver.viewing_key,
+        &assets,
+        &rail,
+        &proof,
+        &published[1],
+        1,
+    ));
     assert_eq!(
         (utxo.amount, utxo.blinding),
         (3, proof.output_utxos[1].blinding)
     );
     assert_eq!(
         reader(&recipient, &assets, &proof, 0)
-            .decrypt_output(&body)
+            .decrypt(
+                recipient_ciphertext(&published[1]),
+                &delivered_secret(&receiver.viewing_key, &proof, &rail, 1),
+            )
             .unwrap(),
         None,
         "a body rebuilds only the hash published at its own output"
     );
-    let stranger = try_decrypt(&keypair(3).viewing_key, &rail, &proof, &published[1], 1);
     assert!(
-        stranger
-            .and_then(|body| reader(&recipient, &assets, &proof, 1)
-                .decrypt_output(&body)
-                .unwrap())
-            .is_none(),
+        open_slot(
+            &recipient,
+            &keypair(3).viewing_key,
+            &assets,
+            &rail,
+            &proof,
+            &published[1],
+            1,
+        )
+        .is_none(),
         "another viewing key reads other bytes"
     );
 }
@@ -601,58 +622,7 @@ fn a_zero_amount_change_slot_opens_under_the_sender_key() {
 #[test]
 fn a_reader_opens_under_its_own_key_or_the_zero_key_alone() {
     let owner = address(&keypair(2));
-    let blinding = [5; 32];
     let assets = RingAssets::new([USDC]).unwrap();
-    let body = |key: RecordKey| DecryptedRecipientOutput {
-        record: OutputRecord {
-            key,
-            ..record(&owner, USDC.asset, 9, blinding)
-        },
-        payload: AppDataRead::Absent,
-    };
-    let hash_under = |nullifier_pk: &[u8; 32]| {
-        Utxo {
-            owner: owner.signing_pubkey,
-            asset: USDC,
-            amount: 9,
-            blinding,
-            ring_program_id: Some(RING),
-            data: Data::default(),
-        }
-        .hash(nullifier_pk, &[0; 32], &[0; 32], TREE)
-        .unwrap()
-    };
-    let open = |hash: &[u8; 32], body: &DecryptedRecipientOutput| {
-        AnonymousOutput {
-            owner: &owner,
-            assets: &assets,
-            ring: RING,
-            tree_id: TREE,
-            utxo_hash: hash,
-        }
-        .decrypt_output(body)
-        .unwrap()
-    };
-    for (key, published) in [
-        (owner.nullifier_pubkey, RecordKey::Unpublished),
-        (ZERO_NULLIFIER_PUBKEY, RecordKey::Zero),
-    ] {
-        assert!(matches!(
-            open(&hash_under(&key), &body(published)),
-            Some(DecryptedOutput::Note(DecryptedUtxo { nullifier_pk, .. })) if nullifier_pk == key
-        ));
-    }
-    assert_eq!(
-        open(&hash_under(&[0x11; 32]), &body(RecordKey::Unpublished)),
-        None,
-        "a note under a key the reader does not hold misses"
-    );
-    assert_eq!(
-        open(&hash_under(&owner.nullifier_pubkey), &body(RecordKey::Zero)),
-        None,
-        "the zero key bit names the zero key alone"
-    );
-
     let sender = keypair(1);
     let receiver = keypair(2);
     for delivery in both_rails(&owner) {
@@ -668,9 +638,19 @@ fn a_reader_opens_under_its_own_key_or_the_zero_key_alone() {
                     .with_ring_program_id(RING),
                 delivery.clone(),
             );
-            let opened = reader(&owner, &assets, &frame.proof, frame.position)
-                .decrypt_output(&frame.body(&sender, &receiver.viewing_key))
+            let published = frame
+                .rail
+                .published_slots(&frame.proof, &address(&sender))
                 .unwrap();
+            let opened = open_slot(
+                &owner,
+                &receiver.viewing_key,
+                &assets,
+                &frame.rail,
+                &frame.proof,
+                &published[frame.position],
+                frame.position,
+            );
             let rebuilt = opened.map(|opened| match opened {
                 DecryptedOutput::Note(note) => note.nullifier_pk,
                 other => panic!("a note expected, got {other:?}"),
@@ -692,9 +672,19 @@ fn a_data_note_seals_on_both_rails_and_its_reader_rebuilds_the_commitment() {
         assert_eq!(body.record.data_hash, DATA_HASH);
         assert_eq!(body.record.ring_data_hash, RING_DATA_HASH);
         assert_eq!(payload(&body).data, APP_DATA);
-        let opened = reader(&recipient, &assets, &frame.proof, frame.position)
-            .decrypt_output(&body)
+        let published = frame
+            .rail
+            .published_slots(&frame.proof, &address(&sender))
             .unwrap();
+        let opened = open_slot(
+            &recipient,
+            &receiver.viewing_key,
+            &assets,
+            &frame.rail,
+            &frame.proof,
+            &published[frame.position],
+            frame.position,
+        );
         let Some(DecryptedOutput::Note(opened)) = opened else {
             panic!("a note expected, got {opened:?}")
         };
@@ -707,54 +697,6 @@ fn a_data_note_seals_on_both_rails_and_its_reader_rebuilds_the_commitment() {
             (opened.utxo.amount, opened.utxo.blinding),
             (3, output.blinding)
         );
-    }
-}
-
-/// The record's proven hashes rebuild the commitment, a lost payload costs the application data alone.
-#[test]
-fn a_data_note_rebuilds_from_its_record_with_the_payload_dropped() {
-    let sender = keypair(1);
-    let receiver = keypair(2);
-    let recipient = address(&receiver);
-    let assets = RingAssets::new([]).unwrap();
-    for delivery in both_rails(&recipient) {
-        let frame = pay(&sender, data_note(recipient), delivery);
-        let body = frame.body(&sender, &receiver.viewing_key);
-        let output = reader(&recipient, &assets, &frame.proof, frame.position);
-        let opens = |body: DecryptedRecipientOutput| output.decrypt_output(&body).unwrap();
-        let dropped = opens(DecryptedRecipientOutput {
-            payload: AppDataRead::Malformed,
-            ..body.clone()
-        });
-        let Some(DecryptedOutput::Note(note)) = dropped else {
-            panic!("a note expected, got {dropped:?}")
-        };
-        assert_eq!(note.data_hash, Some(DATA_HASH));
-        assert_eq!(note.ring_data_hash, Some(RING_DATA_HASH));
-        assert_eq!(note.utxo.data, Data::default());
-        // A record with another hash rebuilds nothing.
-        for record in [
-            OutputRecord {
-                data_hash: [3; 32],
-                ..body.record
-            },
-            OutputRecord {
-                ring_data_hash: [3; 32],
-                ..body.record
-            },
-            OutputRecord {
-                data_hash: [0; 32],
-                ..body.record
-            },
-        ] {
-            assert_eq!(
-                opens(DecryptedRecipientOutput {
-                    record,
-                    ..body.clone()
-                }),
-                None
-            );
-        }
     }
 }
 
@@ -788,7 +730,7 @@ fn a_reader_without_the_frame_opens_every_form_from_the_body() {
                 .published_slots(&frame.proof, &address(&sender))
                 .unwrap();
             let slot = &published[frame.position];
-            assert_eq!(slot.record().len(), record_len);
+            assert_eq!(slot.wire().record.len(), record_len);
             let SlotBody::Recipient(ciphertext) = slot.body else {
                 panic!("recipient slot expected")
             };
@@ -833,40 +775,6 @@ fn an_exit_under_a_ring_data_hash_is_refused() {
 }
 
 #[test]
-fn a_rebuilt_body_of_an_unregistered_mint_names_the_mint() {
-    let owner = address(&keypair(2));
-    let mint = Address::new_from_array([0x44; 32]);
-    let utxo = Utxo {
-        owner: owner.signing_pubkey,
-        asset: Mint::new(mint, 0),
-        amount: 9,
-        blinding: [5; 32],
-        ring_program_id: Some(RING),
-        data: Data::default(),
-    };
-    let hash = utxo
-        .hash(&owner.nullifier_pubkey, &[0; 32], &[0; 32], TREE)
-        .unwrap();
-    let assets = RingAssets::new([USDC]).unwrap();
-    let opened = AnonymousOutput {
-        owner: &owner,
-        assets: &assets,
-        ring: RING,
-        tree_id: TREE,
-        utxo_hash: &hash,
-    }
-    .decrypt_output(&DecryptedRecipientOutput {
-        record: record(&owner, mint, 9, [5; 32]),
-        payload: AppDataRead::Absent,
-    })
-    .unwrap();
-    assert!(matches!(
-        opened,
-        Some(DecryptedOutput::UnknownMint(DecryptedUtxo { utxo, .. })) if utxo.asset.asset == mint && utxo.amount == 9
-    ));
-}
-
-#[test]
 fn a_dummy_publishes_a_random_tag_and_a_recipient_length_body() {
     let sender = keypair(1);
     let recipient = address(&keypair(2));
@@ -885,7 +793,7 @@ fn a_dummy_publishes_a_random_tag_and_a_recipient_length_body() {
     .unwrap();
     let published = rail.published_slots(&proof, &address(&sender)).unwrap();
     for dummy in &published[2..] {
-        assert_eq!(dummy.anonymous, Some(AnonymousSlot::Dummy));
+        assert!(dummy.output.is_dummy());
         assert!(matches!(
             dummy.body,
             SlotBody::Recipient(body) if body.len() == RING_RECORD_LEN
@@ -922,7 +830,7 @@ fn a_transfer_that_returns_nothing_leads_with_a_zero_change_in_its_spare_slot() 
     );
     let proof = rail.encrypt(tx, &address(&sender)).unwrap();
     let published = rail.published_slots(&proof, &address(&sender)).unwrap();
-    assert_eq!(published[0].anonymous, Some(AnonymousSlot::Change));
+    assert_eq!(proof.output_utxos[0].owner_address, Some(address(&sender)));
     assert_eq!(
         (proof.output_utxos[0].asset, proof.output_utxos[0].amount),
         (Mint::SOL, 0)
@@ -993,17 +901,24 @@ fn a_recipient_differing_in_its_nullifier_key_is_no_change() {
     };
     tx.transfer_with_ring(&other_key, Mint::SOL, 3, Some(RING))
         .unwrap();
+    assert!(matches!(
+        anonymous(tx_key.clone(), AnonymousPlan::new()).encrypt(tx.clone(), &address(&sender)),
+        Err(E::UnplannedRingOutput { slot_index: 1 })
+    ));
+    let sender_tag = sender.get_sender_view_tag(0).unwrap();
     let rail = anonymous(
         tx_key,
-        AnonymousPlan::new().with_payment(payment(&other_key)),
+        AnonymousPlan::new()
+            .with_sender_tag(sender_tag)
+            .with_payment(payment(&other_key)),
     );
     let proof = rail.encrypt(tx, &address(&sender)).unwrap();
     let published = rail.published_slots(&proof, &address(&sender)).unwrap();
-    assert!(published[0].anonymous.unwrap().is_change());
-    assert!(matches!(
-        published[1].anonymous,
-        Some(AnonymousSlot::Payment { .. })
-    ));
+    assert_eq!(published[0].owner_tag, &slot_tag(sender_tag));
+    assert_eq!(
+        published[1].owner_tag,
+        &slot_tag(other_key.viewing_pubkey.u())
+    );
 }
 
 #[test]
@@ -1031,10 +946,16 @@ fn compact_padding_omits_a_suffix_and_keeps_every_index() {
     let body = decrypt(&receiver.viewing_key, &rail, &proof, &published[1], 1);
     assert_eq!(body.record.blinding, proof.output_utxos[1].blinding);
     let assets = RingAssets::new([]).unwrap();
-    assert!(reader(&recipient, &assets, &proof, 1)
-        .decrypt_output(&body)
-        .unwrap()
-        .is_some());
+    assert!(open_slot(
+        &recipient,
+        &receiver.viewing_key,
+        &assets,
+        &rail,
+        &proof,
+        &published[1],
+        1,
+    )
+    .is_some());
 }
 
 #[test]
@@ -1132,10 +1053,10 @@ fn moving_change_keeps_dummy_tags_at_their_sealing_positions() {
     .unwrap();
 
     assert_eq!(proof.output_utxos[0].amount, 7);
+    let keys = rail.recipient_keys(&proof.output_utxos, 4).unwrap();
     for slot in [2, 3] {
         assert!(proof.output_utxos[slot].is_dummy());
-        let recipient = rail.recipient_key(&proof.output_utxos[slot], slot).unwrap();
-        let expected = zolana_ring_keys::bootstrap_slot_tag(recipient.u());
+        let expected = zolana_ring_keys::bootstrap_slot_tag(keys[slot].u());
         assert_eq!(proof.external_data.resolved_owner_tags[slot], expected);
         assert_eq!(
             proof.external_data.outputs[slot].owner_tag,
@@ -1227,7 +1148,8 @@ fn a_reply_frame_gives_every_body_one_length() {
     for (slot, owner) in [(0u32, &sender), (2, &unanswered)] {
         let secret = delivered_secret(&owner.viewing_key, &proof, &rail, slot);
         let reply = &published[slot as usize].reply;
-        let empty = encrypt_empty_sender_memo(MIN_REPLY_LEN, &secret).unwrap();
+        let mut empty = vec![0; MIN_REPLY_LEN];
+        symmetric_apply_audit(secret.as_bytes(), REPLY_LABEL, &mut empty).unwrap();
         assert_eq!(*reply, empty.as_slice());
         assert!(decrypt_sender_memo(reply, &secret).unwrap().is_none());
     }
@@ -1326,7 +1248,6 @@ fn an_exit_publishes_scheme_3_under_its_owner_tag() {
     let rail = anonymous(tx_key, AnonymousPlan::new());
     let proof = rail.encrypt(tx, &address(&sender)).unwrap();
     let published = rail.published_slots(&proof, &address(&sender)).unwrap();
-    assert_eq!(published[1].anonymous, Some(AnonymousSlot::Exit));
     assert!(matches!(published[1].body, SlotBody::Exit(_)));
     assert_eq!(
         proof.external_data.outputs[1].owner_tag,
@@ -1473,39 +1394,6 @@ fn a_frame_publishes_a_repeated_tag_once() {
     assert_eq!(published[2].owner_tag[..24], [0; 24]);
 }
 
-/// Data under a zero hash binds to no commitment, the note opens without it.
-#[test]
-fn a_body_with_data_under_a_zero_hash_opens_without_the_data() {
-    let owner = keypair(1);
-    let owner_address = address(&owner);
-    let utxo = Utxo {
-        owner: owner_address.signing_pubkey,
-        asset: Mint::SOL,
-        amount: 5,
-        blinding: [7; 32],
-        ring_program_id: Some(RING),
-        data: Data::default(),
-    };
-    let hash = utxo
-        .hash(&owner_address.nullifier_pubkey, &[0; 32], &[0; 32], TREE)
-        .unwrap();
-    let assets = RingAssets::new([]).unwrap();
-    let output = AnonymousOutput {
-        owner: &owner_address,
-        assets: &assets,
-        ring: RING,
-        tree_id: TREE,
-        utxo_hash: &hash,
-    };
-    let body = DecryptedRecipientOutput {
-        record: record(&owner_address, Mint::SOL.asset, 5, [7; 32]),
-        payload: AppDataRead::Opened(RecipientAppData {
-            data: b"unbound".to_vec(),
-        }),
-    };
-    assert_eq!(note(output.decrypt_output(&body).unwrap()), utxo);
-}
-
 #[test]
 fn a_memo_on_a_ring_output_is_refused_on_both_rails() {
     let owner = keypair(1);
@@ -1598,7 +1486,7 @@ fn anonymous_full_withdrawal_and_exit_inject_no_zero_ring_change() {
     withdrawal
         .withdraw(USDC.asset, 10, Address::new_from_array([0x77; 32]))
         .unwrap();
-    let withdrawal_rail = anonymous(tx_key, AnonymousPlan::new().with_change_asset(USDC));
+    let withdrawal_rail = anonymous(tx_key, AnonymousPlan::new());
     let withdrawal_proof = withdrawal_rail
         .encrypt(withdrawal, &address(&sender))
         .unwrap();
@@ -1609,13 +1497,11 @@ fn anonymous_full_withdrawal_and_exit_inject_no_zero_ring_change() {
     let withdrawal_slots = withdrawal_rail
         .published_slots(&withdrawal_proof, &address(&sender))
         .unwrap();
-    assert!(withdrawal_slots
-        .iter()
-        .all(|slot| slot.anonymous == Some(AnonymousSlot::Dummy)));
+    assert!(withdrawal_slots.iter().all(|slot| slot.output.is_dummy()));
 
     let (mut exit, tx_key) = ring_spend(&sender, vec![input(&sender, USDC, 10, 2)], false);
     exit.transfer_with_ring(&outside, USDC, 10, None).unwrap();
-    let exit_rail = anonymous(tx_key, AnonymousPlan::new().with_change_asset(USDC));
+    let exit_rail = anonymous(tx_key, AnonymousPlan::new());
     let exit_proof = exit_rail.encrypt(exit, &address(&sender)).unwrap();
     assert_eq!(exit_proof.output_utxos[0].owner_address, Some(outside));
     assert_eq!(exit_proof.output_utxos[0].ring_program_id, None);
@@ -1625,10 +1511,8 @@ fn anonymous_full_withdrawal_and_exit_inject_no_zero_ring_change() {
     let exit_slots = exit_rail
         .published_slots(&exit_proof, &address(&sender))
         .unwrap();
-    assert_eq!(exit_slots[0].anonymous, Some(AnonymousSlot::Exit));
-    assert!(exit_slots[1..]
-        .iter()
-        .all(|slot| slot.anonymous == Some(AnonymousSlot::Dummy)));
+    assert!(matches!(exit_slots[0].body, SlotBody::Exit(_)));
+    assert!(exit_slots[1..].iter().all(|slot| slot.output.is_dummy()));
 }
 
 #[test]

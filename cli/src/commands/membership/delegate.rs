@@ -20,7 +20,7 @@ use crate::{
 
 const MAX_RECOVERY_PASSES: usize = 16;
 
-pub fn revoke(ctx: &Context) -> Result<()> {
+pub(crate) fn revoke(ctx: &Context) -> Result<()> {
     let current = ctx
         .ring_config()?
         .delegate
@@ -44,7 +44,7 @@ pub fn revoke(ctx: &Context) -> Result<()> {
 }
 
 /// The source keeps note ownership until the delegate's signed move executes.
-pub fn run_move(ctx: &Context, args: DelegateMoveArgs) -> Result<()> {
+pub(crate) fn run_move(ctx: &Context, args: DelegateMoveArgs) -> Result<()> {
     let (source, amount) = (args.source, args.amount);
     ensure!(amount > 0, "the move amount must be greater than zero");
     let mint = args.mint.map_or(SOL_MINT, |mint| mint.0);

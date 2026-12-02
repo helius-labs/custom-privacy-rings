@@ -22,18 +22,18 @@ const PAGE_LIMIT: u32 = spr_indexer_api::PAGE_LIMIT as u32;
 const RESPONSE_TOO_LARGE: &str = "code=Some(-32008)";
 
 /// The indexer's cap on the tags or nullifiers one request names.
-pub const TAGS_PER_REQUEST: usize = spr_indexer_api::PAGE_LIMIT as usize;
+pub(crate) const TAGS_PER_REQUEST: usize = spr_indexer_api::PAGE_LIMIT as usize;
 
 /// Rows of one history read and where the next read of the same query resumes.
 #[derive(Clone, Debug)]
-pub struct HistoryRows<T> {
+pub(crate) struct HistoryRows<T> {
     pub rows: Vec<T>,
     /// After the lowest chunk's terminal slot, a row above it may come back again.
     pub next: HistoryPosition,
 }
 
 #[must_use]
-pub struct IndexerReads<'a, I: ?Sized> {
+pub(crate) struct IndexerReads<'a, I: ?Sized> {
     indexer: &'a I,
     config: Option<IndexerRpcConfig>,
     /// Halved in place while a ring page is too large, the rest of the read asks for less.
@@ -168,7 +168,7 @@ impl<'a, I: AsyncRpc + ?Sized> IndexerReads<'a, I> {
         })
     }
 
-    pub async fn spends(
+    pub(crate) async fn spends(
         &mut self,
         nullifiers: &[[u8; 32]],
     ) -> Result<Vec<ShieldedTransaction>, ClientError> {

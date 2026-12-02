@@ -43,8 +43,8 @@ pub struct SkippedRow {
     pub error: AuditError,
 }
 
-pub type RingScanPage = ScanPage<ShieldedTransaction>;
-pub type AuditedPage = ScanPage<AuditedTransaction>;
+type RingScanPage = ScanPage<ShieldedTransaction>;
+type AuditedPage = ScanPage<AuditedTransaction>;
 
 /// What a bounded read reached, `next` is live only when the cap stopped it.
 pub(crate) struct PagesRead {

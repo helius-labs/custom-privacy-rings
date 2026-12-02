@@ -134,7 +134,7 @@ pub fn verify_program_keys<'a>(
 }
 
 /// Reads at most one byte past `max_len`, so a longer body fails.
-pub fn download(url: &str, max_len: u64) -> Result<Vec<u8>> {
+fn download(url: &str, max_len: u64) -> Result<Vec<u8>> {
     let response = reqwest::blocking::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .build()

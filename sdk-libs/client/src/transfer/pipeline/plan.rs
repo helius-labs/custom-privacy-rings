@@ -24,7 +24,7 @@ pub enum AuditRow {
 }
 
 impl AuditRow {
-    pub const fn from_wide(wide: bool) -> Self {
+    pub(crate) const fn from_wide(wide: bool) -> Self {
         if wide {
             Self::Wide
         } else {
@@ -48,7 +48,7 @@ pub(crate) struct PlannedTransfer {
 impl PlannedTransfer {
     /// The key `read` selects, carrying the seal made under `self` or refusing until resealed.
     /// Mirrors `TransferShape::seals_like`, an approval opening binds `N`.
-    pub fn rekeyed(self, read: Self) -> Result<Self, RingError> {
+    pub(super) fn rekeyed(self, read: Self) -> Result<Self, RingError> {
         let opens_alike = self.stream.first_key_counter() == read.stream.first_key_counter()
             && (!self.spans_capacity || self.stream.capacity == read.stream.capacity);
         if opens_alike {
@@ -74,7 +74,7 @@ pub(super) struct TransferPlanner<'a> {
 
 impl TransferPlanner<'_> {
     /// The narrowest key holding the counts and `pools`, empty pools ahead of every record read.
-    pub fn plan(&self, pools: RecordPools) -> Result<PlannedTransfer, RingError> {
+    pub(super) fn plan(&self, pools: RecordPools) -> Result<PlannedTransfer, RingError> {
         self.keyed(
             TransferSpend {
                 pools,
@@ -85,7 +85,7 @@ impl TransferPlanner<'_> {
     }
 
     /// The key of `row` whatever the reads.
-    pub fn plan_at(&self, row: AuditRow) -> Result<PlannedTransfer, RingError> {
+    pub(super) fn plan_at(&self, row: AuditRow) -> Result<PlannedTransfer, RingError> {
         self.keyed(TransferSpend {
             wide: row.wide(),
             ..self.subjects

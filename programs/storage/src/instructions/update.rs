@@ -28,7 +28,7 @@ use pinocchio::{
 
 use crate::loader::{check_authority, check_signer, load_registry_mut, PinnedTrackingRoot};
 
-pub fn process_update_ix(
+pub(crate) fn process_update_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

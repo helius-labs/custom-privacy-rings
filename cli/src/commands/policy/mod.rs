@@ -2,14 +2,15 @@
 
 #[cfg(test)]
 mod example_tests;
-pub mod grammar;
-pub mod render;
+pub(crate) mod grammar;
+pub(crate) mod render;
 
-pub use grammar::{
-    describe, Alternative, AssetLimitSpec, CompiledPolicy, ListName, PolicySpec, RuleSpec,
-    SourceSpec, SubjectName,
+pub use grammar::ListName;
+pub(crate) use grammar::{
+    describe, Alternative, AssetLimitSpec, CompiledPolicy, PolicySpec, RuleSpec, SourceSpec,
+    SubjectName,
 };
-pub use render::render;
+pub(crate) use render::render;
 
 use std::collections::BTreeMap;
 
@@ -43,7 +44,7 @@ struct Line {
     text: String,
 }
 
-pub fn run(ctx: &Context, command: PolicyCommand) -> Result<()> {
+pub(crate) fn run(ctx: &Context, command: PolicyCommand) -> Result<()> {
     match command {
         PolicyCommand::Show => {
             let pinned = pinned(ctx)?;

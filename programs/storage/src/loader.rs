@@ -8,13 +8,12 @@
 //! 1. The processor checks the signature of each creator or owner a seed names, ahead of its `init` or `write`.
 
 use custom_ring_interface::{
-    enrollment_intent::{EnrollmentIntent, NewEnrollmentIntent},
-    owner_grant::OwnerGrant,
     storage::{Revision, StorageError, StorageRegistry},
     storage_instruction::{
         InitializeIxData, InitializeTrackingIxData, OwnerGrantIxData, SubmitEnrollmentIntentRequest,
     },
     tracking::TrackingRegistry,
+    EnrollmentIntent, NewEnrollmentIntent, OwnerGrant,
 };
 use pinocchio::{
     account::{Ref, RefMut},
@@ -27,7 +26,7 @@ use pinocchio::{
 const MAX_SIGNER_SEEDS: usize = 6;
 
 #[must_use]
-pub struct RegistryInit<'a> {
+pub(crate) struct RegistryInit<'a> {
     pub program_id: &'a Address,
     pub payer: &'a AccountView,
     pub creator: &'a Address,
@@ -53,7 +52,7 @@ impl RegistryInit<'_> {
 
 /// Creates a registry the ring pins by address, its seeds and ring id authenticate nothing.
 #[must_use]
-pub struct TrackingRegistryInit<'a> {
+pub(crate) struct TrackingRegistryInit<'a> {
     pub program_id: &'a Address,
     pub payer: &'a AccountView,
     pub creator: &'a Address,
@@ -79,7 +78,7 @@ impl TrackingRegistryInit<'_> {
 
 /// One owner's consent to one reader, whose signature the processor checked.
 #[must_use]
-pub struct OwnerGrantWrite<'a> {
+pub(crate) struct OwnerGrantWrite<'a> {
     pub program_id: &'a Address,
     pub payer: &'a AccountView,
     pub owner: &'a Address,
@@ -122,7 +121,7 @@ impl OwnerGrantWrite<'_> {
 
 /// Any creator's registry, the storage program never reads a ring's trust from it.
 #[inline(always)]
-pub fn load_tracking_registry<'a>(
+pub(crate) fn load_tracking_registry<'a>(
     program_id: &Address,
     account: &'a AccountView,
 ) -> Result<Ref<'a, TrackingRegistry>, ProgramError> {
@@ -135,7 +134,7 @@ pub fn load_tracking_registry<'a>(
 
 /// The pinned registry's root at `revision`, a row proven under another registry guards no salted read.
 #[must_use]
-pub struct PinnedTrackingRoot<'a> {
+pub(crate) struct PinnedTrackingRoot<'a> {
     pub program_id: &'a Address,
     pub registry: &'a StorageRegistry,
     pub revision: Revision,
@@ -153,7 +152,7 @@ impl PinnedTrackingRoot<'_> {
 }
 
 #[inline(always)]
-pub fn load_tracking_registry_mut<'a>(
+pub(crate) fn load_tracking_registry_mut<'a>(
     program_id: &Address,
     account: &'a mut AccountView,
 ) -> Result<RefMut<'a, TrackingRegistry>, ProgramError> {
@@ -166,7 +165,7 @@ pub fn load_tracking_registry_mut<'a>(
 }
 
 #[inline(always)]
-pub fn load_registry_mut<'a>(
+pub(crate) fn load_registry_mut<'a>(
     program_id: &Address,
     account: &'a mut AccountView,
 ) -> Result<RefMut<'a, StorageRegistry>, ProgramError> {
@@ -220,7 +219,10 @@ impl ProgramAccount<'_> {
 }
 
 #[inline(always)]
-pub fn check_authority(registry: &StorageRegistry, authority: &AccountView) -> ProgramResult {
+pub(crate) fn check_authority(
+    registry: &StorageRegistry,
+    authority: &AccountView,
+) -> ProgramResult {
     if authority.address() != &registry.authority {
         return Err(StorageError::Unauthorized.into());
     }
@@ -228,7 +230,7 @@ pub fn check_authority(registry: &StorageRegistry, authority: &AccountView) -> P
 }
 
 #[must_use]
-pub struct EnrollmentIntentInit<'a> {
+pub(crate) struct EnrollmentIntentInit<'a> {
     pub program_id: &'a Address,
     pub payer: &'a AccountView,
     pub owner: &'a Address,
@@ -284,7 +286,7 @@ impl<'a> EnrollmentIntentInit<'a> {
 }
 
 #[must_use]
-pub struct EnrollmentIntentPda<'a> {
+pub(crate) struct EnrollmentIntentPda<'a> {
     pub program_id: &'a Address,
     pub registry: &'a Address,
     pub owner: &'a Address,
@@ -306,7 +308,7 @@ impl EnrollmentIntentPda<'_> {
 }
 
 #[inline(always)]
-pub fn load_enrollment_intent<'a>(
+pub(crate) fn load_enrollment_intent<'a>(
     program_id: &Address,
     account: &'a AccountView,
 ) -> Result<Ref<'a, EnrollmentIntent>, ProgramError> {
@@ -317,7 +319,7 @@ pub fn load_enrollment_intent<'a>(
     .load(account, EnrollmentIntent::from_data)
 }
 
-pub fn close_into(
+pub(crate) fn close_into(
     account: &mut AccountView,
     rent_recipient: &mut AccountView,
     invalid: StorageError,
@@ -340,7 +342,7 @@ pub fn close_into(
 
 /// The event self invocation resolves the program from the instruction's accounts.
 #[inline(always)]
-pub fn check_storage_program(
+pub(crate) fn check_storage_program(
     program_id: &Address,
     account: &AccountView,
 ) -> Result<(), StorageError> {
@@ -351,7 +353,7 @@ pub fn check_storage_program(
 }
 
 #[inline(always)]
-pub fn check_signer(account: &AccountView) -> Result<(), StorageError> {
+pub(crate) fn check_signer(account: &AccountView) -> Result<(), StorageError> {
     if !account.is_signer() {
         return Err(StorageError::MissingSignature);
     }

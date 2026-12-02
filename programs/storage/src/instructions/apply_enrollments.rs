@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-pub fn process_apply_enrollments_ix(
+pub(crate) fn process_apply_enrollments_ix(
     program_id: &Address,
     accounts: &mut [AccountView],
     data: &[u8],

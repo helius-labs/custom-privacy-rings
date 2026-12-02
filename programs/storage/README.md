@@ -1,6 +1,6 @@
 # Storage
 
-Storage keeps tree roots for rings and curators, and verifies the proof behind every root it accepts. Start with [the instruction entry point](src/lib.rs). The layouts and `StorageError` live in `custom_ring_interface::{storage, tracking, owner_grant}`, and the instruction data in `custom_ring_interface::storage_instruction`.
+Storage keeps tree roots for rings and curators, and verifies the proof behind every root it accepts. Start with [the instruction entry point](src/lib.rs). The layouts and `StorageError` live in `custom_ring_interface::{storage, tracking, EnrollmentIntent, OwnerGrant}`, and the instruction data in `custom_ring_interface::storage_instruction`.
 
 ## Policy registries
 

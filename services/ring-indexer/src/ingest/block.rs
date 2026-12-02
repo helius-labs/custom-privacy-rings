@@ -12,7 +12,7 @@ use spr_indexer_api::Hash;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Instruction {
+pub(crate) struct Instruction {
     pub program_id: Address,
     pub data: Vec<u8>,
     pub accounts: Vec<Address>,
@@ -20,26 +20,26 @@ pub struct Instruction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstructionGroup {
+pub(crate) struct InstructionGroup {
     pub outer_instruction: Instruction,
     pub inner_instructions: Vec<Instruction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransactionInfo {
+pub(crate) struct TransactionInfo {
     pub instruction_groups: Vec<InstructionGroup>,
     pub signature: Signature,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockInfo {
+pub(crate) struct BlockInfo {
     pub metadata: BlockMetadata,
     pub transactions: Vec<TransactionInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct BlockMetadata {
+pub(crate) struct BlockMetadata {
     pub slot: u64,
     pub parent_slot: u64,
     pub block_time: i64,
@@ -49,13 +49,13 @@ pub struct BlockMetadata {
 }
 
 impl BlockMetadata {
-    pub fn is_parent_of(&self, child: &Self) -> bool {
+    pub(crate) fn is_parent_of(&self, child: &Self) -> bool {
         child.parent_slot == self.slot && child.parent_blockhash == self.blockhash
     }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum BlockError {
+pub(crate) enum BlockError {
     #[error("block has no {0}")]
     MissingField(&'static str),
     #[error("block {field} is not a hash")]
@@ -85,7 +85,7 @@ pub enum BlockError {
 }
 
 impl BlockInfo {
-    pub fn parse(block: UiConfirmedBlock, slot: u64) -> Result<Self, BlockError> {
+    pub(crate) fn parse(block: UiConfirmedBlock, slot: u64) -> Result<Self, BlockError> {
         let UiConfirmedBlock {
             parent_slot,
             block_time,
@@ -117,7 +117,7 @@ impl BlockInfo {
 }
 
 impl TransactionInfo {
-    pub fn parse(transaction: EncodedTransactionWithStatusMeta) -> Result<Self, BlockError> {
+    pub(crate) fn parse(transaction: EncodedTransactionWithStatusMeta) -> Result<Self, BlockError> {
         let EncodedTransactionWithStatusMeta {
             transaction, meta, ..
         } = transaction;

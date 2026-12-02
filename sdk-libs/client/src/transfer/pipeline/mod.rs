@@ -101,6 +101,7 @@ use crate::{
     client::{RingClient, RingIndexerBackend},
     co_signer::CoSignerChoice,
     heap::boxed,
+    key_catalog::{RowAuthorization, TransferAddresses},
     limits::Outflows,
     projection::retry_projection_lag,
     relay_message::ApprovalOpening,
@@ -108,13 +109,29 @@ use crate::{
     rpc::{ApprovedTransfer, SubjectListSalt},
     submission::{check_transaction_size, send_budget, BoundPolicy, BoundState},
     trees::{spend_trees, SpendTrees},
-    AsyncRingIndexer, CustomRing, CustomRingConfig, FittedSpend, RingError, RowAuthorization,
-    Settlement, SppExpansion, TransferAddresses, VouchMessage,
+    vouch::VouchMessage,
+    AsyncRingIndexer, CustomRing, CustomRingConfig, FittedSpend, RingError, Settlement,
+    SppExpansion,
 };
 
 mod sealed {
-    pub trait Sealed {}
+    use super::{Anonymous, Delegated, Owner, PublicOwners, Relayed};
+
+    #[derive(Clone, Copy)]
+    pub enum RailKind<'a> {
+        Owner(&'a Owner<'a>),
+        Anonymous(&'a Anonymous<'a>),
+        Delegated(&'a Delegated<'a>),
+        Relayed(&'a Relayed<'a>),
+        PublicOwners(&'a PublicOwners<'a>),
+    }
+
+    pub trait Sealed {
+        fn kind(&self) -> RailKind<'_>;
+    }
 }
+
+use sealed::RailKind;
 
 pub trait RingSender: ShieldedKeys + Send + Sync {}
 
@@ -186,20 +203,7 @@ impl<'a> OwnerKey<'a> {
 }
 
 /// Who authorizes the spends, the owner, the hidden owner or the delegate.
-pub trait Rail: sealed::Sealed + Send + Sync {
-    #[doc(hidden)]
-    fn kind(&self) -> RailKind<'_>;
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-pub enum RailKind<'a> {
-    Owner(&'a Owner<'a>),
-    Anonymous(&'a Anonymous<'a>),
-    Delegated(&'a Delegated<'a>),
-    Relayed(&'a Relayed<'a>),
-    PublicOwners(&'a PublicOwners<'a>),
-}
+pub trait Rail: sealed::Sealed + Send + Sync {}
 
 impl<'a> RailKind<'a> {
     fn voucher(self) -> Option<&'a dyn VouchSigner> {
@@ -260,7 +264,6 @@ pub struct RingTransfer<R: Rail> {
     ring: CustomRing,
     rail: R,
     co_signers: Vec<Address>,
-    priority_fee: Option<u64>,
     list_salts: Vec<SubjectListSalt>,
     salt_resolver: Option<Arc<dyn ListSaltResolver>>,
     approval: ApprovalDisclosure,
@@ -271,7 +274,7 @@ pub struct RingTransfer<R: Rail> {
 
 /// A frame that discloses its totals carries a digest a named co-signer opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ApprovalDisclosure {
+pub(crate) enum ApprovalDisclosure {
     #[default]
     None,
     Totals,
@@ -439,7 +442,6 @@ impl<R: Rail> RingTransfer<R> {
             ring,
             rail,
             co_signers: Vec::new(),
-            priority_fee: None,
             list_salts: Vec::new(),
             salt_resolver: None,
             approval: ApprovalDisclosure::None,
@@ -453,7 +455,6 @@ impl<R: Rail> RingTransfer<R> {
             ring: self.ring,
             rail: map(self.rail),
             co_signers: self.co_signers,
-            priority_fee: self.priority_fee,
             list_salts: self.list_salts,
             salt_resolver: self.salt_resolver,
             approval: self.approval,
@@ -489,13 +490,6 @@ impl<R: Rail> RingTransfer<R> {
         self
     }
 
-    /// Lamports the v1 header carries, the size check measures the header it adds.
-    #[must_use = "use the updated transfer"]
-    pub const fn with_priority_fee(mut self, lamports: u64) -> Self {
-        self.priority_fee = Some(lamports);
-        self
-    }
-
     /// The frame carries a digest of its totals, the opening reads as `approval_opening`.
     #[must_use = "use the updated transfer"]
     pub const fn with_exact_approval(mut self) -> Self {
@@ -504,8 +498,9 @@ impl<R: Rail> RingTransfer<R> {
     }
 
     /// Audit row named by `ResealRequired` before signing.
+    #[cfg(test)]
     #[must_use = "use the updated transfer"]
-    pub const fn with_audit_row(mut self, row: AuditRow) -> Self {
+    pub(crate) const fn with_audit_row(mut self, row: AuditRow) -> Self {
         self.audit_row = Some(row);
         self
     }
@@ -617,7 +612,6 @@ impl<R: Rail> RingTransfer<R> {
                     Some(_) => CoSignerForm::Approval,
                     None => CoSignerForm::Signature,
                 },
-                priority_fee: self.priority_fee,
                 approval_blinder,
                 voucher,
                 salt_resolver: self.salt_resolver.clone(),
@@ -634,7 +628,6 @@ struct Pipeline<'a> {
     staged: Staged<'a>,
     co_signers: Vec<Address>,
     co_signer_form: CoSignerForm,
-    priority_fee: Option<u64>,
     approval_blinder: Option<[u8; 32]>,
     voucher: Option<Voucher<'a>>,
     salt_resolver: Option<Arc<dyn ListSaltResolver>>,
@@ -665,7 +658,6 @@ struct Unwitnessed<'a> {
     authority: TransferAuthority<'a>,
     spend: Spend<'a>,
     trees: SpendTrees,
-    priority_fee: Option<u64>,
     voucher: Option<Voucher<'a>>,
 }
 
@@ -978,7 +970,6 @@ impl<'a> EncryptedTransfer<'a> {
                     staged,
                     co_signers: supplied_co_signers,
                     co_signer_form,
-                    priority_fee,
                     approval_blinder,
                     voucher,
                     salt_resolver: _,
@@ -1157,7 +1148,6 @@ impl<'a> EncryptedTransfer<'a> {
             authority,
             spend,
             trees,
-            priority_fee,
             voucher,
         };
         unwitnessed.check_size()?;
@@ -1168,14 +1158,11 @@ impl<'a> EncryptedTransfer<'a> {
 impl Unwitnessed<'_> {
     fn check_size(&self) -> Result<(), RingError> {
         let proof_inputs = &self.frame.proof_inputs;
-        let budget = send_budget(
-            if self.spend.rail().is_delegate() {
-                InstructionTag::AuthorityTransfer
-            } else {
-                InstructionTag::Transfer
-            },
-            self.priority_fee,
-        );
+        let budget = send_budget(if self.spend.rail().is_delegate() {
+            InstructionTag::AuthorityTransfer
+        } else {
+            InstructionTag::Transfer
+        });
         match check_transaction_size(&proof_inputs.payer, &self.instruction()?, budget) {
             Err(RingError::TransactionTooLarge { bytes, limit }) => {
                 let shape = proof_inputs.check_shape()?;

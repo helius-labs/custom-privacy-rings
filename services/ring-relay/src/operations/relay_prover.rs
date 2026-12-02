@@ -110,7 +110,7 @@ pub mod fixture {
     }
 }
 
-pub struct SdkRelayProver<R, I> {
+pub(crate) struct SdkRelayProver<R, I> {
     client: Arc<RingClient<R, I>>,
 }
 

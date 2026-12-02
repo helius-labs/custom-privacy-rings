@@ -21,9 +21,8 @@
 use bytemuck::{Pod, Zeroable};
 use spr_hasher::{primitives::right_align, Hasher, HasherError, Poseidon};
 use thiserror::Error;
-use wincode::{SchemaRead, SchemaWrite};
 
-use crate::{field_u8, ListId, ListSet, Member};
+use crate::{field_u8, ListId, ListSet};
 
 /// Rule slots compiled into the circuit, a new value rotates the proving key.
 pub const MAX_RULES: usize = 16;
@@ -372,51 +371,6 @@ impl Rule {
     }
 }
 
-/// Bounds one transfer's outflow of `asset`, zero leaves a bound off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
-pub struct OutflowLimit {
-    asset: [u8; 32],
-    /// The transfer fails above it.
-    pub cap: u64,
-    /// The transfer needs the co-signer above it.
-    pub cosign_above: u64,
-}
-
-impl OutflowLimit {
-    pub const EMPTY: Self = Self {
-        asset: [0u8; 32],
-        cap: 0,
-        cosign_above: 0,
-    };
-
-    /// Both bounds off.
-    pub const fn of(asset: &Member) -> Self {
-        Self {
-            asset: *asset.as_bytes(),
-            cap: 0,
-            cosign_above: 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_cap(self, cap: u64) -> Self {
-        Self { cap, ..self }
-    }
-
-    #[must_use]
-    pub const fn with_cosign_above(self, cosign_above: u64) -> Self {
-        Self {
-            cosign_above,
-            ..self
-        }
-    }
-
-    /// The field public slots carry for the asset.
-    pub const fn asset(&self) -> &[u8; 32] {
-        &self.asset
-    }
-}
-
 /// The circuit can enforce every instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleTable {
@@ -474,7 +428,7 @@ impl RuleTable {
     /// polarity makes a set bit on a deny list grant and a set bit on a grant list deny.
     pub fn validate(&self) -> Result<(), RuleTableError> {
         let referenced = self.referenced();
-        if referenced.intersects(ListSet::MEMBER_LISTS) {
+        if referenced.intersects(ListSet::MEMBER_WRITES) {
             return Err(RuleTableError::MemberWrittenList);
         }
         if !referenced.is_subset(ListSet::POLICY_LISTS) {
@@ -578,7 +532,7 @@ pub struct EncodedRuleTable {
 }
 
 impl EncodedRuleTable {
-    pub const SIZE: usize = core::mem::size_of::<Self>();
+    const SIZE: usize = core::mem::size_of::<Self>();
 
     /// Checks the row count alone, `decode` checks the rows.
     pub fn from_rows(rows: &[[u8; 32]]) -> Result<Self, RuleTableError> {

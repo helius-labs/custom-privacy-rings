@@ -39,7 +39,10 @@ enum CoSigned {
 
 impl SignerScope {
     /// The signature covers every instruction, the key signs read-only in one co-signer slot or one approval alone.
-    pub fn check_allowed(self, message: VersionedMessage) -> Result<ScopedMessage, CoSignError> {
+    pub(crate) fn check_allowed(
+        self,
+        message: VersionedMessage,
+    ) -> Result<ScopedMessage, CoSignError> {
         let VersionedMessage::V1(_) = message else {
             return Err(CoSignError::MessageScope);
         };
@@ -151,11 +154,11 @@ impl CoSignerSlot {
 }
 
 impl ScopedMessage {
-    pub const fn message(&self) -> &VersionedMessage {
+    pub(super) const fn message(&self) -> &VersionedMessage {
         &self.message
     }
 
-    pub const fn approved_transfer(&self) -> Option<&ApprovedCall> {
+    pub(super) const fn approved_transfer(&self) -> Option<&ApprovedCall> {
         self.approved_transfer.as_ref()
     }
 

@@ -19,6 +19,7 @@ use spr_hasher::{
     HasherError,
 };
 use spr_indexer_api::Hash;
+#[cfg(any(test, feature = "operations"))]
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{KeypairError, NullifierKey, X25519Keypair, X25519Pubkey};
 use thiserror::Error;
@@ -26,7 +27,9 @@ use zolana_ring_indexer::{
     rpc::MAX_RING_MEMBER_PAGE_LIMIT,
     tracking::{GetTrackingOpeningsRequest, RingTrackingOpening, RingTrackingRecordView},
 };
-use zolana_ring_keys::{RingAddress, RingKeyError, RingPaymentRequest};
+use zolana_ring_keys::RingKeyError;
+#[cfg(any(test, feature = "operations"))]
+use zolana_ring_keys::{RingAddress, RingPaymentRequest};
 use zolana_ring_member_registry::{RecordTreeError, TrackingOpening, TrackingRecord};
 
 use crate::{
@@ -36,8 +39,9 @@ use crate::{
 };
 
 /// The salt stays with the address it came from.
+#[cfg(any(test, feature = "operations"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResolvedRecipient {
+pub(crate) struct ResolvedRecipient {
     pub nullifier_pk: [u8; 32],
     /// The leaf's, a rotation moves it past the address.
     pub viewing_pubkey: X25519Pubkey,
@@ -78,8 +82,9 @@ pub enum ResolveError {
 }
 
 /// `registry` is the one the ring's policy names.
+#[cfg(any(test, feature = "operations"))]
 #[must_use]
-pub struct RecipientResolver<'a> {
+pub(crate) struct RecipientResolver<'a> {
     pub address: &'a RingAddress,
     pub list_salt: Option<[u8; 32]>,
     pub registry: Address,
@@ -106,9 +111,10 @@ pub struct TrackingLeaf {
     pub seal: EncryptedNullifierKey,
 }
 
+#[cfg(any(test, feature = "operations"))]
 impl RecipientResolver<'_> {
     /// One opening under the frame's root settles presence and every key, a later rotation leaves the payment sealed to the key read.
-    pub async fn resolve<C: AsyncRingIndexer + ?Sized>(
+    pub(crate) async fn resolve<C: AsyncRingIndexer + ?Sized>(
         self,
         client: &C,
     ) -> Result<ResolvedRecipient, ResolveError> {

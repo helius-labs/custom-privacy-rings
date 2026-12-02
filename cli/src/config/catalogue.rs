@@ -27,25 +27,25 @@ const MAX_CATALOGUE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct Catalogue {
+pub(crate) struct Catalogue {
     curators: PerCluster<BTreeMap<String, Curator>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Curator {
+pub(crate) struct Curator {
     pub program: Base58Address,
     /// Served from the curator's own entries.
     pub lists: Vec<ListName>,
 }
 
 impl Catalogue {
-    pub fn bundled() -> Result<Self> {
+    pub(crate) fn bundled() -> Result<Self> {
         toml::from_str(BUNDLED).context("the bundled catalogue does not parse")
     }
 
     /// A path or an https URL replaces the bundled file.
-    pub fn load(source: Option<&str>) -> Result<Self> {
+    pub(crate) fn load(source: Option<&str>) -> Result<Self> {
         let Some(location) = source else {
             return Self::bundled();
         };
@@ -60,12 +60,12 @@ impl Catalogue {
         toml::from_str(&text).with_context(|| format!("cannot parse the catalogue at {shown}"))
     }
 
-    pub fn curators(&self, target: Target) -> &BTreeMap<String, Curator> {
+    pub(crate) fn curators(&self, target: Target) -> &BTreeMap<String, Curator> {
         self.curators.get(target)
     }
 
     /// The chain's lists win, a ring without a bundled name joins under its program id.
-    pub fn merge(&mut self, target: Target, discovered: impl IntoIterator<Item = Curator>) {
+    pub(crate) fn merge(&mut self, target: Target, discovered: impl IntoIterator<Item = Curator>) {
         let curators = self.curators.get_mut(target);
         for curator in discovered {
             let name = curators
@@ -76,7 +76,7 @@ impl Catalogue {
         }
     }
 
-    pub fn serving(
+    pub(crate) fn serving(
         &self,
         target: Target,
         list: ListName,
@@ -88,7 +88,7 @@ impl Catalogue {
     }
 
     /// A program id as given, a name through the cluster's table.
-    pub fn resolve(&self, target: Target, text: &str) -> Result<CustomRing> {
+    pub(crate) fn resolve(&self, target: Target, text: &str) -> Result<CustomRing> {
         if let Ok(program) = text.parse::<Address>() {
             return Ok(CustomRing::new(program));
         }
@@ -100,7 +100,7 @@ impl Catalogue {
 }
 
 /// Every ring the shielded pool registered that pins a policy.
-pub fn discover(rpc: &SolanaRpc) -> Result<Vec<Curator>> {
+pub(crate) fn discover(rpc: &SolanaRpc) -> Result<Vec<Curator>> {
     let filter = ProgramAccountsFilter::new(SppRingConfig::SIZE).with_memcmp(0, [RING_CONFIG]);
     let accounts = rpc.get_program_accounts_filtered(pda::shielded_pool_program_id(), &filter)?;
     let data = accounts
@@ -124,7 +124,7 @@ pub fn discover(rpc: &SolanaRpc) -> Result<Vec<Curator>> {
 }
 
 /// The ring programs behind the shielded pool's ring configs.
-pub fn registered_rings<'a>(
+pub(crate) fn registered_rings<'a>(
     accounts: impl IntoIterator<Item = (Address, &'a [u8])>,
 ) -> Result<Vec<Address>> {
     accounts
@@ -140,7 +140,7 @@ pub fn registered_rings<'a>(
 }
 
 /// The lists a ring serves from its own records.
-pub fn curator_of(ring: CustomRing, policy: &RingPolicy) -> Curator {
+pub(crate) fn curator_of(ring: CustomRing, policy: &RingPolicy) -> Curator {
     Curator {
         program: Base58Address(ring.program_id()),
         lists: ListName::ALL
@@ -151,7 +151,7 @@ pub fn curator_of(ring: CustomRing, policy: &RingPolicy) -> Curator {
 }
 
 /// The curator must pin a policy that serves `list` from its own records.
-pub fn check_curator(ctx: &Context, curator: CustomRing, list: ListId) -> Result<()> {
+pub(crate) fn check_curator(ctx: &Context, curator: CustomRing, list: ListId) -> Result<()> {
     let program = curator.program_id();
     let deployed = ctx.rpc().get_account(program)?.is_some();
     ensure!(deployed, "curator {program} is not deployed");

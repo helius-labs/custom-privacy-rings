@@ -13,7 +13,7 @@ use crate::{
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Steps already on chain are skipped, a rerun resumes where it stopped.
-pub fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
+pub(crate) fn run(ctx: &mut Context, args: DeployArgs) -> Result<()> {
     localnet::ensure(ctx)?;
     deploy::run(ctx, args)?;
     let hosted = !ctx.config.urls().ring_rpc_is_local();

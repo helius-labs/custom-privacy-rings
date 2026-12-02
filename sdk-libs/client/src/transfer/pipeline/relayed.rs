@@ -36,13 +36,13 @@ pub struct RelayedTransferInput<'a> {
     pub fee_payer: Address,
 }
 
-impl sealed::Sealed for Relayed<'_> {}
-
-impl Rail for Relayed<'_> {
+impl sealed::Sealed for Relayed<'_> {
     fn kind(&self) -> RailKind<'_> {
         RailKind::Relayed(self)
     }
 }
+
+impl Rail for Relayed<'_> {}
 
 impl<'a> RingTransfer<Relayed<'a>> {
     pub fn relayed(input: RelayedTransferInput<'a>) -> Self {

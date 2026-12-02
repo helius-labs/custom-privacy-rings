@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use custom_ring_interface::{AuditStreamLayout, RecordForm, RecordKind, RingMode};
+use custom_ring_interface::{AuditStreamLayout, RecordForm, RecordKind};
 use solana_address::Address;
 use solana_signature::Signature;
 use spr_client::{AsyncRpc, IndexerRpcConfig};
@@ -30,7 +30,6 @@ use crate::{
     decrypt::EncryptedRecipientKeys,
     delivered::{self, OpenedSlot, RingDeliveryContext, RingNoteCodec},
     error::RowDisposition,
-    origin::TransactionOrigin,
     scan::wallet_scan::{
         assign_and_append_nullifiers, decrypt_slot_sender_claim, held_history_entries,
         published_wallet_utxo, resolve_merge_output, verify_finalized_wallet_event, CandidateMerge,
@@ -102,38 +101,6 @@ pub trait SenderAuditFrames: Sync {
         &self,
         transaction: &ShieldedTransaction,
     ) -> Result<Option<SenderAuditFrame>, AuditError>;
-}
-
-/// One ring's frames, each layout parsed from the instruction the origin confirms.
-#[must_use]
-pub struct RingSenderAudit<'a, O> {
-    pub origin: &'a O,
-    pub ring: Address,
-    pub mode: RingMode,
-    pub auditor_pk: X25519Pubkey,
-}
-
-#[async_trait]
-impl<O: TransactionOrigin> SenderAuditFrames for RingSenderAudit<'_, O> {
-    async fn frame(
-        &self,
-        transaction: &ShieldedTransaction,
-    ) -> Result<Option<SenderAuditFrame>, AuditError> {
-        if transaction.ring_program_id != Some(self.ring) {
-            return Ok(None);
-        }
-        let event_index = transaction
-            .event_index
-            .ok_or(AuditError::MissingEventIndex)?;
-        let origin = self
-            .origin
-            .origin(transaction.tx_signature, event_index, self.ring)
-            .await?;
-        Ok(Some(SenderAuditFrame {
-            layout: origin.audit_frame(self.mode)?,
-            auditor_pk: self.auditor_pk,
-        }))
-    }
 }
 
 /// Bodies no held key rebuilt, an owner's note under a bad body opens only through an auditor read.

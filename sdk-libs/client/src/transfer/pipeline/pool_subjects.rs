@@ -39,7 +39,7 @@ const fn right_align_one() -> [u8; 32] {
 }
 
 impl PoolSubjects {
-    pub fn opened(&self) -> &[[u8; 32]] {
+    pub(super) fn opened(&self) -> &[[u8; 32]] {
         if self.members.is_empty() {
             &NO_SUBJECT
         } else {
@@ -47,19 +47,19 @@ impl PoolSubjects {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.members.len()
     }
 
     /// Index 0 outside the pool, read only for an opened member.
-    pub fn position(&self, member: &[u8; 32]) -> u32 {
+    pub(super) fn position(&self, member: &[u8; 32]) -> u32 {
         self.members
             .iter()
             .position(|known| known == member)
             .unwrap_or(0) as u32
     }
 
-    pub fn index(&mut self, member: Option<[u8; 32]>) -> u32 {
+    pub(super) fn index(&mut self, member: Option<[u8; 32]>) -> u32 {
         let Some(member) = member else {
             return 0;
         };
@@ -83,7 +83,7 @@ pub(crate) struct SourceGates {
 }
 
 impl SourceGates {
-    pub fn from_sources(sources: &SourceMap) -> Self {
+    pub(super) fn from_sources(sources: &SourceMap) -> Self {
         let foreign = sources
             .slots()
             .iter()
@@ -96,7 +96,7 @@ impl SourceGates {
         }
     }
 
-    pub const fn any_salted(self) -> bool {
+    pub(super) const fn any_salted(self) -> bool {
         self.salted != 0
     }
 
@@ -135,22 +135,22 @@ pub(crate) struct SaltedKey {
 }
 
 impl KnownSalts {
-    pub fn new(owners: Vec<SubjectListSalt>) -> Self {
+    pub(crate) fn new(owners: Vec<SubjectListSalt>) -> Self {
         Self { owners }
     }
 
-    pub fn has_salt(&self, member: &[u8; 32]) -> bool {
+    pub(crate) fn has_salt(&self, member: &[u8; 32]) -> bool {
         self.owners
             .iter()
             .any(|salt| salt.member == *member && salt.list_salt != [0; 32])
     }
 
-    pub fn push(&mut self, salt: SubjectListSalt) {
+    pub(crate) fn push(&mut self, salt: SubjectListSalt) {
         self.owners.push(salt);
     }
 
     /// `None` only with no tracking row.
-    pub fn salted_key(
+    pub(crate) fn salted_key(
         &self,
         member: &[u8; 32],
         row: Option<&TrackingRecord>,
@@ -205,14 +205,14 @@ pub(crate) struct RecordPlan {
 }
 
 impl RecordPlan {
-    pub fn new(gates: SourceGates) -> Self {
+    pub(super) fn new(gates: SourceGates) -> Self {
         Self {
             gates,
             ..Self::default()
         }
     }
 
-    pub fn owner(&mut self, query: OwnerQuery) -> Result<OwnerEntry, RingError> {
+    pub(super) fn owner(&mut self, query: OwnerQuery) -> Result<OwnerEntry, RingError> {
         let OwnerQuery {
             member,
             tracking,
@@ -242,7 +242,7 @@ impl RecordPlan {
         })
     }
 
-    pub fn asset(&mut self, asset: [u8; 32]) -> PoolEntry {
+    pub(super) fn asset(&mut self, asset: [u8; 32]) -> PoolEntry {
         PoolEntry {
             own: self.own.index(Some(asset)),
             curator: [self
@@ -252,11 +252,11 @@ impl RecordPlan {
     }
 
     /// Public assets resolve in the own pool alone.
-    pub fn public_asset(&mut self, asset: [u8; 32]) -> u32 {
+    pub(super) fn public_asset(&mut self, asset: [u8; 32]) -> u32 {
         self.own.index(Some(asset))
     }
 
-    pub fn pools(&self, tracking: &PoolSubjects) -> RecordPools {
+    pub(super) fn pools(&self, tracking: &PoolSubjects) -> RecordPools {
         RecordPools {
             own: self.own.len(),
             curator: self.curator.len(),
@@ -265,7 +265,7 @@ impl RecordPlan {
     }
 
     /// Mirror `sourceView.lists` over the records under the owner's salt and the ring salt.
-    pub fn lists(
+    pub(super) fn lists(
         &self,
         member: &[u8; 32],
         own: impl Fn(&[u8; 32]) -> u64,

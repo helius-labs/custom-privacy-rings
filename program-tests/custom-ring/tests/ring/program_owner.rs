@@ -1,8 +1,8 @@
 //! A plain program's PDA receives a ring note and spends it through CPI, with real proofs.
 
 use custom_ring_interface::{
-    enrollment_intent::EnrollmentIntent, storage::StorageError,
-    storage_instruction::tag as storage_tag, STORAGE_PROGRAM_ID,
+    storage::StorageError, storage_instruction::tag as storage_tag, EnrollmentIntent,
+    STORAGE_PROGRAM_ID,
 };
 use solana_instruction::AccountMeta;
 use zolana_ring_client::{Enroll, EnrollBatch, PendingEnrollmentIntent};

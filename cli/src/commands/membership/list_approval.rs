@@ -11,7 +11,7 @@ use zolana_ring_policy::{ListChange, ListSet};
 
 use crate::{line, Context, ListApprovalCommand};
 
-pub fn run(ctx: &Context, command: ListApprovalCommand) -> Result<()> {
+pub(crate) fn run(ctx: &Context, command: ListApprovalCommand) -> Result<()> {
     match command {
         ListApprovalCommand::Pending => pending(ctx),
         ListApprovalCommand::Approve { wallet } => approve(ctx, wallet),

@@ -1,9 +1,7 @@
 use bytemuck::Zeroable;
 use custom_ring_interface::{
-    enrollment_intent::EnrollmentIntent,
     key_catalog::{ApplyMode, RingCircuit},
     mint_policy_write,
-    owner_grant::OwnerGrant,
     storage::{RegistryId, Revision, RootUpdate, StorageError, StorageRegistry},
     storage_instruction::{
         tag, ApplyEnrollmentsIxData, ApplyEnrollmentsRequest, EnrollIxData, InitializeIxData,
@@ -15,9 +13,9 @@ use custom_ring_interface::{
         TrackingRegistry, TRACKING_CAPACITY, TRACKING_EMPTY_ROOT, TRACKING_ROOT_HISTORY,
         ZERO_NULLIFIER_PUBKEY,
     },
-    verifying_key, ApplyRecordsIxData, CustomRingProof, PlainGroth16Proof, RecordWrite,
-    RecordWriteData, WriteRecordsIxData, READER_KEY_ED25519, ROOT_HISTORY, TAGGED_X25519_KEY_LEN,
-    VIEWING_PUBKEY_TAG,
+    verifying_key, ApplyRecordsIxData, CustomRingProof, EnrollmentIntent, OwnerGrant,
+    PlainGroth16Proof, RecordWrite, RecordWriteData, WriteRecordsIxData, READER_KEY_ED25519,
+    ROOT_HISTORY, TAGGED_X25519_KEY_LEN, VIEWING_PUBKEY_TAG,
 };
 use litesvm::LiteSVM;
 use serde_json::Value;

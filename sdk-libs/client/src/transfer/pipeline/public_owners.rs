@@ -29,13 +29,13 @@ pub struct PublicOwners<'a> {
 
 pub type PublicOwnerTransfer<'a> = RingTransfer<PublicOwners<'a>>;
 
-impl sealed::Sealed for PublicOwners<'_> {}
-
-impl Rail for PublicOwners<'_> {
+impl sealed::Sealed for PublicOwners<'_> {
     fn kind(&self) -> RailKind<'_> {
         RailKind::PublicOwners(self)
     }
 }
+
+impl Rail for PublicOwners<'_> {}
 
 impl<'a> RingTransfer<Owner<'a>> {
     /// `wallet` signs in public and may spend its zero-key notes, nothing selects them for it.

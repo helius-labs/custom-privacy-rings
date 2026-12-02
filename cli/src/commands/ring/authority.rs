@@ -17,7 +17,7 @@ use crate::{
     AuthorityCommand, Context,
 };
 
-pub fn run(ctx: &Context, command: AuthorityCommand) -> Result<()> {
+pub(crate) fn run(ctx: &Context, command: AuthorityCommand) -> Result<()> {
     let program = ctx.ring.program_id();
     let declined = format!("{program} keeps its upgrade authority, the change was not confirmed");
     match command {

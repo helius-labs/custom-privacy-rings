@@ -19,7 +19,7 @@ use custom_ring_interface::{
     InProofOwner, InputTrees, NamedRoots, PlainGroth16Proof, RailAuthorization, RecordForm,
     RecordKind, Replies, RingOutput, RingPolicy, RingRail, RingTransactData, RootRead, SlotBody,
     TransferApproval, TransferLayout, MERGE_ENVELOPE_LEN, MERGE_RECORD_LEN, MIN_REPLY_LEN,
-    RECIPIENT_KEY_LEN, TAGGED_X25519_KEY_LEN, TRANSFER_RECORD_LEN,
+    TAGGED_X25519_KEY_LEN, TRANSFER_RECORD_LEN,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -46,7 +46,7 @@ use zolana_ring_client::SealedMergeRecord;
 use zolana_ring_client::MAX_CPI_DATA_LEN;
 use zolana_ring_keys::RecipientAppData;
 
-pub mod inline_capacity;
+pub(crate) mod inline_capacity;
 
 /// The narrowest withdrawal capacity the catalog keys.
 const LEGS: usize = 4;
@@ -415,7 +415,7 @@ impl Transfer {
         }
         let exit_body = vec![
             11u8;
-            RECIPIENT_KEY_LEN
+            TAGGED_X25519_KEY_LEN
                 + ConfidentialOutputPlaintext {
                     asset_id: 1,
                     amount: 1,
@@ -880,7 +880,7 @@ fn merge_fit(width: usize) -> Result<Fit> {
     Fit::from_instructions(&[instruction], &PAYER, true)
 }
 
-pub fn run() -> Result<()> {
+pub(crate) fn run() -> Result<()> {
     print!("{}", table()?);
     Ok(())
 }

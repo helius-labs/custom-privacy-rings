@@ -55,7 +55,7 @@ fn subscriber_ring() -> Ring {
             list_id: ListId::Allow as u8,
             source: 1,
         }],
-        ..allow_list_table(Vec::new())
+        ..allow_list_table()
     };
     ring.send(
         UpdatePolicyIx {
@@ -221,7 +221,7 @@ fn read_private_allow_list(ring: &mut Ring, pair: Address, floor: u64) {
     let authority = ring.holder(RingRole::Policy);
     let update = UpdatePolicyIx {
         authority: authority.pubkey(),
-        update: UpdatePolicyIxData::Rules(list_table(ListId::PrivateAllow, Vec::new())),
+        update: UpdatePolicyIxData::Rules(list_table(ListId::PrivateAllow)),
         trailing: &[RECORDS],
     }
     .instruction();
@@ -325,7 +325,7 @@ fn a_private_list_mapped_to_a_curator_on_another_tracking_registry_is_refused() 
             list_id: ListId::PrivateAllow as u8,
             source: 1,
         }],
-        ..list_table(ListId::PrivateAllow, Vec::new())
+        ..list_table(ListId::PrivateAllow)
     };
     ring.send(
         UpdatePolicyIx {

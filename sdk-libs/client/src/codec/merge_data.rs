@@ -1,7 +1,7 @@
 //! The `Merge` instruction data a client writes, `CustomRingMergeIxDataRef` reads it back.
 
 use custom_ring_interface::{
-    merge::MERGE_B_OFFSET, storage::Revision, CustomRingError, CustomRingProof, MERGE_ENVELOPE_LEN,
+    storage::Revision, CustomRingError, CustomRingProof, MERGE_B_OFFSET, MERGE_ENVELOPE_LEN,
     MERGE_RECORD_LEN, TAGGED_X25519_KEY_LEN,
 };
 use spr_interface::instruction::instruction_data::merge_transact::MergeTransactIxData;

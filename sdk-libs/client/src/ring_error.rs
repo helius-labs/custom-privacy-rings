@@ -193,7 +193,7 @@ pub enum RingError {
     ShapeUnkeyed { rail: RingRail },
     #[error(
         "a deposit takes one to {max} recipients and at most one leg per public slot",
-        max = crate::MAX_DEPOSIT_RECIPIENTS
+        max = crate::deposit::MAX_DEPOSIT_RECIPIENTS
     )]
     DepositUnkeyed,
     #[error("a salted list reads enrolled owner {member:?} and no list salt is known")]

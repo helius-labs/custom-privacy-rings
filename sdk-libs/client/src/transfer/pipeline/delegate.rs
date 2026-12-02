@@ -149,13 +149,13 @@ impl From<crate::rpc::AuthorityWithdrawal> for DelegateWithdrawal {
     }
 }
 
-impl sealed::Sealed for Delegated<'_> {}
-
-impl Rail for Delegated<'_> {
+impl sealed::Sealed for Delegated<'_> {
     fn kind(&self) -> RailKind<'_> {
         RailKind::Delegated(self)
     }
 }
+
+impl Rail for Delegated<'_> {}
 
 impl<'a> RingTransfer<Delegated<'a>> {
     pub fn new(input: DelegateTransferInput<'_>) -> Self {

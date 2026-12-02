@@ -32,13 +32,13 @@ use crate::{config::redact_url, line, probe, wait_for, Context, Probe};
 const MAX_PAGES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trust {
+pub(crate) enum Trust {
     Pinned(Address),
     Unpinned,
     Refuse,
 }
 
-pub struct AttestedAuditorKey {
+pub(crate) struct AttestedAuditorKey {
     pub auditor_pk: X25519Pubkey,
     pub service_pubkey: Address,
 }
@@ -88,7 +88,7 @@ struct JsonRpcResponse<T> {
     error: Option<serde_json::Value>,
 }
 
-pub fn check_service_url(url: &str) -> Result<()> {
+pub(crate) fn check_service_url(url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url).map_err(|_| anyhow!("invalid service URL"))?;
     match parsed.scheme() {
         "https" => ensure!(parsed.has_host(), "service URL names no host"),
@@ -106,7 +106,7 @@ pub fn check_service_url(url: &str) -> Result<()> {
 
 /// Answers before the ring has a config, so a pipeline stops before `init` pins an
 /// auditor the service does not hold.
-pub fn run_check(ctx: &Context) -> Result<()> {
+pub(crate) fn run_check(ctx: &Context) -> Result<()> {
     let client = ctx.ring_rpc()?;
     let held = match client.state(ctx.ring.program_id())? {
         RingState::Served => "serves this ring",
@@ -120,7 +120,7 @@ pub fn run_check(ctx: &Context) -> Result<()> {
 }
 
 impl AttestedAuditorKey {
-    pub fn require(self, trust: Trust) -> Result<X25519Pubkey> {
+    pub(crate) fn require(self, trust: Trust) -> Result<X25519Pubkey> {
         let actual = self.service_pubkey;
         match trust {
             Trust::Pinned(pinned) => ensure!(

@@ -32,7 +32,7 @@ impl<S: TransactionSource> Hub<S> {
         }
     }
 
-    pub async fn pending_list_approvals(
+    pub(crate) async fn pending_list_approvals(
         &self,
         request: &GetPendingListApprovalsRequest,
     ) -> Result<GetPendingListApprovalsResponse, RingRelayError> {
@@ -50,7 +50,7 @@ impl<S: TransactionSource> Hub<S> {
         Ok(writer.pending_list_approvals(request).await?)
     }
 
-    pub async fn refuse_list_approval(
+    pub(crate) async fn refuse_list_approval(
         &self,
         request: &RefuseListApprovalRequest,
     ) -> Result<RecordUpdateStatus, RingRelayError> {

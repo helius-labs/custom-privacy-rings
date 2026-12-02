@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// Every row is compiled for its comment, a refused row stops the rendering.
-pub fn render(spec: &PolicySpec) -> Result<Table, PolicyError> {
+pub(crate) fn render(spec: &PolicySpec) -> Result<Table, PolicyError> {
     let mut policy = Table::new();
     policy.decor_mut().set_prefix(if spec.rules.is_empty() {
         "\n# No rule is pinned yet, `zolana-ring policy set` adds rules on a live ring.\n"

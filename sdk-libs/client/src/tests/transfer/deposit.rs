@@ -294,7 +294,7 @@ async fn a_batch_past_the_frame_is_refused_before_any_read() {
         tags: None,
     };
     for outputs in [
-        vec![output(DepositAsset::Sol); crate::MAX_DEPOSIT_RECIPIENTS + 1],
+        vec![output(DepositAsset::Sol); super::MAX_DEPOSIT_RECIPIENTS + 1],
         vec![
             output(DepositAsset::Sol),
             output(spl(0x10)),

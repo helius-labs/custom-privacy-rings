@@ -3,7 +3,7 @@
 use spr_hasher::primitives::solana_owner_identity;
 use spr_keypair::{PublicKey, SigningKey};
 
-use crate::{request::VoucherParams, RingError, VouchMessage};
+use crate::{request::VoucherParams, vouch::VouchMessage, RingError};
 
 /// Signs one transfer's vouch digest after the transfer is fixed, the key stays with its wallet.
 pub trait VouchSigner: Sync {
@@ -36,7 +36,7 @@ pub(super) struct Voucher<'a> {
 }
 
 impl<'a> Voucher<'a> {
-    pub fn from_signer(signer: &'a dyn VouchSigner) -> Result<Self, RingError> {
+    pub(super) fn from_signer(signer: &'a dyn VouchSigner) -> Result<Self, RingError> {
         let public_key = signer.public_key();
         Ok(Self {
             signer,
@@ -46,7 +46,7 @@ impl<'a> Voucher<'a> {
     }
 
     /// The member the voucher's records sit under.
-    pub fn identity(&self) -> Result<[u8; 32], RingError> {
+    pub(super) fn identity(&self) -> Result<[u8; 32], RingError> {
         Ok(solana_owner_identity(&self.key.0)?)
     }
 
@@ -69,7 +69,7 @@ pub(super) struct Vouch<'a> {
 
 impl Vouch<'_> {
     /// The circuit verifies a signature on every proof, a fresh key signs where nobody vouches.
-    pub fn sign(self) -> Result<VoucherParams, RingError> {
+    pub(super) fn sign(self) -> Result<VoucherParams, RingError> {
         let digest = self.message.digest()?;
         match self.voucher {
             Some(voucher) => voucher.sign(&digest),

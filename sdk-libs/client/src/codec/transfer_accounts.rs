@@ -1,9 +1,9 @@
 //! The account windows, policy sources and exit destinations a client derives beside a transfer frame.
 
 use custom_ring_interface::{
-    anonymous_exit::TokenAccountControl, cosign::CoSignRequirement, source_map_of, tag,
-    transfer_layout::TransferPrefix, CustomRingError, PolicyWithdrawal, RingPolicy,
-    RingTransactData, RootRead, TransferApproval, TransferLayout, RING_TRANSACT_RING_CONFIG_INDEX,
+    cosign::CoSignRequirement, source_map_of, tag, CustomRingError, PolicyWithdrawal, RingPolicy,
+    RingTransactData, RootRead, TokenAccountControl, TransferApproval, TransferLayout,
+    TransferPrefix, RING_TRANSACT_RING_CONFIG_INDEX,
 };
 use solana_address::Address;
 use solana_sdk_ids::system_program;
@@ -170,7 +170,7 @@ impl WithdrawalLeg for PolicyWithdrawal {
     }
 }
 
-pub const TRANSFER_APPROVAL_DATA_LEN: usize = 1 + TransferApproval::BODY_LEN;
+const TRANSFER_APPROVAL_DATA_LEN: usize = 1 + TransferApproval::BODY_LEN;
 
 pub trait ApprovalEncode {
     /// The instruction data from the tag.

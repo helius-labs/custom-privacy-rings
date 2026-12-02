@@ -17,7 +17,7 @@ use crate::{
     MergeArgs,
 };
 
-pub fn run(ctx: &Context, args: MergeArgs) -> Result<()> {
+pub(crate) fn run(ctx: &Context, args: MergeArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     let sender = ShieldedKeypair::from_keypair(&ctx.sender()?)?;
     let mint = args.mint.map_or(SOL_MINT, |mint| mint.0);

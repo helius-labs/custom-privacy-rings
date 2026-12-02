@@ -1206,7 +1206,7 @@ fn optional_classes_follow_the_economic_operation() {
 
 #[test]
 fn an_approval_co_signed_by_its_own_owner_is_refused() {
-    let mut ring = Ring::new(Setup::LimitedPolicy);
+    let mut ring = Ring::new(Setup::Policy);
     let fixture = Fixture::new();
     let mut data = fixture.transfer(RingRail::Confidential, 2, 2, true);
     data.approval = ApprovalMask::OUTFLOW;

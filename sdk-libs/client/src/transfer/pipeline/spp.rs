@@ -84,7 +84,7 @@ pub(super) struct SppWitness<'a> {
 }
 
 impl SppWitness<'_> {
-    pub async fn build<R: AsyncRpc, I: RingIndexerBackend>(
+    pub(super) async fn build<R: AsyncRpc, I: RingIndexerBackend>(
         self,
         client: &RingClient<R, I>,
     ) -> Result<Spp, RingError> {
@@ -217,14 +217,14 @@ impl SppWitness<'_> {
 }
 
 impl Spp {
-    pub fn private_tx_hash(&self) -> [u8; 32] {
+    pub(super) fn private_tx_hash(&self) -> [u8; 32] {
         match self {
             Self::Complete(complete) => complete.private_tx_hash,
             Self::Indexed(prepared) => prepared.private_tx_hash(),
         }
     }
 
-    pub async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
+    pub(super) async fn prove<R: AsyncRpc, I: RingIndexerBackend>(
         &self,
         client: &RingClient<R, I>,
         published_inputs: usize,

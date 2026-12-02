@@ -37,7 +37,7 @@ pub(crate) const MIN_BLOCK_BATCH: usize = 32;
 const JOURNAL_RETENTION_SLOTS: u64 = 8_192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartSlot {
+pub(crate) enum StartSlot {
     /// Refused when the stored cursor started elsewhere.
     Slot(u64),
     /// The confirmed slot when the index is created.
@@ -57,10 +57,10 @@ impl FromStr for StartSlot {
 
 /// Set while the index holds the confirmed tip, cleared by a failed round.
 #[derive(Clone, Debug, Default)]
-pub struct Readiness(Arc<AtomicBool>);
+pub(crate) struct Readiness(Arc<AtomicBool>);
 
 impl Readiness {
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 
@@ -95,7 +95,7 @@ impl Indexer {
         MIN_BLOCK_BATCH.max(self.block_fetches.saturating_mul(2))
     }
 
-    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
+    pub(crate) fn spawn(self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             // A restarted index serves again only after its first catch up.
             if let Err(error) = self.suspend().await {

@@ -223,7 +223,7 @@ const DEFAULT_RATES: ClientRates = ClientRates {
 
 impl BucketRate {
     /// Panics on zero, for constants only.
-    pub const fn new(per_minute: u32, burst: u32) -> Self {
+    pub(crate) const fn new(per_minute: u32, burst: u32) -> Self {
         let Some(per_minute) = NonZeroU32::new(per_minute) else {
             panic!("bucket rate is zero");
         };

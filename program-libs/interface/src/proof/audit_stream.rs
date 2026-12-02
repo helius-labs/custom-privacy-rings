@@ -18,7 +18,7 @@ pub const STREAM_FIRST_COUNTER: u32 = 2;
 /// The sealed `tx_viewing_sk`, the envelope's first bytes.
 pub const ENVELOPE_KEY_LEN: usize = 32;
 /// `R`, spent notes among the published inputs.
-pub const REAL_INPUT_COUNT_LEN: usize = 1;
+const REAL_INPUT_COUNT_LEN: usize = 1;
 pub const ENVELOPE_HEAD_LEN: usize = ENVELOPE_KEY_LEN + REAL_INPUT_COUNT_LEN;
 /// Keys with entry capacity alone, bit `k` set when note `k` is a default-ring note.
 pub const DEFAULT_INPUT_BITS_LEN: usize = 8;
@@ -74,7 +74,7 @@ impl AuditKey {
             }
     }
 
-    pub const fn entry_len(self) -> usize {
+    const fn entry_len(self) -> usize {
         if self.entry {
             ENTRY_RECORD_LEN
         } else {

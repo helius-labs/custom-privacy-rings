@@ -62,14 +62,14 @@ struct Package {
     dependencies: Vec<Dependency>,
 }
 
-pub fn run_workspace() -> Result<()> {
+pub(crate) fn run_workspace() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .context("xtask has no workspace root")?;
     run(root)
 }
 
-pub fn run(root: &Path) -> Result<()> {
+fn run(root: &Path) -> Result<()> {
     let found = violations(&packages(root)?);
     if found.is_empty() {
         println!("check-deps ok");

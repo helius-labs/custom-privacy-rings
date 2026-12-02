@@ -133,7 +133,7 @@ impl RelayRail {
 }
 
 /// The key signing for a deposit leg, a withdrawal names none.
-pub fn deposit_funder(
+pub(crate) fn deposit_funder(
     transfer: &InterfaceTransfer,
     accounts: &TransactInterfaceTransferAccounts,
 ) -> Option<Address> {
@@ -181,7 +181,7 @@ impl RelayProofInputs {
     }
 
     /// In leg order, the lines a depositor reads beside the request digest.
-    pub fn relay_legs(&self) -> Vec<RelayLeg> {
+    pub(crate) fn relay_legs(&self) -> Vec<RelayLeg> {
         self.external_data
             .interface_transfers
             .iter()

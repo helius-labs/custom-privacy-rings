@@ -74,7 +74,7 @@ pub(crate) struct Mint(pub Address);
 pub(crate) struct Base58Address(pub Address);
 
 named_enum! {
-    pub enum Target("target") {
+    pub(crate) enum Target("target") {
         Localnet = "localnet",
         Devnet = "devnet",
     }
@@ -154,7 +154,7 @@ zolana_ring_keys::redacted_debug!(Urls {
 });
 
 impl ModeName {
-    pub const fn from_mode(mode: RingMode) -> Self {
+    pub(crate) const fn from_mode(mode: RingMode) -> Self {
         match mode {
             RingMode::Confidential => Self::Confidential,
             RingMode::Anonymous => Self::Anonymous,
@@ -169,7 +169,7 @@ impl From<RingMode> for ModeName {
 }
 
 impl RoleName {
-    pub const fn role(self) -> RingRole {
+    pub(crate) const fn role(self) -> RingRole {
         match self {
             Self::Admin => RingRole::Admin,
             Self::Policy => RingRole::Policy,
@@ -181,7 +181,7 @@ impl RoleName {
 }
 
 impl CoSignClass {
-    pub const fn scope(self) -> CoSignScope {
+    pub(crate) const fn scope(self) -> CoSignScope {
         match self {
             Self::Transfers => CoSignScope::TRANSFERS,
             Self::Deposits => CoSignScope::DEPOSITS,
@@ -192,7 +192,7 @@ impl CoSignClass {
 
 impl CoSignerSpec {
     /// `None` without a class, the program refuses an empty scope.
-    pub fn scope(&self) -> Option<CoSignScope> {
+    pub(crate) fn scope(&self) -> Option<CoSignScope> {
         self.scope
             .iter()
             .map(|class| class.scope())
@@ -249,14 +249,14 @@ impl fmt::Display for Base58Address {
 }
 
 impl<T> PerCluster<T> {
-    pub fn get(&self, target: Target) -> &T {
+    pub(crate) fn get(&self, target: Target) -> &T {
         match target {
             Target::Localnet => &self.localnet,
             Target::Devnet => &self.devnet,
         }
     }
 
-    pub fn get_mut(&mut self, target: Target) -> &mut T {
+    pub(crate) fn get_mut(&mut self, target: Target) -> &mut T {
         match target {
             Target::Localnet => &mut self.localnet,
             Target::Devnet => &mut self.devnet,
@@ -265,7 +265,7 @@ impl<T> PerCluster<T> {
 }
 
 impl<T: Default + PartialEq> PerCluster<T> {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         is_default(&self.localnet) && is_default(&self.devnet)
     }
 }
@@ -276,7 +276,7 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 
 impl Urls {
     /// `pinned` replaces the cluster's policy file.
-    pub fn prover_client(
+    pub(crate) fn prover_client(
         &self,
         root: &Path,
         pinned: Option<TeePolicy>,
@@ -296,7 +296,7 @@ impl Urls {
         })
     }
 
-    pub fn service(&self, service: Service) -> &str {
+    pub(crate) fn service(&self, service: Service) -> &str {
         match service {
             Service::Rpc => &self.rpc,
             Service::Indexer => &self.indexer,
@@ -306,16 +306,16 @@ impl Urls {
     }
 
     /// The explicit port only, a scheme default is `None`.
-    pub fn port(url: &str) -> Option<u16> {
+    pub(crate) fn port(url: &str) -> Option<u16> {
         reqwest::Url::parse(url).ok()?.port()
     }
 
     /// A loopback, unspecified or `localhost` host.
-    pub fn is_local(url: &str) -> bool {
+    pub(crate) fn is_local(url: &str) -> bool {
         Self::local_address(url).is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
     }
 
-    pub fn is_loopback(url: &str) -> bool {
+    pub(crate) fn is_loopback(url: &str) -> bool {
         Self::local_address(url).is_some_and(|ip| ip.is_loopback())
     }
 
@@ -345,13 +345,13 @@ impl Urls {
         addr.parse().ok()
     }
 
-    pub fn ring_rpc_is_local(&self) -> bool {
+    pub(crate) fn ring_rpc_is_local(&self) -> bool {
         Self::is_local(&self.ring_rpc)
     }
 }
 
 impl RingConfig {
-    pub fn operator_manifest_path(&self, root: &Path) -> Result<PathBuf> {
+    pub(crate) fn operator_manifest_path(&self, root: &Path) -> Result<PathBuf> {
         let path = self
             .operator_manifest
             .as_deref()
@@ -360,7 +360,7 @@ impl RingConfig {
     }
 
     /// `.env` next to ring.toml fills `${NAME}` placeholders, the environment wins.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
         let mut config: Self = parse_ring_toml(path)?;
         let dotenv = load_dotenv(&path.with_file_name(".env"))?;
         for urls in [&mut config.localnet, &mut config.devnet] {
@@ -376,7 +376,7 @@ impl RingConfig {
         Ok(config)
     }
 
-    pub fn urls(&self) -> &Urls {
+    pub(crate) fn urls(&self) -> &Urls {
         match self.target {
             Target::Localnet => &self.localnet,
             Target::Devnet => &self.devnet,
@@ -384,7 +384,7 @@ impl RingConfig {
     }
 
     /// `ring.toml` as text, the `[policy]` table last with its comments.
-    pub fn render(&self) -> Result<String> {
+    pub(crate) fn render(&self) -> Result<String> {
         let plain = Self {
             policy: None,
             ..self.clone()
@@ -397,7 +397,7 @@ impl RingConfig {
     }
 
     /// The rest of the file stays byte for byte.
-    pub fn set_target(path: &Path, target: Target) -> Result<()> {
+    pub(crate) fn set_target(path: &Path, target: Target) -> Result<()> {
         edit(path, |document| {
             ensure!(
                 document.contains_key("target"),

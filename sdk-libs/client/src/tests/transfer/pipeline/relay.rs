@@ -687,7 +687,7 @@ async fn a_relayed_spend_proves_on_the_key_its_owner_sealed() {
 /// Each published slot's record, opened under the transaction key and the key it seals to.
 fn opened_records(
     data: &custom_ring_interface::RingTransactData<'_>,
-    opened: &crate::DecryptedAudit,
+    opened: &crate::disclosure::DecryptedAudit,
 ) -> Vec<zolana_ring_keys::OutputRecord> {
     let tx_key = &opened.tx_viewing_key;
     let keys = opened.recipient_keys(data.recipient_keys).unwrap();
@@ -1370,7 +1370,7 @@ mod delegate_message {
     ) -> Vec<[u8; 32]> {
         let parsed = RingTransactData::parse(&frame.data[1..], rail).unwrap();
         let data = parsed.data();
-        let opened = crate::AuditStreamCiphertext {
+        let opened = crate::disclosure::AuditStreamCiphertext {
             eph_u: *data.tx_viewing_u,
             salt: data.salt,
             ciphertext: data.envelope,
@@ -1682,7 +1682,7 @@ mod delegate_message {
                 // The auditor's own key opens every published slot.
                 let parsed = RingTransactData::parse(&frame.data[1..], expected.rail).unwrap();
                 let data = parsed.data();
-                let opened = crate::AuditStreamCiphertext {
+                let opened = crate::disclosure::AuditStreamCiphertext {
                     eph_u: *data.tx_viewing_u,
                     salt: data.salt,
                     ciphertext: data.envelope,
@@ -1747,7 +1747,7 @@ mod delegate_message {
                 .unwrap();
             let parsed = RingTransactData::parse(&frame.data[1..], expected.rail).unwrap();
             let data = parsed.data();
-            let opened = crate::AuditStreamCiphertext {
+            let opened = crate::disclosure::AuditStreamCiphertext {
                 eph_u: *data.tx_viewing_u,
                 salt: data.salt,
                 ciphertext: data.envelope,

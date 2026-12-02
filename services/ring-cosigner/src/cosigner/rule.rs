@@ -8,7 +8,7 @@ use crate::{
     transfer_debits::FrameSource,
 };
 
-pub struct Operation<'a> {
+pub(crate) struct Operation<'a> {
     pub(crate) frame: FrameSource<'a>,
     pub(crate) flows: &'a CoSignFlows,
     pub(crate) sender: Sender,
@@ -51,7 +51,7 @@ pub(crate) trait CoSignRule: Send + Sync {
 }
 
 /// Two rules in order, itself a rule.
-pub struct Chain<A, B> {
+pub(crate) struct Chain<A, B> {
     first: A,
     next: B,
 }

@@ -2,7 +2,7 @@
 pub mod authority_transfer;
 mod error;
 #[path = "operations/escrow_merge.rs"]
-pub mod escrow_merge;
+mod escrow_merge;
 #[path = "operations/managed_merge.rs"]
 pub mod managed_merge;
 #[path = "storage/merge_inputs.rs"]

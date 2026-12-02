@@ -212,7 +212,7 @@ impl GuardScope<'_> {
 pub struct ApprovalMask(u8);
 
 impl ApprovalMask {
-    pub const EMPTY: Self = Self(0);
+    const EMPTY: Self = Self(0);
     /// Some `charged_outflow` passes the asset's `cosign_above`.
     pub const OUTFLOW: Self = Self(1);
     /// Some public gross passes the asset's `withdrawal_threshold`.
@@ -234,7 +234,7 @@ impl ApprovalMask {
         self.0 == 0
     }
 
-    pub const fn union(self, other: Self) -> Self {
+    const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 

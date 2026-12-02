@@ -63,7 +63,10 @@ pub(super) fn spanned_trees<'u>(utxos: impl IntoIterator<Item = &'u WalletUtxo>)
 }
 
 impl Funding<'_> {
-    pub fn select(&self, keep: impl Fn(&WalletUtxo) -> bool) -> Result<Candidate, RingError> {
+    pub(super) fn select(
+        &self,
+        keep: impl Fn(&WalletUtxo) -> bool,
+    ) -> Result<Candidate, RingError> {
         let utxos = select_spend_where(self.utxos, self.asset, self.amount, self.max_inputs, keep)
             .map_err(|error| match error {
                 TransactionError::NoSpendableBalance { .. }
@@ -77,7 +80,7 @@ impl Funding<'_> {
         })
     }
 
-    pub async fn first_fit<R: Rail, P: AsyncRpc, I: RingIndexerBackend>(
+    pub(super) async fn first_fit<R: Rail, P: AsyncRpc, I: RingIndexerBackend>(
         &self,
         attempts: Vec<Result<RingTransfer<R>, RingError>>,
         client: &RingClient<P, I>,
@@ -148,7 +151,7 @@ impl Funding<'_> {
 
 impl Candidate {
     /// The cheapest keyed shape holding the inputs, `payments` and any change.
-    pub fn shape(&self, payments: usize, keyed: impl Fn(Shape) -> bool) -> Option<Shape> {
+    pub(super) fn shape(&self, payments: usize, keyed: impl Fn(Shape) -> bool) -> Option<Shape> {
         let outputs = payments + usize::from(self.change);
         SPP_SUPPORTED_SHAPES.into_iter().find(|shape| {
             shape.n_inputs() >= self.utxos.len() && shape.n_outputs() >= outputs && keyed(*shape)

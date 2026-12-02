@@ -2,7 +2,7 @@
 
 use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION};
 use custom_ring_interface::{
-    tracking::TrackingRegistry, InitializeIxData, RingPolicy, RingRole, RingRoles,
+    tag, tracking::TrackingRegistry, InitializeIxData, RingPolicy, RingRole, RingRoles,
     SetCoSignerRecordIxData, SetPausedIxData, SourceSlot, SourceSpec, UpdateAuthorityIxData,
     UpdatePolicyIxData, MERGE_ENVELOPE_LEN, MERGE_RECORD_LEN, STORAGE_PROGRAM_ID,
 };
@@ -22,9 +22,9 @@ use zolana_ring_client::ReaderKey;
 use zolana_ring_client::SealedMergeRecord;
 use zolana_ring_client::TrackingRegistryHost;
 use zolana_ring_client::{
-    tag, ClearCoSigner, CoSignScope, CustomRing, CustomRingMergeInstruction, InitialPolicy,
-    Initialize, PolicyTable, PolicyUpdate, RingError, RingKind, SetCoSigner, SetDelegate,
-    SourceOwner, UpdateAuthority, UpdatePolicy,
+    ClearCoSigner, CoSignScope, CustomRing, CustomRingMergeInstruction, InitialPolicy, Initialize,
+    PolicyTable, PolicyUpdate, RingError, RingKind, SetCoSigner, SetDelegate, SourceOwner,
+    UpdateAuthority, UpdatePolicy,
 };
 use zolana_ring_policy::{
     EncodedRuleTable, ListId, PolicyTableError, Rule, RuleTable, RuleTableError, Subject,
