@@ -149,7 +149,7 @@ export interface PrivateWrites {
   readonly trackingRoot: Bytes32;
 }
 
-/** An application of named enrollments, Rust `ApplyEnrollmentsStatement`. */
+/** @internal An application of named enrollments, Rust `ApplyEnrollmentsStatement`. */
 export interface ApplyEnrollmentsStatement {
   readonly oldRoot: Bytes32;
   readonly newRoot: Bytes32;
@@ -349,13 +349,14 @@ export function applyRecordsStatementHash(statement: ApplyRecordsStatement): Byt
   return chain(applyRecordsStatementElements(statement));
 }
 
-/** `[CRTA, old_root, new_root, old_next, new_next, chain_start, chain_end, count]`. */
+/** @internal `[CRTA, old_root, new_root, old_next, new_next, chain_start, chain_end, count]`. */
 export function applyEnrollmentsStatementElements(
   statement: ApplyEnrollmentsStatement,
 ): readonly Bytes32[] {
   return applyStatementHead(RingDomain.applyEnrollments, statement, TRACKING_CAPACITY);
 }
 
+/** @internal */
 export function applyEnrollmentsStatementHash(statement: ApplyEnrollmentsStatement): Bytes32 {
   return chain(applyEnrollmentsStatementElements(statement));
 }

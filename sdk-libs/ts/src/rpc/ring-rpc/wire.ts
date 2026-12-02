@@ -63,7 +63,8 @@ export function invalidRequest(field: string): RingError {
   });
 }
 
-export const { address: requestAddress, record: requestRecord } = wireDecoder(invalidRequest);
+const requestWire = wireDecoder(invalidRequest);
+export const requestAddress = requestWire.address;
 
 export function exactRequestRecord(
   value: unknown,
@@ -71,7 +72,7 @@ export function exactRequestRecord(
   required: ReadonlySet<string>,
   field: string,
 ): Record<string, unknown> {
-  return exactFields(requestRecord(value, field), allowed, required, invalidRequest, field);
+  return exactFields(requestWire.record(value, field), allowed, required, invalidRequest, field);
 }
 
 /** Rust `deny_unknown_fields` on a response. */

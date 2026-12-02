@@ -165,7 +165,7 @@ export interface RingWithdrawal {
  * transaction, and an RPC allowed a lower version answers the read with an
  * unsupported-version error instead of the transaction.
  */
-export const ORIGIN_TRANSACTION_CONFIG = Object.freeze({
+const ORIGIN_TRANSACTION_CONFIG = Object.freeze({
   encoding: "json",
   commitment: "confirmed",
   maxSupportedTransactionVersion: 1,
@@ -436,18 +436,6 @@ function screenedFrame(
     landedRingRail(instruction, sppAnonymous),
   );
   return frame.ownRevision === undefined ? undefined : frame;
-}
-
-/**
- * The signer that owns one of the transaction's outputs, so the one that spent.
- * Slot position says nothing, a full spend leaves no change.
- */
-export function senderOf(
-  signers: readonly Address[],
-  ownerTags: readonly (Address | undefined)[],
-): Address | undefined {
-  const owned = new Set(ownerTags.filter((tag): tag is Address => tag !== undefined));
-  return signers.find((signer) => owned.has(signer));
 }
 
 /** Mirrors the Rust `TransactionOrigin` impl for `SolanaRpc`, one read per signature. */

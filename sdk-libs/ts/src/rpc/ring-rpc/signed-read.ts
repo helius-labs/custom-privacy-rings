@@ -7,7 +7,7 @@ import {
   targetLines,
   walletLines,
   checkedReadTarget,
-  AttestationRequest,
+  requestStamp,
   authWire,
 } from "./signed-request.js";
 import {
@@ -80,17 +80,17 @@ export interface SignedRingRead {
 const RING_READ_REQUEST_TOKEN = Symbol("RingReadRequest");
 
 /** Mirrors Rust `ReadRequest`, every signature draws its own nonce. */
-export class RingReadRequest extends AttestationRequest {
+export class RingReadRequest {
   readonly #method: RingPagedRead;
   readonly #target: RingReadTarget;
   #cursor?: Uint8Array;
   #limit?: bigint;
   #wallet?: Address;
+  #timestamp?: bigint;
 
   private constructor(token: symbol, method: RingPagedRead, target: RingReadTarget) {
     if (token !== RING_READ_REQUEST_TOKEN)
       throw new TypeError("RingReadRequest constructor is internal");
-    super();
     this.#method = method;
     this.#target = checkedReadTarget(target);
   }
@@ -107,6 +107,12 @@ export class RingReadRequest extends AttestationRequest {
 
   static auditedMerges(target: RingReadTarget): RingReadRequest {
     return new RingReadRequest(RING_READ_REQUEST_TOKEN, "getAuditedMerges", target);
+  }
+
+  /** Unix seconds, rejected past RPC clock skew. */
+  at(timestamp: bigint): this {
+    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
+    return this;
   }
 
   withCursor(cursor: Uint8Array): this {
@@ -126,7 +132,7 @@ export class RingReadRequest extends AttestationRequest {
   }
 
   async sign(signer: RingReadSigner): Promise<SignedRingRead> {
-    const { timestamp, nonce } = this.stamp();
+    const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signer.sign(
       ringReadAttestation({
         method: this.#method,

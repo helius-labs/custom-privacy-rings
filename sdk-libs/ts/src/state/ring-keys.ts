@@ -203,12 +203,6 @@ export class LocalRingKeys implements RingKeys {
     });
   }
 
-  /** The CRDS secret under the recipient key, the agreement never leaves the holder. */
-  ringDeliverySecret(request: RingDeliveryRequest): Bytes32 {
-    this.#checkUsable();
-    return exactlySecret(this.#tags.deliverySecrets([request]));
-  }
-
   /** Zeroes each held key buffer, a copy the JS engine made stays out of its reach. */
   destroy(): void {
     this.#destroyed = true;
@@ -226,17 +220,13 @@ export class LocalRingKeys implements RingKeys {
 }
 
 /** The viewing keys alone, no spending key. */
-export class ViewingKeyHolder {
+class ViewingKeyHolder {
   /** Current first, retired after, each beside its public key. */
   readonly #viewing: readonly Readonly<{ key: ViewingKey; publicKey: X25519PublicKey }>[];
 
   /** The holder owns `viewing` and destroys it. */
   constructor(viewing: readonly ViewingKey[]) {
     this.#viewing = viewing.map((key) => ({ key, publicKey: key.publicKey() }));
-  }
-
-  viewingPublicKeys(): readonly X25519PublicKey[] {
-    return this.#viewing.map(({ publicKey }) => publicKey);
   }
 
   deliverySecrets(requests: readonly RingDeliveryRequest[]): readonly Bytes32[] {
@@ -316,10 +306,4 @@ class AgreementBatch {
     this.#agreements.set(key, agreement);
     return agreement;
   }
-}
-
-function exactlySecret(secrets: readonly Bytes32[]): Bytes32 {
-  const [secret] = secrets;
-  if (secret === undefined) throw new RingKeyError("KEYPAIR_UNKNOWN_VIEWING_KEY");
-  return secret;
 }

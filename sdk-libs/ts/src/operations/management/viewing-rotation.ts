@@ -1,17 +1,18 @@
 /**
- * A wallet's viewing key rotation through Ring RPC.
+ * A wallet's viewing key rotation through the storage intent PDA and Ring RPC.
  *
  * Read after `operations/management/enrollment.ts`. Read after `LocalRingKeys`
  * and `ViewingHistory`, the two halves of a wallet a rotation moves together.
  *
  * A rotation runs in three steps. `rotateViewingKey` is local, and the wallet
- * stores the new viewing secret and the rotated history before the owner signs
- * the Rotate write `updateViewingKey` builds. A leaf naming a key the wallet
- * lost routes every later payment to notes nobody opens. Ring RPC sends the
- * signed write, and senders read the new key only once an apply moves the
- * owner's leaf to it. `confirmViewingKey` reads that leaf back. The leaf holds
- * only the current key's hash, the history keeps every earlier key, and notes
- * sealed to an earlier key open through it.
+ * stores the new viewing secret and the rotated history before signing and
+ * sending the Rotate intent `updateViewingKey` and
+ * `buildSubmitEnrollmentIntentTransaction` build. A leaf naming a key the
+ * wallet lost routes every later payment to notes nobody opens.
+ * `RingRpc.submitEnrollment` sends `enrollmentNotifyRequest` to Ring RPC, and
+ * senders read the new key only once an apply moves the owner's leaf to it. `confirmViewingKey` reads that leaf back. The leaf holds only the
+ * current key's hash, the history keeps every earlier key, and notes sealed to
+ * an earlier key open through it.
  */
 import type { Address } from "@solana/kit";
 

@@ -13,7 +13,7 @@ import {
 } from "@heliuslabs/spr/internal";
 import { type Bytes32, type Bytes33, ShieldedPublicKey } from "@heliuslabs/spr";
 
-import { memberOfIdentity, memberOfTag, ownerRecordKey, type Member } from "./policy.js";
+import { memberOfIdentity, memberOfTag, type Member } from "./policy.js";
 import { RingError } from "../error.js";
 
 const P256_READER_KEY_TOKEN = Symbol("P256ReaderKey");
@@ -92,13 +92,6 @@ export function readerKeyBytes(reader: ReaderKey): Uint8Array {
   const bytes = new Uint8Array(34);
   bytes.set(reader.toBytes(), 1);
   return bytes;
-}
-
-/** Mirrors Rust `ReaderKey::record_key`, the record of the reader's ring-wide grant, an Ed25519 reader's public record. */
-export function readerKeyRecordKey(reader: ReaderKey): Member {
-  return typeof reader === "string"
-    ? ownerRecordKey(addressBytes(reader, "reader"))
-    : readerKeyMember(reader);
 }
 
 /** Mirrors Rust `ReaderKey::member`, the reader's identity, the `reader` input of a wallet grant key. */

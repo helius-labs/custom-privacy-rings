@@ -46,17 +46,29 @@ export interface ApprovalOpening {
   readonly public: readonly PublicTotalsOpening[];
 }
 
+const APPROVAL_TOTALS_TOKEN = Symbol("ApprovalTotals");
+let createApprovalTotals!: (
+  layout: Readonly<{ outputs: readonly OutputTotals[]; publicSlots: readonly PublicTotals[] }>,
+) => ApprovalTotals;
+
 /** The layout every key commits, a slot past the live ones reads zeros. */
 export class ApprovalTotals {
   readonly outputs: readonly OutputTotals[];
   readonly publicSlots: readonly PublicTotals[];
 
-  constructor(
+  private constructor(
+    token: symbol,
     layout: Readonly<{ outputs: readonly OutputTotals[]; publicSlots: readonly PublicTotals[] }>,
   ) {
+    if (token !== APPROVAL_TOTALS_TOKEN)
+      throw new TypeError("ApprovalTotals constructor is internal");
     this.outputs = Object.freeze([...layout.outputs]);
     this.publicSlots = Object.freeze([...layout.publicSlots]);
     Object.freeze(this);
+  }
+
+  static {
+    createApprovalTotals = (layout) => new ApprovalTotals(APPROVAL_TOTALS_TOKEN, layout);
   }
 
   /** `slotAssets` holds `undefined` on a dummy slot, `publicSlots` follows the statement's order. */
@@ -69,7 +81,7 @@ export class ApprovalTotals {
   ): ApprovalTotals {
     const { transfer } = input;
     const owners = orderedOwners(transfer);
-    return new ApprovalTotals({
+    return new ApprovalTotals(APPROVAL_TOTALS_TOKEN, {
       outputs: input.slotAssets.map((asset) => {
         if (asset === undefined)
           return Object.freeze({ asset: ZERO_32, peak: 0n, chargedOutflow: 0n });
@@ -171,7 +183,7 @@ export function openingTotals(opening: ApprovalOpening): ApprovalTotals | undefi
     if (peak === undefined || outflow === undefined || gross === undefined) return undefined;
     publicSlots.push({ asset: slot.asset, peak, outflow, gross });
   }
-  return new ApprovalTotals({ outputs, publicSlots });
+  return createApprovalTotals({ outputs, publicSlots });
 }
 
 /** Rust `u128::from_str`, bare `BigInt` also reads "", " 4 " and "0x10". */

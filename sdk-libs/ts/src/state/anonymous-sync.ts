@@ -10,5 +10,6 @@ export {
   type AuditorRecovery,
   type AnonymousScan,
   type AnonymousSyncClient,
+  type SyncKeys,
 } from "./anonymous-sync/scan-result.js";
 export * from "./anonymous-sync/builder.js";

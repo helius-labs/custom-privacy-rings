@@ -38,7 +38,6 @@ import { RingAddress, type RingPaymentRequest } from "../../crypto/keys/ring-add
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import { resolveRingOutputTree } from "../../protocol/membership/trees.js";
-import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
 import {
   approveRingUnattended,
   checkRingIntentApproval,
@@ -60,7 +59,6 @@ import {
 import { zeroNullifierKey } from "../../state/exposed-notes.js";
 import type { RingKeys } from "../../state/ring-keys.js";
 import type { TransferTags } from "../../state/viewing-history.js";
-import { ringComputeUnitLimit } from "../management/admin.js";
 import {
   boundState,
   type ProvenRingTransfer,
@@ -69,9 +67,10 @@ import {
 } from "../workflow/pipeline.js";
 import { ringIntentMismatch } from "../workflow/selection.js";
 import {
+  createRingTransactionSubmission,
   provenRingAttempt,
-  RingTransactionSubmission,
   type RingSubmissionAttempt,
+  type RingTransactionSubmission,
 } from "../workflow/submission.js";
 import {
   RingTransfer,
@@ -84,9 +83,6 @@ import { defined } from "../../protocol/defined.js";
 
 const base58 = getBase58Decoder();
 const base64 = getBase64Decoder();
-
-/** The transfer limit, a deposit lands through `TRANSFER`. */
-export const RING_DEPOSIT_COMPUTE_UNIT_LIMIT = ringComputeUnitLimit(RingInstructionTag.transfer);
 
 /** Who a deposit pays. */
 export type RingDepositRecipient =
@@ -558,7 +554,7 @@ export async function createRingDepositSubmission(
       throw wrapRingError("RING_BUILD_DEPOSIT", cause);
     }
   };
-  return new RingTransactionSubmission({
+  return createRingTransactionSubmission({
     first: await build(context),
     build,
     registry: params.client,

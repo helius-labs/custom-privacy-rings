@@ -235,7 +235,7 @@ function recordPath(value: unknown, path: string, levels = QUAD_HEIGHT): QuadPat
   return decodeQuadPath(value, path, QUAD_CAPACITY, levels);
 }
 
-export function registryRoot(value: unknown, path: string, capacity = QUAD_CAPACITY): StorageRoot {
+function registryRoot(value: unknown, path: string, capacity = QUAD_CAPACITY): StorageRoot {
   const row = object(value, path, ["root", "revision", "nextIndex"]);
   return Object.freeze({
     root: field(row["root"], `${path}.root`),

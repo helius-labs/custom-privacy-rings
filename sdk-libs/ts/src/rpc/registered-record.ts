@@ -36,7 +36,7 @@ export async function fetchBoundRoot(
   return boundRootOf({ ringProgramId: input.ringProgramId, registry: input.registry, root });
 }
 
-export type RegistryRoot = Omit<BoundRoot, "ringProgramId">;
+type RegistryRoot = Omit<BoundRoot, "ringProgramId">;
 
 /** Members' records under the ring's newest own root, in member order, Rust `MemberRecords::read`. */
 export async function readMemberRecords(

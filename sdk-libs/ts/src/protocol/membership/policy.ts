@@ -139,16 +139,6 @@ export interface Rule {
   readonly guard: RuleGuard;
 }
 
-/** Mirrors Rust `OutflowLimit`, a zero bound is no bound. */
-export interface OutflowLimit {
-  /** `memberOfAsset` of the mint. */
-  readonly asset: Member;
-  /** The most one transfer moves out. */
-  readonly cap: bigint;
-  /** The co-signer signs an outflow above it. */
-  readonly cosignAbove: bigint;
-}
-
 /** Mirrors Rust `PolicySource`, the field of one source slot, a zero registry names the ring's own. */
 export interface PolicySource {
   readonly listId: number;
@@ -191,7 +181,6 @@ export interface RuleAlternative {
 
 /** Mirrors Rust `Rule::alternatives`, presences first, each in slot order. */
 export function ruleAlternatives(rule: Rule): readonly RuleAlternative[] {
-  if (rule.source.kind !== "lists") return Object.freeze([]);
   const { present, absent } = rule.source;
   return Object.freeze([
     ...listSet(listBits(present)).map((listId) => ({ listId, mode: "present" as const })),
@@ -202,19 +191,10 @@ export function ruleAlternatives(rule: Rule): readonly RuleAlternative[] {
 /** Mirrors Rust `Rule::encoded`, an absent-only rule carries its lists in the mask. */
 export function encodeRule(rule: Rule): Bytes32 {
   checkRule(rule);
-  let mask = 0;
-  let alternative = 0;
-  let mode = 1;
-  if (rule.source.kind === "lists") {
-    const present = listBits(rule.source.present);
-    if (present === 0) {
-      mask = listBits(rule.source.absent);
-      mode = 2;
-    } else {
-      mask = present;
-      alternative = listBits(rule.source.absent);
-    }
-  }
+  const present = listBits(rule.source.present);
+  const mask = present === 0 ? listBits(rule.source.absent) : present;
+  const alternative = present === 0 ? 0 : listBits(rule.source.absent);
+  const mode = present === 0 ? 2 : 1;
   const [guardTag, threshold] =
     rule.guard.kind === "always"
       ? [0, 0n]
@@ -278,13 +258,9 @@ export function decodeRule(row: Bytes32): Rule {
 }
 
 function checkRule(rule: Rule): void {
-  if (rule.source.kind === "lists") {
-    const { present, absent } = rule.source;
-    if (present.length + absent.length === 0) throw ruleTableInvalid("EmptyLists");
-    if ((listBits(present) & listBits(absent)) !== 0) throw ruleTableInvalid("ListInBothSets");
-  } else {
-    throw ruleTableInvalid("InlineNotAsset");
-  }
+  const { present, absent } = rule.source;
+  if (present.length + absent.length === 0) throw ruleTableInvalid("EmptyLists");
+  if ((listBits(present) & listBits(absent)) !== 0) throw ruleTableInvalid("ListInBothSets");
   if (rule.guard.kind === "aboveAmount") {
     if (rule.subject === "sender") throw ruleTableInvalid("SenderGuard");
     if (rule.guard.amount === 0n) throw ruleTableInvalid("ZeroThreshold");
@@ -322,10 +298,6 @@ export function decodeRuleTable(config: EncodedRuleTable): RuleTable {
   return buildRuleTable({ ...config, rules: config.rules.map(decodeRule) });
 }
 
-export interface RuleTableInput {
-  readonly rules: readonly Rule[];
-}
-
 /** Mirrors Rust `RuleTable::encode`, counted rows without the zero padding. */
 export function encodeRuleTable(table: RuleTable): EncodedRuleTable {
   return Object.freeze({
@@ -334,7 +306,7 @@ export function encodeRuleTable(table: RuleTable): EncodedRuleTable {
 }
 
 /** Rust `try_build` in its order, a decoded and a built table refuse alike. */
-export function buildRuleTable(table: RuleTableInput): RuleTable {
+export function buildRuleTable(table: RuleTable): RuleTable {
   const { rules } = table;
   if (rules.length > RING_RULE_SLOTS) throw ruleTableInvalid("TooManyRules");
   const signatures = new Set<string>();
@@ -348,20 +320,13 @@ export function buildRuleTable(table: RuleTableInput): RuleTable {
 }
 
 function ruleSignature(rule: Rule): string {
-  const [present, absent] =
-    rule.source.kind === "lists"
-      ? [listBits(rule.source.present), listBits(rule.source.absent)]
-      : [0, 0];
-  return `${rule.subject}:${present}:${absent}`;
+  return `${rule.subject}:${listBits(rule.source.present)}:${listBits(rule.source.absent)}`;
 }
 
 /** In slot order. */
 export function referencedLists(rules: readonly Rule[]): readonly ListId[] {
   const bits = rules.reduce(
-    (set, rule) =>
-      rule.source.kind === "lists"
-        ? set | listBits(rule.source.present) | listBits(rule.source.absent)
-        : set,
+    (set, rule) => set | listBits(rule.source.present) | listBits(rule.source.absent),
     0,
   );
   return listSet(bits);

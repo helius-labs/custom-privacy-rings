@@ -25,8 +25,8 @@ import {
   encryptNullifierKeyWith,
   fetchEncryptedNullifierKey,
   type RingSealedKeyEntry,
-  type SealedNullifierKey,
 } from "../../../src/operations/management/register-key.js";
+import type { RingSealedNullifierKey } from "../../../src/rpc/ports.js";
 import {
   TRACKING_SENTINEL,
   trackingRecordHash,
@@ -197,7 +197,7 @@ describe("nullifier key envelope", () => {
     expect(envelope.sealed.ephemeralPublicKey.toBytes()).toEqual(EPH_PK);
     expect(envelope.sealed.ciphertext).toEqual(CIPHERTEXT);
     const record = { nullifierPk: NULLIFIER_PK, listTag: listTagOf(LIST_SALT) };
-    const opened = (sealed: SealedNullifierKey) =>
+    const opened = (sealed: RingSealedNullifierKey) =>
       decryptNullifierKey({ sealed, record } as RingSealedKeyEntry, AUDITOR).secretBytes();
     expect(opened(envelope.sealed)).toEqual(NULLIFIER_SECRET);
     const fresh = encryptNullifierKey(nullifierKey, LIST_SALT, AUDITOR.publicKey());

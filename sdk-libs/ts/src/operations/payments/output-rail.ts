@@ -254,7 +254,7 @@ export class RingOutputRail {
   }
 
   /** The CRDS slot secret of the slot at `slotIndex` sealed to `recipient`. */
-  slotSecret(recipient: X25519PublicKey, slotIndex: number): Bytes32 {
+  #slotSecret(recipient: X25519PublicKey, slotIndex: number): Bytes32 {
     return txKeySlotSecret({
       txViewingKey: this.txViewingKey,
       recipientViewingKey: recipient,
@@ -265,7 +265,7 @@ export class RingOutputRail {
   }
 
   /** SPP's `blinding_seed`, rebuilt by any holder of the transaction key. */
-  blindingSeed(): Bytes32 {
+  #blindingSeed(): Bytes32 {
     const txViewingSecret = this.txViewingKey.secretBytes();
     try {
       return ringBlindingSeed(txViewingSecret, this.salt);
@@ -354,7 +354,7 @@ export class RingOutputRail {
     const outputs = ringBlindedOutputs({
       outputs: planned,
       firstNullifier: this.#firstNullifier,
-      blindingSeed: this.blindingSeed(),
+      blindingSeed: this.#blindingSeed(),
     });
     const live = publishedOutputs(outputs);
     const slots = this.#plannedSlots(live, sender, auditor);
@@ -378,7 +378,7 @@ export class RingOutputRail {
         ),
         messages: [],
       }),
-      blindingSeed: this.blindingSeed(),
+      blindingSeed: this.#blindingSeed(),
       outputTreeId: prepared.outputTreeId,
     });
   }
@@ -491,7 +491,7 @@ export class RingOutputRail {
   ): SlotWire {
     const { output } = slot;
     const hash = output.hash(treeId);
-    const secret = this.slotSecret(slot.recipientKey, slotIndex);
+    const secret = this.#slotSecret(slot.recipientKey, slotIndex);
     try {
       const record = outputRecord(output);
       const form = lengths.records;
@@ -532,7 +532,7 @@ export class RingOutputRail {
   ): SlotWire {
     const { hash, ownerTag } = inline(published, slotIndex);
     if (!equalBytes(ownerTag, exitTag(slot.output, slotIndex))) throw framingError(slotIndex);
-    const secret = this.slotSecret(slot.recipientKey, slotIndex);
+    const secret = this.#slotSecret(slot.recipientKey, slotIndex);
     try {
       return {
         hash,
@@ -576,7 +576,7 @@ export class RingOutputRail {
     if (length === undefined || slot.tag === undefined) return undefined;
     if (slot.output.isDummy()) return randomBytes(length);
     const reply = slot.anonymous?.kind === "payment" ? slot.anonymous.payment.reply : null;
-    const secret = this.slotSecret(slot.recipientKey, slotIndex);
+    const secret = this.#slotSecret(slot.recipientKey, slotIndex);
     try {
       return reply === null ? sealNoReply(secret, length) : sealReply(secret, reply, length);
     } finally {

@@ -29,6 +29,10 @@ export interface StreamCounterInternal {
 }
 
 let streamCounterOps!: StreamCounterInternal;
+let restoreCounter!: (
+  stored: Readonly<{ next: bigint; scanned: bigint; readEnd?: bigint }>,
+) => StreamCounter;
+let counterReadEnd!: (counter: StreamCounter) => bigint;
 let counterReadThrough!: (counter: StreamCounter) => StreamCounter;
 let counterMinted!: (counter: StreamCounter) => StreamCounter;
 let counterFound!: (counter: StreamCounter, index: bigint) => StreamCounter;
@@ -41,12 +45,12 @@ export class StreamCounter {
   /** Past the highest index a sync found. */
   readonly scanned: bigint;
 
-  readonly readEnd: bigint;
+  readonly #readEnd: bigint;
 
   private constructor(token: symbol, next: bigint, scanned: bigint, readEnd: bigint = 0n) {
     if (token !== STREAM_COUNTER_TOKEN)
       throw new TypeError("StreamCounter constructor is internal");
-    this.readEnd = readEnd;
+    this.#readEnd = readEnd;
     this.next = next;
     this.scanned = scanned;
     Object.freeze(this);
@@ -57,28 +61,23 @@ export class StreamCounter {
       listed: (counter) => counter.#listed(),
       readBefore: (counter) => counter.#readBefore(),
     });
+    restoreCounter = (stored) => {
+      if (stored.scanned > stored.next) throw invalid("a scan watermark passes its next index");
+      const counter = new StreamCounter(
+        STREAM_COUNTER_TOKEN,
+        stored.next,
+        stored.scanned,
+        stored.readEnd,
+      );
+      if (counter.#readEnd > counter.#listed().end)
+        throw invalid("tag coverage exceeds the listed range");
+      return counter;
+    };
+    counterReadEnd = (counter) => counter.#readEnd;
     counterReadThrough = (counter) => counter.#readThrough();
     counterMinted = (counter) => counter.#minted();
     counterFound = (counter, index) => counter.#found(index);
     counterAtLeast = (counter, next) => counter.#atLeast(next);
-  }
-
-  static readonly EMPTY: StreamCounter = new this(STREAM_COUNTER_TOKEN, 0n, 0n);
-
-  /** Refuses a watermark past `next`. */
-  static restore(
-    stored: Readonly<{ next: bigint; scanned: bigint; readEnd?: bigint }>,
-  ): StreamCounter {
-    if (stored.scanned > stored.next) throw invalid("a scan watermark passes its next index");
-    const counter = new StreamCounter(
-      STREAM_COUNTER_TOKEN,
-      stored.next,
-      stored.scanned,
-      stored.readEnd,
-    );
-    if (counter.readEnd > counter.#listed().end)
-      throw invalid("tag coverage exceeds the listed range");
-    return counter;
   }
 
   #listed(): ViewTagRequest["indices"] {
@@ -86,7 +85,7 @@ export class StreamCounter {
   }
 
   #readBefore(): ViewTagRequest["indices"] {
-    return Object.freeze({ start: 0n, end: this.readEnd });
+    return Object.freeze({ start: 0n, end: this.#readEnd });
   }
 
   #readThrough(): StreamCounter {
@@ -95,12 +94,12 @@ export class StreamCounter {
 
   #minted(): StreamCounter {
     if (this.next === U64_MAX) throw new RingError("RING_COUNTER_OVERFLOW");
-    return new StreamCounter(STREAM_COUNTER_TOKEN, this.next + 1n, this.scanned, this.readEnd);
+    return new StreamCounter(STREAM_COUNTER_TOKEN, this.next + 1n, this.scanned, this.#readEnd);
   }
 
   #found(index: bigint): StreamCounter {
     const scanned = max(this.scanned, past(index));
-    return new StreamCounter(STREAM_COUNTER_TOKEN, max(this.next, scanned), scanned, this.readEnd);
+    return new StreamCounter(STREAM_COUNTER_TOKEN, max(this.next, scanned), scanned, this.#readEnd);
   }
 
   #atLeast(next: bigint): StreamCounter {
@@ -108,10 +107,12 @@ export class StreamCounter {
       STREAM_COUNTER_TOKEN,
       max(this.next, next),
       this.scanned,
-      this.readEnd,
+      this.#readEnd,
     );
   }
 }
+
+const emptyCounter = restoreCounter({ next: 0n, scanned: 0n });
 
 /** @internal */
 export const streamCounterInternal: StreamCounterInternal = streamCounterOps;
@@ -148,6 +149,20 @@ export interface ViewingKeyEntryInternal {
 }
 
 let viewingKeyEntryOps!: ViewingKeyEntryInternal;
+let createViewingKeyEntry!: (
+  viewingPublicKey: X25519PublicKey,
+  createdAt: bigint,
+) => RingViewingKeyEntry;
+let restoreViewingKeyEntry!: (
+  fields: Readonly<{
+    viewingPublicKey: X25519PublicKey;
+    createdAt: bigint;
+    tx: StreamCounter;
+    request: StreamCounter;
+    ringPositions: readonly RingPosition[];
+    tagPosition: bigint | null;
+  }>,
+) => RingViewingKeyEntry;
 let entryFound!: (
   entry: RingViewingKeyEntry,
   stream: ViewTagStream,
@@ -196,6 +211,28 @@ export class RingViewingKeyEntry {
     viewingKeyEntryOps = Object.freeze<ViewingKeyEntryInternal>({
       streams: (entry) => entry.#streams(),
     });
+    createViewingKeyEntry = (viewingPublicKey, createdAt) =>
+      new RingViewingKeyEntry(VIEWING_KEY_ENTRY_TOKEN, {
+        viewingPublicKey,
+        createdAt: checkedI64(createdAt, "createdAt"),
+        tx: emptyCounter,
+        request: emptyCounter,
+        ringPositions: new Map(),
+        tagPosition: null,
+      });
+    restoreViewingKeyEntry = (fields) => {
+      const ringPositions = new Map(fields.ringPositions.map((row) => [row.ring, row.afterSlot]));
+      if (ringPositions.size !== fields.ringPositions.length)
+        throw invalid("ringPositions repeats a ring");
+      return new RingViewingKeyEntry(VIEWING_KEY_ENTRY_TOKEN, {
+        viewingPublicKey: fields.viewingPublicKey,
+        createdAt: checkedI64(fields.createdAt, "createdAt"),
+        tx: fields.tx,
+        request: fields.request,
+        ringPositions,
+        tagPosition: fields.tagPosition,
+      });
+    };
     entryFound = (entry, stream, index) => entry.#found(stream, index);
     entryMinted = (entry, stream) => entry.#minted(stream);
     entryRequestsAtLeast = (entry, count) => entry.#requestsAtLeast(count);
@@ -203,17 +240,6 @@ export class RingViewingKeyEntry {
     entryWithTagPosition = (entry, afterSlot) => entry.#withTagPosition(afterSlot);
     entryProgressMatches = (entry, stored) => entry.#progressMatches(stored);
     entryWithScanProgress = (entry, read) => entry.#withScanProgress(read);
-  }
-
-  static create(viewingPublicKey: X25519PublicKey, createdAt: bigint): RingViewingKeyEntry {
-    return new RingViewingKeyEntry(VIEWING_KEY_ENTRY_TOKEN, {
-      viewingPublicKey,
-      createdAt: checkedI64(createdAt, "createdAt"),
-      tx: StreamCounter.EMPTY,
-      request: StreamCounter.EMPTY,
-      ringPositions: new Map(),
-      tagPosition: null,
-    });
   }
 
   get txCount(): bigint {
@@ -231,30 +257,6 @@ export class RingViewingKeyEntry {
   /** `undefined` for a ring the key does not read. */
   ringPosition(ring: Address): bigint | null | undefined {
     return this.#ringPositions.get(ring);
-  }
-
-  /** Refuses a ring named twice. */
-  static restore(
-    fields: Readonly<{
-      viewingPublicKey: X25519PublicKey;
-      createdAt: bigint;
-      tx: StreamCounter;
-      request: StreamCounter;
-      ringPositions: readonly RingPosition[];
-      tagPosition: bigint | null;
-    }>,
-  ): RingViewingKeyEntry {
-    const ringPositions = new Map(fields.ringPositions.map((row) => [row.ring, row.afterSlot]));
-    if (ringPositions.size !== fields.ringPositions.length)
-      throw invalid("ringPositions repeats a ring");
-    return new RingViewingKeyEntry(VIEWING_KEY_ENTRY_TOKEN, {
-      viewingPublicKey: fields.viewingPublicKey,
-      createdAt: checkedI64(fields.createdAt, "createdAt"),
-      tx: fields.tx,
-      request: fields.request,
-      ringPositions,
-      tagPosition: fields.tagPosition,
-    });
   }
 
   #streams(): readonly (readonly [ViewTagStream, StreamCounter])[] {
@@ -299,7 +301,7 @@ export class RingViewingKeyEntry {
       (stream) =>
         this[stream].next >= stored[stream].next &&
         this[stream].scanned === stored[stream].scanned &&
-        this[stream].readEnd === stored[stream].readEnd,
+        counterReadEnd(this[stream]) === counterReadEnd(stored[stream]),
     );
     const keptEvery = stored
       .ringPositions()
@@ -423,7 +425,7 @@ export class ViewingHistory {
   /** A wallet whose one viewing key never paid or was paid. */
   static create(viewingPublicKey: X25519PublicKey, createdAt: bigint): ViewingHistory {
     return new ViewingHistory(VIEWING_HISTORY_TOKEN, [
-      RingViewingKeyEntry.create(viewingPublicKey, createdAt),
+      createViewingKeyEntry(viewingPublicKey, createdAt),
     ]);
   }
 
@@ -473,7 +475,7 @@ export class ViewingHistory {
   }
 
   /** Every ring any key reads, by address text. */
-  rings(): readonly Address[] {
+  #rings(): readonly Address[] {
     return [
       ...new Set(this.entries.flatMap((entry) => entry.ringPositions().map(({ ring }) => ring))),
     ].sort();
@@ -600,8 +602,10 @@ export class ViewingHistory {
 
   /** Its positions and counters decide what a sync skips, store it as key material. */
   toJson(): string {
-    const counter = (value: StreamCounter): string =>
-      `{"next":${value.next},"scanned":${value.scanned}${value.readEnd === 0n ? "" : `,"readEnd":${value.readEnd}`}}`;
+    const counter = (value: StreamCounter): string => {
+      const readEnd = counterReadEnd(value);
+      return `{"next":${value.next},"scanned":${value.scanned}${readEnd === 0n ? "" : `,"readEnd":${readEnd}`}}`;
+    };
     const entries = this.entries.map((entry) => {
       const positions = [...entry.ringPositions()]
         .sort((left, right) => byAddressBytes(left.ring, right.ring))
@@ -656,9 +660,9 @@ export class ViewingHistory {
 
   /** Every ring the wallet reads is unread under an added key. */
   #unreadEntry(viewingPublicKey: X25519PublicKey, createdAt: bigint): RingViewingKeyEntry {
-    return this.rings().reduce(
+    return this.#rings().reduce(
       (entry, ring) => entryWithRingPosition(entry, ring, null),
-      RingViewingKeyEntry.create(viewingPublicKey, createdAt),
+      createViewingKeyEntry(viewingPublicKey, createdAt),
     );
   }
 }
@@ -706,7 +710,7 @@ function storedEntry(value: unknown): RingViewingKeyEntry {
     "ringPositions",
     "tagPosition",
   ]);
-  return RingViewingKeyEntry.restore({
+  return restoreViewingKeyEntry({
     viewingPublicKey: storedViewingKey(stored["viewingPubkey"], () =>
       invalid("viewingPubkey holds a key that is not a tagged X25519 key"),
     ),
@@ -744,7 +748,7 @@ function storedCounter(value: unknown, name: string): StreamCounter {
     name,
     Object.hasOwn(stored, "readEnd") ? ["next", "scanned", "readEnd"] : ["next", "scanned"],
   );
-  return StreamCounter.restore({
+  return restoreCounter({
     next: u64(stored["next"], name),
     scanned: u64(stored["scanned"], name),
     readEnd: stored["readEnd"] == null ? 0n : u64(stored["readEnd"], name),

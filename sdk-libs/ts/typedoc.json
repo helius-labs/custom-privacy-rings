@@ -30,14 +30,7 @@
     "invalidLink": true,
     "notDocumented": false
   },
-  "intentionallyNotExported": [
-    "AccountReader",
-    "Base64String",
-    "Hash",
-    "RecoverySession",
-    "SyncKeys",
-    "WireObject"
-  ],
+  "intentionallyNotExported": ["Base64String", "Hash", "WireObject"],
   "treatWarningsAsErrors": true,
   "githubPages": true,
   "navigationLinks": {

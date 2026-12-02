@@ -129,11 +129,12 @@ A rule over several `absent` lists passes when the owner is off any one of them.
 To refuse owners on a public list and on a private list, write one deny rule per
 list. One rule over both admits a publicly blocked owner with no private entry.
 
-A `RingAddress` carries the owner's `listSalt`, and the salt is final. A wallet
-holds one salt per Ring, derived from its identity viewing key. Enrollment seals
+A `RingAddress` carries the recipient's shielded address and the Ring program id.
+A `RingPaymentRequest` adds optional `listSalt` (`list_salt`) for self proved sends on private list rings.
+A wallet holds one salt per Ring, derived from its identity viewing key. Enrollment seals
 the salt to that Ring's auditor, and no other Ring's auditor can derive it. Every
-reader of a published address can compute the owner's private list key on that
-Ring and read its list status there, so publish an address only where that
+reader of a published `listSalt` can compute the owner's private list key on that
+Ring and read its list status there, so share a salted request only where that
 disclosure is acceptable.
 
 On a ring reading a salted list, a relayed transfer or deposit gives Ring RPC the
@@ -259,4 +260,4 @@ Passkey access to Ring audit traces uses `P256ReaderKey`.
 registry proofs the Ring circuits bind.
 `@heliuslabs/zolana-custom-rings/client` narrows it to the Ring prover
 requests, the client ports and `CustomRingClient`, and
-`@heliuslabs/zolana-custom-rings/keypair` to the auditor envelope helpers.
+`@heliuslabs/zolana-custom-rings/keypair` to `RingAddress`, `RingPaymentRequest` and `RingKeyError`.

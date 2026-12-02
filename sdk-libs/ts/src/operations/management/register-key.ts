@@ -1,9 +1,6 @@
 import type { Address } from "@solana/kit";
 
-import {
-  type RingSealedKey,
-  type RingSealedNullifierKey as SealedNullifierKey,
-} from "../../rpc/ports.js";
+import { type RingSealedKey, type RingSealedNullifierKey } from "../../rpc/ports.js";
 import type { ChainReader } from "@heliuslabs/spr/client";
 import {
   addressBytes,
@@ -35,12 +32,10 @@ import { newestTrackingRoot } from "../../rpc/tracking-resolver.js";
 
 const KEY_STREAM = Object.freeze({ label: NF_KEY_ENC_INFO, counter: STREAM_FIRST_COUNTER });
 
-export type { SealedNullifierKey };
-
 /** Rust `NullifierKeyEnvelope`, the sealed key and the ephemeral secret its proof witnesses. */
 export interface NullifierKeyEnvelope {
   readonly ephemeralSecret: Bytes32;
-  readonly sealed: SealedNullifierKey;
+  readonly sealed: RingSealedNullifierKey;
   readonly nullifierPublicKey: Bytes32;
 }
 
@@ -170,7 +165,7 @@ function checkedSalt(salt: Bytes32, record: TrackingRecord): Bytes32 {
 }
 
 function withDecryptedKey<T>(
-  sealed: SealedNullifierKey,
+  sealed: RingSealedNullifierKey,
   auditor: X25519Keypair,
   read: (secret: Bytes31, salt: Bytes32) => T,
 ): T {

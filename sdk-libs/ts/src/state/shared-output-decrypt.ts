@@ -73,7 +73,7 @@ export function extractOutputSlots(tx: IndexedShieldedTransaction): readonly Out
   });
 }
 
-export function decryptReplyClaim(reply: Uint8Array, secret: Bytes32): ReplyClaim | undefined {
+function decryptReplyClaim(reply: Uint8Array, secret: Bytes32): ReplyClaim | undefined {
   return reply.length === 0 ? undefined : decoded(() => openReply(secret, reply));
 }
 

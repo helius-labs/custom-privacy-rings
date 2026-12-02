@@ -1,7 +1,7 @@
 /**
  * A wallet's notes beside the opened notes whose mint the registry lacks, one reducer for both wallet modes.
  *
- * Read `RingWallet._absorb` first. `AnonymousWallet` holds one and calls it from both sync modes with their own cursor write.
+ * Read `RingWallet.#absorb` first. `AnonymousWallet` holds one and calls `ringWalletInternal.absorb` from both sync modes with their own cursor write.
  */
 import { bytesKey } from "@heliuslabs/spr/internal";
 import type { Bytes32 } from "@heliuslabs/spr/interface";

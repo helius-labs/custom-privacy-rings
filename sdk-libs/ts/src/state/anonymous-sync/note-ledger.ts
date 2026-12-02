@@ -66,8 +66,9 @@ export async function noteBackedSpends(
   rows: readonly IndexedShieldedTransaction[],
 ): Promise<void> {
   const spends = [];
-  for (const row of input.ledger.ownSpends(rows)) if (await input.backs(row)) spends.push(row);
-  input.ledger.noteSpends(spends);
+  for (const row of filterOwnSpends(input.ledger, rows))
+    if (await input.backs(row)) spends.push(row);
+  recordSpends(input.ledger, spends);
 }
 
 /** @internal The merges spending the found and held ring notes, round after round. */
@@ -112,7 +113,7 @@ export async function keepRingMerges(
       if (utxo === undefined || input.held.has(key) || ledger.isFound(hash)) continue;
       if (!(await input.backs(merge))) break;
       const pending = registeredMint(input.assets, utxo.utxo.asset) === undefined;
-      if (pending) ledger.unknownMint(utxo.utxo.asset);
+      if (pending) addUnknownMint(ledger, utxo.utxo.asset);
       ledger.keep(
         {
           utxo: utxo.utxo,
@@ -127,6 +128,16 @@ export async function keepRingMerges(
     }
   }
 }
+
+let addUnknownMint!: (ledger: NoteLedger, mint: Address) => void;
+let filterOwnSpends!: (
+  ledger: NoteLedger,
+  transactions: readonly IndexedShieldedTransaction[],
+) => readonly IndexedShieldedTransaction[];
+let recordSpends!: (
+  ledger: NoteLedger,
+  transactions: readonly IndexedShieldedTransaction[],
+) => void;
 
 /** @internal The notes one sync or recovery keeps, each once, under the stream that found it. */
 export class NoteLedger {
@@ -159,6 +170,12 @@ export class NoteLedger {
     }
   }
 
+  static {
+    addUnknownMint = (ledger, mint) => ledger.#unknownMint(mint);
+    filterOwnSpends = (ledger, transactions) => ledger.#ownSpends(transactions);
+    recordSpends = (ledger, transactions) => ledger.#noteSpends(transactions);
+  }
+
   /** A claim stays with its note, a note found twice adds none. */
   applyRead(viewingPublicKey: X25519PublicKey, read: BodyRead): void {
     for (const { utxo, nullifierPublicKey, body, claim, pending } of read.notes) {
@@ -182,7 +199,7 @@ export class NoteLedger {
     for (const payment of read.sent)
       if (unseen(this.#sentKeys, `${payment.txSignature}:${bytesKey(payment.utxoHash)}`))
         this.#sent.push(payment);
-    for (const mint of read.unknownMints) this.unknownMint(mint);
+    for (const mint of read.unknownMints) this.#unknownMint(mint);
   }
 
   get observedSlot(): bigint {
@@ -203,7 +220,7 @@ export class NoteLedger {
     );
   }
 
-  unknownMint(mint: Address): void {
+  #unknownMint(mint: Address): void {
     this.#unknownMints.add(mint);
   }
 
@@ -211,7 +228,7 @@ export class NoteLedger {
     return this.#known.has(bytesKey(hash));
   }
 
-  ownSpends(
+  #ownSpends(
     transactions: readonly IndexedShieldedTransaction[],
   ): readonly IndexedShieldedTransaction[] {
     return transactions.filter((tx) =>
@@ -219,7 +236,7 @@ export class NoteLedger {
     );
   }
 
-  noteSpends(transactions: readonly IndexedShieldedTransaction[]): void {
+  #noteSpends(transactions: readonly IndexedShieldedTransaction[]): void {
     for (const tx of transactions)
       for (const nullifier of tx.nullifiers)
         if (this.#ownedNullifiers.has(bytesKey(nullifier)))

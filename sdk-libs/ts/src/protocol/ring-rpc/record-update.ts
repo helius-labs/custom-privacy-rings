@@ -38,13 +38,6 @@ const STORAGE_WRITE_BITS = [...AUTHORITY_WRITABLE_LISTS, ...MEMBER_WRITABLE_LIST
   0n,
 );
 
-/** Rust `AWAITABLE_LISTS`. */
-export const AWAITABLE_LISTS: readonly ListId[] = Object.freeze([
-  ListId.allow,
-  ListId.reader,
-  ListId.approval,
-]);
-
 export interface UnsignedRecordUpdate {
   readonly registry: Address;
   readonly update: RecordUpdate;

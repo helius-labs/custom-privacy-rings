@@ -56,7 +56,7 @@ import {
 import { defined } from "../../protocol/defined.js";
 import { randomBytes } from "../../crypto/random.js";
 
-/** Keeps the signed intent and validity bounds of one transaction attempt. */
+/** @internal Keeps the signed intent and validity bounds of one transaction attempt. */
 export interface RingSubmissionAttempt extends RingBoundState {
   readonly transaction: Transaction;
   readonly lastValidBlockHeight: bigint;
@@ -90,12 +90,13 @@ export interface RingSubmissionBuildState {
   intent?: Bytes32;
 }
 
-/** Keeps selected notes unavailable until submission resolves. */
+/** @internal Keeps selected notes unavailable until submission resolves. */
 export interface ReservationHold {
   release(): void;
   extend(): void;
 }
 
+/** @internal */
 export type RingSubmissionBuild = (context?: RequestContext) => Promise<RingSubmissionAttempt>;
 
 const MAX_ATTEMPTS = 3;
@@ -109,11 +110,12 @@ export const REPROOF: ReadonlyMap<number, "fixes" | "ifMoved"> = new Map([
 ]);
 const NO_RESERVATION: ReservationHold = Object.freeze({ release() {}, extend() {} });
 
+/** @internal */
 export function provenComputeUnitLimit(proven: ProvenRingTransfer): number {
   return ringComputeUnitLimit(transactTag(proven.data.rail));
 }
 
-/** One proven transfer as an attempt, the fit refuses it over the complete transaction, setup included. */
+/** @internal One proven transfer as an attempt, the fit refuses it over the complete transaction, setup included. */
 export async function provenRingAttempt(
   input: Readonly<{
     proven: ProvenRingTransfer;
@@ -165,6 +167,20 @@ type SubmissionState =
   | Readonly<{ kind: "sending"; attempt: RingSubmissionAttempt; pending?: PendingRecord }>
   | Readonly<{ kind: "terminal"; attempt: RingSubmissionAttempt }>;
 
+/** @internal */
+export interface RingSubmissionParams {
+  readonly first: RingSubmissionAttempt;
+  readonly build: RingSubmissionBuild;
+  readonly reservation?: ReservationHold;
+  readonly registry?: Pick<ChainReader, "getAccount">;
+  readonly wallet?: Wallet;
+  readonly reservationId?: string;
+  readonly utxoHashes?: readonly Bytes32[];
+}
+
+const RING_TRANSACTION_SUBMISSION_TOKEN = Symbol("RingTransactionSubmission");
+let buildRingTransactionSubmission!: (input: RingSubmissionParams) => RingTransactionSubmission;
+
 /** Resolves each broadcast before retrying an unchanged payment intent. */
 export class RingTransactionSubmission {
   readonly #intent: Bytes32;
@@ -178,18 +194,9 @@ export class RingTransactionSubmission {
   #state: SubmissionState;
   #attempts = 0;
 
-  constructor(
-    input: Readonly<{
-      first: RingSubmissionAttempt;
-      build: RingSubmissionBuild;
-      reservation?: ReservationHold;
-      /** Reads the bound registries when a proof fails. */
-      registry?: Pick<ChainReader, "getAccount">;
-      wallet?: Wallet;
-      reservationId?: string;
-      utxoHashes?: readonly Bytes32[];
-    }>,
-  ) {
+  private constructor(token: symbol, input: RingSubmissionParams) {
+    if (token !== RING_TRANSACTION_SUBMISSION_TOKEN)
+      throw new TypeError("RingTransactionSubmission constructor is internal");
     this.#state = { kind: "unreviewed", attempt: input.first };
     this.#intent = new Uint8Array(input.first.intentHash) as Bytes32;
     this.#build = input.build;
@@ -198,6 +205,11 @@ export class RingTransactionSubmission {
     this.#wallet = input.wallet;
     this.#id = input.reservationId ?? bytesKey(randomBytes(16));
     this.#utxoHashes = (input.utxoHashes ?? []).map((hash) => new Uint8Array(hash) as Bytes32);
+  }
+
+  static {
+    buildRingTransactionSubmission = (input) =>
+      new RingTransactionSubmission(RING_TRANSACTION_SUBMISSION_TOKEN, input);
   }
 
   async sendPersisted(
@@ -449,6 +461,13 @@ export async function reconcileRingSubmissions(
 }
 
 /** @internal */
+export function createRingTransactionSubmission(
+  input: RingSubmissionParams,
+): RingTransactionSubmission {
+  return buildRingTransactionSubmission(input);
+}
+
+/** @internal */
 export async function createSubmissionFromBuilder(
   input: Readonly<{
     wallet: Wallet;
@@ -469,7 +488,7 @@ export async function createSubmissionFromBuilder(
     if (retry.reservation !== undefined) input.wallet._releaseReservation(retry.reservation.id);
     throw cause;
   }
-  return new RingTransactionSubmission({
+  return buildRingTransactionSubmission({
     first,
     build,
     wallet: input.wallet,

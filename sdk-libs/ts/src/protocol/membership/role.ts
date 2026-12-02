@@ -6,13 +6,15 @@ import { ringPolicyPda } from "../pda/index.js";
 import { RingError } from "../error.js";
 import { readerKeyEquals, type ReaderKey } from "./reader-access.js";
 
-type AccountReader = Pick<ChainReader, "getMultipleAccounts">;
-
 export type RingRole = RingAuthorityRole | "participant only";
 
 /** Every role the key holds, or only `participant only`. One key may hold several roles. */
 export async function ringRole(
-  input: Readonly<{ rpc: AccountReader; ring: Address; reader: ReaderKey }>,
+  input: Readonly<{
+    rpc: Pick<ChainReader, "getMultipleAccounts">;
+    ring: Address;
+    reader: ReaderKey;
+  }>,
   context?: RequestContext,
 ): Promise<readonly RingRole[]> {
   const [address, bump] = await ringPolicyPda(input.ring);

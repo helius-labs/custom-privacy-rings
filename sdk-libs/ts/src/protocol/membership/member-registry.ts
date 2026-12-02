@@ -71,7 +71,7 @@ export function foldQuadPath(
 }
 
 /** Each pool path completed with the canopy nodes above its cut, a canopy off `root` refuses, Rust `SharedProof::verify`. */
-export function coveredPaths(
+function coveredPaths(
   input: Readonly<{
     paths: readonly QuadPath[];
     canopy: readonly Bytes32[];
@@ -154,7 +154,7 @@ export function brackets(record: OrderedRecord, member: Bytes32): boolean {
   return bytesToBigInt(record.member) < value && value < bytesToBigInt(record.next);
 }
 
-export function cyclic<T>(values: readonly T[], length: number): readonly T[] {
+function cyclic<T>(values: readonly T[], length: number): readonly T[] {
   return Array.from({ length }, (_, index) => values[index % values.length] as T);
 }
 

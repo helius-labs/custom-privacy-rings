@@ -30,7 +30,6 @@ import {
 } from "./member-registry.js";
 import { checkMember, FIELD_MAX } from "./member-opening.js";
 
-export const TRACKING_GRACE_SLOTS = 750n;
 /** Rust `TRACKING_QUAD_HEIGHT`. */
 export const TRACKING_QUAD_HEIGHT = 16;
 /** Rust `TRACKING_CAPACITY`. */
@@ -87,6 +86,7 @@ export interface TrackingRecord extends TrackingFields {
 /** A member under one root, its row or the low row bracketing its absence. */
 export type TrackingOpening = IndexedOpening<TrackingRecord>;
 
+/** @internal */
 export const TRACKING_SENTINEL: TrackingRecord = Object.freeze({
   member: ZERO_32,
   next: FIELD_MAX,

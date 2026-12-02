@@ -44,7 +44,6 @@ import {
 import { RingDomain, domainField } from "../../crypto/derivation/ring-domain.js";
 import { RingError } from "../error.js";
 import { ListId, PRIVATE_LIST_BITS, recordBit } from "./policy.js";
-export { checkedViewingU } from "../../crypto/keys/x25519.js";
 import type { ApplyRecordsStatement } from "../proof/statement.js";
 import { applyKeyWidth } from "../proof/proving-keys.js";
 
@@ -134,6 +133,16 @@ export function verifyRecordOpening(
 }
 
 const MEMBER_OPENING_READ_TOKEN = Symbol("MemberOpeningRead");
+let verifyOpeningPool!: (
+  pool: Readonly<{
+    records: readonly RingServedRecord[];
+    canopy: readonly Bytes32[];
+    subjects: readonly number[];
+  }>,
+  root: Bytes32,
+  members: readonly Bytes32[],
+  openings: number,
+) => readonly MemberOpeningRead[];
 
 /** A member's record, or the low record bracketing its absence, read under one root, Rust `MemberOpeningRead`. */
 export class MemberOpeningRead {
@@ -146,32 +155,24 @@ export class MemberOpeningRead {
     Object.freeze(this);
   }
 
+  static {
+    verifyOpeningPool = (pool, root, members, openings) =>
+      verifyIndexedPool({
+        pool,
+        root,
+        members,
+        openings,
+        height: QUAD_HEIGHT,
+        hashRecord: memberRecordHash,
+        checkMember,
+        refuse: invalid,
+      }).map(({ opening }) => new MemberOpeningRead(MEMBER_OPENING_READ_TOKEN, opening));
+  }
+
   /** `member`'s opening under `root`, refused unless its path reaches the root. */
   static verify(opening: RingMemberOpening, root: Bytes32, member: Bytes32): MemberOpeningRead {
     verifyRecordOpening(opening, root, member);
     return new MemberOpeningRead(MEMBER_OPENING_READ_TOKEN, opening);
-  }
-
-  static verifyPool(
-    pool: Readonly<{
-      records: readonly RingServedRecord[];
-      canopy: readonly Bytes32[];
-      subjects: readonly number[];
-    }>,
-    root: Bytes32,
-    members: readonly Bytes32[],
-    openings: number,
-  ): readonly MemberOpeningRead[] {
-    return verifyIndexedPool({
-      pool,
-      root,
-      members,
-      openings,
-      height: QUAD_HEIGHT,
-      hashRecord: memberRecordHash,
-      checkMember,
-      refuse: invalid,
-    }).map(({ opening }) => new MemberOpeningRead(MEMBER_OPENING_READ_TOKEN, opening));
   }
 
   /** `undefined` for an absent member. */
@@ -195,7 +196,7 @@ export function verifyRecordPool(
   members: readonly Bytes32[],
   openings: number,
 ): readonly MemberOpeningRead[] {
-  return MemberOpeningRead.verifyPool(pool, root, members, openings);
+  return verifyOpeningPool(pool, root, members, openings);
 }
 
 export function recordWriteHash(entry: RecordWrite): Bytes32 {

@@ -257,7 +257,7 @@ export class KnownUtxoIndex implements KnownUtxos {
     return this.#notes.get(bytesKey(nullifier)) ?? this.#fallback?.byNullifier?.(nullifier);
   }
 
-  /** False while the owner's key or secret is unknown, a `deposited` owner names no key and stays out. */
+  /** False while the owner's key or secret is unknown. */
   #indexNote(note: KnownUtxoEntry): boolean {
     const { commitment, utxo } = note;
     if (utxo.owner.kind === "unresolved") {
@@ -268,7 +268,6 @@ export class KnownUtxoIndex implements KnownUtxos {
       this.#notes.set(bytesKey(poseidon([commitment, utxo.blinding, secret])), note);
       return true;
     }
-    if (utxo.owner.kind !== "keyed") return true;
     const nullifier = resolveUtxoNullifier(
       { nullifierPk: utxo.owner.nullifierPk, utxoHash: commitment, blinding: utxo.blinding },
       (pk) => this.#secrets?.secret(pk),

@@ -13,13 +13,13 @@ import {
   targetLines,
   walletLines,
   checkedReadTarget,
-  AttestationRequest,
+  requestStamp,
 } from "./signed-request.js";
 import {
   type WebAuthnSignature,
   type RingReadSigner,
 } from "../../protocol/ring-rpc/read-signer.js";
-import { encoder, base64Decoder } from "./wire.js";
+import { encoder, base64Decoder, checkedUnixTimestamp } from "./wire.js";
 
 const AUDITED_UTXOS_DOMAIN = "zolana/ring-rpc-audited-utxos";
 /** Rust `AUDITED_UTXOS_LIMIT`, the UTXO hashes one read names. */
@@ -65,15 +65,15 @@ export interface SignedAuditedUtxosRead {
 const RING_AUDITED_UTXOS_REQUEST_TOKEN = Symbol("RingAuditedUtxosRequest");
 
 /** Mirrors Rust `AuditedUtxosRequest`, one to `RING_AUDITED_UTXOS_LIMIT` hashes. */
-export class RingAuditedUtxosRequest extends AttestationRequest {
+export class RingAuditedUtxosRequest {
   readonly #target: RingReadTarget;
   readonly #utxoHashes: readonly Bytes32[];
   #wallet?: Address;
+  #timestamp?: bigint;
 
   private constructor(token: symbol, target: RingReadTarget, utxoHashes: readonly Bytes32[]) {
     if (token !== RING_AUDITED_UTXOS_REQUEST_TOKEN)
       throw new TypeError("RingAuditedUtxosRequest constructor is internal");
-    super();
     this.#target = checkedReadTarget(target);
     this.#utxoHashes = utxoHashes;
   }
@@ -86,6 +86,12 @@ export class RingAuditedUtxosRequest extends AttestationRequest {
     );
   }
 
+  /** Unix seconds, rejected past RPC clock skew. */
+  at(timestamp: bigint): this {
+    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
+    return this;
+  }
+
   withWallet(wallet: Address): this {
     addressBytes(wallet, "wallet");
     this.#wallet = wallet;
@@ -93,7 +99,7 @@ export class RingAuditedUtxosRequest extends AttestationRequest {
   }
 
   async sign(signer: RingReadSigner): Promise<SignedAuditedUtxosRead> {
-    const { timestamp, nonce } = this.stamp();
+    const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signer.sign(
       auditedUtxosAttestation({
         target: this.#target,

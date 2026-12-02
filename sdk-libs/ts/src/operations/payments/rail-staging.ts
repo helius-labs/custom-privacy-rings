@@ -228,7 +228,7 @@ export type AnonymousRail = Readonly<{
   exposure: OwnerExposure;
 }>;
 
-export type PublicOwnersRail = Readonly<{
+type PublicOwnersRail = Readonly<{
   kind: "publicOwners";
   wallet: Address;
   /** Set when the rail it came from signs inside the proof, staging refuses it. */

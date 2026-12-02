@@ -14,7 +14,8 @@ import { AssetRegistry, Wallet } from "@heliuslabs/spr/transaction";
 import { AuditSchedule } from "../../../src/crypto/audit/audit.js";
 import { AnonymousPlan } from "../../../src/protocol/transaction/anonymous-plan.js";
 import { RingWallet } from "../../../src/state/ring-wallet.js";
-import { AllowedNullifiers } from "../../../src/rpc/relay-message.js";
+import { StreamCounter } from "../../../src/state/viewing-history.js";
+import { AllowedNullifiers, SourceSpends } from "../../../src/rpc/relay-message.js";
 import * as entry from "../../../src/index.js";
 import * as advanced from "../../../src/ring-advanced.js";
 
@@ -168,10 +169,14 @@ describe("public package surface", () => {
       "RingTransfer",
       "buildRingUpdatePolicyTransaction",
       "deployRingProgram",
+      "enrollmentRequest",
       "proveEnrollment",
       "recoverRingMemberNotes",
       "createCustomRingClient",
       "buildRingDepositTransaction",
+      "RingProgramBinary",
+      "RingMergeSettingsRequest",
+      "updateViewingKey",
     ] as const) {
       expect(root[name]).toBeTypeOf("function");
     }
@@ -181,13 +186,45 @@ describe("public package surface", () => {
       "ringTransactInstruction",
       "updateRingPolicyInstruction",
       "updateRingAuthorityInstruction",
-      "enrollmentRequest",
       "publicListKey",
       "delegateNoteKey",
     ] as const) {
       expect(root).not.toHaveProperty(name);
       expect(advanced[name]).toBeTypeOf("function");
     }
+    for (const name of [
+      "wrapRingError",
+      "RING_ERROR_CODES",
+      "SourceSpends",
+      "RING_KEYS",
+      "RING_PROVING_KEY_SHA256S",
+      "ringCircuitType",
+      "ringProvingKey",
+      "CUSTOM_RING_PROOF_LENGTH",
+      "RING_RULE_SLOTS",
+      "RING_SOURCE_SLOTS",
+      "customRingProof",
+      "ringInputOpening",
+      "ringOutputOpening",
+    ]) {
+      expect(root, name).not.toHaveProperty(name);
+    }
+    for (const name of ["CUSTOM_RING_PROOF_LENGTH", "RING_RULE_SLOTS", "RING_SOURCE_SLOTS"]) {
+      expect(client, name).not.toHaveProperty(name);
+      expect(advanced, name).toHaveProperty(name);
+    }
+    for (const name of [
+      "RING_KEY_ERROR_RUST_VARIANT",
+      "RING_ADDRESS_CHECKSUM_DOMAIN",
+      "RING_ADDRESS_PAYLOAD_LENGTH",
+      "RING_PAYMENT_SCHEME",
+      "parseAuditorMessage",
+      "auditorMessageData",
+      "auditorViewTag",
+    ]) {
+      expect(keypair, name).not.toHaveProperty(name);
+    }
+    expect(advanced).not.toHaveProperty("StreamCounter");
     expect(client.createCustomRingClient).toBe(root.createCustomRingClient);
     expect(client.ringInputOpening).toBeTypeOf("function");
     expect(keypair.RingAddress).toBeTypeOf("function");
@@ -201,7 +238,7 @@ describe("public package surface", () => {
       ["UnsignedRelay", entry.UnsignedRelay],
       ["PreparedRelay", entry.PreparedRelay],
       ["PendingRelaySignature", entry.PendingRelaySignature],
-      ["SourceSpends", entry.SourceSpends],
+      ["SourceSpends", SourceSpends],
       ["TransferTags", entry.TransferTags],
       ["VerifiedRelayMessage", entry.VerifiedRelayMessage],
       ["ProgramPlan", advanced.ProgramPlan],
@@ -210,16 +247,18 @@ describe("public package surface", () => {
       ["RingWallet", RingWallet],
       ["ViewingHistory", entry.ViewingHistory],
       ["RingViewingKeyEntry", advanced.RingViewingKeyEntry],
-      ["StreamCounter", advanced.StreamCounter],
+      ["StreamCounter", StreamCounter],
       ["PreparedRingDeposit", entry.PreparedRingDeposit],
       ["RingTransfer", entry.RingTransfer],
+      ["RingTransactionSubmission", entry.RingTransactionSubmission],
       ["RingRecoveryProgress", entry.RingRecoveryProgress],
       ["AnonymousSync", entry.AnonymousSync],
       ["LocalRingKeys", entry.LocalRingKeys],
       ["MemberOpeningRead", advanced.MemberOpeningRead],
+      ["ApprovalTotals", advanced.ApprovalTotals],
       ["P256ReaderKey", entry.P256ReaderKey],
       ["AnonymousPlan", AnonymousPlan],
-      ["RingProgramBinary", advanced.RingProgramBinary],
+      ["RingProgramBinary", entry.RingProgramBinary],
       ["AuditSchedule", AuditSchedule],
       ["RingReadRequest", entry.RingReadRequest],
       ["RingAuditedUtxosRequest", entry.RingAuditedUtxosRequest],
@@ -227,7 +266,7 @@ describe("public package surface", () => {
       ["RingAuthorityTransferRequest", entry.RingAuthorityTransferRequest],
       ["RingListSaltRequest", entry.RingListSaltRequest],
       ["RingReaderGrantRequest", entry.RingReaderGrantRequest],
-      ["RingMergeSettingsRequest", advanced.RingMergeSettingsRequest],
+      ["RingMergeSettingsRequest", entry.RingMergeSettingsRequest],
     ] as const;
     for (const [name, ctor] of sealed) {
       const target = ctor as unknown as new (...args: unknown[]) => unknown;
@@ -254,8 +293,8 @@ describe("public package surface", () => {
       ["RingWallet", ringWallet, RingWallet],
       ["ViewingHistory", history, entry.ViewingHistory],
       ["RingViewingKeyEntry", history.current(), advanced.RingViewingKeyEntry],
-      ["StreamCounter", history.current().tx, advanced.StreamCounter],
-      ["SourceSpends", spends, entry.SourceSpends],
+      ["StreamCounter", history.current().tx, StreamCounter],
+      ["SourceSpends", spends, SourceSpends],
     ];
     for (const [name, instance, ctor] of instances) {
       const ownNames = [
@@ -326,7 +365,9 @@ describe("public package surface", () => {
       "createPreparedRelay",
       "createPendingRelaySignature",
       "createProgramPlan",
+      "createRingTransactionSubmission",
       "createSubmissionFromBuilder",
+      "wrapRingError",
     ];
     for (const barrel of barrels) {
       for (const name of internalExports) expect(barrel, name).not.toHaveProperty(name);

@@ -137,7 +137,7 @@ export interface RingTransferClients {
   readonly delegate: DelegateTransferClient;
 }
 
-type RelayResult<M extends "confidential" | "anonymous"> = M extends "anonymous"
+export type RelayResult<M extends "confidential" | "anonymous"> = M extends "anonymous"
   ? PreparedRingRelay
   : UnsignedRelay;
 

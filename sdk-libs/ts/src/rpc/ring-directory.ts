@@ -31,8 +31,6 @@ export interface RegisteredRing {
   readonly activated: boolean;
 }
 
-type RingRegistryReader = KitRpcAccess;
-
 /**
  * Every ring registered with the shielded pool.
  *
@@ -61,7 +59,7 @@ type RingRegistryReader = KitRpcAccess;
  * written in the new layout stop being listed.
  */
 export async function listRegisteredRings(
-  rpc: RingRegistryReader,
+  rpc: KitRpcAccess,
   context?: RequestContext,
 ): Promise<readonly RegisteredRing[]> {
   const accounts = await runKitRpc("getProgramAccounts", context, (abortSignal) =>

@@ -240,9 +240,8 @@ export class Scan {
           workOffset: 0,
         });
     }
-    const ringTasks = new Map<string, Extract<RecoveryTask, { kind: "ring" }>>();
+    const ringTasks = new Map<string, RecoveryTask>();
     const combined = tasks.filter((task) => {
-      if (task.kind !== "ring") return true;
       const key = `${task.ring}:${task.afterSlot}`;
       const previous = ringTasks.get(key);
       if (previous === undefined) {

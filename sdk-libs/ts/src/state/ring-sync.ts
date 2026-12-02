@@ -1,7 +1,7 @@
 /**
  * Ring notes opened into a wallet through the core commitment check, Rust `zolana_ring_client::RingWalletSync`.
  *
- * Read `syncRingWallet` first. Each held key's `tagPosition` and stream counters resume the tag read beside the core sync's checkpoints, `AnonymousWallet._absorbSync` stores them with the notes.
+ * Read `syncRingWallet` first. Each held key's `tagPosition` and stream counters resume the tag read beside the core sync's checkpoints, and `anonymousWalletInternal.absorbSync` stores them with the notes.
  */
 import { syncWallet, type SyncReport, type SyncWalletInput } from "@heliuslabs/spr";
 import type {

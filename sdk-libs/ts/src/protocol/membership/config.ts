@@ -23,8 +23,6 @@ import { RingError, type RingErrorCode } from "../error.js";
 
 export const BPF_LOADER_UPGRADEABLE_ID = "BPFLoaderUpgradeab1e11111111111111111111111" as Address;
 
-type AccountReader = Pick<ChainReader, "getAccount">;
-
 /** Mirrors Rust `CustomRing::program_data_pda`. */
 export async function ringProgramDataAddress(ringProgramId: Address): Promise<Address> {
   const [address] = await getProgramDerivedAddress({
@@ -35,7 +33,7 @@ export async function ringProgramDataAddress(ringProgramId: Address): Promise<Ad
 }
 
 export function fetchRingPolicy(
-  client: AccountReader,
+  client: Pick<ChainReader, "getAccount">,
   ringProgramId: Address,
   context?: RequestContext,
 ): Promise<RingPolicy> {
@@ -49,7 +47,7 @@ export function fetchRingPolicy(
 
 /** The storage program's registry at `registry`, the live roots a ring instruction reads. */
 export async function fetchStorageRegistry(
-  client: AccountReader,
+  client: Pick<ChainReader, "getAccount">,
   registry: Address,
   context?: RequestContext,
 ): Promise<StorageRegistry> {
@@ -66,7 +64,7 @@ export function presentAccount(account: RpcAccount | undefined): RpcAccount | un
 }
 
 export async function findStorageRegistry(
-  client: AccountReader,
+  client: Pick<ChainReader, "getAccount">,
   registry: Address,
   context?: RequestContext,
 ): Promise<StorageRegistry | undefined> {
@@ -81,7 +79,7 @@ export async function findStorageRegistry(
 
 /** Mirrors Rust `CustomRing::co_signer`, `undefined` when `signer` holds no record. */
 export async function fetchRingCoSignerRecord(
-  client: AccountReader,
+  client: Pick<ChainReader, "getAccount">,
   ringProgramId: Address,
   signer: Address,
   context?: RequestContext,
@@ -107,7 +105,7 @@ export interface SppRingConfig {
 
 /** `undefined` while the pool holds no config for the ring. */
 export async function fetchSppRingConfig(
-  rpc: AccountReader,
+  rpc: Pick<ChainReader, "getAccount">,
   ringProgramId: Address,
   context?: RequestContext,
 ): Promise<SppRingConfig | undefined> {
@@ -133,7 +131,7 @@ export async function fetchSppRingConfig(
 
 /** Rust `CustomRing::require_active`, every SPP call through the ring refuses one unregistered, inactive or paused. */
 export async function requireActiveRing(
-  client: AccountReader,
+  client: Pick<ChainReader, "getAccount">,
   ringProgramId: Address,
   context?: RequestContext,
 ): Promise<void> {
@@ -147,7 +145,7 @@ export async function requireActiveRing(
 
 /** Mirrors Rust `CustomRing::read`, a foreign owner or a non-canonical bump is invalid. */
 async function readRingAccount<A extends Readonly<{ bump: number }>>(
-  client: AccountReader,
+  client: Pick<ChainReader, "getAccount">,
   ringProgramId: Address,
   context: RequestContext | undefined,
   account: Readonly<{

@@ -4,7 +4,11 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import type { Bytes32 } from "@heliuslabs/spr/interface";
 
-import { RING_DEPOSIT_COMPUTE_UNIT_LIMIT, type RuleTable } from "../../src/ring/advanced.js";
+import {
+  RingInstructionTag,
+  ringComputeUnitLimit,
+  type RuleTable,
+} from "../../src/ring/advanced.js";
 import {
   AnonymousSync,
   createRingTransferSubmission,
@@ -113,7 +117,12 @@ async function depositor(ring: AnonymousRing): Promise<Member> {
     amount: DEPOSIT,
   });
   const { instruction } = await prepared.prove(ring.client);
-  await sendInstruction(ring.client, instruction, ring.funder, RING_DEPOSIT_COMPUTE_UNIT_LIMIT);
+  await sendInstruction(
+    ring.client,
+    instruction,
+    ring.funder,
+    ringComputeUnitLimit(RingInstructionTag.transfer),
+  );
   await syncRing(ring, sender);
   expect(ringHoldings(sender, ring.ringProgramId)).toBe(DEPOSIT);
   await enroll({ ring, owner: sender });

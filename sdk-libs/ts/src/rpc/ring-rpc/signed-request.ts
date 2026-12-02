@@ -60,19 +60,10 @@ export function timestampOrNow(timestamp: bigint | undefined): bigint {
     : checkedUnixTimestamp(timestamp, "timestamp");
 }
 
-/** A Ring RPC request whose every signature draws its own nonce. */
-export abstract class AttestationRequest {
-  #timestamp?: bigint;
-
-  /** Unix seconds, the RPC rejects a clock more than its skew away. */
-  at(timestamp: bigint): this {
-    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
-    return this;
-  }
-
-  protected stamp(): Readonly<{ timestamp: bigint; nonce: Bytes32 }> {
-    return { timestamp: timestampOrNow(this.#timestamp), nonce: freshNonce() };
-  }
+export function requestStamp(
+  timestamp: bigint | undefined,
+): Readonly<{ timestamp: bigint; nonce: Bytes32 }> {
+  return { timestamp: timestampOrNow(timestamp), nonce: freshNonce() };
 }
 
 export function authWire(

@@ -19,8 +19,8 @@ import type { RingSubmissionStatus, RingSubmissionTransport } from "../../../src
 import { RingProgramError } from "../../../src/protocol/error.js";
 import {
   createKitRingSubmissionTransport,
+  createRingTransactionSubmission,
   REPROOF,
-  RingTransactionSubmission,
   type RingSubmissionAttempt,
 } from "../../../src/operations/workflow/submission.js";
 import { ringPolicyPda } from "../../../src/protocol/pda/index.js";
@@ -115,7 +115,7 @@ async function fixture(roots?: RingSubmissionAttempt["roots"]) {
   }));
   const release = vi.fn();
   const extend = vi.fn();
-  const submission = new RingTransactionSubmission({
+  const submission = createRingTransactionSubmission({
     first: await build(),
     build,
     reservation: { release, extend },
@@ -178,7 +178,7 @@ describe("ring submission ownership", () => {
 
   it("signs only an attempt its charged outflows were read from", async () => {
     const f = await fixture();
-    const submission = new RingTransactionSubmission({ first: await f.build(), build: f.build });
+    const submission = createRingTransactionSubmission({ first: await f.build(), build: f.build });
     const transport = {
       sign: f.sign,
       send: f.send,
@@ -379,7 +379,7 @@ describe("ring submission ownership", () => {
       const f = await fixture([bound(ringProgramId, OWN_REGISTRY, root)]);
       const accounts = await chainAccounts(ringProgramId, { own: held });
       const registry = { getAccount: vi.fn(async (address: Address) => accounts.get(address)) };
-      const submission = new RingTransactionSubmission({
+      const submission = createRingTransactionSubmission({
         first: await f.build(),
         build: f.build,
         reservation: { release: f.release, extend: f.extend },
@@ -414,7 +414,7 @@ describe("ring submission ownership", () => {
       }));
       const accounts = await chainAccounts(ringProgramId, { own: HASH }, held);
       const registry = { getAccount: vi.fn(async (address: Address) => accounts.get(address)) };
-      const submission = new RingTransactionSubmission({
+      const submission = createRingTransactionSubmission({
         first: await build(),
         build,
         reservation: { release: f.release, extend: f.extend },
@@ -450,7 +450,7 @@ describe("ring submission ownership", () => {
           return accounts.get(address);
         }),
       };
-      const submission = new RingTransactionSubmission({
+      const submission = createRingTransactionSubmission({
         first: await f.build(),
         build: f.build,
         reservation: { release: f.release, extend: f.extend },

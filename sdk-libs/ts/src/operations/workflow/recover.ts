@@ -158,7 +158,7 @@ export async function recoverRingMemberNotes(
   });
 }
 
-/** Sizes a paused recovery holds, kept out of the package index. */
+/** @internal Sizes a paused recovery holds. */
 export function retainedRecovery(progress: RingRecoveryProgress) {
   const state = resumedState(progress, progress.member);
   return Object.freeze({

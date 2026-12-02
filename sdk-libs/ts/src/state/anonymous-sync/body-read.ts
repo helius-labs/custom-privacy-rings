@@ -44,6 +44,8 @@ interface RebuiltNote extends RebuiltRingOutput {
   readonly pending: boolean;
 }
 
+let applyRecipientBody!: (read: BodyRead, body: Body, secret: Bytes32) => void;
+
 /** One viewing key's reading of a batch of bodies. */
 export class BodyRead {
   readonly notes: RebuiltNote[] = [];
@@ -57,8 +59,12 @@ export class BodyRead {
     this.#owner = reads.keys.address();
   }
 
+  static {
+    applyRecipientBody = (read, body, secret) => read.#recipientBody(body, secret);
+  }
+
   /** Only a rebuilt commitment counts, the cipher authenticates nothing. */
-  recipientBody(body: Body, secret: Bytes32): void {
+  #recipientBody(body: Body, secret: Bytes32): void {
     const opened = decryptRingOutputSlot(
       { owner: this.#owner, assets: this.#reads.assets, output: body },
       secret,
@@ -180,7 +186,7 @@ export function readBodies(
     for (const [body, secret] of pairs)
       await visit(() => {
         const read = new BodyRead(reads);
-        read.recipientBody(body, secret);
+        applyRecipientBody(read, body, secret);
         return read;
       });
   });

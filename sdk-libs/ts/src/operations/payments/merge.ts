@@ -83,6 +83,7 @@ import { fetchRingPolicy } from "../../protocol/membership/config.js";
 import { isZeroKeyNote } from "../../state/exposed-notes.js";
 import { RingError, wrapRingError } from "../../protocol/error.js";
 import { RingInstructionTag } from "../../protocol/transaction/instruction-tag.js";
+import { ringComputeUnitLimit } from "../management/admin.js";
 import {
   compactMergeBody,
   encodeRingMergeRequest,
@@ -114,8 +115,6 @@ const base64 = getBase64Decoder();
 
 /** Rust `MAX_RING_MERGE_INPUTS`, one ring merge key serves every SPP width. */
 export const MAX_RING_MERGE_INPUTS = MAX_MERGE_INPUTS;
-/** Rust `compute_unit_limit(Merge)`. */
-export const RING_MERGE_COMPUTE_UNIT_LIMIT = 1_400_000;
 /** `expiry_unix_ts u64 ‖ proof.a` ahead of `proof.b` in the SPP merge body. */
 const MERGE_B_OFFSET = 8 + 32;
 
@@ -362,7 +361,7 @@ async function buildRingMerge(
         feePayer: params.feePayer,
         lifetime,
         instructions: [await mergeInstruction(data, sealed)],
-        computeUnitLimit: RING_MERGE_COMPUTE_UNIT_LIMIT,
+        computeUnitLimit: ringComputeUnitLimit(RingInstructionTag.merge),
       });
     const selected = entries.map((entry) => ringProofInput(entry, owner, params.client));
     const prepareCount = (count: number): Promise<PreparedMerge> =>
@@ -391,7 +390,7 @@ async function buildRingMerge(
                 EMPTY_SEALED_RECORD,
               ),
             ],
-            computeUnitLimit: RING_MERGE_COMPUTE_UNIT_LIMIT,
+            computeUnitLimit: ringComputeUnitLimit(RingInstructionTag.merge),
           }),
         ),
     });

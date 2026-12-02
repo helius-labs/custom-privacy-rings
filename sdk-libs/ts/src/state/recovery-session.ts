@@ -47,14 +47,12 @@ export interface RecoveryPage {
   workOffset: number;
 }
 
-export interface RecoveryRing extends RecoveryPage {
+export interface RecoveryTask extends RecoveryPage {
   kind: "ring";
   ring: string;
   keys: string[];
   afterSlot: bigint | null;
 }
-
-export type RecoveryTask = RecoveryRing;
 
 export interface RecoverySession {
   owner: string;

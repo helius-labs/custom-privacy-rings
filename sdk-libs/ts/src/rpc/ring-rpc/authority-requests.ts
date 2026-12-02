@@ -24,13 +24,14 @@ import {
   type RingReadTarget,
   targetLines,
   checkedReadTarget,
-  AttestationRequest,
+  requestStamp,
   walletLines,
 } from "./signed-request.js";
 import { signMessage } from "../../protocol/ring-rpc/read-signer.js";
 import {
   encoder,
   base64Decoder,
+  checkedUnixTimestamp,
   requestBytes,
   base58Decoder,
   requestAddress,
@@ -86,15 +87,15 @@ const READER_GRANT_REQUEST_TOKEN = Symbol("RingReaderGrantRequest");
 const MERGE_SETTINGS_REQUEST_TOKEN = Symbol("RingMergeSettingsRequest");
 
 /** Mirrors Rust `AuthorityTransferRequest`, the ring delegate signs it. */
-export class RingAuthorityTransferRequest extends AttestationRequest {
+export class RingAuthorityTransferRequest {
   readonly #target: RingReadTarget;
   readonly #transfer: AuthorityTransfer;
   #txViewingKey?: Bytes32;
+  #timestamp?: bigint;
 
   private constructor(token: symbol, target: RingReadTarget, transfer: AuthorityTransfer) {
     if (token !== AUTHORITY_TRANSFER_REQUEST_TOKEN)
       throw new TypeError("RingAuthorityTransferRequest constructor is internal");
-    super();
     this.#target = checkedReadTarget(target);
     this.#transfer = transfer;
   }
@@ -106,6 +107,12 @@ export class RingAuthorityTransferRequest extends AttestationRequest {
     return new RingAuthorityTransferRequest(AUTHORITY_TRANSFER_REQUEST_TOKEN, target, transfer);
   }
 
+  /** Unix seconds, rejected past RPC clock skew. */
+  at(timestamp: bigint): this {
+    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
+    return this;
+  }
+
   /** A fresh key when absent. */
   withTxViewingKey(txViewingKey: Bytes32): this {
     this.#txViewingKey = requestBytes(txViewingKey, 32, "txViewingKey") as Bytes32;
@@ -113,7 +120,7 @@ export class RingAuthorityTransferRequest extends AttestationRequest {
   }
 
   async sign(delegate: MessagePartialSigner): Promise<PrepareAuthorityTransferRequest> {
-    const { timestamp, nonce } = this.stamp();
+    const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signMessage(
       delegate,
       authorityTransferAttestation({
@@ -169,14 +176,14 @@ export function listSaltAttestation(
 }
 
 /** Mirrors Rust `ListSaltRequest`, a writer of the ring's salted lists signs it. */
-export class RingListSaltRequest extends AttestationRequest {
+export class RingListSaltRequest {
   readonly #target: RingReadTarget;
   readonly #owner: Address;
+  #timestamp?: bigint;
 
   private constructor(token: symbol, target: RingReadTarget, owner: Address) {
     if (token !== LIST_SALT_REQUEST_TOKEN)
       throw new TypeError("RingListSaltRequest constructor is internal");
-    super();
     this.#target = checkedReadTarget(target);
     this.#owner = requestAddress(owner, "owner");
   }
@@ -185,8 +192,14 @@ export class RingListSaltRequest extends AttestationRequest {
     return new RingListSaltRequest(LIST_SALT_REQUEST_TOKEN, target, owner);
   }
 
+  /** Unix seconds, rejected past RPC clock skew. */
+  at(timestamp: bigint): this {
+    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
+    return this;
+  }
+
   async sign(writer: MessagePartialSigner): Promise<GetListSaltRequest> {
-    const { timestamp, nonce } = this.stamp();
+    const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signMessage(
       writer,
       listSaltAttestation({
@@ -233,14 +246,14 @@ export function readerGrantAttestation(
 }
 
 /** Mirrors Rust `ReaderGrantRequest`, the service takes a ring-wide grant only from the ring's policy authority. */
-export class RingReaderGrantRequest extends AttestationRequest {
+export class RingReaderGrantRequest {
   readonly #target: RingReadTarget;
   readonly #grant: RingReaderGrant;
+  #timestamp?: bigint;
 
   private constructor(token: symbol, target: RingReadTarget, grant: RingReaderGrant) {
     if (token !== READER_GRANT_REQUEST_TOKEN)
       throw new TypeError("RingReaderGrantRequest constructor is internal");
-    super();
     this.#target = checkedReadTarget(target);
     if (grant.wallet !== undefined) addressBytes(grant.wallet, "wallet");
     this.#grant = Object.freeze({
@@ -253,10 +266,16 @@ export class RingReaderGrantRequest extends AttestationRequest {
     return new RingReaderGrantRequest(READER_GRANT_REQUEST_TOKEN, target, grant);
   }
 
+  /** Unix seconds, rejected past RPC clock skew. */
+  at(timestamp: bigint): this {
+    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
+    return this;
+  }
+
   async sign(signer: MessagePartialSigner): Promise<SetReaderGrantRequest> {
     const { wallet, reader, action } = this.#grant;
     if (wallet !== undefined && signer.address !== wallet) throw invalidRequest("signer");
-    const { timestamp, nonce } = this.stamp();
+    const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signMessage(
       signer,
       readerGrantAttestation({
@@ -303,14 +322,14 @@ export function mergeSettingsAttestation(
 }
 
 /** Mirrors Rust `MergeSettingsRequest`, the signer is the owner whose notes Ring RPC merges. */
-export class RingMergeSettingsRequest extends AttestationRequest {
+export class RingMergeSettingsRequest {
   readonly #target: RingReadTarget;
   readonly #settings: MergeSettings;
+  #timestamp?: bigint;
 
   private constructor(token: symbol, target: RingReadTarget, settings: MergeSettings) {
     if (token !== MERGE_SETTINGS_REQUEST_TOKEN)
       throw new TypeError("RingMergeSettingsRequest constructor is internal");
-    super();
     this.#target = checkedReadTarget(target);
     // The wire codec refuses a value the Rust request cannot carry before any signature.
     encodeMergeSettings(settings);
@@ -322,8 +341,14 @@ export class RingMergeSettingsRequest extends AttestationRequest {
     return new RingMergeSettingsRequest(MERGE_SETTINGS_REQUEST_TOKEN, target, settings);
   }
 
+  /** Unix seconds, rejected past RPC clock skew. */
+  at(timestamp: bigint): this {
+    this.#timestamp = checkedUnixTimestamp(timestamp, "timestamp");
+    return this;
+  }
+
   async sign(owner: MessagePartialSigner): Promise<SetMergeSettingsRequest> {
-    const { timestamp, nonce } = this.stamp();
+    const { timestamp, nonce } = requestStamp(this.#timestamp);
     const signature = await signMessage(
       owner,
       mergeSettingsAttestation({

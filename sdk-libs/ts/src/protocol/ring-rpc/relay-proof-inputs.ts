@@ -340,7 +340,7 @@ export function encodeRelayMergeInputs(value: RelayMergeInputs): Uint8Array {
   }
 }
 
-/** Rust `RelayProofInputs::decode`, every input hash and nullifier derived again from its opening. */
+/** @internal Rust `RelayProofInputs::decode`, every input hash and nullifier derived again from its opening. */
 export async function decodeRelayProofInputs(
   bytes: Uint8Array,
   assets: AssetRegistry,

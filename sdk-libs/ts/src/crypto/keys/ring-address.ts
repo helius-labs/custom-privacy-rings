@@ -27,16 +27,16 @@ const base58Decoder = getBase58Decoder();
 const base58Encoder = getBase58Encoder();
 const encoder = new TextEncoder();
 
-export const RING_ADDRESS_CHECKSUM_DOMAIN = "zolana/ring-addr";
+const RING_ADDRESS_CHECKSUM_DOMAIN = "zolana/ring-addr";
 
-export const RING_PAYMENT_SCHEME = "zolana:";
+const RING_PAYMENT_SCHEME = "zolana:";
 
 const CHECKSUM_LENGTH = 4;
 /** `recipient ‖ ring_program_id`. */
 const BODY_LENGTH = SHIELDED_ADDRESS_LENGTH + 32;
 const PROGRAM_OFFSET = SHIELDED_ADDRESS_LENGTH;
 
-export const RING_ADDRESS_PAYLOAD_LENGTH = BODY_LENGTH + CHECKSUM_LENGTH;
+const RING_ADDRESS_PAYLOAD_LENGTH = BODY_LENGTH + CHECKSUM_LENGTH;
 
 /** Static ring address shared off chain without per owner list salt. */
 export class RingAddress {
