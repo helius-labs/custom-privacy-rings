@@ -17,7 +17,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--keys-dir', type=pathlib.Path, default=ROOT/'target/circuit-policy-keys')
     parser.add_argument('--release', required=True)
-    parser.add_argument('--ceremony', action='store_true', help='mark exported verifying keys as ceremony keys instead of insecure test setup')
     args = parser.parse_args()
     args.keys_dir = args.keys_dir.resolve()
     prepared = json.loads((args.keys_dir/'prepared-keys.json').read_text())
@@ -34,9 +33,7 @@ def main():
             binary = temp/(name+'.vkbin')
             module = verifier_module(name)+'.rs'
             subprocess.run([str(ROOT/'target/prover-server'),'export-vk','--keys-file',str(path),'--output',str(binary)],check=True,stdout=subprocess.DEVNULL)
-            vk_cmd = [str(ROOT/'zolana/target/debug/xtask'),'bsb22-vk',str(binary),str(path),str(temp),module]
-            if not args.ceremony:
-                vk_cmd.append('--insecure-test-setup')
+            vk_cmd = [str(ROOT/'zolana/target/debug/xtask'),'bsb22-vk',str(binary),str(path),str(temp),module,'--insecure-test-setup']
             subprocess.run(vk_cmd,check=True,stdout=subprocess.DEVNULL)
             subprocess.run(['rustfmt','--config-path',str(ROOT/'rustfmt.toml'),str(temp/module)],check=True)
             return module

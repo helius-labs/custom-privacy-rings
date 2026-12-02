@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Prepare local proving keys without publishing a release.
 
-Existing catalog keys are downloaded and hash checked. New circuits use gnark's
-single-party production setup, matching the pinned protocol tooling. No setup
-randomness is persisted. Run the key-loaded checks before exporting/publishing.
+Downloaded keys must match the catalog. New circuits use a single-party test setup.
 """
 import argparse
 import concurrent.futures

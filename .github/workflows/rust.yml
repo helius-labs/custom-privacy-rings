@@ -236,6 +236,7 @@ jobs:
           rust-cache: lint
           token: ${{ secrets.PRIVATE_LIBS_TOKEN }}
       - run: just check-all
+      - run: bash tools/test-ring-deploy.sh
 
   test-sdk-libs:
     name: tests / sdk-libs

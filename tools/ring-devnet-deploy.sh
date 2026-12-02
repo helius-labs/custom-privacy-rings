@@ -57,6 +57,7 @@ done
 # Dry run lines go to fd 3, a caller redirect of stderr cannot hide them.
 exec 3>&2
 root="$(git rev-parse --show-toplevel)"
+source "$root/tools/ring-deploy-common.sh"
 cd "$root"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -71,6 +72,7 @@ task_role="$prefix-ring-rpc-task"
 log_group="/$prefix"
 load_balancer="$prefix"
 lb_security_group="$prefix-lb-sg"
+lb_public_security_group="$prefix-lb-public-sg"
 security_group="$prefix-sg"
 db_security_group="$prefix-db-sg"
 db_subnet_group="$prefix"
@@ -94,10 +96,6 @@ deployment="maximumPercent=100,minimumHealthyPercent=0"
 sha="$(git rev-parse HEAD)"
 zolana_sha="$(git -C zolana rev-parse HEAD)"
 
-log() { printf '%s\n' "$*" >&2; }
-die() { log "$*"; exit 1; }
-absent() { [[ -z "$1" || "$1" == None ]]; }
-
 aws_() {
     if ((dry_run)); then
         printf 'aws --region %s' "$region" >&3
@@ -113,7 +111,9 @@ aws_() {
 dry_run_answer() {
     case "$1 $2" in
         "sts get-caller-identity") echo 000000000000; return ;;
-        "ec2 describe-vpcs") printf 'vpc-dry-run\t172.31.0.0/16\n'; return ;;
+        "ec2 describe-vpcs")
+            if [[ " $* " == *CidrBlock* ]]; then printf 'vpc-dry-run\t172.31.0.0/16\n'; else echo vpc-dry-run; fi
+            return ;;
         "ec2 describe-subnets") printf 'subnet-dry-run-a\tsubnet-dry-run-b\n'; return ;;
         "ec2 describe-managed-prefix-lists") echo 'pl-dry-run-cloudfront'; return ;;
     esac
@@ -184,6 +184,16 @@ publish() {
     (cd "$checkout" && "${run[@]}" >&2)
 }
 
+check_photon_rpc() {
+    local image="$1" endpoint="$2" help
+    [[ "$(<"$endpoint")" != https://api.devnet.solana.com ]] || return 0
+    aws_ ecr get-login-password | docker login --username AWS --password-stdin "${image%%/*}" >&2 || return 1
+    help="$(docker run --rm --platform linux/amd64 --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --entrypoint photon "$image" --help)" || return 1
+    [[ "$help" == *"[env: PHOTON_RPC_URL="* || "$help" == *"[env: PHOTON_RPC_URL]"* ]] \
+        || die "the selected Photon image needs PHOTON_RPC_URL support for a private RPC"
+}
+
 vpc_and_subnets() {
     local vpc cidr subnets
     if [[ -n "${RING_DEVNET_VPC:-}" ]]; then
@@ -196,11 +206,6 @@ vpc_and_subnets() {
         --query 'Subnets[].SubnetId' --output text | tr '\t' ',')"
     absent "$subnets" && die "VPC $vpc has no public subnets"
     echo "$vpc" "$cidr" "$subnets"
-}
-
-security_group_id() {
-    aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$1" "Name=vpc-id,Values=$2" \
-        --query 'SecurityGroups[0].GroupId' --output text
 }
 
 cloudfront_prefix_list() {
@@ -265,26 +270,18 @@ reconcile_ingress() {
 }
 
 ensure_lb_security_group() {
-    local vpc="$1" id cf_prefix desired
-    cf_prefix="$(cloudfront_prefix_list)"
-    id="$(security_group_id "$lb_security_group" "$vpc")"
+    local vpc="$1" name="$2" id
+    id="$(security_group_id "$name" "$vpc")" || return 1
     if absent "$id"; then
-        id="$(aws_ ec2 create-security-group --group-name "$lb_security_group" --description "$prefix load balancer" --vpc-id "$vpc" \
-            --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
+        id="$(aws_ ec2 create-security-group --group-name "$name" --description "$prefix load balancer" --vpc-id "$vpc" \
+            --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)" || return 1
     fi
-    desired="$(jq -cn --arg cf "$cf_prefix" \
-        --argjson rpc "$ring_rpc_port" --argjson photon "$photon_port" --argjson indexer "$ring_indexer_port" '[
-        {IpProtocol: "tcp", FromPort: $rpc, ToPort: $rpc, PrefixListIds: [{PrefixListId: $cf}]},
-        {IpProtocol: "tcp", FromPort: $photon, ToPort: $photon, IpRanges: [{CidrIp: "0.0.0.0/0"}]},
-        {IpProtocol: "tcp", FromPort: $indexer, ToPort: $indexer, IpRanges: [{CidrIp: "0.0.0.0/0"}]}
-    ]')"
-    reconcile_ingress "$id" "$desired"
     echo "$id"
 }
 
 ensure_security_group() {
     local vpc="$1" cidr="$2" lb_sg="$3" id desired
-    id="$(security_group_id "$security_group" "$vpc")"
+    id="$(security_group_id "$security_group" "$vpc")" || return 1
     if absent "$id"; then
         id="$(aws_ ec2 create-security-group --group-name "$security_group" --description "$prefix tasks" --vpc-id "$vpc" \
             --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
@@ -295,13 +292,13 @@ ensure_security_group() {
         {IpProtocol: "tcp", FromPort: $photon, ToPort: $photon, IpRanges: [{CidrIp: $cidr}]},
         {IpProtocol: "tcp", FromPort: $indexer, ToPort: $indexer, IpRanges: [{CidrIp: $cidr}]}
     ]')"
-    reconcile_ingress "$id" "$desired"
+    reconcile_ingress "$id" "$desired" || return 1
     echo "$id"
 }
 
 ensure_db_security_group() {
     local vpc="$1" task_sg="$2" id
-    id="$(security_group_id "$db_security_group" "$vpc")"
+    id="$(security_group_id "$db_security_group" "$vpc")" || return 1
     absent "$id" || { echo "$id"; return; }
     id="$(aws_ ec2 create-security-group --group-name "$db_security_group" --description "$prefix databases" --vpc-id "$vpc" \
         --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
@@ -314,19 +311,19 @@ target_group_arn() {
 }
 
 ensure_load_balancer() {
-    local vpc="$1" subnets="$2" lb_sg="$3" arn existing_sg service port health group
+    local vpc="$1" subnets="$2" lb_sg="$3" public_sg="$4" arn existing_sg service port health group
     arn="$(aws_ elbv2 describe-load-balancers --names "$load_balancer" --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null || true)"
     if absent "$arn"; then
         local subnet_list
         IFS=, read -r -a subnet_list <<< "$subnets"
         arn="$(aws_ elbv2 create-load-balancer --name "$load_balancer" --type network --scheme internet-facing \
-            --subnets "${subnet_list[@]}" --security-groups "$lb_sg" --tags "$tag_spec" \
+            --subnets "${subnet_list[@]}" --security-groups "$lb_sg" "$public_sg" --tags "$tag_spec" \
             --query 'LoadBalancers[0].LoadBalancerArn' --output text)"
     else
         existing_sg="$(aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" \
             --query 'LoadBalancers[0].SecurityGroups[0]' --output text 2>/dev/null || true)"
         ! absent "$existing_sg" || die "load balancer $load_balancer has no security group, run down then up to recreate it"
-        aws_ elbv2 set-security-groups --load-balancer-arn "$arn" --security-groups "$lb_sg" >/dev/null
+        aws_ elbv2 set-security-groups --load-balancer-arn "$arn" --security-groups "$lb_sg" "$public_sg" >/dev/null || return 1
     fi
     # Each task runs in one zone, a node of another zone with no target accepts and never answers.
     aws_ elbv2 modify-load-balancer-attributes --load-balancer-arn "$arn" \
@@ -346,70 +343,9 @@ ensure_load_balancer() {
         # The source stays a balancer node inside the VPC range the task security group admits.
         aws_ elbv2 modify-target-group-attributes --target-group-arn "$group" --attributes \
             Key=preserve_client_ip.enabled,Value=false Key=deregistration_delay.timeout_seconds,Value=30 >/dev/null
-        if absent "$(aws_ elbv2 describe-listeners --load-balancer-arn "$arn" --query "Listeners[?Port==\`$port\`].ListenerArn | [0]" --output text)"; then
-            if [[ -n "$origin_cert_arn" ]]; then
-                aws_ elbv2 create-listener --load-balancer-arn "$arn" --protocol TLS --port "$port" \
-                    --certificates "CertificateArn=$origin_cert_arn" \
-                    --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
-            else
-                aws_ elbv2 create-listener --load-balancer-arn "$arn" --protocol TCP --port "$port" \
-                    --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
-            fi
-        fi
+        ensure_listener "$arn" "$port" "$group" || return 1
     done
     aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" --query 'LoadBalancers[0].DNSName' --output text
-}
-
-# A distribution belongs to the stack only under its Comment and the stack tag.
-own_distribution() {
-    local name="$1" id tagged
-    for id in $(aws_ cloudfront list-distributions --query "DistributionList.Items[?Comment=='$name'].Id" --output text); do
-        [[ "$id" != None && "$id" != "$protected_distribution" ]] || continue
-        tagged="$(aws_ cloudfront list-tags-for-resource --resource "arn:aws:cloudfront::$account:distribution/$id" \
-            --query "Tags.Items[?Key=='$prefix'].Value | [0]" --output text)"
-        [[ "$tagged" == 1 ]] && { echo "$id"; return; }
-    done
-    return 0
-}
-
-# CloudFront gives HTTPS on an amazon hostname with Amazon's certificate, no domain to validate.
-ensure_distribution() {
-    local name="$1" origin="$2" origin_port="$3"
-    local id origin_policy="http-only" http_port="$origin_port" https_port=443
-    if [[ -n "$origin_cert_arn" ]]; then
-        origin="${RING_DEVNET_ORIGIN_DOMAIN:-$origin}"
-        origin_policy="https-only"
-        http_port=80
-        https_port="$origin_port"
-    fi
-    id="$(own_distribution "$name")"
-    if absent "$id"; then
-        id="$(aws_ cloudfront create-distribution-with-tags --distribution-config-with-tags "$(jq -n \
-            --arg name "$name" --arg reference "$name-$(date +%s)" --arg origin "$origin" \
-            --argjson http_port "$http_port" --argjson https_port "$https_port" \
-            --arg origin_policy "$origin_policy" --arg key "$prefix" '{
-            DistributionConfig: {CallerReference: $reference, Comment: $name, Enabled: true, HttpVersion: "http2",
-                PriceClass: "PriceClass_100",
-                Origins: {Quantity: 1, Items: [{Id: "origin", DomainName: $origin,
-                    CustomOriginConfig: {HTTPPort: $http_port, HTTPSPort: $https_port, OriginProtocolPolicy: $origin_policy,
-                        OriginReadTimeout: 60, OriginKeepaliveTimeout: 5,
-                        OriginSslProtocols: {Quantity: 1, Items: ["TLSv1.2"]}}}]},
-                DefaultCacheBehavior: {TargetOriginId: "origin", ViewerProtocolPolicy: "redirect-to-https",
-                    AllowedMethods: {Quantity: 7, Items: ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"],
-                        CachedMethods: {Quantity: 2, Items: ["GET", "HEAD"]}},
-                    CachePolicyId: "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",
-                    OriginRequestPolicyId: "b689b0a8-53d0-40ab-baf2-68738e2966ac", Compress: true}},
-            Tags: {Items: [{Key: $key, Value: "1"}]}}')" --query 'Distribution.Id' --output text)"
-    fi
-    aws_ cloudfront get-distribution --id "$id" --query 'Distribution.DomainName' --output text
-}
-
-distribution_url() {
-    local id host
-    id="$(own_distribution "$1")"
-    absent "$id" && { echo "-"; return; }
-    host="$(aws_ cloudfront get-distribution --id "$id" --query 'Distribution.DomainName' --output text)"
-    absent "$host" && echo "-" || echo "https://$host"
 }
 
 secret_arn() {
@@ -480,19 +416,6 @@ ensure_custody() {
     printf '%s' "$custody" > "$file"
     ((dry_run)) && printf '# %s holds %s\n' "$custody_secret" "$custody" >&3
     aws_ secretsmanager create-secret --name "$custody_secret" --secret-string "file://$file" --tags "$tag_spec" >/dev/null
-}
-
-# The URL can carry a provider key, it moves through a 077 file and never a command line.
-ensure_rpc_secret() {
-    local file
-    file="$(secret_file)"
-    printf '%s' "${RING_DEVNET_RPC_URL:-https://api.devnet.solana.com}" > "$file"
-    if absent "$(secret_arn "$rpc_secret")"; then
-        aws_ secretsmanager create-secret --name "$rpc_secret" --secret-string "file://$file" --tags "$tag_spec" >/dev/null
-    elif [[ -n "${RING_DEVNET_RPC_URL:-}" ]]; then
-        aws_ secretsmanager put-secret-value --secret-id "$rpc_secret" --secret-string "file://$file" >/dev/null
-    fi
-    secret_arn "$rpc_secret"
 }
 
 ensure_password_secret() {
@@ -606,13 +529,12 @@ export PGPASSWORD="$DB_PASSWORD"
 unset DB_PASSWORD
 db="postgres://photon@$DB_HOST:5432/photon?sslmode=require"
 set -- photon --port '"$photon_port"' --db-url "$db" --max-db-conn 40 --logging-format json
-case "$(photon --help 2>&1 || true)" in
-    *PHOTON_RPC_URL*)
-        export PHOTON_RPC_URL="$SOLANA_RPC_URL"
-        unset SOLANA_RPC_URL ;;
-    *)
-        set -- "$@" --rpc-url "$SOLANA_RPC_URL" ;;
-esac
+if [ "$SOLANA_RPC_URL" = https://api.devnet.solana.com ]; then
+    set -- "$@" --rpc-url https://api.devnet.solana.com
+else
+    export PHOTON_RPC_URL="$SOLANA_RPC_URL"
+fi
+unset SOLANA_RPC_URL
 if [ -n "$PHOTON_START_SLOT" ]; then set -- "$@" --start-slot "$PHOTON_START_SLOT"; fi
 if [ -n "$PHOTON_BLOCK_FETCHES" ]; then set -- "$@" --max-concurrent-block-fetches "$PHOTON_BLOCK_FETCHES"; fi
 echo "photon start_slot=$PHOTON_START_SLOT block_fetches=$PHOTON_BLOCK_FETCHES"
@@ -629,13 +551,8 @@ ring_indexer_script='set -eu
 export RING_INDEXER_DB_URL="postgres://ring_indexer:$DB_PASSWORD@$DB_HOST:5432/ring_indexer?sslmode=require"
 unset DB_PASSWORD
 set -- ring-indexer --photon-url "$PHOTON_URL" --bind 0.0.0.0 --port '"$ring_indexer_port"' --start-slot "$START_SLOT"
-case "$(ring-indexer --help 2>&1 || true)" in
-    *RING_INDEXER_RPC_URL*)
-        export RING_INDEXER_RPC_URL="$SOLANA_RPC_URL"
-        unset SOLANA_RPC_URL ;;
-    *)
-        set -- "$@" --rpc-url "$SOLANA_RPC_URL" ;;
-esac
+export RING_INDEXER_RPC_URL="$SOLANA_RPC_URL"
+unset SOLANA_RPC_URL
 exec "$@"'
 
 # shellcheck disable=SC2016
@@ -681,50 +598,10 @@ positive() {
     echo "$2"
 }
 
-# Mirrors the Ring RPC rule, every origin host is the RP id or, for a domain RP id, one of its subdomains.
-check_origins() {
-    local origins="$1" rp="$2" origin host list
-    [[ "$origins" != "*" ]] || return 0
-    [[ -n "$rp" ]] || die "set RING_DEVNET_WEBAUTHN_RP_ID"
-    IFS=, read -r -a list <<< "$origins"
-    for origin in "${list[@]}"; do
-        host="${origin#*://}"
-        host="${host%%[:/]*}"
-        [[ "$host" == "$rp" ]] && continue
-        if [[ "$rp" == localhost || "$rp" =~ ^[0-9.]+$ || "$host" != *".$rp" ]]; then
-            die "origin $origin sits outside the WebAuthn RP id $rp, the Ring RPC would refuse to start"
-        fi
-    done
-}
-
-check_devnet_origin() {
-    if [[ -n "$origin_cert_arn" ]]; then
-        [[ -n "${RING_DEVNET_ORIGIN_DOMAIN:-}" ]] \
-            || die "RING_DEVNET_ORIGIN_CERT_ARN requires RING_DEVNET_ORIGIN_DOMAIN because ACM certificates cannot match *.elb.amazonaws.com and require a custom origin domain alias"
-        return 0
-    fi
-    local rpc_url="${RING_DEVNET_RPC_URL:-$public_rpc}" candidate lowered observed
-    for candidate in "$rpc_url" "$public_rpc"; do
-        lowered="$(printf '%s' "$candidate" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$lowered" == *mainnet* ]]; then
-            die "plaintext CloudFront origin is refused off devnet, set RING_DEVNET_ORIGIN_CERT_ARN"
-        fi
-    done
-    ((dry_run)) && return 0
-    observed="$(curl -sS --max-time 15 -H 'Content-Type: application/json' \
-        -d '{"jsonrpc":"2.0","id":1,"method":"getGenesisHash"}' "$rpc_url" \
-        | jq -r '.result // empty' 2>/dev/null || true)"
-    [[ "$observed" == "$genesis" ]] \
-        || die "plaintext CloudFront origin requires devnet genesis $genesis, got '${observed:-unreadable}'"
-}
-
 up() {
-    check_devnet_origin
-    local origins="${RING_DEVNET_ALLOW_ORIGINS:-http://localhost:3000}" rp first
-    first="${origins%%,*}"
-    first="${first#*://}"
-    rp="${RING_DEVNET_WEBAUTHN_RP_ID:-${first%%[:/]*}}"
-    check_origins "$origins" "$rp"
+    local origins="${RING_DEVNET_ALLOW_ORIGINS:-http://localhost:3000}" rp
+    rp="$(origin_rp "$origins" "${RING_DEVNET_WEBAUTHN_RP_ID:-}")"
+    [[ -z "$origin_cert_arn" || -n "${RING_DEVNET_ORIGIN_DOMAIN:-}" ]] || die "set RING_DEVNET_ORIGIN_DOMAIN for TLS"
     local budget signer_budget enrollment_budget ring_budget max_rings grants="${RING_DEVNET_READER_GRANTS:-database}"
     budget="$(positive RING_DEVNET_RELAY_BUDGET_LAMPORTS "${RING_DEVNET_RELAY_BUDGET_LAMPORTS:-10000000000}")"
     signer_budget="$(positive RING_DEVNET_RELAY_SIGNER_BUDGET_LAMPORTS "${RING_DEVNET_RELAY_SIGNER_BUDGET_LAMPORTS:-100000000}")"
@@ -740,18 +617,42 @@ up() {
     local prover_tag="${RING_DEVNET_PROVER_TAG:-ring-prover-${sha:0:12}}"
     local photon_tag="${RING_DEVNET_PHOTON_TAG:-photon-${zolana_sha:0:12}}"
 
+    if [[ "$public_rpc" != https://api.devnet.solana.com ]] && (( ! dry_run )); then
+        printf '%s' "$public_rpc" > "$work/public-rpc-url"
+        rpc_genesis_matches "$work/public-rpc-url" "$genesis"
+    fi
     log "== images"
+    local photon_image="$registry/$prefix-photon:$photon_tag" rpc_arn digest
+    publish "$root/zolana" photon "$photon_tag"
+    if (( ! dry_run )); then
+        digest="$(aws_ ecr describe-images --repository-name "$prefix-photon" --image-ids "imageTag=$photon_tag" \
+            --query 'imageDetails[0].imageDigest' --output text)"
+        [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || die "missing Photon image digest"
+        photon_image="$registry/$prefix-photon@$digest"
+    fi
+    rpc_arn="$(rpc_secret_ref "$rpc_secret" "${RING_DEVNET_RPC_URL:-}" "$genesis" check_photon_rpc "$photon_image")"
     publish "$root" ring-rpc "$ring_rpc_tag"
     publish "$root" ring-indexer "$ring_indexer_tag"
     publish "$root" ring-prover "$prover_tag"
-    publish "$root/zolana" photon "$photon_tag"
 
     log "== network, load balancer, logs, cluster"
-    local network vpc cidr subnets lb_sg sg db_sg dns trusted_proxies
+    local network vpc cidr subnets lb_sg public_sg sg db_sg dns trusted_proxies
     network="$(vpc_and_subnets)"
     read -r vpc cidr subnets <<< "$network"
-    lb_sg="$(ensure_lb_security_group "$vpc")"
-    dns="$(ensure_load_balancer "$vpc" "$subnets" "$lb_sg")"
+    public_sg="$(ensure_lb_security_group "$vpc" "$lb_public_security_group")"
+    reconcile_ingress "$public_sg" "$(jq -cn --argjson photon "$photon_port" --argjson indexer "$ring_indexer_port" \
+        '[$photon, $indexer] | map({IpProtocol: "tcp", FromPort: ., ToPort: ., IpRanges: [{CidrIp: "0.0.0.0/0"}]})')"
+    lb_sg="$(ensure_lb_security_group "$vpc" "$lb_security_group")"
+    dns="$(ensure_load_balancer "$vpc" "$subnets" "$lb_sg" "$public_sg")"
+    local cf_prefix
+    cf_prefix="$(cloudfront_prefix_list)"
+    reconcile_ingress "$lb_sg" "$(jq -cn --arg cf "$cf_prefix" --argjson rpc "$ring_rpc_port" \
+        '[{IpProtocol: "tcp", FromPort: $rpc, ToPort: $rpc, PrefixListIds: [{PrefixListId: $cf}]}]')"
+    local origin_host="$dns" origin_policy=http-only
+    if [[ -n "$origin_cert_arn" ]]; then origin_host="$RING_DEVNET_ORIGIN_DOMAIN"; origin_policy=https-only; fi
+    ensure_distribution "$prefix-photon" "$origin_host" "$photon_port" "$origin_policy" >/dev/null
+    ensure_distribution "$prefix-ring-indexer" "$origin_host" "$ring_indexer_port" "$origin_policy" >/dev/null
+    ensure_distribution "$prefix-ring-rpc" "$origin_host" "$ring_rpc_port" "$origin_policy" >/dev/null
     sg="$(ensure_security_group "$vpc" "$cidr" "$lb_sg")"
     db_sg="$(ensure_db_security_group "$vpc" "$sg")"
     trusted_proxies="${RING_DEVNET_TRUSTED_PROXIES:-$cidr}"
@@ -766,8 +667,7 @@ up() {
     ensure_roles
 
     log "== secrets"
-    local rpc_arn custody_arn
-    rpc_arn="$(ensure_rpc_secret)"
+    local custody_arn
     custody_arn="$(secret_arn "$custody_secret")"
     local photon_password ring_indexer_password ring_rpc_password
     photon_password="$(ensure_password_secret photon)"
@@ -799,12 +699,12 @@ up() {
     fi
 
     log "== migration"
-    run_migration "$registry/$prefix-photon:$photon_tag" "$photon_password" "$photon_db" "$subnets" "$sg"
+    run_migration "$photon_image" "$photon_password" "$photon_db" "$subnets" "$sg"
 
     log "== services"
     local photon_td ring_indexer_td ring_rpc_td prover ring_rpc
     photon_td="$(register_task photon "${RING_DEVNET_PHOTON_CPU:-2048}" "${RING_DEVNET_PHOTON_MEMORY:-8192}" \
-        "[$(shell_container photon "$registry/$prefix-photon:$photon_tag" "$photon_script" \
+        "[$(shell_container photon "$photon_image" "$photon_script" \
             "$(json_object DB_PASSWORD "$photon_password" SOLANA_RPC_URL "$rpc_arn")" \
             "$(json_object DB_HOST "$photon_db" RUST_LOG info PHOTON_START_SLOT "${RING_DEVNET_PHOTON_START_SLOT:-}" \
                 PHOTON_BLOCK_FETCHES "${RING_DEVNET_PHOTON_BLOCK_FETCHES:-}")" "$photon_port")]")"
@@ -845,10 +745,6 @@ up() {
     ensure_service ring-indexer "$ring_indexer_td" "$subnets" "$sg" "$ring_indexer_port"
     ensure_service ring-rpc "$ring_rpc_td" "$subnets" "$sg" "$ring_rpc_port"
 
-    log "== https"
-    ensure_distribution "$prefix-photon" "$dns" "$photon_port" >/dev/null
-    ensure_distribution "$prefix-ring-indexer" "$dns" "$ring_indexer_port" >/dev/null
-    ensure_distribution "$prefix-ring-rpc" "$dns" "$ring_rpc_port" >/dev/null
     log "waiting for the services to stabilize"
     aws_ ecs wait services-stable --cluster "$cluster" --services "$prefix-photon" "$prefix-ring-indexer" "$prefix-ring-rpc"
     status
@@ -1010,17 +906,10 @@ down() {
     done
     aws_ rds delete-db-subnet-group --db-subnet-group-name "$db_subnet_group" 2>/dev/null || true
 
-    local name sg attempt
-    # Delete dependent security groups before the groups they reference.
-    for name in "$db_security_group" "$security_group" "$lb_security_group"; do
-        sg="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$name" --query 'SecurityGroups[0].GroupId' --output text)"
-        absent "$sg" && continue
-        # Task and database interfaces release the group a little after their owners go.
-        for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            aws_ ec2 delete-security-group --group-id "$sg" 2>/dev/null && break
-            ((attempt < 12)) || die "security group $sg is still in use"
-            sleep 10
-        done
+    local name vpc
+    vpc="$(deployment_vpc "${RING_DEVNET_VPC:-}")"
+    for name in "$db_security_group" "$security_group" "$lb_security_group" "$lb_public_security_group"; do
+        delete_security_group "$name" "$vpc"
     done
     aws_ logs delete-log-group --log-group-name "$log_group" 2>/dev/null || true
     for service in photon ring-indexer ring-rpc; do

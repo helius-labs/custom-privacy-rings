@@ -17,7 +17,7 @@
 #   RINGS_TEST_INDEXER_URL    photon the ring RPC reads, required. A plain HTTP
 #                             one also gets a distribution of this stack in
 #                             front of it, the photon itself is not changed.
-#   RINGS_TEST_SOLANA_RPC_URL default https://api.devnet.solana.com
+#   RINGS_TEST_SOLANA_RPC_URL replaces the stored endpoint, initially https://api.devnet.solana.com
 #   AWS_REGION            default eu-north-1
 #   RINGS_TEST_VPC        VPC id, default the account's default VPC
 #   RINGS_TEST_ORIGINS    explicit browser origins for the ring RPC, required
@@ -36,6 +36,8 @@ command="$1"
 shift
 
 root="$(git rev-parse --show-toplevel)"
+source "$root/tools/ring-deploy-common.sh"
+dry_run=0
 cd "$root"
 work="$(umask 077 && mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -61,13 +63,9 @@ load_balancer="$prefix"
 prover_port=3001
 ring_rpc_port=8785
 genesis="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
-redis_image="public.ecr.aws/docker/library/redis:7.4.4-alpine3.21"
-fetch_image="public.ecr.aws/docker/library/alpine:3.21"
-published_keys="https://d3gbdb0egjwcw9.cloudfront.net/$(jq -r '.prefix' "$root/zolana/prover/server/prover/provingkeys/proving-keys.lock")"
+redis_image="docker.io/library/redis:7.4.4-alpine3.21@sha256:ee9e8748ace004102a267f7b8265dab2c618317df22507b89d16a8add7154273"
 
 aws_() { aws --region "$region" "$@"; }
-
-log() { printf '%s\n' "$*" >&2; }
 
 ensure_repository() {
     aws_ ecr describe-repositories --repository-names "$1" >/dev/null 2>&1 \
@@ -149,22 +147,20 @@ reconcile_ingress() {
 # One SG per CloudFront port, the origin-facing prefix list fills one SG's rule quota.
 ensure_lb_security_group() {
     local vpc="$1" name="$2" port="$3" cf_prefix="$4" id desired
-    id="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$name" "Name=vpc-id,Values=$vpc" \
-        --query 'SecurityGroups[0].GroupId' --output text)"
+    id="$(security_group_id "$name" "$vpc")" || return 1
     if [[ "$id" == None || -z "$id" ]]; then
         id="$(aws_ ec2 create-security-group --group-name "$name" --description "$name" --vpc-id "$vpc" \
             --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
     fi
     desired="$(jq -cn --arg cf "$cf_prefix" --argjson port "$port" \
         '[{IpProtocol: "tcp", FromPort: $port, ToPort: $port, PrefixListIds: [{PrefixListId: $cf}]}]')"
-    reconcile_ingress "$id" "$desired"
+    reconcile_ingress "$id" "$desired" || return 1
     echo "$id"
 }
 
 ensure_security_group() {
     local vpc="$1" lb_prover_sg="$2" lb_rpc_sg="$3" id desired
-    id="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$security_group" "Name=vpc-id,Values=$vpc" \
-        --query 'SecurityGroups[0].GroupId' --output text)"
+    id="$(security_group_id "$security_group" "$vpc")" || return 1
     if [[ "$id" == None || -z "$id" ]]; then
         id="$(aws_ ec2 create-security-group --group-name "$security_group" --description "$prefix" --vpc-id "$vpc" \
             --tag-specifications "ResourceType=security-group,Tags=[{$tag_spec}]" --query GroupId --output text)"
@@ -174,7 +170,7 @@ ensure_security_group() {
         {IpProtocol: "tcp", FromPort: $prover, ToPort: $prover, UserIdGroupPairs: [{GroupId: $prover_sg}]},
         {IpProtocol: "tcp", FromPort: $rpc, ToPort: $rpc, UserIdGroupPairs: [{GroupId: $rpc_sg}]}
     ]')"
-    reconcile_ingress "$id" "$desired"
+    reconcile_ingress "$id" "$desired" || return 1
     echo "$id"
 }
 
@@ -203,19 +199,6 @@ set_custody_policy() {
                  Condition:{StringEquals:{"kms:EncryptionContext:application":"zolana-custom-rings-v1",
                      "kms:EncryptionContext:deployment":$deployment, "kms:EncryptionContext:genesis":.genesis,
                      "kms:EncryptionContext:purpose":"auditor-root"}}}]}' <<< "$record")"
-}
-
-# Runs in the fetch container before the prover starts.
-key_fetch_script() {
-    local lock="zolana/prover/server/prover/provingkeys/proving-keys.lock"
-    local name sha
-    printf 'set -eu\ncd /keys\n'
-    # shellcheck disable=SC2016
-    printf 'fetch() { [ -f "$2" ] && echo "$3  $2" | sha256sum -c -s && return; wget -q -O "$2.part" "$1" && echo "$3  $2.part" | sha256sum -c -s && mv "$2.part" "$2"; }\n'
-    for name in transfer_ring_1_2.key transfer_ring_2_2.key; do
-        sha="$(jq -r --arg n "$name" '.keys[$n].sha256' "$lock")"
-        printf 'fetch %s/%s %s %s\n' "$published_keys" "$name" "$name" "$sha"
-    done
 }
 
 ensure_load_balancer() {
@@ -251,48 +234,9 @@ ensure_load_balancer() {
         fi
         aws_ elbv2 modify-target-group-attributes --target-group-arn "$group" --attributes \
             Key=preserve_client_ip.enabled,Value=false Key=deregistration_delay.timeout_seconds,Value=30 >/dev/null
-        if [[ -z "$(aws_ elbv2 describe-listeners --load-balancer-arn "$arn" --query "Listeners[?Port==\`$port\`].ListenerArn" --output text)" ]]; then
-            if [[ -n "$origin_cert_arn" ]]; then
-                aws_ elbv2 create-listener --load-balancer-arn "$arn" --protocol TLS --port "$port" \
-                    --certificates "CertificateArn=$origin_cert_arn" \
-                    --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
-            else
-                aws_ elbv2 create-listener --load-balancer-arn "$arn" --protocol TCP --port "$port" \
-                    --default-actions "Type=forward,TargetGroupArn=$group" --tags "$tag_spec" >/dev/null
-            fi
-        fi
+        ensure_listener "$arn" "$port" "$group" || return 1
     done
     aws_ elbv2 describe-load-balancers --load-balancer-arns "$arn" --query 'LoadBalancers[0].DNSName' --output text
-}
-
-# CloudFront in front of the load balancer gives HTTPS on an amazon hostname
-# with Amazon's certificate, no domain to validate.
-ensure_distribution() {
-    local name="$1" origin="$2" origin_port="$3" origin_policy="${4:-http-only}"
-    local id http_port="$origin_port" https_port=443
-    if [[ "$origin_policy" == https-only ]]; then
-        http_port=80
-        https_port="$origin_port"
-    fi
-    id="$(aws_ cloudfront list-distributions --query "DistributionList.Items[?Comment=='$name'].Id | [0]" --output text 2>/dev/null || true)"
-    if [[ "$id" == None || -z "$id" ]]; then
-        id="$(aws_ cloudfront create-distribution --distribution-config "$(jq -n \
-            --arg name "$name" --arg origin "$origin" \
-            --argjson http_port "$http_port" --argjson https_port "$https_port" \
-            --arg origin_policy "$origin_policy" '{
-            CallerReference: $name, Comment: $name, Enabled: true, HttpVersion: "http2", PriceClass: "PriceClass_100",
-            Origins: {Quantity: 1, Items: [{Id: "origin", DomainName: $origin,
-                CustomOriginConfig: {HTTPPort: $http_port, HTTPSPort: $https_port, OriginProtocolPolicy: $origin_policy,
-                    OriginReadTimeout: 60, OriginKeepaliveTimeout: 5, OriginSslProtocols: {Quantity: 1, Items: ["TLSv1.2"]}}}]},
-            DefaultCacheBehavior: {TargetOriginId: "origin", ViewerProtocolPolicy: "redirect-to-https",
-                AllowedMethods: {Quantity: 7, Items: ["GET","HEAD","OPTIONS","PUT","POST","PATCH","DELETE"],
-                    CachedMethods: {Quantity: 2, Items: ["GET","HEAD"]}},
-                CachePolicyId: "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",
-                OriginRequestPolicyId: "b689b0a8-53d0-40ab-baf2-68738e2966ac", Compress: true}
-        }')" --query 'Distribution.Id' --output text)"
-        aws_ cloudfront tag-resource --resource "arn:aws:cloudfront::$account:distribution/$id" --tags "Items=[{$tag_spec}]"
-    fi
-    aws_ cloudfront get-distribution --id "$id" --query 'Distribution.DomainName' --output text
 }
 
 # The photon named by RINGS_TEST_INDEXER_URL belongs to another stack and is
@@ -310,7 +254,7 @@ ensure_indexer_distribution() {
 
 remove_distribution() {
     local name="$1" id etag config_file
-    id="$(aws_ cloudfront list-distributions --query "DistributionList.Items[?Comment=='$name'].Id | [0]" --output text 2>/dev/null || true)"
+    id="$(own_distribution "$name")"
     [[ "$id" != None && -n "$id" ]] || return 0
     etag="$(aws_ cloudfront get-distribution-config --id "$id" --query ETag --output text)"
     config_file="$(umask 077 && mktemp "$work/dist.XXXXXX")"
@@ -370,21 +314,16 @@ register_prover() {
     aws_ ecs register-task-definition --family "$prefix-prover" --tags "$ecs_tag_spec" \
         --requires-compatibilities FARGATE --network-mode awsvpc --cpu 4096 --memory 16384 \
         --execution-role-arn "$role_arn" --runtime-platform cpuArchitecture=X86_64,operatingSystemFamily=LINUX \
-        --volumes '[{"name": "keys"}]' \
-        --container-definitions "$(jq -n --arg image "$image" --arg redis "$redis_image" --arg fetch "$fetch_image" \
-            --arg script "$(key_fetch_script)" --arg group "$log_group" --arg region "$region" --argjson port "$prover_port" '
+        --container-definitions "$(jq -n --arg image "$image" --arg redis "$redis_image" --arg group "$log_group" --arg region "$region" --argjson port "$prover_port" '
             def logs(p): {logDriver: "awslogs", options: {"awslogs-group": $group, "awslogs-region": $region, "awslogs-stream-prefix": p}};
-            def keys: [{sourceVolume: "keys", containerPath: "/keys"}];
             [
             {name: "redis", image: $redis, essential: true,
              command: ["redis-server", "--bind", "127.0.0.1", "--save", "", "--appendonly", "no",
                        "--crash-log-enabled", "no", "--hide-user-data-from-log", "yes"],
              logConfiguration: logs("redis")},
-            {name: "fetch", image: $fetch, essential: false, user: "0", mountPoints: keys,
-             command: ["sh", "-c", ($script + "\nchown -R 65532:65532 /keys")], logConfiguration: logs("fetch")},
-            {name: "prover", image: $image, essential: true, mountPoints: keys,
-             dependsOn: [{containerName: "redis", condition: "START"}, {containerName: "fetch", condition: "SUCCESS"}],
-             command: ["start", "--keys-dir", "/keys/", "--prover-address", ("0.0.0.0:" + ($port|tostring)),
+            {name: "prover", image: $image, essential: true,
+             dependsOn: [{containerName: "redis", condition: "START"}],
+             command: ["start", "--require-optimized-build", "--keys-dir", "/proving-keys/", "--prover-address", ("0.0.0.0:" + ($port|tostring)),
                        "--auto-download=true", "--redis-url", "redis://127.0.0.1:6379/0"],
              portMappings: [{containerPort: $port, protocol: "tcp"}],
              environment: [{name:"GOTRACEBACK",value:"none"}], logConfiguration: logs("prover")}
@@ -392,24 +331,24 @@ register_prover() {
 }
 
 register_ring_rpc() {
-    local image="$1" role_arn="$2" task_arn="$3" record="$4" indexer="$5" rpc="$6" origins="$7" trusted_proxies="$8"
+    local image="$1" role_arn="$2" task_arn="$3" record="$4" indexer="$5" rpc_ref="$6" origins="$7" trusted_proxies="$8" rp="$9"
     aws_ ecs register-task-definition --family "$prefix-ring-rpc" --tags "$ecs_tag_spec" \
         --requires-compatibilities FARGATE --network-mode awsvpc --cpu 512 --memory 1024 \
         --execution-role-arn "$role_arn" --task-role-arn "$task_arn" --runtime-platform cpuArchitecture=X86_64,operatingSystemFamily=LINUX \
         --container-definitions "$(jq -n --arg image "$image" --argjson record "$record" --arg deployment "$prefix" \
-            --arg indexer "$indexer" --arg rpc "$rpc" --arg origins "$origins" --arg proxies "$trusted_proxies" \
-            --arg rp "${RINGS_TEST_RP_ID:-}" --arg group "$log_group" --arg region "$region" --argjson port "$ring_rpc_port" '[
+            --arg indexer "$indexer" --arg rpc "$rpc_ref" --arg origins "$origins" --arg proxies "$trusted_proxies" \
+            --arg rp "$rp" --arg group "$log_group" --arg region "$region" --argjson port "$ring_rpc_port" '[
             {name: "ring-rpc", image: $image, essential: true,
              readonlyRootFilesystem: true, ulimits:[{name:"core",hardLimit:0,softLimit:0}],
-             environment: ([
+             secrets: [{name: "RING_RPC_SOLANA_RPC_URL", valueFrom: $rpc}],
+             environment: [
                {name: "RING_RPC_BIND", value: "0.0.0.0"}, {name: "RING_RPC_INSECURE_PUBLIC_BIND", value: "true"},
                {name: "RING_RPC_PORT", value: ($port|tostring)},
-               {name: "RING_RPC_INDEXER_URL", value: $indexer}, {name: "RING_RPC_SOLANA_RPC_URL", value: $rpc},
+               {name: "RING_RPC_INDEXER_URL", value: $indexer},
                {name: "RING_RPC_CUSTODY_JSON", value: ($record.custody|tojson)},
                {name: "RING_RPC_DEPLOYMENT", value: $deployment}, {name: "AWS_REGION", value: $region},
                {name: "RING_RPC_ALLOW_ORIGINS", value: $origins},
-               {name: "RING_RPC_TRUSTED_PROXIES", value: $proxies}]
-               + (if $rp == "" then [] else [{name: "RING_RPC_WEBAUTHN_RP_ID", value: $rp}] end)),
+               {name: "RING_RPC_TRUSTED_PROXIES", value: $proxies}, {name: "RING_RPC_WEBAUTHN_RP_ID", value: $rp}],
              portMappings: [{containerPort: $port, protocol: "tcp"}],
              logConfiguration: {logDriver: "awslogs", options: {"awslogs-group": $group, "awslogs-region": $region, "awslogs-stream-prefix": "ring-rpc"}}}
         ]')" --query 'taskDefinition.taskDefinitionArn' --output text
@@ -439,48 +378,20 @@ public_ip() {
     aws_ ec2 describe-network-interfaces --network-interface-ids "$eni" --query 'NetworkInterfaces[0].Association.PublicIp' --output text
 }
 
-check_devnet_origin() {
-    local rpc_url="$1" lowered observed
-    if [[ -n "$origin_cert_arn" ]]; then
-        [[ -n "$origin_domain" ]] || { log "RINGS_TEST_ORIGIN_CERT_ARN requires RINGS_TEST_ORIGIN_DOMAIN"; exit 1; }
-        return 0
-    fi
-    lowered="$(printf '%s' "$rpc_url" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$lowered" == *mainnet* ]]; then
-        log "plaintext CloudFront origin is refused off devnet, set RINGS_TEST_ORIGIN_CERT_ARN"
-        exit 1
-    fi
-    observed="$(curl -sS --max-time 15 -H 'Content-Type: application/json' \
-        -d '{"jsonrpc":"2.0","id":1,"method":"getGenesisHash"}' "$rpc_url" \
-        | jq -r '.result // empty' 2>/dev/null || true)"
-    [[ "$observed" == "$genesis" ]] \
-        || { log "plaintext CloudFront origin requires devnet genesis $genesis, got '${observed:-unreadable}'"; exit 1; }
-}
-
 up() {
     [[ $# -eq 0 ]] || usage
-    local origins="${RINGS_TEST_ORIGINS:-}" origin origin_list
-    [[ -n "$origins" ]] || {
-        log "set RINGS_TEST_ORIGINS to explicit browser origins, wildcard * is refused"
-        exit 1
-    }
-    IFS=, read -r -a origin_list <<< "$origins"
-    for origin in "${origin_list[@]}"; do
-        origin="${origin#"${origin%%[![:space:]]*}"}"
-        origin="${origin%"${origin##*[![:space:]]}"}"
-        if [[ -z "$origin" || "$origin" == "*" ]]; then
-            log "invalid or wildcard origin in RINGS_TEST_ORIGINS"
-            exit 1
-        fi
-    done
+    local origins="${RINGS_TEST_ORIGINS:?set RINGS_TEST_ORIGINS}" rp
+    rp="$(origin_rp "$origins" "${RINGS_TEST_RP_ID:-}")"
     local indexer="${RINGS_TEST_INDEXER_URL:?set RINGS_TEST_INDEXER_URL to the photon the ring RPC reads}"
-    local rpc="${RINGS_TEST_SOLANA_RPC_URL:-https://api.devnet.solana.com}"
-    check_devnet_origin "$rpc"
+    [[ -z "$origin_cert_arn" || -n "$origin_domain" ]] || die "set RINGS_TEST_ORIGIN_DOMAIN for TLS"
     local prover_tag="${RINGS_TEST_PROVER_TAG:-ring-prover-$branch-${sha:0:12}}"
     local ring_rpc_tag="${RINGS_TEST_RING_RPC_TAG:-ring-rpc-$branch-${sha:0:12}}"
 
-    local record
+    local record expected rpc_ref
     record="$(custody_record)"
+    expected="$(jq -er '.genesis' <<< "$record")"
+    [[ -n "$origin_cert_arn" || "$expected" == "$genesis" ]] || die "plaintext origins require devnet"
+    rpc_ref="$(rpc_secret_ref "$prefix/solana-rpc-url" "${RINGS_TEST_SOLANA_RPC_URL:-}" "$expected")"
 
     log "== images"
     ensure_repository zolana-ring-prover
@@ -504,24 +415,6 @@ up() {
     lb_rpc_sg="$(ensure_lb_security_group "$vpc" "$lb_rpc_security_group" "$ring_rpc_port" "$cf_prefix")"
     local dns
     dns="$(ensure_load_balancer "$vpc" "$subnets" "$lb_prover_sg" "$lb_rpc_sg")"
-    sg="$(ensure_security_group "$vpc" "$lb_prover_sg" "$lb_rpc_sg")"
-    trusted_proxies="${RINGS_TEST_TRUSTED_PROXIES:-$cidr}"
-    role_arn="$(ensure_role "$role")"
-    task_arn="$(ensure_role "$task_role")"
-    aws_ iam attach-role-policy --role-name "$role" \
-        --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
-    set_custody_policy "$record"
-    aws_ logs describe-log-groups --log-group-name-prefix "$log_group" --query "logGroups[?logGroupName=='$log_group']" --output text | grep -q . \
-        || aws_ logs create-log-group --log-group-name "$log_group" --tags "$prefix=1"
-    aws_ ecs describe-clusters --clusters "$cluster" --query "clusters[?status=='ACTIVE']" --output text | grep -q . \
-        || aws_ ecs create-cluster --cluster-name "$cluster" --tags "$ecs_tag_spec" >/dev/null
-
-    log "== services"
-    local prover_td ring_rpc_td
-    prover_td="$(register_prover "$registry/zolana-ring-prover:$prover_tag" "$role_arn")"
-    ring_rpc_td="$(register_ring_rpc "$registry/zolana-ring-rpc:$ring_rpc_tag" "$role_arn" "$task_arn" "$record" "$indexer" "$rpc" "$origins" "$trusted_proxies")"
-    ensure_service "$prefix-prover" "$prover_td" "$subnets" "$sg" prover "$prover_port"
-    ensure_service "$prefix-ring-rpc" "$ring_rpc_td" "$subnets" "$sg" ring-rpc "$ring_rpc_port"
     log "== https"
     local origin_host="$dns" origin_policy="http-only"
     if [[ -n "$origin_cert_arn" ]]; then
@@ -531,22 +424,41 @@ up() {
     ensure_distribution "$prefix-prover" "$origin_host" "$prover_port" "$origin_policy" >/dev/null
     ensure_distribution "$prefix-ring-rpc" "$origin_host" "$ring_rpc_port" "$origin_policy" >/dev/null
     ensure_indexer_distribution "$indexer"
+    sg="$(ensure_security_group "$vpc" "$lb_prover_sg" "$lb_rpc_sg")"
+    trusted_proxies="${RINGS_TEST_TRUSTED_PROXIES:-$cidr}"
+    role_arn="$(ensure_role "$role")"
+    task_arn="$(ensure_role "$task_role")"
+    aws_ iam attach-role-policy --role-name "$role" \
+        --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+    aws_ iam put-role-policy --role-name "$role" --policy-name rpc-url --policy-document \
+        "$(jq -cn --arg arn "${rpc_ref%:::*}" '{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:"secretsmanager:GetSecretValue",Resource:$arn}]}')"
+    set_custody_policy "$record"
+    aws_ logs describe-log-groups --log-group-name-prefix "$log_group" --query "logGroups[?logGroupName=='$log_group']" --output text | grep -q . \
+        || aws_ logs create-log-group --log-group-name "$log_group" --tags "$prefix=1"
+    aws_ ecs describe-clusters --clusters "$cluster" --query "clusters[?status=='ACTIVE']" --output text | grep -q . \
+        || aws_ ecs create-cluster --cluster-name "$cluster" --tags "$ecs_tag_spec" >/dev/null
+
+    log "== services"
+    local prover_td ring_rpc_td
+    prover_td="$(register_prover "$registry/zolana-ring-prover:$prover_tag" "$role_arn")"
+    ring_rpc_td="$(register_ring_rpc "$registry/zolana-ring-rpc:$ring_rpc_tag" "$role_arn" "$task_arn" "$record" "$indexer" "$rpc_ref" "$origins" "$trusted_proxies" "$rp")"
+    ensure_service "$prefix-prover" "$prover_td" "$subnets" "$sg" prover "$prover_port"
+    ensure_service "$prefix-ring-rpc" "$ring_rpc_td" "$subnets" "$sg" ring-rpc "$ring_rpc_port"
     log "waiting for the services to stabilize"
     aws_ ecs wait services-stable --cluster "$cluster" --services "$prefix-prover" "$prefix-ring-rpc"
     status
 }
 
 status() {
-    local dns prover_host ring_rpc_host indexer_host
-    dns="$(aws_ elbv2 describe-load-balancers --names "$load_balancer" --query 'LoadBalancers[0].DNSName' --output text 2>/dev/null || echo "-")"
-    prover_host="$(aws_ cloudfront list-distributions --query "DistributionList.Items[?Comment=='$prefix-prover'].DomainName | [0]" --output text)"
-    ring_rpc_host="$(aws_ cloudfront list-distributions --query "DistributionList.Items[?Comment=='$prefix-ring-rpc'].DomainName | [0]" --output text)"
-    indexer_host="$(aws_ cloudfront list-distributions --query "DistributionList.Items[?Comment=='$prefix-indexer'].DomainName | [0]" --output text)"
-    echo "prover    https://$prover_host   (http://$dns:$prover_port, task $(public_ip "$prefix-prover"))"
-    echo "ring rpc  https://$ring_rpc_host   (http://$dns:$ring_rpc_port, task $(public_ip "$prefix-ring-rpc"))"
-    curl -sf --max-time 15 "https://$prover_host/health" && echo || echo "prover not reachable over https yet"
-    [[ "$indexer_host" == None || -z "$indexer_host" ]] || echo "indexer   https://$indexer_host   (the photon of another stack, read only)"
-    curl -sf --max-time 15 "https://$ring_rpc_host/health" && echo || echo "ring rpc not reachable over https yet"
+    local prover_url rpc_url indexer_url
+    prover_url="$(distribution_url "$prefix-prover")"
+    rpc_url="$(distribution_url "$prefix-ring-rpc")"
+    indexer_url="$(distribution_url "$prefix-indexer")"
+    echo "prover    $prover_url   (task $(public_ip "$prefix-prover"))"
+    echo "ring rpc  $rpc_url   (task $(public_ip "$prefix-ring-rpc"))"
+    [[ "$indexer_url" == - ]] || echo "indexer   $indexer_url"
+    [[ "$prover_url" != - ]] && curl -sf --max-time 15 "$prover_url/health" && echo || echo "prover not reachable over https yet"
+    [[ "$rpc_url" != - ]] && curl -sf --max-time 15 "$rpc_url/health" && echo || echo "ring rpc not reachable over https yet"
     echo "logs      aws logs tail $log_group --region $region --follow"
 }
 
@@ -576,10 +488,10 @@ down() {
     for group in $(aws_ elbv2 describe-target-groups --names "$prefix-prover" "$prefix-ring-rpc" --query 'TargetGroups[].TargetGroupArn' --output text 2>/dev/null); do
         aws_ elbv2 delete-target-group --target-group-arn "$group"
     done
-    local sg sg_name
+    local vpc sg_name
+    vpc="$(deployment_vpc "${RINGS_TEST_VPC:-}")"
     for sg_name in "$security_group" "$lb_prover_security_group" "$lb_rpc_security_group"; do
-        sg="$(aws_ ec2 describe-security-groups --filters "Name=group-name,Values=$sg_name" --query 'SecurityGroups[0].GroupId' --output text)"
-        [[ "$sg" == None || -z "$sg" ]] || { sleep 20; aws_ ec2 delete-security-group --group-id "$sg"; }
+        delete_security_group "$sg_name" "$vpc"
     done
     aws_ logs delete-log-group --log-group-name "$log_group" 2>/dev/null || true
     if aws_ iam get-role --role-name "$task_role" >/dev/null 2>&1; then
@@ -587,6 +499,7 @@ down() {
         aws_ iam delete-role --role-name "$task_role"
     fi
     if aws_ iam get-role --role-name "$role" >/dev/null 2>&1; then
+        aws_ iam delete-role-policy --role-name "$role" --policy-name rpc-url 2>/dev/null || true
         aws_ iam detach-role-policy --role-name "$role" --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
         aws_ iam delete-role --role-name "$role"
     fi

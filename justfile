@@ -408,12 +408,8 @@ check-custom-ring-keys: fetch-custom-ring-keys build-prover-server
         relative="$(python3 -c 'import sys; from tools.ring_key_layout import verifier_relative_path; print(verifier_relative_path(sys.argv[1]))' "$module")"
         cp "program-libs/interface/src/verifying_keys/$relative" "$export_dir/committed-$module"
         rustfmt --config-path rustfmt.toml "$export_dir/committed-$module"
-        vk_flags=()
-        if grep -Fxq 'pub const VERIFYINGKEY_INSECURE_TEST_SETUP: bool = true;' "$export_dir/committed-$module"; then
-            vk_flags=(--insecure-test-setup)
-        fi
         target/prover-server export-vk --keys-file "{{spp-keys-dir}}/$key" --output "$export_dir/$key.vkbin" >/dev/null
-        cargo run -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$export_dir/$key.vkbin" "{{spp-keys-dir}}/$key" "$export_dir" "$module" ${vk_flags[@]+"${vk_flags[@]}"} >/dev/null
+        cargo run -q --manifest-path zolana/Cargo.toml -p xtask -- bsb22-vk "$export_dir/$key.vkbin" "{{spp-keys-dir}}/$key" "$export_dir" "$module" --insecure-test-setup >/dev/null
         rustfmt --config-path rustfmt.toml "$export_dir/$module"
         diff -u "$export_dir/committed-$module" "$export_dir/$module"
     done
@@ -826,5 +822,8 @@ fmt-check:
 clippy:
     cargo clippy --locked --workspace --all-targets --features custom-ring-interface/insecure-test-setup -- -D warnings -D clippy::match_bool
 
-check-all:
+check-deps:
+    cargo run --locked --quiet -p ring-xtask --features custom-ring-interface/insecure-test-setup -- check-deps
+
+check-all: check-deps
     cargo check --locked --workspace --all-targets --features custom-ring-interface/insecure-test-setup
